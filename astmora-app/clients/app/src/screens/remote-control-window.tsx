@@ -127,6 +127,15 @@ type HostVirtualDisplayStatus = {
   virtualDisplays: string[]
 }
 
+type DesktopShuttleWindow = {
+  id: number
+  title: string
+  appId: string
+  output: string | null
+  onVirtual: boolean
+  isFocused: boolean
+}
+
 const RESOLUTION_PRESETS: ReadonlyArray<{ label: string; width: number; height: number }> = [
   { label: '4K', width: 3840, height: 2160 },
   { label: '2K', width: 2560, height: 1440 },
@@ -412,6 +421,9 @@ export function RemoteControlWindowScreen() {
   const [virtualStatus, setVirtualStatus] = useState<HostVirtualDisplayStatus | null>(null)
   const [virtualLoading, setVirtualLoading] = useState(false)
   const [virtualApplying, setVirtualApplying] = useState(false)
+  const [shuttleWindows, setShuttleWindows] = useState<DesktopShuttleWindow[]>([])
+  const [shuttleMultiSeatAi, setShuttleMultiSeatAi] = useState(false)
+  const [shuttleBusyId, setShuttleBusyId] = useState<number | null>(null)
   const [virtualDraftMode, setVirtualDraftMode] = useState<VirtualDisplayMode>('extend')
   const [virtualDraftCount, setVirtualDraftCount] = useState(2)
   const [virtualDraftRes, setVirtualDraftRes] = useState<'local' | '4k' | '2k' | '1080p'>('local')
@@ -455,6 +467,13 @@ export function RemoteControlWindowScreen() {
     const label = desktopWebviewLabel()
     return !label || label === 'main' || label.startsWith('remote-')
   }, [])
+  const isMacDesktop = useMemo(
+    () =>
+      isDesktopNative &&
+      typeof navigator !== 'undefined' &&
+      /Mac|Darwin/i.test(navigator.platform || navigator.userAgent || ''),
+    [isDesktopNative],
+  )
   const [alwaysOnTop, setAlwaysOnTop] = useState(() => parseInitialTarget().alwaysOnTop)
   const [isMaximized, setIsMaximized] = useState(false)
   const appliedWorkbenchWidthRef = useRef(0)
@@ -1646,11 +1665,70 @@ export function RemoteControlWindowScreen() {
     }
   }, [invokeDeviceAction, isPhone, resolvedAsset, showToast])
 
+  const refreshShuttleWindows = useCallback(async () => {
+    if (!resolvedAsset || isPhone) return
+    try {
+      const res = await invokeDeviceAction('desktop.windows', {})
+      const rawWins = (res as { windows?: unknown }).windows
+      const multiSeat = Boolean((res as { multiSeatAi?: unknown }).multiSeatAi)
+      setShuttleMultiSeatAi(multiSeat)
+      if (Array.isArray(rawWins)) {
+        const parsed: DesktopShuttleWindow[] = rawWins
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            id: Number(item.id ?? 0),
+            title: typeof item.title === 'string' ? item.title : '',
+            appId: typeof item.appId === 'string' ? item.appId : '',
+            output: typeof item.output === 'string' ? item.output : null,
+            onVirtual: Boolean(item.onVirtual),
+            isFocused: Boolean(item.isFocused),
+          }))
+          .filter((w) => w.id > 0)
+        setShuttleWindows(parsed)
+      }
+    } catch {
+      setShuttleWindows([])
+    }
+  }, [invokeDeviceAction, isPhone, resolvedAsset])
+
+  const handleShuttleWindow = useCallback(
+    async (win: DesktopShuttleWindow, targetDest: 'virtual' | 'main') => {
+      if (!resolvedAsset || isPhone) return
+      setShuttleBusyId(win.id)
+      try {
+        const res = await invokeDeviceAction('desktop.window.shuttle', {
+          id: win.id,
+          target: targetDest,
+          noFocus: targetDest === 'virtual',
+        })
+        const out =
+          typeof (res as { targetOutput?: unknown }).targetOutput === 'string'
+            ? String((res as { targetOutput?: string }).targetOutput)
+            : targetDest === 'virtual'
+              ? '虚拟屏'
+              : '主屏'
+        const label = win.title || win.appId || `#${win.id}`
+        showToast(
+          targetDest === 'virtual'
+            ? `已将「${label}」甩到虚拟屏 (${out})`
+            : `已将「${label}」拉回主屏 (${out})`,
+        )
+        await Promise.all([refreshShuttleWindows(), refreshVirtualDisplayStatus()])
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '窗口穿梭失败')
+      } finally {
+        setShuttleBusyId(null)
+      }
+    },
+    [invokeDeviceAction, isPhone, refreshShuttleWindows, refreshVirtualDisplayStatus, resolvedAsset, showToast],
+  )
+
   useEffect(() => {
     if (!isPhone && desktopPopover === 'virtual') {
       void refreshVirtualDisplayStatus()
+      void refreshShuttleWindows()
     }
-  }, [desktopPopover, isPhone, refreshVirtualDisplayStatus])
+  }, [desktopPopover, isPhone, refreshShuttleWindows, refreshVirtualDisplayStatus])
 
   const handleApplyVirtualDisplays = useCallback(
     async (mode: VirtualDisplayMode, openMultiWindows: boolean) => {
@@ -2887,7 +2965,9 @@ export function RemoteControlWindowScreen() {
                 ? 'translate-y-0 opacity-100'
                 : '-translate-y-[calc(100%+18px)] opacity-0 pointer-events-none'
             }`
-          : 'relative border-b border-white/[0.08] bg-[#0b101b] px-2.5 sm:px-3'
+          : `relative border-b border-white/[0.08] bg-[#0b101b] ${
+              isMacDesktop && !isFullscreen ? 'pl-[76px] pr-2.5 sm:pr-3' : 'px-2.5 sm:px-3'
+            }`
       }`}
     >
       {/* Left Zone: Protected Device Identity + Compact Display Switcher + Minimal Telemetry Pill */}
@@ -3212,7 +3292,7 @@ export function RemoteControlWindowScreen() {
           )}
         </button>
 
-        {isDesktopNative && !isFullscreen && (
+        {isDesktopNative && !isMacDesktop && !isFullscreen && (
           <>
             <div className="mx-0.5 h-4 w-px bg-white/10" />
             <button
@@ -4166,6 +4246,72 @@ export function RemoteControlWindowScreen() {
                       className="ml-1.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-white/12 hover:text-white"
                     >
                       <ArrowUpRight size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {shuttleWindows.length > 0 && (
+            <div className="mt-3 border-t border-white/10 pt-2.5">
+              <div className="mb-1.5 flex items-center justify-between gap-1 text-[10px]">
+                <span className="font-medium text-slate-300">
+                  应用窗口穿梭（主屏 ↔ 虚拟屏）
+                </span>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[9px] font-medium ${
+                    shuttleMultiSeatAi
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-slate-600/30 text-slate-400'
+                  }`}
+                >
+                  {shuttleMultiSeatAi ? '多 Seat 零抢占' : '单 Seat'}
+                </span>
+              </div>
+              <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                {shuttleWindows.map((win) => (
+                  <div
+                    key={win.id}
+                    className="flex items-center justify-between gap-1.5 rounded-lg border border-white/8 bg-white/[0.03] px-2 py-1"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[11px] font-medium text-slate-100">
+                        {win.title || win.appId || `窗口 #${win.id}`}
+                      </div>
+                      <div className="flex items-center gap-1 text-[9.5px] text-slate-400">
+                        <span className="truncate font-mono">{win.appId || 'wayland'}</span>
+                        {win.output && (
+                          <span
+                            className={`rounded px-1 font-mono text-[9px] ${
+                              win.onVirtual
+                                ? 'bg-violet-500/25 text-violet-200'
+                                : 'bg-white/10 text-slate-300'
+                            }`}
+                          >
+                            {win.output}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={shuttleBusyId === win.id}
+                      data-window-shuttle-id={win.id}
+                      onClick={() =>
+                        void handleShuttleWindow(win, win.onVirtual ? 'main' : 'virtual')
+                      }
+                      className={`shrink-0 rounded-md px-2 py-1 text-[10px] font-medium transition-colors disabled:opacity-40 ${
+                        win.onVirtual
+                          ? 'bg-sky-500/25 text-sky-200 hover:bg-sky-500/35'
+                          : 'bg-violet-500/25 text-violet-200 hover:bg-violet-500/35'
+                      }`}
+                    >
+                      {shuttleBusyId === win.id
+                        ? '穿梭中…'
+                        : win.onVirtual
+                          ? '拉回主屏'
+                          : '甩进虚拟屏'}
                     </button>
                   </div>
                 ))}

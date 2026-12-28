@@ -1286,4 +1286,226 @@ impl PluginRegistry {
             json: json_val,
         })
     }
+
+    /// Expose installed Astmora Workbench Apps (`mijia-home`, `ops-studio`, `astmora-studio`, etc.)
+    /// as a direct, zero-fork host tool (`app_call`) for agents and intelligence-hub main sessions.
+    pub fn tool_provider(&self) -> Arc<dyn astmora_core::runtime::ToolProvider> {
+        Arc::new(WorkbenchAppToolProvider {
+            registry: self.clone(),
+        })
+    }
+}
+
+struct WorkbenchAppToolProvider {
+    registry: PluginRegistry,
+}
+
+fn app_call_tool_def() -> astmora_core::llm::ToolDefinition {
+    astmora_core::llm::ToolDefinition {
+        name: "app_call".into(),
+        description: "直接调用已安装的 Astmora 工作台应用 RPC（如 `mijia-home` 米家智能家居查/控设备、`ops-studio` 运维、`astmora-studio` 项目管理等），无需 bash 或开子 Fork。action=list 查看可用应用；action=methods 查某应用支持的 RPC 方法与参数；action=call 直接执行。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "methods", "call"],
+                    "description": "list: 列出已启用的工作台应用；methods: 查看指定应用的所有 RPC 方法与入参 schema；call: 直接调用指定应用的 RPC 方法。"
+                },
+                "app_id": {
+                    "type": "string",
+                    "description": "工作台应用 ID（例如 mijia-home、ops-studio、astmora-studio），methods 和 call 必填。"
+                },
+                "method": {
+                    "type": "string",
+                    "description": "要调用的 RPC 方法名（例如 devices.list、devices.state_slim、devices.set_property），action=call 必填。"
+                },
+                "params": {
+                    "type": "object",
+                    "description": "传给 RPC 方法的 JSON 参数对象（也可写为 arguments，默认 {}）。"
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "params 的别名，兼容不同调用写法。"
+                }
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
+#[async_trait::async_trait]
+impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
+    fn id(&self) -> &str {
+        "astmora-workbench-apps"
+    }
+
+    fn tools_for_session(
+        &self,
+        _agent: &astmora_core::domain::AgentConfig,
+        kind: astmora_core::domain::SessionKind,
+    ) -> Vec<astmora_core::llm::ToolDefinition> {
+        match kind {
+            astmora_core::domain::SessionKind::Main
+            | astmora_core::domain::SessionKind::Fork
+            | astmora_core::domain::SessionKind::Background => vec![app_call_tool_def()],
+            astmora_core::domain::SessionKind::Compact
+            | astmora_core::domain::SessionKind::Review => Vec::new(),
+        }
+    }
+
+    fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
+        use astmora_core::runtime::HubToolScope;
+        if name == "app_call" {
+            Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_GENERAL)
+        } else {
+            None
+        }
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        _agent: &astmora_core::domain::AgentConfig,
+        _session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
+        if name == "app_call" {
+            Some(astmora_core::runtime::ToolActivationPolicy::Resident)
+        } else {
+            None
+        }
+    }
+
+    fn classify_safety(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> astmora_core::runtime::ToolSafetyClass {
+        if name == "app_call" {
+            let action = arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(action.as_str(), "list" | "methods") {
+                return astmora_core::runtime::ToolSafetyClass::ReadOnlySpeculative;
+            }
+        }
+        astmora_core::runtime::ToolSafetyClass::ExclusiveSerial
+    }
+
+    async fn execute(
+        &self,
+        _ctx: &astmora_core::runtime::ToolContext,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<astmora_core::runtime::ToolExecutionOutput> {
+        if name != "app_call" {
+            return None;
+        }
+        Some(self.exec_app_call(arguments).await)
+    }
+}
+
+impl WorkbenchAppToolProvider {
+    async fn exec_app_call(&self, args: &Value) -> astmora_core::runtime::ToolExecutionOutput {
+        use astmora_core::runtime::ToolExecutionOutput;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "list" => {
+                let (_stats, records) = self.registry.list_workbench_apps().await;
+                let apps: Vec<Value> = records
+                    .into_iter()
+                    .filter(|rec| rec.status.enabled)
+                    .map(|rec| {
+                        json!({
+                            "id": rec.manifest.id,
+                            "name": rec.manifest.name,
+                            "description": rec.manifest.description,
+                            "has_rpc": rec.manifest.has_rpc,
+                            "runtime_state": rec.status.runtime.as_ref().map(|r| r.state.as_str()),
+                        })
+                    })
+                    .collect();
+                ToolExecutionOutput::ok_json(json!({ "ok": true, "apps": apps }))
+            }
+            "methods" => {
+                let Some(app_id) = args
+                    .get("app_id")
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return ToolExecutionOutput::err("app_call(action='methods') 缺少必填参数 `app_id`");
+                };
+                if let Err(err) = validate_id(app_id) {
+                    return ToolExecutionOutput::err(format!("无效的 app_id '{app_id}': {err}"));
+                }
+                match self.registry.list_app_methods(app_id).await {
+                    Ok(val) => {
+                        // Compact response so ACP engines never spill large boilerplate to disk.
+                        ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "id": val.get("id"),
+                            "name": val.get("name"),
+                            "enabled": val.get("enabled"),
+                            "has_rpc": val.get("has_rpc"),
+                            "runtime_state": val.get("runtime_state"),
+                            "methods": val.get("methods").cloned().unwrap_or_else(|| json!([])),
+                            "introspection_error": val.get("introspection_error"),
+                        }))
+                    }
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
+            "call" => {
+                let Some(app_id) = args
+                    .get("app_id")
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return ToolExecutionOutput::err("app_call(action='call') 缺少必填参数 `app_id`");
+                };
+                if let Err(err) = validate_id(app_id) {
+                    return ToolExecutionOutput::err(format!("无效的 app_id '{app_id}': {err}"));
+                }
+                let Some(method) = args
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return ToolExecutionOutput::err("app_call(action='call') 缺少必填参数 `method`");
+                };
+                let params = match args.get("params").or_else(|| args.get("arguments")) {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v @ Value::Object(_)) => v.clone(),
+                    Some(_) => {
+                        return ToolExecutionOutput::err("参数 `params` 必须是 JSON 对象");
+                    }
+                };
+                match self.registry.call_rpc(app_id, method, params).await {
+                    Ok(result) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "app_id": app_id,
+                        "method": method,
+                        "result": result,
+                    })),
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
+            other => ToolExecutionOutput::err(format!(
+                "无效的 app_call action '{other}'（支持 'list'、'methods'、'call'）"
+            )),
+        }
+    }
 }

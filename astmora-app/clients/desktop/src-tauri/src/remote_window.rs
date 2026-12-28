@@ -269,9 +269,10 @@ pub async fn open_remote_control_window(
         .unwrap_or_else(|| WebviewUrl::App(query.into()));
 
     let xw_scale = crate::linux_xwayland_ui_scale();
+    let use_macos_overlay_chrome = cfg!(target_os = "macos") && !phone && !is_compact_pip;
     let mut builder = WebviewWindowBuilder::new(&app, &label, remote_url)
         .title(&window_title)
-        .decorations(false)
+        .decorations(use_macos_overlay_chrome)
         .transparent(phone)
         .shadow(!phone)
         .always_on_top(want_on_top)
@@ -283,6 +284,14 @@ pub async fn open_remote_control_window(
         .inner_size((width * xw_scale).round(), (height * xw_scale).round())
         .min_inner_size((min_w * xw_scale).round(), (min_h * xw_scale).round())
         .focused(want_focus);
+
+    #[cfg(target_os = "macos")]
+    if use_macos_overlay_chrome {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(14.0, 24.0));
+    }
 
     if is_compact_pip {
         // Dock compact PiP to bottom-right corner on non-Wayland platforms; Niri handles docking via IPC below.

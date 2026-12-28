@@ -80,6 +80,7 @@ const SMART_INTENT_SYSTEM_PROMPT: &str = r#"你是 Astmora 智能中枢「傻妞
 
 const SMART_TURN_MEMORY_TTL: Duration = Duration::from_secs(300);
 const SMART_TURN_MEMORY_MAX_PER_DEVICE: usize = 6;
+const GLOBAL_SMART_TURN_MEMORY_MAX: usize = 8;
 
 #[derive(Clone, Debug)]
 struct SmartTurnMemo {
@@ -89,9 +90,23 @@ struct SmartTurnMemo {
     at: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct GlobalSmartTurnMemo {
+    device_id: String,
+    user_text: String,
+    route: String,
+    reply: String,
+    at: Instant,
+}
+
 fn smart_turn_memory() -> &'static Mutex<HashMap<String, VecDeque<SmartTurnMemo>>> {
     static MEM: OnceLock<Mutex<HashMap<String, VecDeque<SmartTurnMemo>>>> = OnceLock::new();
     MEM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn global_smart_turn_memory() -> &'static Mutex<VecDeque<GlobalSmartTurnMemo>> {
+    static MEM: OnceLock<Mutex<VecDeque<GlobalSmartTurnMemo>>> = OnceLock::new();
+    MEM.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 fn push_memo_for_key(
@@ -118,15 +133,70 @@ fn record_smart_turn(device_id: &str, user_text: &str, route: &str, reply: &str)
     if u.is_empty() || device_id.trim().is_empty() {
         return;
     }
+    let now = Instant::now();
+    let user_short: String = u.chars().take(120).collect();
+    let reply_short: String = reply.trim().chars().take(120).collect();
     let memo = SmartTurnMemo {
-        user_text: u.chars().take(120).collect(),
+        user_text: user_short.clone(),
         route: route.to_owned(),
-        reply: reply.trim().chars().take(120).collect(),
-        at: Instant::now(),
+        reply: reply_short.clone(),
+        at: now,
     };
     if let Ok(mut map) = smart_turn_memory().lock() {
         push_memo_for_key(&mut map, device_id, memo);
     }
+    if let Ok(mut global) = global_smart_turn_memory().lock() {
+        while global
+            .front()
+            .is_some_and(|m| now.duration_since(m.at) > SMART_TURN_MEMORY_TTL)
+        {
+            global.pop_front();
+        }
+        global.push_back(GlobalSmartTurnMemo {
+            device_id: device_id.trim().to_owned(),
+            user_text: user_short,
+            route: route.to_owned(),
+            reply: reply_short,
+            at: now,
+        });
+        while global.len() > GLOBAL_SMART_TURN_MEMORY_MAX {
+            global.pop_front();
+        }
+    }
+}
+
+/// Formats recent voice/live actions across ALL devices for cross-device coreference
+/// ("把刚才那个发到手机上", "那边好了吗").
+pub fn format_recent_cross_device_turns(limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let Ok(mut global) = global_smart_turn_memory().lock() else {
+        return String::new();
+    };
+    let now = Instant::now();
+    while global
+        .front()
+        .is_some_and(|m| now.duration_since(m.at) > SMART_TURN_MEMORY_TTL)
+    {
+        global.pop_front();
+    }
+    if global.is_empty() {
+        return String::new();
+    }
+    let start = global.len().saturating_sub(limit);
+    let lines = global
+        .iter()
+        .skip(start)
+        .map(|t| {
+            format!(
+                "- [设备 {}] 用户：{} -> [{}] {}",
+                t.device_id, t.user_text, t.route, t.reply
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("近期跨设备语音操作记录：\n{lines}")
 }
 
 fn get_recent_smart_turns(device_id: &str) -> Vec<SmartTurnMemo> {
@@ -324,6 +394,12 @@ pub fn looks_like_live_action_or_lookup(raw: &str) -> bool {
     if clean.is_empty() {
         return false;
     }
+    if is_smart_home_device_utterance(clean) {
+        return false;
+    }
+    if looks_like_multi_device_transfer(clean) {
+        return false;
+    }
     if is_pure_dsl_input(clean)
         || is_resume_agent_command(clean)
         || is_screen_status_question(clean)
@@ -340,14 +416,23 @@ pub fn looks_like_live_action_or_lookup(raw: &str) -> bool {
     const SITE_OR_LOOKUP_HINTS: &[&str] = &[
         "百度", "baidu", "谷歌", "google", "必应", "bing", "b站", "哔哩哔哩", "bilibili",
         "github", "知乎", "淘宝", "京东", "小红书", "抖音", "微博", "youtube", "网易云",
-        "微信", "wechat", "workstation", "home-server", "work-m", "小米", "oppo", "网页",
-        "网站", "页面", "浏览器", "第一条", "第二条", "热搜", "总结", "看看", "告诉我",
-        "播放", "放歌", "放一首", "暂停", "切歌", "下一首", "上一首", "听歌", "急停", "停止",
+        "微信", "wechat", "workstation", "home-server", "work-m", "小米手机", "oppo手机",
+        "网页", "网站", "浏览器", "热搜",
+        "播放", "放歌", "放一首", "暂停", "切歌", "下一首", "上一首", "听歌", "急停",
         "听音乐", "放音乐", "播音乐", "音乐", "来首歌", "放首歌", "点歌",
-        "登录", "登陆", "二维码", "弹窗", "屏幕", "画面",
+        "二维码", "弹窗", "屏幕", "画面",
         "隔离屏", "主屏", "主屏幕", "切回", "切换到",
     ];
     SITE_OR_LOOKUP_HINTS.iter().any(|kw| lower.contains(kw))
+}
+
+fn is_smart_home_device_utterance(raw: &str) -> bool {
+    const SMART_HOME_TARGETS: &[&str] = &[
+        "风扇", "电扇", "循环扇", "空调", "开灯", "关灯", "台灯", "吸顶灯", "客厅灯", "卧室灯",
+        "窗帘", "插座", "加湿器", "空气净化器", "净化器", "扫地机", "扫地机器人", "喂猫", "喂狗",
+        "喂食器", "出粮", "米家", "智能家居",
+    ];
+    SMART_HOME_TARGETS.iter().any(|kw| raw.contains(kw))
 }
 
 fn has_question_or_command_signal(raw: &str) -> bool {
@@ -904,6 +989,222 @@ pub fn extract_cross_device_target(
     candidates.into_iter().next().map(|(_, d, cmd)| (d, cmd))
 }
 
+fn is_ascii_word_boundary(s: &str, byte_start: usize, byte_end: usize) -> bool {
+    let left_ok = s[..byte_start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric());
+    let right_ok = s[byte_end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphanumeric());
+    left_ok && right_ok
+}
+
+fn contains_alias_for_multi_device(text_lower: &str, alias_lower: &str) -> bool {
+    if alias_lower.is_empty() {
+        return false;
+    }
+    // Purely numeric shorthand ("104", "110") is too ambiguous inside arbitrary utterances
+    // (prices, counts, ports) unless anchored like "在104上" / "到104上".
+    if alias_lower.chars().all(|c| c.is_ascii_digit()) {
+        for lead in ["在", "到", "给", "从", "把", "和", "跟", "与"] {
+            for tail in ["上", "里", "电脑", "主机", "服务器"] {
+                let pat = format!("{lead}{alias_lower}{tail}");
+                if text_lower.contains(&pat) {
+                    return true;
+                }
+                let pat_sp = format!("{lead} {alias_lower} {tail}");
+                if text_lower.contains(&pat_sp) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Avoid generic single-type words when counting distinct named devices.
+    if matches!(alias_lower, "手机" | "安卓手机" | "电脑" | "主机") {
+        return false;
+    }
+
+    let is_ascii = alias_lower.is_ascii();
+    let mut offset = 0usize;
+    while let Some(pos) = text_lower[offset..].find(alias_lower) {
+        let start = offset + pos;
+        let end = start + alias_lower.len();
+        let boundary_ok = !is_ascii || is_ascii_word_boundary(text_lower, start, end);
+        if boundary_ok {
+            // Do not treat "小米空调 / 小米风扇 / 小米电视" as the Xiaomi phone.
+            if alias_lower == "小米" {
+                let tail = &text_lower[end..];
+                const MI_APPLIANCES: &[&str] = &[
+                    "风扇", "电扇", "空调", "电视", "音箱", "扫地", "净水", "净化", "台灯",
+                    "插座", "加湿", "窗帘", "手环", "手表", "路由器", "体重秤", "汽车", "su7",
+                ];
+                if MI_APPLIANCES.iter().any(|ap| tail.starts_with(ap)) {
+                    offset = end;
+                    continue;
+                }
+            }
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Static heuristic for utterances expressing cross-device data transfer, handoff, or
+/// multi-device coordination ("把手机上的照片发到电脑上", "把这个网页传到手机",
+/// "两台电脑同时跑测试"). Never triggers on single-device WeChat messaging or virtual screens.
+pub fn looks_like_multi_device_transfer(raw: &str) -> bool {
+    let clean = strip_polite_prefixes(raw);
+    if clean.is_empty() || is_pure_dsl_input(clean) {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+
+    const EXPLICIT_MULTI_DEVICE_PHRASES: &[&str] = &[
+        "跨设备",
+        "多设备",
+        "多台设备",
+        "两台设备",
+        "两台电脑",
+        "所有设备",
+        "全部设备",
+        "每台设备",
+        "传到手机",
+        "传给手机",
+        "发到手机",
+        "发给手机",
+        "发送到手机",
+        "发到我手机",
+        "同步到手机",
+        "投到手机",
+        "投屏到手机",
+        "传到电脑",
+        "传给电脑",
+        "发到电脑",
+        "发给电脑",
+        "发送到电脑",
+        "发到我电脑",
+        "同步到电脑",
+        "投到电脑",
+        "传到另一台",
+        "发到另一台",
+        "同步到另一台",
+        "切到另一台",
+        "发到那边",
+        "传到那边",
+        "同步到那边",
+        "传回电脑",
+        "传回手机",
+        "发回电脑",
+        "发回手机",
+        "同步剪贴板",
+        "剪贴板同步",
+    ];
+    if EXPLICIT_MULTI_DEVICE_PHRASES
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return true;
+    }
+
+    // Cross-type pair: mentions BOTH a phone and a computer/server in the same sentence
+    // alongside a transfer/sync/coordination verb.
+    let mentions_phone = ["手机", "小米手机", "oppo手机", "安卓手机", "iphone"]
+        .iter()
+        .any(|kw| lower.contains(kw));
+    let mentions_computer = [
+        "电脑",
+        "台式机",
+        "笔记本",
+        "工作站",
+        "主机",
+        "服务器",
+        "workstation",
+        "work-m",
+        "home-server",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if mentions_phone && mentions_computer {
+        const COORD_VERBS: &[&str] = &[
+            "传", "发到", "发给", "发送", "同步", "接力", "复制", "粘贴", "填到", "填进",
+            "导出", "拉到", "拉取", "一起", "同时", "配合", "协同", "接着看", "继续看",
+            "拿", "取", "导入",
+        ];
+        if COORD_VERBS.iter().any(|v| lower.contains(v)) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Dynamic multi-device collaboration classifier combining static cross-device transfer cues
+/// with live `online_devices` alias matching.
+///
+/// Returns `true` when the utterance should bypass single-device `live_smart` and instead be
+/// orchestrated by `intelligence-hub` (which can chain `device_control`, `mesh_agent`, and
+/// cross-device transfer across multiple nodes).
+pub fn is_multi_device_collab_utterance(
+    raw: &str,
+    online_devices: &[OnlineControlDevice],
+) -> bool {
+    let clean = strip_polite_prefixes(raw);
+    if clean.is_empty() || is_pure_dsl_input(clean) {
+        return false;
+    }
+    if looks_like_multi_device_transfer(clean) {
+        return true;
+    }
+    if online_devices.is_empty() {
+        return false;
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    let mut matched_ids: Vec<&str> = Vec::new();
+    let mut matched_aliases: Vec<String> = Vec::new();
+    for dev in online_devices {
+        let mut dev_hit = false;
+        for alias in build_device_aliases(dev, online_devices) {
+            let alias_lower = alias.trim().to_ascii_lowercase();
+            if contains_alias_for_multi_device(&lower, &alias_lower) {
+                dev_hit = true;
+                matched_aliases.push(alias_lower);
+            }
+        }
+        if dev_hit && !matched_ids.contains(&dev.id.as_str()) {
+            matched_ids.push(dev.id.as_str());
+        }
+    }
+
+    // Mentioning >= 2 distinct online devices in one sentence always needs multi-device orchestration.
+    if matched_ids.len() >= 2 {
+        return true;
+    }
+
+    // Even when only 1 target device is explicitly named, a transfer verb directly targeting
+    // that device ("把当前这个网页发到 workstation", "把截图传给 WORK-M") implies origin -> target.
+    if matched_ids.len() == 1 {
+        const TRANSFER_PREFIXES: &[&str] = &[
+            "传到", "传给", "发到", "发给", "发送到", "同步到", "复制到", "投到", "投送到",
+        ];
+        for alias in &matched_aliases {
+            for pref in TRANSFER_PREFIXES {
+                if lower.contains(&format!("{pref}{alias}"))
+                    || lower.contains(&format!("{pref} {alias}"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn match_device_from_llm_hint(
     hint: &str,
     online_devices: &[OnlineControlDevice],
@@ -935,17 +1236,19 @@ fn match_device_from_llm_hint(
 }
 
 fn has_screen_action_verb(s: &str) -> bool {
+    if is_smart_home_device_utterance(s) {
+        return false;
+    }
     if s.starts_with('点') || s.starts_with('按') || s.starts_with('填') {
         return true;
     }
     const ACTION_KEYWORDS: &[&str] = &[
         "点击", "点一下", "点开", "点选", "点进", "双击", "右键", "拖动", "拖拽", "输入",
-        "打字", "按下", "快捷键", "关闭窗口", "关掉", "最小化", "最大化", "切到", "切换窗口",
+        "打字", "按下", "快捷键", "关闭窗口", "关掉窗口", "最小化", "最大化", "切到", "切换窗口",
         "切换标签", "截图", "画个圈", "画圈", "圈出", "标注", "帮我点", "帮我按", "帮我填",
         "右上角", "左上角", "右下角", "左下角", "按钮", "滚动", "翻页", "向下滚", "向上滚",
-        "向下滑", "向上滑", "往下滑", "往左滑", "往右滑", "主页", "多任务", "打开", "启动",
-        "搜索", "急停", "停止", "查", "找", "价格", "多少钱", "天气", "播放", "放歌",
-        "暂停", "切歌", "下一首", "上一首",
+        "向下滑", "向上滑", "往下滑", "往左滑", "往右滑", "多任务", "打开", "启动",
+        "急停", "播放", "放歌", "暂停", "切歌", "下一首", "上一首",
     ];
     ACTION_KEYWORDS.iter().any(|kw| s.contains(kw))
 }
@@ -1137,6 +1440,59 @@ fn find_app_web_fallback(name: &str) -> Option<(&'static str, &'static str)> {
         .map(|(_, url, display)| (*url, *display))
 }
 
+fn strip_trailing_modal_particles(raw: &str) -> &str {
+    let mut cur = trim_edge_punct(raw);
+    loop {
+        let before = cur;
+        for suffix in [
+            "可以吗", "好不好", "行不行", "行吗", "好吗", "一下", "谢谢", "下",
+            "吧", "呀", "啊", "呢", "哦", "哈", "呐", "嘛", "呗", "啦",
+        ] {
+            if let Some(stem) = cur.strip_suffix(suffix) {
+                let stem_clean = trim_edge_punct(stem);
+                // Protect real app/site names like "贴吧" / "百度贴吧" from having "吧" stripped.
+                if suffix == "吧" && stem_clean.ends_with('贴') {
+                    continue;
+                }
+                if !stem_clean.is_empty() && stem_clean.chars().count() >= 2 {
+                    cur = stem_clean;
+                    break;
+                }
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+    cur
+}
+
+fn live_dsl_open_error_hint(res: &Value, app_name: &str) -> Option<String> {
+    if res.get("ok").and_then(Value::as_bool) == Some(false) {
+        let err = res
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未找到该应用或启动失败");
+        return Some(format!("打开 {app_name} 失败：{err}"));
+    }
+    if let Some(steps) = res.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            if step.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = step
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未找到该应用或启动失败");
+                return Some(format!("打开 {app_name} 失败：{err}"));
+            }
+        }
+    }
+    None
+}
+
 fn try_pure_site_or_url_open(raw: &str, is_phone: bool) -> Option<(String, String)> {
     let clean = strip_polite_prefixes(raw);
     if clean.is_empty() || clean.contains('\n') {
@@ -1147,7 +1503,7 @@ fn try_pure_site_or_url_open(raw: &str, is_phone: bool) -> Option<(String, Strin
     let mut had_open_verb = false;
     for verb in ["打开", "启动", "访问", "进入", "去", "上"] {
         if let Some(rest) = after_browser.strip_prefix(verb) {
-            let trimmed = trim_edge_punct(rest);
+            let trimmed = strip_trailing_modal_particles(rest);
             if !trimmed.is_empty() {
                 after_open_verb = trimmed;
                 had_open_verb = true;
@@ -1192,18 +1548,26 @@ fn try_pure_single_app_open(raw: &str, is_phone: bool) -> Option<String> {
     if clean.is_empty() || clean.contains('\n') {
         return None;
     }
+    let list = if is_phone {
+        KNOWN_PHONE_APPS
+    } else {
+        KNOWN_DESKTOP_APPS
+    };
     for verb in ["切回到", "切换到", "切回", "回到", "打开", "启动"] {
         if let Some(rest) = clean.strip_prefix(verb) {
-            let target = strip_matching_quotes(trim_edge_punct(rest));
+            let raw_target = strip_matching_quotes(trim_edge_punct(rest));
+            if raw_target.is_empty() {
+                return None;
+            }
+            let raw_lower = raw_target.to_ascii_lowercase();
+            if list.iter().any(|app| *app == raw_lower) {
+                return Some(raw_target.to_owned());
+            }
+            let target = strip_matching_quotes(strip_trailing_modal_particles(raw_target));
             if target.is_empty() {
                 return None;
             }
             let lower_target = target.to_ascii_lowercase();
-            let list = if is_phone {
-                KNOWN_PHONE_APPS
-            } else {
-                KNOWN_DESKTOP_APPS
-            };
             if list.iter().any(|app| *app == lower_target) {
                 return Some(target.to_owned());
             }
@@ -1698,6 +2062,120 @@ async fn open_url_desktop_with_fallback(
     .await
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowShuttleIntent {
+    app: String,
+    target: &'static str, // "virtual" or "main"
+    remainder: Option<String>,
+}
+
+/// Parses natural Chinese/English desktop window shuttling requests such as:
+/// - "把微信甩进虚拟屏" -> app="微信", target="virtual", remainder=None
+/// - "把微信甩进虚拟屏，帮我看下某某发了什么消息" -> app="微信", target="virtual", remainder=Some("帮我看下某某发了什么消息")
+/// - "把微信拉回主屏" -> app="微信", target="main", remainder=None
+fn parse_window_shuttle_intent(raw: &str) -> Option<WindowShuttleIntent> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    const VIRTUAL_VERBS: &[&str] = &[
+        "甩进虚拟屏",
+        "甩到虚拟屏",
+        "丢进虚拟屏",
+        "丢到虚拟屏",
+        "移进虚拟屏",
+        "移到虚拟屏",
+        "移动到虚拟屏",
+        "挪进虚拟屏",
+        "挪到虚拟屏",
+        "放进虚拟屏",
+        "放到虚拟屏",
+        "送进虚拟屏",
+        "送到虚拟屏",
+        "切进虚拟屏",
+        "切到虚拟屏",
+        "转到虚拟屏",
+        "甩进虚拟显示器",
+        "移到虚拟显示器",
+        "甩进副屏",
+    ];
+    const MAIN_VERBS: &[&str] = &[
+        "拉回主屏",
+        "移回主屏",
+        "挪回主屏",
+        "切回主屏",
+        "放回主屏",
+        "拿回主屏",
+        "回到主屏",
+        "拉到主屏",
+        "移回物理屏",
+        "拉回物理屏",
+    ];
+
+    let mut matched: Option<(usize, usize, &'static str)> = None;
+    for pat in VIRTUAL_VERBS {
+        if let Some(pos) = text.find(pat) {
+            if matched.is_none_or(|(best, _, _)| pos < best) {
+                matched = Some((pos, pat.len(), "virtual"));
+            }
+        }
+    }
+    for pat in MAIN_VERBS {
+        if let Some(pos) = text.find(pat) {
+            if matched.is_none_or(|(best, _, _)| pos < best) {
+                matched = Some((pos, pat.len(), "main"));
+            }
+        }
+    }
+    let (verb_pos, verb_len, target) = matched?;
+
+    // Extract app name from the prefix before the shuttle verb.
+    let prefix = text[..verb_pos].trim();
+    let app_raw = prefix
+        .rsplit(['，', ',', '。', '；', ';', '、', ' '])
+        .next()
+        .unwrap_or(prefix)
+        .trim();
+    let mut app = app_raw;
+    for lead in [
+        "然后把", "并且把", "请帮我把", "帮我把", "麻烦把", "请把", "先把", "给我把", "然后",
+        "并且", "把", "将",
+    ] {
+        if let Some(rest) = app.strip_prefix(lead) {
+            app = rest.trim();
+            break;
+        }
+    }
+    for tail in ["窗口", "应用", "客户端", "软件", "给"] {
+        if let Some(rest) = app.strip_suffix(tail) {
+            app = rest.trim();
+        }
+    }
+    if app.is_empty() || app.chars().count() > 24 {
+        return None;
+    }
+
+    // Extract any follow-up task after the shuttle verb.
+    let suffix = text[verb_pos + verb_len..].trim();
+    let mut rem = suffix.trim_start_matches(['，', ',', '。', '；', ';', '、', '!', '！', ' ']);
+    for lead in ["然后", "再", "并", "并且", "顺便"] {
+        if let Some(rest) = rem.strip_prefix(lead) {
+            rem = rest.trim_start_matches(['，', ',', ' ']);
+        }
+    }
+    let remainder = if rem.is_empty() || matches!(rem, "吧" | "一下" | "看看") {
+        None
+    } else {
+        Some(rem.to_owned())
+    };
+
+    Some(WindowShuttleIntent {
+        app: app.to_owned(),
+        target,
+        remainder,
+    })
+}
+
 fn emit_status(
     progress_tx: Option<&mpsc::UnboundedSender<LivePlannerEvent>>,
     phase: &str,
@@ -1956,7 +2434,7 @@ where
     }
 
     // 2. Cross-device prefix addressing ("在 workstation 上...", "在小米手机上...", "切到 WORK-M")
-    let (mut target, cmd_text, mut target_switched) =
+    let (mut target, mut cmd_text, mut target_switched) =
         if let Some((mentioned, remainder)) = extract_cross_device_target(trimmed, &online_devices)
         {
             let switched = mentioned.id != default_target.id;
@@ -1964,6 +2442,8 @@ where
         } else {
             (default_target.clone(), trimmed.to_owned(), false)
         };
+    let mut requested_display = requested_display;
+    let mut shuttle_context_note: Option<String> = None;
 
     notify_target(&target);
 
@@ -1993,6 +2473,178 @@ where
             target_switched,
             Some("好，有事直接叫我。"),
         ));
+    }
+
+    // 3.6. Zero-restart desktop window shuttle ("把微信甩进虚拟屏" / "把微信拉回主屏" /
+    // "把微信甩进虚拟屏，帮我看下某某发了什么消息"). Executes `desktop.window.shuttle` directly
+    // (0ms LLM bypass for pure shuttle; for compound instructions, teleports the app to the
+    // virtual output first and pins subsequent observation/input strictly to that virtual output!).
+    if !target.is_phone() {
+        if let Some(shuttle) = parse_window_shuttle_intent(&cmd_text) {
+            let no_focus = shuttle.target == "virtual";
+            emit_status(
+                progress_tx.as_ref(),
+                "shuttle",
+                &format!(
+                    "🪟 正在将「{}」{}…",
+                    shuttle.app,
+                    if no_focus { "零重启甩进虚拟屏" } else { "拉回主屏" }
+                ),
+            );
+            let mut shuttle_res = provider
+                .invoke_rpc_for_device_id(
+                    &target.id,
+                    "desktop.window.shuttle",
+                    json!({
+                        "app": shuttle.app,
+                        "target": shuttle.target,
+                        "noFocus": no_focus,
+                    }),
+                    Some(15_000),
+                )
+                .await;
+
+            // If target app wasn't open yet when asked to shuttle to virtual, launch it once and retry!
+            if shuttle_res.is_err() && shuttle.target == "virtual" {
+                let ensured_disp = provider
+                    .invoke_rpc_for_device_id(
+                        &target.id,
+                        "virtual.ensure",
+                        json!({ "width": 1920, "height": 1080, "backend": "drm" }),
+                        Some(10_000),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("display")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                let mut open_params = json!({ "app": shuttle.app });
+                if let Some(ref d) = ensured_disp {
+                    open_params["display"] = json!(d);
+                }
+                let _ = provider
+                    .invoke_rpc_for_device_id(
+                        &target.id,
+                        "desktop.open_app",
+                        open_params,
+                        Some(8_000),
+                    )
+                    .await;
+                for _ in 0..16 {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let retry = provider
+                        .invoke_rpc_for_device_id(
+                            &target.id,
+                            "desktop.window.shuttle",
+                            json!({
+                                "app": shuttle.app,
+                                "target": "virtual",
+                                "noFocus": true,
+                            }),
+                            Some(12_000),
+                        )
+                        .await;
+                    if retry.is_ok() {
+                        shuttle_res = retry;
+                        break;
+                    }
+                }
+            }
+
+            match shuttle_res {
+                Ok(v) => {
+                    let out_disp = v
+                        .get("targetOutput")
+                        .and_then(Value::as_str)
+                        .unwrap_or(if no_focus { "DP-2" } else { "DP-3" })
+                        .to_owned();
+                    let title = v
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&shuttle.app)
+                        .to_owned();
+                    let multi_seat = v
+                        .get("multiSeatAi")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if no_focus {
+                        DeviceTakeoverArbiter::global().set_virtual_screen_active(&target.id, true);
+                        requested_display = Some(out_disp.clone());
+                    }
+
+                    if let Some(rem) = shuttle.remainder {
+                        emit_status(
+                            progress_tx.as_ref(),
+                            "shuttle",
+                            &format!(
+                                "✅ 已将「{title}」零重启甩进虚拟屏 ({out_disp})，正在虚拟屏继续执行…"
+                            ),
+                        );
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        shuttle_context_note = Some(format!(
+                            "（已完成前置步骤：「{title}」窗口已零重启移动到虚拟屏 {out_disp}，当前截图与操控画面即为 {out_disp}，请直接在画面里的「{title}」中操作，不要再尝试切虚拟桌面或寻找窗口）"
+                        ));
+                        cmd_text = if rem.contains(&shuttle.app) {
+                            rem
+                        } else {
+                            format!("在「{}」中{rem}", shuttle.app)
+                        };
+                    } else {
+                        let reply = if no_focus {
+                            if multi_seat {
+                                format!("已将「{title}」零重启甩进虚拟屏 ({out_disp})，多 Seat 零抢占已生效。")
+                            } else {
+                                format!("已将「{title}」零重启甩进虚拟屏 ({out_disp})。")
+                            }
+                        } else {
+                            format!("已将「{title}」拉回主屏 ({out_disp})。")
+                        };
+                        record_smart_turn(&target.id, &cmd_text, "window_shuttle", &reply);
+                        sync_live_action_to_hub_session(
+                            &runtime,
+                            &target.name,
+                            &cmd_text,
+                            "window_shuttle",
+                            &reply,
+                        )
+                        .await;
+                        return Ok(attach_target_meta(
+                            json!({
+                                "ok": true,
+                                "source": "window_shuttle",
+                                "shuttle": v,
+                                "display": out_disp,
+                                "clocks": { "total_ms": started.elapsed().as_millis() as u64 },
+                            }),
+                            &target,
+                            target_switched,
+                            Some(&reply),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if shuttle.remainder.is_none() {
+                        let reply = format!("窗口穿梭失败：{err}");
+                        return Ok(attach_target_meta(
+                            json!({
+                                "ok": false,
+                                "source": "window_shuttle",
+                                "error": err,
+                                "clocks": { "total_ms": started.elapsed().as_millis() as u64 },
+                            }),
+                            &target,
+                            target_switched,
+                            Some(&reply),
+                        ));
+                    }
+                    // For compound requests, fall through with a status notice if shuttle failed.
+                    emit_status(progress_tx.as_ref(), "shuttle", &format!("⚠️ 窗口穿梭未完成：{err}"));
+                }
+            }
+        }
     }
 
     // 3.5. 0ms voice resume fast-path (fb_84e28511ac4f). Two safety-distinct semantics:
@@ -2418,7 +3070,8 @@ where
             allow_confirm,
         )
         .await?;
-        let hint = format!("已为你打开 {app_name}");
+        let hint = live_dsl_open_error_hint(&res, &app_name)
+            .unwrap_or_else(|| format!("已为你打开 {app_name}"));
         record_smart_turn(&target.id, &cmd_text, "open_app", &hint);
         sync_live_action_to_hub_session(&runtime, &target.name, &cmd_text, "open_app", &hint).await;
         return Ok(attach_target_meta(res, &target, target_switched, Some(&hint)));
@@ -2969,13 +3622,17 @@ where
             let dev_id_c = target.id.clone();
             let disp_c = eff_disp.clone();
             let is_phone_c = target.is_phone();
+            let effective_objective = match shuttle_context_note.as_deref() {
+                Some(note) => format!("{objective}\n{note}"),
+                None => objective.clone(),
+            };
             let res = run_streaming_live_plan(
                 llm,
                 None,
                 &target.id,
                 target.is_phone(),
                 eff_did,
-                &objective,
+                &effective_objective,
                 allow_confirm,
                 cancel_rx,
                 progress_tx,
@@ -3074,7 +3731,8 @@ where
                     allow_confirm,
                 )
                 .await?;
-                let hint = format!("已为你打开 {app_name}");
+                let hint = live_dsl_open_error_hint(&res, &app_name)
+                    .unwrap_or_else(|| format!("已为你打开 {app_name}"));
                 record_smart_turn(&target.id, &cmd_text, "open_app", &hint);
                 sync_live_action_to_hub_session(
                     &runtime,
@@ -3144,13 +3802,17 @@ where
             let dev_id_c = target.id.clone();
             let disp_c = eff_disp.clone();
             let is_phone_c = target.is_phone();
-            let effective_instruction = if cmd_text.chars().count()
+            let mut effective_instruction = if cmd_text.chars().count()
                 > instruction.chars().count().saturating_add(12)
             {
                 format!("{instruction}\n（用户完整原话，请务必完整执行所有步骤与约束：{cmd_text}）")
             } else {
                 instruction.clone()
             };
+            if let Some(ref note) = shuttle_context_note {
+                effective_instruction.push('\n');
+                effective_instruction.push_str(note);
+            }
             let res = run_streaming_live_plan(
                 llm,
                 None,
@@ -3195,6 +3857,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_window_shuttle_intents_cleanly() {
+        assert_eq!(
+            parse_window_shuttle_intent("把微信甩进虚拟屏"),
+            Some(WindowShuttleIntent {
+                app: "微信".into(),
+                target: "virtual",
+                remainder: None,
+            })
+        );
+        assert_eq!(
+            parse_window_shuttle_intent("把微信甩进虚拟屏，帮我看下某某发了什么消息"),
+            Some(WindowShuttleIntent {
+                app: "微信".into(),
+                target: "virtual",
+                remainder: Some("帮我看下某某发了什么消息".into()),
+            })
+        );
+        assert_eq!(
+            parse_window_shuttle_intent("请帮我把微信窗口拉回主屏"),
+            Some(WindowShuttleIntent {
+                app: "微信".into(),
+                target: "main",
+                remainder: None,
+            })
+        );
+        assert_eq!(parse_window_shuttle_intent("帮我看下微信消息"), None);
+    }
 
     #[test]
     fn find_app_web_fallback_matches_aliases() {
@@ -3307,6 +3998,64 @@ mod tests {
     }
 
     #[test]
+    fn classifies_multi_device_collab_without_hijacking_single_device_commands() {
+        let devs = sample_devices();
+
+        // True multi-device collaboration -> must route to Hub orchestrator
+        assert!(is_multi_device_collab_utterance(
+            "把小米手机刚拍的发票照片传到 workstation 上",
+            &devs
+        ));
+        assert!(is_multi_device_collab_utterance(
+            "在 WORK-M 和 workstation 上同时跑一下测试",
+            &devs
+        ));
+        assert!(is_multi_device_collab_utterance(
+            "把电脑当前这个网页发到我手机上接着看",
+            &devs
+        ));
+        assert!(is_multi_device_collab_utterance(
+            "从手机上看下微信验证码填到电脑登录框里",
+            &devs
+        ));
+        assert!(is_multi_device_collab_utterance(
+            "把当前截图传到 workstation",
+            &devs
+        ));
+        assert!(is_multi_device_collab_utterance(
+            "把刚才那个文件发到另一台电脑",
+            &devs
+        ));
+        assert!(!looks_like_live_action_or_lookup(
+            "把电脑当前这个网页发到我手机上接着看"
+        ));
+
+        // Single-device commands -> must stay on fast single-device live_smart lane
+        assert!(!is_multi_device_collab_utterance(
+            "在 workstation 上查一下今天北京天气",
+            &devs
+        ));
+        assert!(!is_multi_device_collab_utterance(
+            "帮我在小米手机上打开微信给张三发消息",
+            &devs
+        ));
+        assert!(!is_multi_device_collab_utterance("切到 workstation", &devs));
+        assert!(!is_multi_device_collab_utterance("把微信甩进虚拟屏", &devs));
+        assert!(!is_multi_device_collab_utterance(
+            "切回微信，给文件传输助手发一句：速度测试",
+            &devs
+        ));
+        assert!(!is_multi_device_collab_utterance(
+            "在 workstation 上搜一下小米空调价格",
+            &devs
+        ));
+        assert!(!is_multi_device_collab_utterance(
+            "在小米手机上搜 104 块钱的耳机",
+            &devs
+        ));
+    }
+
+    #[test]
     fn filters_fillers_and_respects_pure_site_vs_search_queries() {
         assert!(is_noise_or_dismissive_filler("有有有。啊，没事。"));
         assert!(is_noise_or_dismissive_filler("嗯嗯嗯"));
@@ -3331,8 +4080,15 @@ mod tests {
         // Multi-word search query must NOT be treated as pure homepage open
         assert_eq!(try_pure_site_or_url_open("打开百度搜索qq", false), None);
 
-        // Single app vs complex multi-step natural language
+        // Single app vs complex multi-step natural language (including trailing modal particles)
         assert_eq!(try_pure_single_app_open("打开微信", false).as_deref(), Some("微信"));
+        assert_eq!(try_pure_single_app_open("帮我打开微信吧。", false).as_deref(), Some("微信"));
+        assert_eq!(try_pure_single_app_open("帮我打开微信一下", false).as_deref(), Some("微信"));
+        assert_eq!(try_pure_single_app_open("打开贴吧", false).as_deref(), Some("贴吧"));
+        assert_eq!(
+            try_pure_site_or_url_open("帮我打开百度吧。", false),
+            Some(("https://www.baidu.com".to_owned(), "已为你打开百度".to_owned()))
+        );
         assert_eq!(try_pure_single_app_open("打开微信给张三发消息", false), None);
     }
 
@@ -3471,6 +4227,14 @@ mod tests {
         assert!(looks_like_live_action_or_lookup("打开微信。"));
         assert!(looks_like_live_action_or_lookup("登录了吗？"));
         assert!(!looks_like_live_action_or_lookup("讲个笑话"));
+        // Conversational queries, lookups, summaries, and smart-home commands must stay with the main hub brain
+        assert!(!looks_like_live_action_or_lookup("帮我查一下今天深圳天气"));
+        assert!(!looks_like_live_action_or_lookup("帮我总结一下刚才聊的内容"));
+        assert!(!looks_like_live_action_or_lookup("告诉我现在项目进度怎么样"));
+        assert!(!looks_like_live_action_or_lookup("看看我小米风扇开着吗"));
+        assert!(!looks_like_live_action_or_lookup("帮我打开风扇"));
+        assert!(!looks_like_live_action_or_lookup("把客厅空调关掉"));
+        assert!(!looks_like_live_action_or_lookup("查找一下这段代码的报错原因"));
 
         // Compound "打开微信，登录" must NOT be greedily swallowed as single app name "微信，登录"
         assert_eq!(try_pure_single_app_open("打开微信", false), Some("微信".to_owned()));

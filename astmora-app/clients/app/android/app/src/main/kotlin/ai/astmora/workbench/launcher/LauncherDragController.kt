@@ -10,6 +10,98 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import kotlin.math.hypot
 
+internal enum class LauncherAppCategory(val label: String) {
+    Social("社交"),
+    Work("办公"),
+    Media("影音"),
+    Life("生活"),
+    Tools("工具"),
+}
+
+internal object LauncherAppClassifier {
+    private val CATEGORY_KEYWORDS: List<Pair<LauncherAppCategory, List<String>>> = listOf(
+        LauncherAppCategory.Social to listOf(
+            "tencent.mm", "mobileqq", "weibo", "xiaohongshu", "xhs", "telegram", "whatsapp",
+            "discord", "twitter", "instagram", "facebook", "messenger", "soul", "momo",
+            "微信", "qq", "微博", "小红书", "豆瓣", "贴吧", "知乎", "短信", "信息", "电话", "联系人",
+        ),
+        LauncherAppCategory.Work to listOf(
+            "lark", "feishu", "dingtalk", "rimet", "wework", "wps", "office", "docs", "notion",
+            "slack", "teams", "zoom", "mail", "outlook", "gmail", "astmora", "gemini", "grok",
+            "deepseek", "doubao", "claude", "kimi", "chatgpt", "openai", "github", "termux",
+            "飞书", "钉钉", "企业微信", "文档", "邮箱", "邮件", "会议", "笔记", "便签", "备忘录",
+        ),
+        LauncherAppCategory.Media to listOf(
+            "douyin", "aweme", "bili", "music", "video", "youtube", "qishui", "spotify", "netflix",
+            "iqiyi", "youku", "qqlive", "kugou", "kuwo", "cloudmusic", "qqmusic", "ximalaya",
+            "camera", "gallery", "photos", "meitu", "capcut", "jianying",
+            "抖音", "快手", "哔哩", "音乐", "视频", "影院", "相机", "相册", "图库", "剪映", "听书",
+        ),
+        LauncherAppCategory.Life to listOf(
+            "taobao", "jingdong", "pinduoduo", "meituan", "ele", "alipay", "minimap", "baidumap",
+            "didi", "ctrip", "mobileticket", "12306", "bank", "cmb", "icbc", "ccb", "stock",
+            "weather", "health", "fitness", "delivery", "kfc", "starbucks", "dianping",
+            "淘宝", "京东", "拼多多", "美团", "外卖", "饿了么", "支付宝", "地图", "高德", "滴滴",
+            "携程", "火车", "银行", "自选股", "天气", "健康", "快递", "买菜", "大众点评",
+        ),
+    )
+
+    fun classify(entry: LauncherAppEntry): LauncherAppCategory {
+        val hay = "${entry.packageName} ${entry.label}".lowercase()
+        for ((cat, keywords) in CATEGORY_KEYWORDS) {
+            if (keywords.any { hay.contains(it) }) return cat
+        }
+        return LauncherAppCategory.Tools
+    }
+}
+
+internal data class ContextPopoverPlacement(
+    val xPx: Int,
+    val yPx: Int,
+    val opensAbove: Boolean,
+)
+
+/**
+ * Computes exact screen-clamped coordinates for an anchored floating context popover next to
+ * a long-pressed icon (opening above icons in the lower half / Dock and below icons near top).
+ */
+internal fun resolveContextPopoverPlacement(
+    anchorLeft: Int,
+    anchorTop: Int,
+    anchorRight: Int,
+    anchorBottom: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    popoverWidthPx: Int,
+    popoverHeightPx: Int,
+    marginPx: Int,
+    topSafePx: Int,
+    bottomSafePx: Int,
+    gapPx: Int,
+): ContextPopoverPlacement {
+    val anchorCx = (anchorLeft + anchorRight) / 2
+    val rawX = anchorCx - popoverWidthPx / 2
+    val maxX = (screenWidthPx - popoverWidthPx - marginPx).coerceAtLeast(marginPx)
+    val x = rawX.coerceIn(marginPx, maxX)
+
+    val spaceAbove = anchorTop - topSafePx - gapPx
+    val spaceBelow = (screenHeightPx - bottomSafePx) - anchorBottom - gapPx
+    val preferAbove = anchorTop > screenHeightPx / 2
+    val opensAbove = when {
+        preferAbove && spaceAbove >= popoverHeightPx -> true
+        !preferAbove && spaceBelow >= popoverHeightPx -> false
+        else -> spaceAbove >= spaceBelow
+    }
+    val rawY = if (opensAbove) {
+        anchorTop - popoverHeightPx - gapPx
+    } else {
+        anchorBottom + gapPx
+    }
+    val maxY = (screenHeightPx - bottomSafePx - popoverHeightPx).coerceAtLeast(topSafePx)
+    val y = rawY.coerceIn(topSafePx, maxY)
+    return ContextPopoverPlacement(xPx = x, yPx = y, opensAbove = opensAbove)
+}
+
 internal enum class LauncherDragSource {
     HomeGrid,
     Dock,

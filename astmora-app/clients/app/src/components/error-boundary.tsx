@@ -1,6 +1,8 @@
 import { AlertTriangle, Home, RotateCw, Settings2 } from 'lucide-react'
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 
+import { isChunkLoadError, reloadPageForChunkUpdate } from '@/lib/lazy-recovery'
+
 export type ErrorBoundaryScope = 'plugin' | 'panel' | 'screen' | 'chrome' | 'root'
 
 export type AppErrorBoundaryProps = {
@@ -116,6 +118,7 @@ export class AppErrorBoundary extends Component<
     }
 
     const compact = scope === 'panel'
+    const chunkError = isChunkLoadError(error)
     const technicalDetail = [error.stack || error.message, componentStack.trim()]
       .filter(Boolean)
       .join('\n\n')
@@ -138,10 +141,12 @@ export class AppErrorBoundary extends Component<
             </span>
             <div className="min-w-0 flex-1">
               <h2 className="text-sm font-semibold text-foreground">
-                {scopeTitle(scope, this.props.label)}
+                {chunkError ? '前端资源已更新，需刷新页面' : scopeTitle(scope, this.props.label)}
               </h2>
               <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                {scopeHint(scope)}
+                {chunkError
+                  ? '服务端或前端刚刚完成更新，当前打开的页面仍持有旧版脚本缓存。点击下方「刷新页面」即可加载最新版本。'
+                  : scopeHint(scope)}
               </p>
               <div className="mt-2.5 rounded-lg border border-border bg-muted/50 px-2.5 py-2 font-mono text-[11px] break-words text-foreground/90">
                 {error.message || '未知运行时错误'}
@@ -159,14 +164,25 @@ export class AppErrorBoundary extends Component<
               )}
 
               <div className="mt-4 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={this.handleReset}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
-                >
-                  <RotateCw size={12} />
-                  <span>重试恢复</span>
-                </button>
+                {chunkError ? (
+                  <button
+                    type="button"
+                    onClick={() => reloadPageForChunkUpdate()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                  >
+                    <RotateCw size={12} />
+                    <span>刷新页面</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={this.handleReset}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                  >
+                    <RotateCw size={12} />
+                    <span>重试恢复</span>
+                  </button>
+                )}
                 {this.props.onOpenSettings && (
                   <button
                     type="button"
@@ -187,10 +203,10 @@ export class AppErrorBoundary extends Component<
                     <span>返回首页</span>
                   </button>
                 )}
-                {scope === 'root' && (
+                {!chunkError && scope === 'root' && (
                   <button
                     type="button"
-                    onClick={() => window.location.reload()}
+                    onClick={() => reloadPageForChunkUpdate()}
                     className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs text-foreground transition-colors hover:bg-accent"
                   >
                     <span>刷新应用</span>
@@ -213,6 +229,7 @@ export function RootRouterErrorFallback({
   reset?: () => void
 }) {
   const err = error instanceof Error ? error : new Error(String(error ?? '路由渲染异常'))
+  const chunkError = isChunkLoadError(err)
   return (
     <div
       role="alert"
@@ -224,9 +241,13 @@ export function RootRouterErrorFallback({
             <AlertTriangle size={18} />
           </span>
           <div className="min-w-0 flex-1">
-            <h2 className="text-sm font-semibold text-foreground">页面加载遇到意外错误</h2>
+            <h2 className="text-sm font-semibold text-foreground">
+              {chunkError ? '前端资源已更新，需刷新页面' : '页面加载遇到意外错误'}
+            </h2>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              系统已捕获该异常。你可以点击「重试」恢复当前视图，或直接返回首页继续工作。
+              {chunkError
+                ? '服务端或前端刚刚完成更新，当前打开的页面仍持有旧版脚本缓存。点击下方「刷新页面」即可加载最新版本。'
+                : '系统已捕获该异常。你可以点击「重试」恢复当前视图，或直接返回首页继续工作。'}
             </p>
             <div className="mt-2.5 rounded-lg border border-border bg-muted/50 px-2.5 py-2 font-mono text-[11px] break-words text-foreground/90">
               {err.message}
@@ -242,15 +263,26 @@ export function RootRouterErrorFallback({
               </details>
             )}
             <div className="mt-4 flex flex-wrap items-center gap-2">
-              {reset && (
+              {chunkError ? (
                 <button
                   type="button"
-                  onClick={() => reset()}
+                  onClick={() => reloadPageForChunkUpdate()}
                   className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
                 >
                   <RotateCw size={12} />
-                  <span>重试恢复</span>
+                  <span>刷新页面</span>
                 </button>
+              ) : (
+                reset && (
+                  <button
+                    type="button"
+                    onClick={() => reset()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                  >
+                    <RotateCw size={12} />
+                    <span>重试恢复</span>
+                  </button>
+                )
               )}
               <button
                 type="button"
@@ -262,13 +294,15 @@ export function RootRouterErrorFallback({
                 <Home size={12} />
                 <span>返回首页</span>
               </button>
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs text-foreground transition-colors hover:bg-accent"
-              >
-                <span>重新加载</span>
-              </button>
+              {!chunkError && (
+                <button
+                  type="button"
+                  onClick={() => reloadPageForChunkUpdate()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs text-foreground transition-colors hover:bg-accent"
+                >
+                  <span>重新加载</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

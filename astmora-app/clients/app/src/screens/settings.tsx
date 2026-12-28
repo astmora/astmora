@@ -26,6 +26,7 @@ import { ConfigCenter } from '@/components/config-center'
 import { DeviceHostsHub } from '@/components/device-hosts-hub'
 import { DesktopPetCard } from '@/components/desktop-pet-card'
 import { DeviceManager } from '@/components/device-manager'
+import { EnhancedCapabilitiesCard } from '@/components/enhanced-capabilities-card'
 import { LlmProviderManager } from '@/components/llm-provider-manager'
 import { ModelGroupsCard } from '@/components/model-groups-card'
 import { NetworkManagementPanel } from '@/components/network-management-panel'
@@ -34,7 +35,7 @@ import { fetchPlugins } from '@/components/plugins/api'
 import { SecurityPolicyManager } from '@/components/security-policy-manager'
 import { Separator } from '@/components/ui/separator'
 import { SettingsGroup, SettingsListRow, SettingsRow } from '@/components/ui/settings-rows'
-import { SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
+import { SidebarTrigger } from '@/components/ui/sidebar'
 import { WebAccessCard } from '@/components/web-access-card'
 import {
   AboutAstmoraSection,
@@ -138,7 +139,6 @@ const INACTIVE_NAV_CLASS =
 export function Settings() {
   const { tab: searchTab } = useTabRouteSearch('/settings')
   const navigate = useNavigate()
-  const { open: sidebarOpen } = useSidebar()
   const activeTab: SettingsTab = searchTab ?? DEFAULT_SETTINGS_TAB
   const availableUpdate = useAvailableUpdate()
 
@@ -209,13 +209,7 @@ export function Settings() {
           aria-label="设置导航"
           className="hidden min-h-0 flex-col border-e border-border bg-panel md:flex"
         >
-          <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3">
-            {!sidebarOpen && (
-              <>
-                <SidebarTrigger className="size-7 text-muted-foreground hover:text-foreground" />
-                <Separator orientation="vertical" className="h-3.5" />
-              </>
-            )}
+          <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border/70 px-3.5">
             <h2 className="text-sm font-medium text-foreground">设置</h2>
           </div>
 
@@ -283,7 +277,7 @@ export function Settings() {
           <div className="hidden h-11 shrink-0 items-center border-b border-border px-6 md:flex">
             <div
               className={`mx-auto flex w-full items-center gap-2.5 ${
-                wideLayout ? 'max-w-[1440px]' : 'max-w-5xl'
+                wideLayout ? 'max-w-[1600px]' : 'max-w-[1280px]'
               }`}
             >
               <h1 className="shrink-0 text-sm font-medium text-foreground">{currentMeta.label}</h1>
@@ -293,7 +287,7 @@ export function Settings() {
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-6 md:pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-            <div className={`mx-auto w-full space-y-6 ${wideLayout ? 'max-w-[1440px]' : 'max-w-5xl'}`}>
+            <div className={`mx-auto w-full space-y-6 ${wideLayout ? 'max-w-[1600px]' : 'max-w-[1280px]'}`}>
               {activeTab === 'devices' && (
                 <div className="space-y-6">
                   <DeviceHostsHub />
@@ -331,6 +325,7 @@ export function Settings() {
                 <div className="space-y-6">
                   <LlmProviderManager />
                   <ModelGroupsCard />
+                  <EnhancedCapabilitiesCard />
                   <ComputeShareCard />
                 </div>
               )}

@@ -12,7 +12,7 @@ use axum::{
         ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Extension, Json,
 };
@@ -39,22 +39,28 @@ use crate::{
         MAX_CALL_TIMEOUT_SECS, MIN_CALL_TIMEOUT_SECS,
     },
     devices::{
-        control_tool::DeviceControlToolProvider,
-        live_control::LiveConfirmBroker,
+        control_tool::{DeviceControlToolProvider, OnlineControlDevice},
+        live_control::{ConfirmRequest, LiveConfirmBroker},
         live_motor::MotorEpisodeRegistry,
         live_planner::LivePlannerEvent,
+        live_realtime::{
+            build_minicpm_omni_input_append, build_minicpm_omni_session_init,
+            f32_le_b64_to_pcm16_le_bytes, pcm16_le_bytes_to_f32_le_b64,
+            MINICPM_DUPLEX_UNIT_PCM16_BYTES,
+        },
         takeover::{ControlMode, DeviceTakeoverArbiter},
     },
     domain::{HUB_AGENT_ID, MAIN_SESSION_ID},
     mesh::MeshManager,
-    runtime::{RuntimeEvent, TurnRequest},
+    runtime::{RuntimeEvent, TurnOriginDevice, TurnRequest},
 };
 
 use super::{
     audio::{
-        apply_robot_dsp_to_audio, resolve_asr_config, resolve_tts_config,
-        resolve_voiceprint_settings, synthesize_speech_stream_upstream,
-        synthesize_speech_upstream, SpeechRequest,
+        apply_robot_dsp_to_audio, is_local_or_private_endpoint, resolve_asr_config,
+        resolve_asr_transport_mode, resolve_tts_config, resolve_voiceprint_settings,
+        synthesize_speech_stream_upstream, synthesize_speech_upstream,
+        transcribe_pcm16_http_upstream, AsrTransportMode, SpeechRequest,
     },
     robot_voice_dsp::CuteRobotVoiceProcessor,
     ApiError, AppState,
@@ -95,6 +101,16 @@ pub struct VoiceSessionQuery {
     /// Defaults to `false` so raw desktop/WebKitGTK mics without AEC are server-gated during TTS.
     #[serde(default)]
     pub aec: Option<bool>,
+    /// Originating device identity (speaker/mic device) for multi-device voice collaboration.
+    #[serde(default)]
+    pub origin_device_id: Option<String>,
+    #[serde(default)]
+    pub origin_device_name: Option<String>,
+    #[serde(default)]
+    pub origin_platform: Option<String>,
+    /// Optional initial sticky target device for voice commands (defaults to origin_device_id -> local).
+    #[serde(default)]
+    pub target_device_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -267,6 +283,148 @@ struct VoiceRuntimeConfig {
     defer_actions: bool,
     is_pet_client: bool,
     client_has_aec: bool,
+    origin_device_id: Option<String>,
+    origin_device_name: Option<String>,
+    origin_platform: Option<String>,
+    initial_target_device_id: Option<String>,
+}
+
+/// Session-scoped voice device routing state: decouples the speaking client (`origin_device`)
+/// from the sticky execution target (`active_target_device`) while tracking all devices touched
+/// in this voice session so cross-device Confirm Pills follow the speaker.
+#[derive(Clone, Debug)]
+struct VoiceDeviceFocus {
+    origin_device_id: Option<String>,
+    origin_device_name: Option<String>,
+    origin_platform: Option<String>,
+    active_target_device_id: String,
+    active_target_device_name: String,
+    local_node_id: Option<String>,
+    active_target_is_local: bool,
+    tracked_target_ids: Vec<String>,
+}
+
+impl VoiceDeviceFocus {
+    fn new(
+        origin_device_id: Option<String>,
+        origin_device_name: Option<String>,
+        origin_platform: Option<String>,
+        active_target_device_id: String,
+        active_target_device_name: String,
+        local_node_id: Option<String>,
+        active_target_is_local: bool,
+    ) -> Self {
+        let mut tracked = Vec::new();
+        for id in [
+            Some(active_target_device_id.as_str()),
+            origin_device_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let t = id.trim();
+            if !t.is_empty() && !tracked.iter().any(|x| x == t) {
+                tracked.push(t.to_owned());
+            }
+        }
+        Self {
+            origin_device_id,
+            origin_device_name,
+            origin_platform,
+            active_target_device_id,
+            active_target_device_name,
+            local_node_id,
+            active_target_is_local,
+            tracked_target_ids: tracked,
+        }
+    }
+
+    fn track_id(&mut self, id: &str) {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.tracked_target_ids.iter().any(|x| x == trimmed) {
+            self.tracked_target_ids.push(trimmed.to_owned());
+            if self.tracked_target_ids.len() > 16 {
+                self.tracked_target_ids.remove(0);
+            }
+        }
+    }
+
+    /// Updates the sticky active target device. Returns `true` if the target actually changed.
+    fn set_active_target(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        node_id: Option<&str>,
+        is_local: bool,
+    ) -> bool {
+        let changed = self.active_target_device_id != device_id;
+        self.active_target_device_id = device_id.clone();
+        self.active_target_device_name = if device_name.trim().is_empty() {
+            device_id.clone()
+        } else {
+            device_name
+        };
+        self.active_target_is_local = is_local;
+        self.track_id(&device_id);
+        if let Some(nid) = node_id {
+            self.track_id(nid);
+        }
+        changed
+    }
+
+    fn tracks_device(&self, device_id: &str) -> bool {
+        let clean = device_id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if clean == self.active_target_device_id
+            || self.tracked_target_ids.iter().any(|id| id == clean)
+            || self.origin_device_id.as_deref() == Some(clean)
+        {
+            return true;
+        }
+        if self.active_target_is_local {
+            if clean.eq_ignore_ascii_case("local") || clean.eq_ignore_ascii_case("self") {
+                return true;
+            }
+            if let Some(ref local_nid) = self.local_node_id {
+                if clean == local_nid {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn to_turn_origin_device(&self) -> Option<TurnOriginDevice> {
+        let id = self.origin_device_id.as_deref()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        Some(TurnOriginDevice {
+            device_id: id.to_owned(),
+            device_name: self.origin_device_name.clone(),
+            platform: self.origin_platform.clone(),
+        })
+    }
+}
+
+fn clean_opt_str(raw: Option<&str>, max_len: usize) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= max_len)
+        .map(ToOwned::to_owned)
+}
+
+fn header_opt_str(headers: &HeaderMap, key: &str, max_len: usize) -> Option<String> {
+    headers
+        .get(key)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= max_len)
+        .map(ToOwned::to_owned)
 }
 
 /// Echo-tail grace window after loudspeaker playback finishes so PipeWire/ALSA ring buffers
@@ -716,6 +874,7 @@ impl ActiveAsrHandle {
 pub async fn session(
     State(state): State<AppState>,
     mesh: Option<Extension<MeshManager>>,
+    headers: HeaderMap,
     Query(query): Query<VoiceSessionQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -756,6 +915,14 @@ pub async fn session(
         .map(|v| v.clamp(0.25, 0.90))
         .unwrap_or(default_vp_threshold);
 
+    let origin_device_id = clean_opt_str(query.origin_device_id.as_deref(), 256)
+        .or_else(|| header_opt_str(&headers, "x-astmora-origin-device-id", 256));
+    let origin_device_name = clean_opt_str(query.origin_device_name.as_deref(), 256)
+        .or_else(|| header_opt_str(&headers, "x-astmora-origin-device-name", 256));
+    let origin_platform = clean_opt_str(query.origin_platform.as_deref(), 64)
+        .or_else(|| header_opt_str(&headers, "x-astmora-origin-platform", 64));
+    let initial_target_device_id = clean_opt_str(query.target_device_id.as_deref(), 256);
+
     let cfg = VoiceRuntimeConfig {
         agent_id,
         session_id,
@@ -791,6 +958,10 @@ pub async fn session(
                 .as_deref()
                 .is_some_and(|c| c.trim().eq_ignore_ascii_case("pet")),
         client_has_aec: query.aec.unwrap_or(false),
+        origin_device_id,
+        origin_device_name,
+        origin_platform,
+        initial_target_device_id,
     };
     let mesh_opt = mesh.map(|e| e.0);
 
@@ -803,12 +974,478 @@ fn send_json(out_tx: &mpsc::UnboundedSender<OutboundWs>, val: Value) {
     let _ = out_tx.send(OutboundWs::Text(val.to_string()));
 }
 
+fn resolve_voice_session_omni_url() -> Option<String> {
+    if let Ok(flag) = std::env::var("ASTMORA_VOICE_SESSION_USE_OMNI") {
+        let lower = flag.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
+            return None;
+        }
+        if matches!(lower.as_str(), "1" | "true" | "on" | "yes") {
+            return Some(
+                std::env::var("ASTMORA_MINICPM_OMNI_URL")
+                    .or_else(|_| std::env::var("ASTMORA_LOCAL_OMNI_URL"))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "ws://127.0.0.1:11441/backend".to_owned()),
+            );
+        }
+    }
+    std::env::var("ASTMORA_MINICPM_OMNI_URL")
+        .or_else(|_| std::env::var("ASTMORA_LOCAL_OMNI_URL"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Bridges `/api/voice/session?continuous=true` (Android launcher minus-one screen & mobile/web
+/// continuous voice calls) directly to the local `llama.cpp-omni` (`MiniCPM-o 4.5`) full-duplex
+/// WebSocket without requiring the legacy ASR -> LLM -> TTS cascade.
+async fn handle_omni_voice_session(
+    socket: WebSocket,
+    state: AppState,
+    initial_cfg: VoiceRuntimeConfig,
+    omni_url: String,
+) {
+    let _external_voice_guard =
+        (!initial_cfg.is_pet_client).then(|| state.bus.enter_external_voice_session());
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundWs>();
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(item) = out_rx.recv().await {
+            match item {
+                OutboundWs::Text(text) => {
+                    if ws_tx.send(AxumWsMsg::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                OutboundWs::AudioChunk { meta, bytes } => {
+                    if ws_tx.send(AxumWsMsg::Text(meta.into())).await.is_err() {
+                        break;
+                    }
+                    if ws_tx.send(AxumWsMsg::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    if let Some(ref cid) = initial_cfg.call_id {
+        let _ = state.bus.respond_voice_call(
+            cid,
+            VoiceCallStatus::Answered,
+            Some("voice_session_omni".to_owned()),
+        );
+    }
+
+    let req = match omni_url.clone().into_client_request() {
+        Ok(r) => r,
+        Err(err) => {
+            send_json(
+                &out_tx,
+                json!({
+                    "type": "error",
+                    "code": "omni_connect_failed",
+                    "message": format!("构造本地 Omni 连接失败: {err}"),
+                }),
+            );
+            drop(out_tx);
+            let _ = writer_task.await;
+            return;
+        }
+    };
+
+    let up_stream = match tokio::time::timeout(
+        Duration::from_secs(UPSTREAM_ASR_CONNECT_TIMEOUT_SECS),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(err)) => {
+            send_json(
+                &out_tx,
+                json!({
+                    "type": "error",
+                    "code": "omni_connect_failed",
+                    "message": format!("无法连接本地 MiniCPM-o 服务: {err}"),
+                }),
+            );
+            drop(out_tx);
+            let _ = writer_task.await;
+            return;
+        }
+        Err(_) => {
+            send_json(
+                &out_tx,
+                json!({
+                    "type": "error",
+                    "code": "omni_connect_failed",
+                    "message": "连接本地 MiniCPM-o 服务超时",
+                }),
+            );
+            drop(out_tx);
+            let _ = writer_task.await;
+            return;
+        }
+    };
+
+    let (mut up_tx, mut up_rx) = up_stream.split();
+    let init_frame = build_minicpm_omni_session_init("");
+    if up_tx
+        .send(UpstreamWsMsg::Text(init_frame.to_string().into()))
+        .await
+        .is_err()
+    {
+        send_json(
+            &out_tx,
+            json!({
+                "type": "error",
+                "code": "omni_init_failed",
+                "message": "初始化本地 MiniCPM-o 会话失败",
+            }),
+        );
+        drop(out_tx);
+        let _ = writer_task.await;
+        return;
+    }
+
+    let created_ok = match tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(msg) = up_rx.next().await {
+            match msg {
+                Ok(UpstreamWsMsg::Text(txt)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "session.created" => return Ok(()),
+                            "session.closed" => {
+                                return Err(v
+                                    .pointer("/diagnostic/message")
+                                    .or_else(|| v.get("reason"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("session closed")
+                                    .to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(UpstreamWsMsg::Close(_)) | Err(_) => {
+                    return Err("本地 Omni 连接提前关闭".to_owned());
+                }
+                _ => {}
+            }
+        }
+        Err("本地 Omni 未返回 session.created".to_owned())
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err("本地 Omni 会话初始化超时".to_owned()),
+    };
+
+    if let Err(err) = created_ok {
+        send_json(
+            &out_tx,
+            json!({
+                "type": "error",
+                "code": "omni_init_failed",
+                "message": format!("MiniCPM-o 会话启动失败: {err}"),
+            }),
+        );
+        drop(out_tx);
+        let _ = writer_task.await;
+        return;
+    }
+
+    let target_id = initial_cfg
+        .initial_target_device_id
+        .clone()
+        .or_else(|| initial_cfg.origin_device_id.clone())
+        .unwrap_or_else(|| "local".to_owned());
+    let target_name = initial_cfg
+        .origin_device_name
+        .clone()
+        .unwrap_or_else(|| "本机".to_owned());
+
+    send_json(
+        &out_tx,
+        json!({
+            "type": "ready",
+            "agent_id": initial_cfg.agent_id,
+            "session_id": initial_cfg.session_id,
+            "asr_configured": true,
+            "tts_configured": true,
+            "voice": "MiniCPM-o-4.5",
+            "tts_format": "pcm",
+            "vad_mode": "silero_server",
+            "asr_transport": "omni_duplex",
+            "voiceprint_enabled": false,
+            "voiceprint_threshold": initial_cfg.voiceprint_threshold,
+            "origin_device_id": initial_cfg.origin_device_id,
+            "origin_device_name": initial_cfg.origin_device_name,
+            "active_target_device_id": target_id,
+            "active_target_device_name": target_name,
+        }),
+    );
+    send_json(
+        &out_tx,
+        json!({ "type": "state", "state": "listening", "turn_id": 0 }),
+    );
+
+    let (up_out_tx, mut up_out_rx) = mpsc::unbounded_channel::<UpstreamWsMsg>();
+    let up_writer = tokio::spawn(async move {
+        while let Some(m) = up_out_rx.recv().await {
+            if up_tx.send(m).await.is_err() {
+                break;
+            }
+        }
+        let _ = up_tx.close().await;
+    });
+
+    let mut pcm16_buf: Vec<u8> = Vec::with_capacity(MINICPM_DUPLEX_UNIT_PCM16_BYTES * 2);
+    let mut tts_enabled = initial_cfg.tts_enabled;
+    let mut force_listen_units: u8 = 0;
+    let mut turn_id: u64 = 0;
+    let mut in_response = false;
+    let mut response_text = String::new();
+    let mut emitted_audio = false;
+    let mut finalize_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let deadline_copy = finalize_deadline;
+        let sleep_fut = async move {
+            match deadline_copy {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            biased;
+            _ = &mut sleep_fut => {
+                finalize_deadline = None;
+                if in_response {
+                    in_response = false;
+                    let full = std::mem::take(&mut response_text);
+                    let had_audio = emitted_audio;
+                    emitted_audio = false;
+                    if !full.trim().is_empty() {
+                        send_json(
+                            &out_tx,
+                            json!({
+                                "type": "assistant_done",
+                                "text": full.trim(),
+                                "turn_id": turn_id,
+                            }),
+                        );
+                    }
+                    if had_audio {
+                        send_json(
+                            &out_tx,
+                            json!({
+                                "type": "tts_done",
+                                "turn_id": turn_id,
+                            }),
+                        );
+                    }
+                    send_json(
+                        &out_tx,
+                        json!({
+                            "type": "state",
+                            "state": "listening",
+                            "turn_id": turn_id,
+                        }),
+                    );
+                }
+            }
+            up_msg = up_rx.next() => {
+                match up_msg {
+                    Some(Ok(UpstreamWsMsg::Text(txt))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "response.output.delta" => {
+                                match val.get("kind").and_then(Value::as_str).unwrap_or("") {
+                                    "text" => {
+                                        if let Some(t) = val.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                            if !in_response {
+                                                in_response = true;
+                                                turn_id += 1;
+                                                response_text.clear();
+                                                emitted_audio = false;
+                                                send_json(
+                                                    &out_tx,
+                                                    json!({
+                                                        "type": "state",
+                                                        "state": "speaking",
+                                                        "turn_id": turn_id,
+                                                    }),
+                                                );
+                                            }
+                                            response_text.push_str(t);
+                                            finalize_deadline = Some(
+                                                tokio::time::Instant::now() + Duration::from_millis(2400),
+                                            );
+                                            send_json(
+                                                &out_tx,
+                                                json!({
+                                                    "type": "assistant_delta",
+                                                    "text": t,
+                                                    "turn_id": turn_id,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    "audio" => {
+                                        if let Some(pcm_bytes) = val
+                                            .get("audio")
+                                            .and_then(Value::as_str)
+                                            .and_then(f32_le_b64_to_pcm16_le_bytes)
+                                        {
+                                            if !in_response {
+                                                in_response = true;
+                                                turn_id += 1;
+                                                response_text.clear();
+                                                emitted_audio = false;
+                                                send_json(
+                                                    &out_tx,
+                                                    json!({
+                                                        "type": "state",
+                                                        "state": "speaking",
+                                                        "turn_id": turn_id,
+                                                    }),
+                                                );
+                                            }
+                                            finalize_deadline = Some(
+                                                tokio::time::Instant::now() + Duration::from_millis(2400),
+                                            );
+                                            if tts_enabled {
+                                                emitted_audio = true;
+                                                let meta = json!({
+                                                    "type": "tts_chunk_meta",
+                                                    "turn_id": turn_id,
+                                                    "sample_rate": 24000,
+                                                    "mime": "audio/pcm",
+                                                })
+                                                .to_string();
+                                                let _ = out_tx.send(OutboundWs::AudioChunk {
+                                                    meta,
+                                                    bytes: pcm_bytes,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    "listen" => {
+                                        if in_response {
+                                            // Drain any in-flight Token2Wav audio chunk (~450ms) before closing the turn.
+                                            let drain_at = tokio::time::Instant::now()
+                                                + Duration::from_millis(450);
+                                            finalize_deadline = Some(match finalize_deadline {
+                                                Some(cur) if cur < drain_at => cur,
+                                                _ => drain_at,
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            "session.closed" => break,
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(UpstreamWsMsg::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            cli_msg = ws_rx.next() => {
+                match cli_msg {
+                    Some(Ok(AxumWsMsg::Binary(pcm_bytes))) => {
+                        pcm16_buf.extend_from_slice(&pcm_bytes);
+                        while pcm16_buf.len() >= MINICPM_DUPLEX_UNIT_PCM16_BYTES {
+                            let unit: Vec<u8> = pcm16_buf
+                                .drain(..MINICPM_DUPLEX_UNIT_PCM16_BYTES)
+                                .collect();
+                            let force_listen = if force_listen_units > 0 {
+                                force_listen_units -= 1;
+                                true
+                            } else {
+                                false
+                            };
+                            let f32_b64 = pcm16_le_bytes_to_f32_le_b64(&unit);
+                            let frame = build_minicpm_omni_input_append(&f32_b64, None, force_listen);
+                            if up_out_tx
+                                .send(UpstreamWsMsg::Text(frame.to_string().into()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Text(raw))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "barge_in" => {
+                                turn_id += 1;
+                                in_response = false;
+                                response_text.clear();
+                                emitted_audio = false;
+                                finalize_deadline = None;
+                                force_listen_units = 1;
+                                send_json(
+                                    &out_tx,
+                                    json!({
+                                        "type": "state",
+                                        "state": "interrupted",
+                                        "turn_id": turn_id,
+                                    }),
+                                );
+                            }
+                            "set_config" => {
+                                if let Some(en) = val.get("tts_enabled").and_then(Value::as_bool) {
+                                    tts_enabled = en;
+                                }
+                            }
+                            "cancel_listening" | "stop_listening" => {
+                                pcm16_buf.clear();
+                            }
+                            "ping" => {
+                                send_json(&out_tx, json!({ "type": "pong" }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+
+    drop(up_out_tx);
+    up_writer.abort();
+    drop(out_tx);
+    let _ = writer_task.await;
+}
+
 async fn handle_voice_session(
     socket: WebSocket,
     state: AppState,
     mesh: Option<MeshManager>,
     initial_cfg: VoiceRuntimeConfig,
 ) {
+    if initial_cfg.continuous {
+        if let Some(omni_url) = resolve_voice_session_omni_url() {
+            handle_omni_voice_session(socket, state, initial_cfg, omni_url).await;
+            return;
+        }
+    }
     // Non-pet voice calls (e.g. Workbench VoiceCallDialog / Mobile voice call) notify the desktop
     // pet via AttentionBus so its background wake mic automatically pauses and never causes
     // cross-process self-echo or double-listening collisions.
@@ -839,7 +1476,22 @@ async fn handle_voice_session(
         let _ = ws_tx.close().await;
     });
 
-    let asr_configured = resolve_asr_config(&state).ok().flatten().is_some();
+    let asr_cfg_init = resolve_asr_config(&state).ok().flatten();
+    let asr_configured = asr_cfg_init.is_some();
+    let asr_transport_mode = resolve_asr_transport_mode(&state);
+    let prefer_http_asr = match asr_transport_mode {
+        AsrTransportMode::Http => true,
+        AsrTransportMode::StreamWs => false,
+        AsrTransportMode::Auto => asr_cfg_init
+            .as_ref()
+            .is_some_and(|c| !is_local_or_private_endpoint(&c.transcriptions_url)),
+    };
+    let mut initial_cfg = initial_cfg;
+    if prefer_http_asr {
+        // Standard OpenAI HTTP `/v1/audio/transcriptions` has no server-side Silero VAD stream;
+        // negotiate `vad_mode: "client"` so the client's built-in VAD / push-to-talk frames turns.
+        initial_cfg.continuous = false;
+    }
     let tts_cfg_init = resolve_tts_config(&state).ok().flatten();
     let tts_configured = tts_cfg_init.is_some();
     let effective_voice = initial_cfg
@@ -847,6 +1499,66 @@ async fn handle_voice_session(
         .clone()
         .or_else(|| tts_cfg_init.as_ref().map(|c| c.voice.clone()))
         .unwrap_or_else(|| "Vivian".to_owned());
+
+    // Resolve initial speaking device (`origin_device`) and sticky target device (`active_target_device`).
+    let local_node_id = match mesh.as_ref() {
+        Some(m) => {
+            let (nid, _) = m.local_device_identity().await;
+            let trimmed = nid.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        None => None,
+    };
+    let init_provider = DeviceControlToolProvider::new(state.devices.clone(), mesh.clone());
+    let requested_init_target = initial_cfg
+        .initial_target_device_id
+        .as_deref()
+        .or(initial_cfg.origin_device_id.as_deref());
+    let (init_target_id, init_target_name, init_target_is_local) =
+        if let Some(req_id) = requested_init_target {
+            if let Some(resolved) = init_provider.resolve_device_identity(Some(req_id)).await {
+                (resolved.id, resolved.name, resolved.is_local)
+            } else {
+                let is_local = req_id.eq_ignore_ascii_case("local")
+                    || req_id.eq_ignore_ascii_case("self")
+                    || local_node_id.as_deref() == Some(req_id);
+                let fallback_name = if initial_cfg.initial_target_device_id.is_none() {
+                    initial_cfg
+                        .origin_device_name
+                        .clone()
+                        .unwrap_or_else(|| req_id.to_owned())
+                } else {
+                    req_id.to_owned()
+                };
+                (req_id.to_owned(), fallback_name, is_local)
+            }
+        } else if let Some(resolved) = init_provider.resolve_device_identity(Some("local")).await {
+            (resolved.id, resolved.name, resolved.is_local)
+        } else {
+            (
+                local_node_id.clone().unwrap_or_else(|| "local".to_owned()),
+                "本机".to_owned(),
+                true,
+            )
+        };
+
+    let init_focus = VoiceDeviceFocus::new(
+        initial_cfg.origin_device_id.clone(),
+        initial_cfg.origin_device_name.clone(),
+        initial_cfg.origin_platform.clone(),
+        init_target_id.clone(),
+        init_target_name.clone(),
+        local_node_id,
+        init_target_is_local,
+    );
+    if let Some(origin) = init_focus.to_turn_origin_device() {
+        state.runtime.set_session_origin_device(
+            &initial_cfg.agent_id,
+            &initial_cfg.session_id,
+            Some(origin),
+        );
+    }
+    let device_focus = Arc::new(StdMutex::new(init_focus));
 
     send_json(
         &out_tx,
@@ -859,8 +1571,13 @@ async fn handle_voice_session(
             "voice": effective_voice,
             "tts_format": initial_cfg.tts_format,
             "vad_mode": if initial_cfg.continuous { "silero_server" } else { "client" },
+            "asr_transport": if prefer_http_asr { "http" } else { "stream_ws" },
             "voiceprint_enabled": initial_cfg.voiceprint_enabled,
             "voiceprint_threshold": initial_cfg.voiceprint_threshold,
+            "origin_device_id": initial_cfg.origin_device_id,
+            "origin_device_name": initial_cfg.origin_device_name,
+            "active_target_device_id": init_target_id,
+            "active_target_device_name": init_target_name,
         }),
     );
     send_json(
@@ -875,6 +1592,27 @@ async fn handle_voice_session(
     let (gen_tx, gen_rx) = watch::channel(0u64);
     let (tts_tx, tts_rx) = mpsc::unbounded_channel::<TtsJob>();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+    let mut confirm_req_rx = LiveConfirmBroker::global().subscribe_requests();
+    let mut confirm_res_rx = LiveConfirmBroker::global().subscribe_resolutions();
+    let mut pending_confirms: Vec<ConfirmRequest> = {
+        let focus_guard = device_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        LiveConfirmBroker::global()
+            .list_pending(None)
+            .into_iter()
+            .filter(|req| focus_guard.tracks_device(&req.device_id))
+            .collect()
+    };
+    for req in &pending_confirms {
+        send_json(
+            &out_tx,
+            json!({
+                "type": "confirm_requested",
+                "confirm": req,
+            }),
+        );
+    }
 
     // Dedicated sequential TTS worker: synthesizes sentences back-to-back in FIFO order and
     // cancels instantly when `active_turn_gen` advances on barge-in or a new turn.
@@ -1271,6 +2009,128 @@ async fn handle_voice_session(
                                     enqueue_complete_voice_text(&snap, new_gen, &text, &tts_tx);
                                 }
                             }
+                            "set_target_device" => {
+                                let requested = parsed
+                                    .get("device_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let req_name = parsed
+                                    .get("device_name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned);
+                                if let Some(dev_id) = requested {
+                                    let provider = DeviceControlToolProvider::new(
+                                        state.devices.clone(),
+                                        mesh.clone(),
+                                    );
+                                    let (resolved_id, resolved_name, resolved_node_id, is_local) =
+                                        if let Some(entry) =
+                                            provider.resolve_device_identity(Some(dev_id)).await
+                                        {
+                                            (
+                                                entry.id,
+                                                entry.name,
+                                                Some(entry.node_id),
+                                                entry.is_local,
+                                            )
+                                        } else {
+                                            let is_local = dev_id.eq_ignore_ascii_case("local")
+                                                || dev_id.eq_ignore_ascii_case("self");
+                                            (
+                                                dev_id.to_owned(),
+                                                req_name.unwrap_or_else(|| dev_id.to_owned()),
+                                                None,
+                                                is_local,
+                                            )
+                                        };
+                                    let (switched, origin_id) = {
+                                        let mut focus = device_focus
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let sw = focus.set_active_target(
+                                            resolved_id.clone(),
+                                            resolved_name.clone(),
+                                            resolved_node_id.as_deref(),
+                                            is_local,
+                                        );
+                                        (sw, focus.origin_device_id.clone())
+                                    };
+                                    send_json(
+                                        &out_tx,
+                                        json!({
+                                            "type": "target_device_changed",
+                                            "device_id": resolved_id,
+                                            "device_name": resolved_name,
+                                            "origin_device_id": origin_id,
+                                            "switched": switched,
+                                        }),
+                                    );
+                                }
+                            }
+                            "resolve_confirm" => {
+                                let cid = parsed
+                                    .get("confirm_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_owned();
+                                // Fail-closed default: `allow` defaults to false if missing.
+                                let allow = parsed
+                                    .get("allow")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let reason = parsed
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(if allow {
+                                        "语音端用户确认执行"
+                                    } else {
+                                        "语音端用户取消操作"
+                                    });
+                                if cid.is_empty() {
+                                    send_json(
+                                        &out_tx,
+                                        json!({
+                                            "type": "confirm_action_ack",
+                                            "ok": false,
+                                            "error": "confirm_id 不能为空",
+                                        }),
+                                    );
+                                    continue;
+                                }
+                                match LiveConfirmBroker::global().resolve(&cid, allow, reason) {
+                                    Ok(req) => {
+                                        pending_confirms.retain(|c| c.confirm_id != req.confirm_id);
+                                        send_json(
+                                            &out_tx,
+                                            json!({
+                                                "type": "confirm_action_ack",
+                                                "ok": true,
+                                                "confirm_id": req.confirm_id,
+                                                "device_id": req.device_id,
+                                                "approved": allow,
+                                            }),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        pending_confirms.retain(|c| c.confirm_id != cid);
+                                        send_json(
+                                            &out_tx,
+                                            json!({
+                                                "type": "confirm_action_ack",
+                                                "ok": false,
+                                                "confirm_id": cid,
+                                                "error": err,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
                             "text_input" => {
                                 let text = parsed
                                     .get("text")
@@ -1280,6 +2140,55 @@ async fn handle_voice_session(
                                     .to_owned();
                                 if text.is_empty() {
                                     continue;
+                                }
+                                // Handle pending confirm resolution WITHOUT aborting an active
+                                // turn that is currently awaiting the confirmation result.
+                                if !pending_confirms.is_empty() {
+                                    if let Some(allow) = classify_voice_confirm_utterance(&text) {
+                                        if let Some(latest) = pending_confirms.pop() {
+                                            let reason = if allow {
+                                                "用户在语音会话确认执行"
+                                            } else {
+                                                "用户在语音会话取消执行"
+                                            };
+                                            let cur_tid = active_turn_gen.load(Ordering::SeqCst);
+                                            let snap = cfg.lock().await.clone();
+                                            send_json(&out_tx, json!({
+                                                "type": "asr_final",
+                                                "text": text,
+                                                "language": snap.language.clone().unwrap_or_default(),
+                                                "turn_id": cur_tid,
+                                            }));
+                                            let resolved_ok = LiveConfirmBroker::global()
+                                                .resolve(&latest.confirm_id, allow, reason)
+                                                .is_ok();
+                                            send_json(&out_tx, json!({
+                                                "type": "confirm_action_ack",
+                                                "ok": resolved_ok,
+                                                "confirm_id": latest.confirm_id,
+                                                "device_id": latest.device_id,
+                                                "approved": allow,
+                                            }));
+                                            let turn_busy = active_turn_task
+                                                .as_ref()
+                                                .is_some_and(|h| !h.is_finished());
+                                            if !turn_busy {
+                                                let reply = if allow {
+                                                    "已确认执行。"
+                                                } else {
+                                                    "已取消刚才的待确认操作。"
+                                                };
+                                                emit_chunked_voice_reply(
+                                                    &snap,
+                                                    cur_tid,
+                                                    reply,
+                                                    &out_tx,
+                                                    &tts_tx,
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                    }
                                 }
                                 let is_cont = cfg.lock().await.continuous;
                                 if !is_cont {
@@ -1305,6 +2214,7 @@ async fn handle_voice_session(
                                     state.clone(),
                                     mesh.clone(),
                                     snap,
+                                    device_focus.clone(),
                                     new_gen,
                                     text,
                                     out_tx.clone(),
@@ -1505,6 +2415,106 @@ async fn handle_voice_session(
                         };
                         let snap = cfg.lock().await.clone();
 
+                        // Resolve pending high-risk confirm phrases BEFORE noise filtering or
+                        // aborting `active_turn_task`, because the active turn may be blocked
+                        // waiting for this exact approval/cancellation.
+                        if !pending_confirms.is_empty() {
+                            if let Some(allow) = classify_voice_confirm_utterance(&trimmed) {
+                                let cur_tid = active_turn_gen.load(Ordering::SeqCst);
+                                let mut final_ev = json!({
+                                    "type": "asr_final",
+                                    "text": trimmed,
+                                    "language": language,
+                                    "turn_id": cur_tid,
+                                });
+                                if let Some(v) = speaker_verified {
+                                    final_ev["speaker_verified"] = json!(v);
+                                }
+                                if let Some(s) = speaker_score {
+                                    final_ev["speaker_score"] = json!(s);
+                                }
+                                if let Some(ref n) = speaker_name {
+                                    final_ev["speaker_name"] = json!(n);
+                                }
+                                send_json(&out_tx, final_ev);
+
+                                // Fail-closed voiceprint guard: spoken approval is refused unless
+                                // voiceprint verification explicitly passed (or is disabled).
+                                if allow
+                                    && snap.voiceprint_enabled
+                                    && speaker_verified != Some(true)
+                                {
+                                    let cid = pending_confirms
+                                        .last()
+                                        .map(|c| c.confirm_id.clone())
+                                        .unwrap_or_default();
+                                    let msg = "声纹未验证通过，不能口头批准高危操作，请在屏幕上点击确认按钮。";
+                                    send_json(
+                                        &out_tx,
+                                        json!({
+                                            "type": "confirm_voice_blocked",
+                                            "confirm_id": cid,
+                                            "reason": "voiceprint_unverified",
+                                            "message": msg,
+                                            "turn_id": cur_tid,
+                                        }),
+                                    );
+                                    let turn_busy = active_turn_task
+                                        .as_ref()
+                                        .is_some_and(|h| !h.is_finished());
+                                    if !turn_busy {
+                                        emit_chunked_voice_reply(
+                                            &snap,
+                                            cur_tid,
+                                            msg,
+                                            &out_tx,
+                                            &tts_tx,
+                                        );
+                                    }
+                                    continue;
+                                }
+
+                                if let Some(latest) = pending_confirms.pop() {
+                                    let reason = if allow {
+                                        "用户语音确认执行"
+                                    } else {
+                                        "用户语音取消执行"
+                                    };
+                                    let resolved_ok = LiveConfirmBroker::global()
+                                        .resolve(&latest.confirm_id, allow, reason)
+                                        .is_ok();
+                                    send_json(
+                                        &out_tx,
+                                        json!({
+                                            "type": "confirm_action_ack",
+                                            "ok": resolved_ok,
+                                            "confirm_id": latest.confirm_id,
+                                            "device_id": latest.device_id,
+                                            "approved": allow,
+                                        }),
+                                    );
+                                    let turn_busy = active_turn_task
+                                        .as_ref()
+                                        .is_some_and(|h| !h.is_finished());
+                                    if !turn_busy {
+                                        let reply = if allow {
+                                            "已确认执行。"
+                                        } else {
+                                            "已取消刚才的待确认操作。"
+                                        };
+                                        emit_chunked_voice_reply(
+                                            &snap,
+                                            cur_tid,
+                                            reply,
+                                            &out_tx,
+                                            &tts_tx,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
                         // Suppress pure mic-check noise / filler on fresh pet sessions before
                         // touching the agent. Once a proactive question or real user turn is
                         // active, short replies like "好的"/"不用了" are genuine answers and
@@ -1672,6 +2682,7 @@ async fn handle_voice_session(
                             state.clone(),
                             mesh.clone(),
                             snap,
+                            device_focus.clone(),
                             new_gen,
                             trimmed,
                             out_tx.clone(),
@@ -1699,6 +2710,45 @@ async fn handle_voice_session(
                         }
                     }
                     None => break,
+                }
+            }
+            req_ev = confirm_req_rx.recv() => {
+                if let Ok(req) = req_ev {
+                    let matched = device_focus
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .tracks_device(&req.device_id);
+                    if matched {
+                        pending_confirms.retain(|c| c.confirm_id != req.confirm_id);
+                        pending_confirms.push(req.clone());
+                        if pending_confirms.len() > 16 {
+                            pending_confirms.remove(0);
+                        }
+                        send_json(&out_tx, json!({
+                            "type": "confirm_requested",
+                            "confirm": req,
+                        }));
+                    }
+                }
+            }
+            res_ev = confirm_res_rx.recv() => {
+                if let Ok(ev) = res_ev {
+                    let had_pending = pending_confirms.iter().any(|c| c.confirm_id == ev.confirm_id);
+                    pending_confirms.retain(|c| c.confirm_id != ev.confirm_id);
+                    let matched = had_pending
+                        || device_focus
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .tracks_device(&ev.device_id);
+                    if matched {
+                        send_json(&out_tx, json!({
+                            "type": "confirm_resolved",
+                            "confirm_id": ev.confirm_id,
+                            "device_id": ev.device_id,
+                            "approved": ev.approved,
+                            "reason": ev.reason,
+                        }));
+                    }
                 }
             }
         }
@@ -1876,6 +2926,89 @@ pub(crate) fn is_asr_prompt_hallucination(raw: &str) -> bool {
     false
 }
 
+const HTTP_ASR_MAX_PCM_BYTES: usize = 16_000 * 2 * 120; // 120s @ 16kHz mono PCM16
+
+fn open_http_asr_handle(
+    asr_cfg: super::audio::AsrConfig,
+    asr_gen: u64,
+    language: Option<String>,
+    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+) -> ActiveAsrHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UpstreamWsMsg>();
+    let reader_task = tokio::spawn(async move {
+        let mut pcm_buf: Vec<u8> = Vec::with_capacity(64_000);
+        let mut emitted_final = false;
+        while let Some(msg) = cmd_rx.recv().await {
+            match msg {
+                UpstreamWsMsg::Binary(bytes) => {
+                    if pcm_buf.len() < HTTP_ASR_MAX_PCM_BYTES {
+                        let remaining = HTTP_ASR_MAX_PCM_BYTES - pcm_buf.len();
+                        let take = bytes.len().min(remaining);
+                        pcm_buf.extend_from_slice(&bytes[..take]);
+                    }
+                }
+                UpstreamWsMsg::Text(raw) => {
+                    let kind = serde_json::from_str::<Value>(raw.as_str())
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
+                        .unwrap_or_default();
+                    match kind.as_str() {
+                        "cancel" => {
+                            pcm_buf.clear();
+                        }
+                        "finish" => {
+                            let audio = std::mem::take(&mut pcm_buf);
+                            match transcribe_pcm16_http_upstream(
+                                &asr_cfg,
+                                &audio,
+                                16_000,
+                                language.as_deref(),
+                                Some(VOICE_ASR_SHORT_PROMPT),
+                            )
+                            .await
+                            {
+                                Ok((text, detected_lang)) => {
+                                    emitted_final = true;
+                                    let _ = internal_tx.send(InternalEvent::AsrFinal {
+                                        asr_gen,
+                                        text,
+                                        language: detected_lang,
+                                        speaker_verified: None,
+                                        speaker_score: None,
+                                        speaker_name: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = internal_tx.send(InternalEvent::AsrClosed {
+                                        asr_gen,
+                                        error: Some(err),
+                                    });
+                                    return;
+                                }
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                UpstreamWsMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+        if !emitted_final {
+            let _ = internal_tx.send(InternalEvent::AsrClosed {
+                asr_gen,
+                error: None,
+            });
+        }
+    });
+    ActiveAsrHandle {
+        asr_gen,
+        tx: cmd_tx,
+        reader_task,
+    }
+}
+
 async fn open_upstream_asr(
     state: &AppState,
     asr_gen: u64,
@@ -1889,6 +3022,16 @@ async fn open_upstream_asr(
     let asr_cfg = resolve_asr_config(state)
         .map_err(|e| e.message)?
         .ok_or_else(|| "服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)".to_owned())?;
+
+    let transport_mode = resolve_asr_transport_mode(state);
+    let force_http = match transport_mode {
+        AsrTransportMode::Http => true,
+        AsrTransportMode::StreamWs => false,
+        AsrTransportMode::Auto => !is_local_or_private_endpoint(&asr_cfg.transcriptions_url),
+    };
+    if force_http {
+        return Ok(open_http_asr_handle(asr_cfg, asr_gen, language, internal_tx));
+    }
 
     let mut upstream_url = reqwest::Url::parse(&asr_cfg.stream_ws_url)
         .map_err(|e| format!("ASR 流式地址无效: {e}"))?;
@@ -1920,13 +3063,34 @@ async fn open_upstream_asr(
         }
     }
 
-    let (upstream_ws, _) = tokio::time::timeout(
+    let connect_res = tokio::time::timeout(
         Duration::from_secs(UPSTREAM_ASR_CONNECT_TIMEOUT_SECS),
         tokio_tungstenite::connect_async(req),
     )
     .await
-    .map_err(|_| "流式语音识别服务连接超时".to_owned())?
-    .map_err(|e| format!("流式语音识别服务连接失败: {e}"))?;
+    .map_err(|_| "流式语音识别服务连接超时".to_owned())?;
+
+    let (upstream_ws, _) = match connect_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            if transport_mode == AsrTransportMode::Auto {
+                let err_str = e.to_string();
+                let is_http_upgrade_unsupported = err_str.contains("404")
+                    || err_str.contains("405")
+                    || err_str.contains("400")
+                    || err_str.contains("426")
+                    || err_str.contains("HTTP error");
+                if is_http_upgrade_unsupported {
+                    tracing::info!(
+                        error = %err_str,
+                        "upstream ASR does not expose WebSocket /v1/audio/stream; falling back to OpenAI HTTP transcriptions"
+                    );
+                    return Ok(open_http_asr_handle(asr_cfg, asr_gen, language, internal_tx));
+                }
+            }
+            return Err(format!("流式语音识别服务连接失败: {e}"));
+        }
+    };
 
     let (mut up_tx, mut up_rx) = upstream_ws.split();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UpstreamWsMsg>();
@@ -2184,7 +3348,15 @@ fn is_pet_local_ui_command(raw: &str) -> bool {
     false
 }
 
-fn is_voice_emergency_stop(raw: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceEmergencyStopScope {
+    /// Stop all online controlled devices and pending confirmations.
+    All,
+    /// Stop the current sticky target device (also stops local when active target is local).
+    ActiveTarget,
+}
+
+fn classify_voice_emergency_stop(raw: &str) -> Option<VoiceEmergencyStopScope> {
     let clean = raw
         .trim()
         .trim_matches(|c: char| {
@@ -2192,21 +3364,118 @@ fn is_voice_emergency_stop(raw: &str) -> bool {
                 || matches!(c, '.' | '。' | '!' | '！' | ',' | '，' | '?' | '？')
         })
         .to_ascii_lowercase();
-    matches!(
-        clean.as_str(),
+    match clean.as_str() {
+        "全部急停"
+        | "全部停止"
+        | "全部停下"
+        | "都停下"
+        | "所有设备急停"
+        | "所有设备停止"
+        | "全网急停"
+        | "emergency stop all" => Some(VoiceEmergencyStopScope::All),
         "急停"
-            | "紧急停止"
-            | "全部停止"
-            | "立刻停止"
-            | "马上停止"
-            | "停止操作"
-            | "别动了"
-            | "停下来"
-            | "停下"
-            | "松手"
-            | "放开鼠标"
-            | "emergency stop"
-    )
+        | "紧急停止"
+        | "立刻停止"
+        | "马上停止"
+        | "停止操作"
+        | "别动了"
+        | "停下来"
+        | "停下"
+        | "松手"
+        | "放开鼠标"
+        | "emergency stop" => Some(VoiceEmergencyStopScope::ActiveTarget),
+        _ => None,
+    }
+}
+
+/// Classifies explicit voice responses to a pending high-risk Confirm Pill.
+/// Approving requires an explicit action phrase ("确认执行" / "批准执行"), never casual "好/嗯".
+fn classify_voice_confirm_utterance(raw: &str) -> Option<bool> {
+    let clean = raw
+        .trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '.' | '。' | '!' | '！' | ',' | '，' | '?' | '？')
+        })
+        .to_ascii_lowercase();
+    match clean.as_str() {
+        "取消"
+        | "取消执行"
+        | "取消操作"
+        | "拒绝"
+        | "拒绝执行"
+        | "不要执行"
+        | "别执行"
+        | "不要点"
+        | "别点"
+        | "算了"
+        | "算了别做了"
+        | "不批准"
+        | "不同意"
+        | "cancel"
+        | "reject"
+        | "deny" => Some(false),
+        "确认执行"
+        | "确定执行"
+        | "批准执行"
+        | "允许执行"
+        | "同意执行"
+        | "确认操作"
+        | "确认放行"
+        | "批准操作"
+        | "approve"
+        | "confirm" => Some(true),
+        _ => None,
+    }
+}
+
+fn build_voice_cross_device_context(
+    focus: &VoiceDeviceFocus,
+    online_devices: &[OnlineControlDevice],
+    is_multi_device_collab: bool,
+) -> Option<String> {
+    let has_distinct_target = focus
+        .origin_device_id
+        .as_deref()
+        .is_some_and(|oid| oid != focus.active_target_device_id);
+    if !is_multi_device_collab && !has_distinct_target {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    lines.push("[语音跨设备协同上下文]".to_owned());
+    if let Some(ref oid) = focus.origin_device_id {
+        let oname = focus.origin_device_name.as_deref().unwrap_or(oid.as_str());
+        let plat = focus.origin_platform.as_deref().unwrap_or("unknown");
+        lines.push(format!("- 发声设备(origin): {oname} (id={oid}, platform={plat})"));
+    }
+    lines.push(format!(
+        "- 当前语音焦点设备(active_target): {} (id={})",
+        focus.active_target_device_name, focus.active_target_device_id
+    ));
+    if !online_devices.is_empty() {
+        let roster = online_devices
+            .iter()
+            .filter(|d| d.online)
+            .take(8)
+            .map(|d| format!("{} [id={}, {}, {}]", d.name, d.id, d.kind, d.host_platform))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !roster.is_empty() {
+            lines.push(format!("- 在线可控设备: {roster}"));
+        }
+    }
+    let recent = crate::devices::live_smart::format_recent_cross_device_turns(4);
+    if !recent.is_empty() {
+        lines.push(recent);
+    }
+    if is_multi_device_collab {
+        lines.push(
+            "- 协同规则: 这是跨多设备协同指令，请按步骤依次协调源设备与目标设备（优先使用 device_control / mesh_agent / URL与剪贴板/文件直传，减少无谓GUI点击），并用适合语音播报的简明中文回报结果。"
+                .to_owned(),
+        );
+    }
+    Some(lines.join("\n"))
 }
 
 fn strip_voice_target_prefix(raw: &str) -> &str {
@@ -2347,13 +3616,15 @@ fn emit_chunked_voice_reply(
 
 /// Unified voice turn router shared by BOTH desktop pet (`小牛`) and Workbench `VoiceCallDialog`.
 /// Desktop/browser/screen-inspect/mode-switch commands hit the low-latency `live_smart` fast-lane
-/// directly on the server (with live progress updates, barge-in cancellation, streaming TTS, and
-/// main-session sync), while general conversation runs full streaming `intelligence-hub/main`.
+/// directly on the server (with sticky target tracking, live progress updates, barge-in cancellation,
+/// streaming TTS, and main-session sync), while multi-device collaboration & general conversation
+/// run full streaming `intelligence-hub/main` with `TurnOriginDevice` and cross-device context.
 #[allow(clippy::too_many_arguments)]
 async fn run_unified_voice_turn(
     state: AppState,
     mesh: Option<MeshManager>,
     cfg: VoiceRuntimeConfig,
+    device_focus: Arc<StdMutex<VoiceDeviceFocus>>,
     turn_id: u64,
     spoken_text: String,
     out_tx: mpsc::UnboundedSender<OutboundWs>,
@@ -2365,21 +3636,42 @@ async fn run_unified_voice_turn(
         return;
     }
 
-    // 1. 0ms voice emergency stop (works identically from pet and Workbench voice call).
-    if is_voice_emergency_stop(&spoken_text) {
+    let focus_snap = device_focus
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    // 1. 0ms voice emergency stop (scoped to active target or global across all devices).
+    if let Some(stop_scope) = classify_voice_emergency_stop(&spoken_text) {
         let _ = MotorEpisodeRegistry::global().stop_all();
-        let _ = LiveConfirmBroker::global().cancel_all(None, "用户语音急停");
-        let _ = DeviceTakeoverArbiter::global()
-            .emergency_stop(None, Some("用户语音急停".to_owned()));
-        emit_chunked_voice_reply(
-            &cfg,
-            turn_id,
-            // fb_84e28511ac4f: "继续" only resumes the task flow and no longer lifts the
-            // human-takeover gate — point the user at the explicit hand-back phrase instead.
-            "已急停并释放全部键鼠。说「继续」可恢复任务；要交还控制权请说「交还AI」。",
-            &out_tx,
-            &tts_tx,
-        );
+        let reply = match stop_scope {
+            VoiceEmergencyStopScope::All => {
+                let _ = LiveConfirmBroker::global().cancel_all(None, "用户语音全网急停");
+                let _ = DeviceTakeoverArbiter::global()
+                    .emergency_stop(None, Some("用户语音全网急停".to_owned()));
+                "已触发全网急停并释放全部设备键鼠。说「继续」可恢复任务；要交还控制权请说「交还AI」。".to_owned()
+            }
+            VoiceEmergencyStopScope::ActiveTarget => {
+                if focus_snap.active_target_is_local {
+                    let _ = LiveConfirmBroker::global().cancel_all(None, "用户语音急停");
+                    let _ = DeviceTakeoverArbiter::global()
+                        .emergency_stop(None, Some("用户语音急停".to_owned()));
+                    "已急停并释放全部键鼠。说「继续」可恢复任务；要交还控制权请说「交还AI」。"
+                        .to_owned()
+                } else {
+                    let target_id = focus_snap.active_target_device_id.as_str();
+                    let target_name = focus_snap.active_target_device_name.as_str();
+                    let _ =
+                        LiveConfirmBroker::global().cancel_all(Some(target_id), "用户语音急停");
+                    let _ = DeviceTakeoverArbiter::global()
+                        .emergency_stop(Some(target_id), Some("用户语音急停".to_owned()));
+                    format!(
+                        "已急停设备「{target_name}」并释放键鼠。说「全部急停」可停止全部设备；要交还控制权请说「交还AI」。"
+                    )
+                }
+            }
+        };
+        emit_chunked_voice_reply(&cfg, turn_id, &reply, &out_tx, &tts_tx);
         return;
     }
 
@@ -2406,9 +3698,24 @@ async fn run_unified_voice_turn(
         return;
     }
 
-    // 2. Unified fast-lane for desktop/screen/browser/mode-switch actions (same brain for pet & call).
+    let provider = Arc::new(DeviceControlToolProvider::with_bus(
+        state.devices.clone(),
+        mesh.clone(),
+        Some(state.bus.clone()),
+    ));
+    let online_devices = provider.list_online_control_devices().await;
+    let is_multi_device_collab = cfg.agent_id == HUB_AGENT_ID
+        && crate::devices::live_smart::is_multi_device_collab_utterance(
+            &spoken_text,
+            &online_devices,
+        );
+
+    // 2. Unified fast-lane for single-device desktop/screen/browser/mode-switch actions.
+    //    Multi-device collaboration utterances intentionally bypass single-device `live_smart`
+    //    and go to full `intelligence-hub` orchestration below.
     if cfg.agent_id == HUB_AGENT_ID
         && !cfg.defer_actions
+        && !is_multi_device_collab
         && crate::devices::live_smart::looks_like_live_action_or_lookup(&spoken_text)
     {
         send_json(
@@ -2431,16 +3738,11 @@ async fn run_unified_voice_turn(
         );
 
         let (primary, _) = super::live_control::resolve_device_aliases(
-            Some("local"),
+            Some(focus_snap.active_target_device_id.as_str()),
             &state.devices,
             mesh.as_ref(),
         )
         .await;
-        let provider = Arc::new(DeviceControlToolProvider::with_bus(
-            state.devices.clone(),
-            mesh.clone(),
-            Some(state.bus.clone()),
-        ));
         let eff_display = if DeviceTakeoverArbiter::global()
             .snapshot(&primary)
             .control_mode
@@ -2492,6 +3794,8 @@ async fn run_unified_voice_turn(
             }
         });
 
+        let focus_cb = device_focus.clone();
+        let out_cb = out_tx.clone();
         let smart_res = crate::devices::live_smart::run_smart_live_command(
             state.llm.api().clone(),
             state.runtime.clone(),
@@ -2504,7 +3808,30 @@ async fn run_unified_voice_turn(
             true,
             cancel_rx,
             Some(prog_tx),
-            |_| {},
+            move |resolved| {
+                let (changed, origin_id) = {
+                    let mut guard = focus_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    let sw = guard.set_active_target(
+                        resolved.id.clone(),
+                        resolved.name.clone(),
+                        Some(resolved.node_id.as_str()),
+                        resolved.is_local,
+                    );
+                    (sw, guard.origin_device_id.clone())
+                };
+                if changed {
+                    send_json(
+                        &out_cb,
+                        json!({
+                            "type": "target_device_changed",
+                            "device_id": resolved.id,
+                            "device_name": resolved.name,
+                            "origin_device_id": origin_id,
+                            "switched": true,
+                        }),
+                    );
+                }
+            },
         )
         .await;
 
@@ -2539,10 +3866,18 @@ async fn run_unified_voice_turn(
         return;
     }
 
-    // 3. General conversation / multi-agent hub turn (streaming LLM + streaming TTS).
+    // 3. General conversation / multi-device hub orchestration turn (streaming LLM + streaming TTS).
+    let cross_device_ctx = if is_multi_device_collab || voice_utterance_needs_tools(&spoken_text) {
+        build_voice_cross_device_context(&focus_snap, &online_devices, is_multi_device_collab)
+    } else {
+        None
+    };
     run_hub_voice_turn(
         state,
         cfg,
+        focus_snap.to_turn_origin_device(),
+        cross_device_ctx,
+        is_multi_device_collab,
         turn_id,
         spoken_text,
         out_tx,
@@ -2616,26 +3951,67 @@ fn try_instant_local_voice_reply(raw: &str) -> Option<String> {
     None
 }
 
-fn resolve_voice_fast_model() -> Option<String> {
-    if let Ok(flag) = std::env::var("ASTMORA_VOICE_FAST_LANE") {
-        let lower = flag.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
-            return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceFastLaneMode {
+    Off,
+    GreetingOnly,
+    Chat,
+}
+
+impl VoiceFastLaneMode {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" | "disabled" => Self::Off,
+            "1" | "true" | "on" | "yes" | "chat" | "all" => Self::Chat,
+            "greeting" | "greeting_only" | "greetings" => Self::GreetingOnly,
+            _ => Self::GreetingOnly,
         }
+    }
+}
+
+fn read_voice_setting(state: &AppState, key: &str) -> Option<String> {
+    state.config.get_enabled_value(key).or_else(|| {
+        std::env::var(key)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn resolve_voice_fast_lane_mode(state: &AppState) -> VoiceFastLaneMode {
+    read_voice_setting(state, "ASTMORA_VOICE_FAST_LANE")
+        .map(|v| VoiceFastLaneMode::parse(&v))
+        .unwrap_or(VoiceFastLaneMode::GreetingOnly)
+}
+
+fn resolve_voice_fast_model(state: &AppState) -> Option<String> {
+    if resolve_voice_fast_lane_mode(state) == VoiceFastLaneMode::Off {
+        return None;
     }
     for key in [
         "ASTMORA_VOICE_FAST_MODEL",
-        "ASTMORA_PLAN_SCOUT_MODEL",
         "ASTMORA_CHAT_FAST_MODEL",
+        "ASTMORA_PLAN_SCOUT_MODEL",
     ] {
-        if let Ok(v) = std::env::var(key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
+        if let Some(v) = read_voice_setting(state, key) {
+            return Some(v);
         }
     }
     None
+}
+
+fn resolve_voice_fast_reasoning_effort(state: &AppState, is_greeting: bool) -> Option<String> {
+    if is_greeting {
+        return Some("none".to_owned());
+    }
+    let configured = read_voice_setting(state, "ASTMORA_VOICE_REASONING_EFFORT")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_else(|| "low".to_owned());
+    if matches!(configured.as_str(), "inherit" | "default" | "auto") {
+        Some("low".to_owned())
+    } else {
+        Some(configured)
+    }
 }
 
 fn is_pure_voice_greeting(raw: &str) -> bool {
@@ -2677,9 +4053,17 @@ fn is_pure_voice_greeting(raw: &str) -> bool {
             | "hi"
             | "hey"
             | "哈喽"
+            | "哈咯"
             | "嗨"
+            | "喂"
+            | "喂喂"
+            | "喂喂喂"
             | "在吗"
+            | "在么"
             | "在不在"
+            | "听得到吗"
+            | "能听到吗"
+            | "听得见吗"
             | "早上好"
             | "早安"
             | "早"
@@ -2916,7 +4300,15 @@ async fn try_run_voice_chat_fast_lane(
     mut gen_rx: watch::Receiver<u64>,
 ) -> bool {
     let turn_started_at = Utc::now();
-    let Some(fast_model) = resolve_voice_fast_model() else {
+    let fast_lane_mode = resolve_voice_fast_lane_mode(state);
+    if fast_lane_mode == VoiceFastLaneMode::Off {
+        return false;
+    }
+    let is_greeting = is_pure_voice_greeting(spoken_text);
+    if fast_lane_mode == VoiceFastLaneMode::GreetingOnly && !is_greeting {
+        return false;
+    }
+    let Some(fast_model) = resolve_voice_fast_model(state) else {
         return false;
     };
     if voice_utterance_needs_tools(spoken_text) {
@@ -2940,14 +4332,18 @@ async fn try_run_voice_chat_fast_lane(
         return false;
     };
 
-    // Never intercept when the session has an unanswered user / background callback entry at the
-    // tail, or when an active DAG / Plan Mode session is in flight: route to full `Runtime::run_turn`
-    // so full session history, callbacks, and tool schemas stay continuous.
-    if session
-        .entries
-        .last()
-        .is_some_and(|e| e.role == MessageRole::User)
-    {
+    // Never intercept when the session has an unanswered non-voice user / background callback
+    // entry at the tail (a stale aborted `[语音]` entry from barge-in should NOT poison future
+    // voice fast-lane turns), or when an active DAG / Plan Mode session is in flight.
+    if session.entries.last().is_some_and(|e| {
+        e.role == MessageRole::User && {
+            let t = e.content.trim_start();
+            !t.starts_with("[语音]")
+                || t.contains("<background-callback>")
+                || t.contains("[后台回调]")
+                || t.contains("<subagent")
+        }
+    }) {
         return false;
     }
     let has_active_dag = state
@@ -2968,7 +4364,7 @@ async fn try_run_voice_chat_fast_lane(
     // Only pure short greetings bypass SystemOne (0ms); all other utterances — including short
     // Chinese commands like "喂猫" / "开灯" / "不是有插件可以喂吗" — must be confirmed as pure
     // conversational chat with full recent-turn context.
-    if !is_pure_voice_greeting(spoken_text)
+    if !is_greeting
         && !confirm_voice_chat_with_systemone(
             state,
             &session,
@@ -3000,11 +4396,25 @@ async fn try_run_voice_chat_fast_lane(
         chrono::Weekday::Sat => "星期六",
         chrono::Weekday::Sun => "星期日",
     };
-    let system_prompt = format!(
+    let guide_excerpt = astmora_core::runtime::guide::load_agent_guide(
+        state.runtime.workspace_root(),
+        &cfg.agent_id,
+        false,
+    )
+    .map(|g| g.content.chars().take(1200).collect::<String>())
+    .unwrap_or_default();
+    let companion_excerpt = if cfg.agent_id == HUB_AGENT_ID {
+        let raw = crate::autonomy::companion::read_companion_memory(state.runtime.workspace_root());
+        raw.trim().chars().take(800).collect::<String>()
+    } else {
+        String::new()
+    };
+
+    let mut system_prompt = format!(
         "你是 {agent_name}（Astmora 实时语音智能中枢）。当前本地时间：{:04}-{:02}-{:02} {:02}:{:02} {weekday}。\n\
-         当前正在与主人进行实时全双工语音对话：\n\
-         1. 直接自然口语回复，语气温暖、利落、有分寸，像贴身智能伙伴；\n\
-         2. 极简优先：通常 1~3 句、总长控制在 70 字以内，先给核心结论，方便语音实时播报；\n\
+         当前正在进行实时全双工语音对话：\n\
+         1. 保持你一贯的人格、称呼习惯与记忆连续性，自然口语回复，温暖、利落、有分寸，绝不端客服腔；\n\
+         2. 优先简洁清晰：日常回复 1~3 句先给核心结论，方便语音实时播报；\n\
          3. 严禁使用 Markdown 标题、加粗星号、列表符号、表格或代码块；\n\
          4. 不编造未获取的实时外部数据，也绝不断言自己没有某项插件、工具或设备连接；遇到需查证、查设备或执行操作的事项，简短说明需要核实，不要凭空否定能力。",
         now.year(),
@@ -3013,11 +4423,19 @@ async fn try_run_voice_chat_fast_lane(
         now.hour(),
         now.minute()
     );
+    if !guide_excerpt.trim().is_empty() {
+        system_prompt.push_str("\n\n## 角色风格参考\n");
+        system_prompt.push_str(guide_excerpt.trim());
+    }
+    if !companion_excerpt.trim().is_empty() {
+        system_prompt.push_str("\n\n## 陪伴记忆摘要\n");
+        system_prompt.push_str(companion_excerpt.trim());
+    }
 
-    let mut messages = Vec::with_capacity(8);
+    let mut messages = Vec::with_capacity(14);
     messages.push(LlmMessage::system(system_prompt));
 
-    // Attach up to 6 recent user/assistant turns (compact) for natural multi-turn continuity.
+    // Attach up to 12 recent user/assistant turns for natural multi-turn continuity.
     let mut recent: Vec<(MessageRole, String)> = session
         .entries
         .iter()
@@ -3026,9 +4444,9 @@ async fn try_run_voice_chat_fast_lane(
             matches!(e.role, MessageRole::User | MessageRole::Assistant)
                 && !e.content.trim().is_empty()
         })
-        .take(6)
+        .take(12)
         .map(|e| {
-            let text: String = e.content.trim().chars().take(240).collect();
+            let text: String = e.content.trim().chars().take(400).collect();
             (e.role, text)
         })
         .collect();
@@ -3047,9 +4465,9 @@ async fn try_run_voice_chat_fast_lane(
         messages,
         tools: Vec::new(),
         tool_choice: None,
-        max_output_tokens: Some(220),
+        max_output_tokens: Some(360),
         temperature: Some(0.65),
-        reasoning_effort: Some("none".to_owned()),
+        reasoning_effort: resolve_voice_fast_reasoning_effort(state, is_greeting),
         agent_id: Some(cfg.agent_id.clone()),
         window_id: Some(format!("{}:voice-fast", cfg.session_id)),
     };
@@ -3233,6 +4651,9 @@ async fn try_run_voice_chat_fast_lane(
 async fn run_hub_voice_turn(
     state: AppState,
     cfg: VoiceRuntimeConfig,
+    origin_device: Option<TurnOriginDevice>,
+    cross_device_context: Option<String>,
+    force_tools_orchestration: bool,
     turn_id: u64,
     spoken_text: String,
     out_tx: mpsc::UnboundedSender<OutboundWs>,
@@ -3252,23 +4673,37 @@ async fn run_hub_voice_turn(
         }),
     );
 
-    if try_run_voice_chat_fast_lane(
-        &state,
-        &cfg,
-        turn_id,
-        &spoken_text,
-        &out_tx,
-        &tts_tx,
-        &active_turn_gen,
-        gen_rx,
-    )
-    .await
+    if let Some(origin) = origin_device {
+        state
+            .runtime
+            .set_session_origin_device(&cfg.agent_id, &cfg.session_id, Some(origin));
+    }
+
+    if !force_tools_orchestration
+        && try_run_voice_chat_fast_lane(
+            &state,
+            &cfg,
+            turn_id,
+            &spoken_text,
+            &out_tx,
+            &tts_tx,
+            &active_turn_gen,
+            gen_rx,
+        )
+        .await
     {
         return;
     }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
-    let message = format!("[语音] {spoken_text}");
+    let message = match cross_device_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ctx) => format!("[语音] {spoken_text}\n\n{ctx}"),
+        None => format!("[语音] {spoken_text}"),
+    };
     let req = TurnRequest {
         agent_id: cfg.agent_id.clone(),
         session_id: cfg.session_id.clone(),
@@ -3853,6 +5288,9 @@ async fn wait_until_generation_changes(gen_rx: &mut watch::Receiver<u64>, expect
 pub(crate) fn friendly_tool_label(tool_name: &str) -> &'static str {
     match tool_name {
         "live_control" => "正在操控隔离屏",
+        "device_control" => "正在跨设备操控",
+        "mesh_agent" => "正在协同远端智能体",
+        "browser_control" => "正在操作浏览器",
         "hub_overview" => "正在盘点全局态势",
         "hub_briefing" => "正在获取全局简报",
         "brain_dispatch" => "正在调度执行脑处理",
@@ -4621,5 +6059,491 @@ mod tests {
         let mut aec_guard = VoiceEchoGuard::new(true);
         aec_guard.set_client_speaking(true, now);
         assert!(!aec_guard.is_pcm_gated(now));
+    }
+
+    #[test]
+    fn voice_fast_lane_mode_and_wav_encoding_behave_accurately() {
+        assert_eq!(VoiceFastLaneMode::parse("greeting_only"), VoiceFastLaneMode::GreetingOnly);
+        assert_eq!(VoiceFastLaneMode::parse("off"), VoiceFastLaneMode::Off);
+        assert_eq!(VoiceFastLaneMode::parse("false"), VoiceFastLaneMode::Off);
+        assert_eq!(VoiceFastLaneMode::parse("chat"), VoiceFastLaneMode::Chat);
+        assert_eq!(VoiceFastLaneMode::parse("true"), VoiceFastLaneMode::Chat);
+        assert_eq!(VoiceFastLaneMode::parse("unknown"), VoiceFastLaneMode::GreetingOnly);
+
+        let pcm = vec![0u8; 3200];
+        let wav = super::super::audio::encode_pcm16_le_to_wav(&pcm, 16_000, 1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(wav.len(), 44 + 3200);
+        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16_000);
+        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 3200);
+    }
+
+    #[tokio::test]
+    async fn voice_session_supports_http_openai_asr_fallback() {
+        use std::path::PathBuf;
+
+        use async_trait::async_trait;
+        use axum::{
+            body::Body,
+            http::{header::CONTENT_TYPE, StatusCode},
+            response::Response,
+            routing::{get, post},
+            Json, Router,
+        };
+        use tempfile::tempdir;
+
+        use crate::{
+            bus::AttentionBus,
+            capability::CapabilityRegistry,
+            config::{ConfigStore, UpsertConfigItem},
+            devices::DeviceHub,
+            domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore},
+            llm::{
+                AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink,
+                LlmClient, LlmError, LlmHub, LlmStore, LlmStreamEvent,
+            },
+            memory::MemoryStore,
+            runtime::{CompactPolicy, Runtime},
+        };
+
+        struct HttpFallbackReplyLlm;
+
+        #[async_trait]
+        impl LlmClient for HttpFallbackReplyLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let text = "收到，标准云端语音通道一切正常。";
+                if let Some(tx) = events {
+                    let _ = tx.send(LlmStreamEvent::ContentDelta(text.into()));
+                }
+                Ok(CompletionResponse {
+                    id: "voice-http-test".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: text.into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        // Mock standard OpenAI-compatible HTTP-only ASR + TTS (NO WebSocket /v1/audio/stream!)
+        let mock_up = Router::new()
+            .route(
+                "/v1/audio/transcriptions",
+                post(|| async move {
+                    Json(json!({
+                        "text": "帮我看看今天的工作安排",
+                        "language": "zh",
+                    }))
+                }),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(|Json(body): Json<Value>| async move {
+                    let spoken = body["input"].as_str().unwrap_or("");
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "audio/wav")
+                        .body(Body::from(format!("WAV:{spoken}").into_bytes()))
+                        .unwrap()
+                }),
+            );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(up_listener, mock_up).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(HttpFallbackReplyLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let state = AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(
+                rusqlite::Connection::open_in_memory().unwrap(),
+            )),
+            config: ConfigStore::in_memory().unwrap(),
+        };
+        for (key, value) in [
+            ("ASTMORA_ASR_ENDPOINT", format!("http://{up_addr}/v1/audio/transcriptions")),
+            ("ASTMORA_ASR_MODE", "http".to_owned()),
+            ("ASTMORA_TTS_ENDPOINT", format!("http://{up_addr}/v1/audio/speech")),
+            ("ASTMORA_VOICE_FAST_LANE", "off".to_owned()),
+        ] {
+            state
+                .config
+                .upsert_item(UpsertConfigItem {
+                    key: key.to_owned(),
+                    value,
+                    category: Some("capabilities".to_owned()),
+                    description: None,
+                    is_secret: Some(false),
+                    inject_env: Some(false),
+                    enabled: Some(true),
+                    preserve_secret_if_empty: false,
+                })
+                .unwrap();
+        }
+
+        let app = Router::new()
+            .route("/api/voice/session", get(session))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/voice/session?agent_id=intelligence-hub&session_id=main&continuous=true"
+        ))
+        .await
+        .unwrap();
+
+        let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(first.contains("\"vad_mode\":\"client\""), "HTTP ASR must negotiate client VAD: {first}");
+        assert!(first.contains("\"asr_transport\":\"http\""), "missing asr_transport=http: {first}");
+
+        // Send >= 3200 bytes PCM16 + commit_utterance
+        ws.send(UpstreamWsMsg::Binary(vec![1u8; 4096].into()))
+            .await
+            .unwrap();
+        ws.send(UpstreamWsMsg::Text(r#"{"type":"commit_utterance"}"#.into()))
+            .await
+            .unwrap();
+
+        let mut saw_asr_final = false;
+        let mut saw_tts_audio = false;
+        let mut saw_tts_done = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !saw_tts_done {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg {
+                UpstreamWsMsg::Text(t) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    match v["type"].as_str().unwrap_or("") {
+                        "asr_final" => {
+                            assert_eq!(v["text"].as_str(), Some("帮我看看今天的工作安排"));
+                            saw_asr_final = true;
+                        }
+                        "tts_done" => saw_tts_done = true,
+                        _ => {}
+                    }
+                }
+                UpstreamWsMsg::Binary(b) => {
+                    assert!(b.starts_with(b"WAV:"));
+                    saw_tts_audio = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_asr_final, "missing HTTP asr_final");
+        assert!(saw_tts_audio, "missing synthesized TTS audio frame");
+        assert!(saw_tts_done, "missing tts_done");
+    }
+
+    #[test]
+    fn classifies_voice_emergency_stop_and_confirm_utterances_safely() {
+        assert_eq!(
+            classify_voice_emergency_stop("急停"),
+            Some(VoiceEmergencyStopScope::ActiveTarget)
+        );
+        assert_eq!(
+            classify_voice_emergency_stop("停下！"),
+            Some(VoiceEmergencyStopScope::ActiveTarget)
+        );
+        assert_eq!(
+            classify_voice_emergency_stop("全部急停"),
+            Some(VoiceEmergencyStopScope::All)
+        );
+        assert_eq!(
+            classify_voice_emergency_stop("所有设备停止。"),
+            Some(VoiceEmergencyStopScope::All)
+        );
+        assert_eq!(classify_voice_emergency_stop("继续"), None);
+
+        // Explicit action confirmation phrases only; casual "好/嗯" must never approve high-risk actions.
+        assert_eq!(classify_voice_confirm_utterance("确认执行！"), Some(true));
+        assert_eq!(classify_voice_confirm_utterance("批准执行"), Some(true));
+        assert_eq!(classify_voice_confirm_utterance("取消"), Some(false));
+        assert_eq!(classify_voice_confirm_utterance("不要执行。"), Some(false));
+        assert_eq!(classify_voice_confirm_utterance("好的"), None);
+        assert_eq!(classify_voice_confirm_utterance("嗯嗯"), None);
+    }
+
+    #[tokio::test]
+    async fn voice_session_tracks_origin_sticky_target_multi_device_route_and_confirm_relay() {
+        use std::path::PathBuf;
+        use async_trait::async_trait;
+        use axum::{routing::get, Router};
+        use tempfile::tempdir;
+
+        use crate::{
+            bus::AttentionBus,
+            capability::CapabilityRegistry,
+            config::ConfigStore,
+            devices::DeviceHub,
+            domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore},
+            llm::{
+                AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink,
+                LlmClient, LlmError, LlmHub, LlmStore, LlmStreamEvent,
+            },
+            memory::MemoryStore,
+            runtime::{CompactPolicy, Runtime},
+        };
+
+        let captured_prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        struct CapturingHubLlm {
+            prompts: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl LlmClient for CapturingHubLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                if let Some(last_user) = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::User)
+                {
+                    self.prompts.lock().unwrap().push(last_user.content.clone());
+                }
+                let text = "收到，正在协调手机和电脑把网页传过去。";
+                if let Some(tx) = events {
+                    let _ = tx.send(LlmStreamEvent::ContentDelta(text.into()));
+                }
+                Ok(CompletionResponse {
+                    id: "collab-test".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: text.into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(CapturingHubLlm {
+                prompts: captured_prompts.clone(),
+            }),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let state = AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db: Arc::new(StdMutex::new(
+                rusqlite::Connection::open_in_memory().unwrap(),
+            )),
+            config: ConfigStore::in_memory().unwrap(),
+        };
+
+        let app = Router::new()
+            .route("/api/voice/session", get(session))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/voice/session?agent_id=intelligence-hub&session_id=main&origin_device_id=android-phone-1&origin_device_name=Xiaomi12S&origin_platform=android"
+        ))
+        .await
+        .unwrap();
+
+        // 1. Handshake reflects speaking device identity and initial target defaulting to origin.
+        let first: Value = serde_json::from_str(
+            ws.next().await.unwrap().unwrap().into_text().unwrap().as_str(),
+        )
+        .unwrap();
+        assert_eq!(first["type"], "ready");
+        assert_eq!(first["origin_device_id"], "android-phone-1");
+        assert_eq!(first["origin_device_name"], "Xiaomi12S");
+        assert_eq!(first["active_target_device_id"], "android-phone-1");
+
+        // 2. Switching sticky target device broadcasts `target_device_changed`.
+        ws.send(UpstreamWsMsg::Text(
+            json!({
+                "type": "set_target_device",
+                "device_id": "workstation-01",
+                "device_name": "workstation"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let mut saw_switched = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_switched {
+            let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "target_device_changed" {
+                assert_eq!(v["device_id"], "workstation-01");
+                assert_eq!(v["device_name"], "workstation");
+                assert_eq!(v["origin_device_id"], "android-phone-1");
+                assert_eq!(v["switched"], true);
+                saw_switched = true;
+            }
+        }
+        assert!(saw_switched, "expected target_device_changed");
+
+        // 3. Cross-device Confirm Pill raised on `workstation-01` mirrors to the phone voice WS
+        //    and can be resolved directly from the voice WS (`resolve_confirm`).
+        let confirm_id = format!("cfm-voice-collab-{}", Utc::now().timestamp_nanos_opt().unwrap_or(1));
+        let confirm_req = ConfirmRequest {
+            confirm_id: confirm_id.clone(),
+            device_id: "workstation-01".to_owned(),
+            display_id: 0,
+            category: "destructive_hotkey".to_owned(),
+            summary: "关闭 workstation 当前窗口".to_owned(),
+            command: "key alt+f4".to_owned(),
+            timeout_secs: 15,
+            expires_at_ms: Utc::now().timestamp_millis() + 15_000,
+            x: None,
+            y: None,
+        };
+        let confirm_wait = tokio::spawn(async move {
+            LiveConfirmBroker::global()
+                .request_confirmation(confirm_req)
+                .await
+        });
+
+        let mut saw_confirm_req = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_confirm_req {
+            let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "confirm_requested"
+                && v["confirm"]["confirm_id"].as_str() == Some(confirm_id.as_str())
+            {
+                assert_eq!(v["confirm"]["device_id"], "workstation-01");
+                saw_confirm_req = true;
+            }
+        }
+        assert!(saw_confirm_req, "expected mirrored confirm_requested on voice WS");
+
+        ws.send(UpstreamWsMsg::Text(
+            json!({
+                "type": "resolve_confirm",
+                "confirm_id": confirm_id,
+                "allow": true,
+                "reason": "手机语音端点击确认"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let approved = tokio::time::timeout(Duration::from_secs(5), confirm_wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(approved, "expected LiveConfirmBroker to resolve approved=true");
+
+        // 4. Multi-device transfer utterance bypasses single-device live_smart and reaches Hub
+        //    with `[语音跨设备协同上下文]` carrying both origin and sticky target!
+        ws.send(UpstreamWsMsg::Text(
+            json!({
+                "type": "text_input",
+                "text": "把电脑当前这个网页发到我手机上接着看"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut saw_assistant_done = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !saw_assistant_done {
+            let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "assistant_done" {
+                saw_assistant_done = true;
+            }
+        }
+        assert!(saw_assistant_done, "expected hub assistant_done for multi-device utterance");
+
+        let prompts = captured_prompts.lock().unwrap().clone();
+        assert!(
+            prompts.iter().any(|p| p.contains("[语音跨设备协同上下文]")
+                && p.contains("android-phone-1")
+                && p.contains("workstation-01")),
+            "expected Hub prompt to carry cross-device voice context, got: {prompts:?}"
+        );
     }
 }

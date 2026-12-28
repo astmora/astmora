@@ -1319,7 +1319,7 @@ export function AppsScreen() {
             />
           )}
 
-          <div className="relative z-10 mx-auto max-w-7xl px-5 py-6 md:px-8 md:py-7">
+          <div className="relative z-10 mx-auto max-w-[1680px] px-5 py-6 md:px-8 md:py-7">
             {/* Compact Mobile Search */}
             <div className="relative mb-4 sm:hidden">
               <Search
@@ -1622,7 +1622,7 @@ export function AppsScreen() {
                     })}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
                     {filteredWorkbenchApps.map((rec) => {
                       const nav = rec.status.nav_entry
                       const iconSpec = inferPluginIconSpec(
@@ -1828,7 +1828,7 @@ export function AppsScreen() {
 
             {/* Loading / Error / Empty states */}
             {stateQuery.isLoading ? (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-5">
                 {Array.from({ length: 8 }).map((_, i) => (
                   <div
                     key={i}
@@ -2025,7 +2025,7 @@ export function AppsScreen() {
                         </div>
                       ) : (
                         /* Card Grid Mode (Sun-Panel clean craft) */
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
                           {groupItems.map((item) => {
                             const badge = kindBadgeLabel(item, prefs.network_mode)
                             const isDropTarget = dragOverTarget === `item:${item.id}`

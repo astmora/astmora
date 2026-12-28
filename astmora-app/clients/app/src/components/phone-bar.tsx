@@ -18,9 +18,9 @@ export function PhoneBar({
 }) {
   const heading = (
     <>
-      <span className="truncate text-base font-medium leading-5">{title}</span>
+      <span className="w-full max-w-full truncate text-base font-medium leading-5">{title}</span>
       {subtitle ? (
-        <span className="truncate text-sm leading-5 text-muted-foreground">{subtitle}</span>
+        <span className="w-full max-w-full truncate text-sm leading-5 text-muted-foreground">{subtitle}</span>
       ) : null}
     </>
   )

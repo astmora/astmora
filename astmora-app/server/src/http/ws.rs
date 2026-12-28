@@ -663,6 +663,7 @@ async fn handle_socket(
                                 break;
                             }
                         }
+                        Ok(BusSignal::PetProactive { .. }) => {}
                         Ok(BusSignal::DeviceControl { payload }) => {
                             let frame = json!({
                                 "type": "device_control",

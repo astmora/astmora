@@ -637,6 +637,19 @@ internal fun VoiceCallSheet(
                         textAlign = TextAlign.Center,
                         modifier = Modifier.padding(horizontal = 24.dp),
                     )
+                    if (snap.activeTargetDeviceName.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "焦点设备：${snap.activeTargetDeviceName}",
+                            color = colors.mutedForeground,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.muted)
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        )
+                    }
                     if (snap.activeToolLabel.isNotBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
@@ -649,6 +662,88 @@ internal fun VoiceCallSheet(
                                 .background(colors.brand.copy(alpha = 0.12f))
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                         )
+                    }
+                }
+            }
+
+            // Cross-device high-risk Confirm Pill mirrored from active target device
+            if (snap.pendingConfirms.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    snap.pendingConfirms.forEach { cfm ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFFF59E0B).copy(alpha = 0.12f))
+                                .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = "跨设备高危确认 · ${cfm.deviceId.ifBlank { snap.activeTargetDeviceName.ifBlank { "目标设备" } }}",
+                                color = Color(0xFFD97706),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = cfm.summary,
+                                color = colors.foreground,
+                                fontSize = 12.sp,
+                            )
+                            if (cfm.command.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = cfm.command,
+                                    color = colors.mutedForeground,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "取消",
+                                    color = colors.foreground,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.muted)
+                                        .bouncyClickable(pressedScale = 0.95f) {
+                                            haptics.tick()
+                                            client.resolveConfirm(cfm.confirmId, allow = false, reason = "手机语音通话取消")
+                                        }
+                                        .padding(vertical = 7.dp),
+                                )
+                                Text(
+                                    text = "确认执行",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFFD97706))
+                                        .bouncyClickable(pressedScale = 0.95f) {
+                                            haptics.tick()
+                                            client.resolveConfirm(cfm.confirmId, allow = true, reason = "手机语音通话确认")
+                                        }
+                                        .padding(vertical = 7.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }

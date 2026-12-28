@@ -20,7 +20,6 @@ import {
   Moon,
   MoreHorizontal,
   Pencil,
-  Pin,
   Plus,
   Power,
   Puzzle,
@@ -33,11 +32,23 @@ import {
   Sun,
   Trash2,
   Users,
+  X,
   Zap,
 } from 'lucide-react'
 import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 
-import { computeGroupUnreadSummary, listAgents, listGroups, listServiceNotices } from '@/api'
+import {
+  closeWindow,
+  computeGroupUnreadSummary,
+  listAgents,
+  listGroups,
+  listServiceNotices,
+} from '@/api'
+import { listClients } from '@/client'
+import {
+  formatRelativeSessionTime,
+  selectCleanRecentSessions,
+} from '@/lib/recent-sessions'
 import {
   appFaviconUrl,
   APPS_QUERY_KEY,
@@ -87,9 +98,11 @@ import {
 } from '@/lib/sidebar-nav'
 import { createWorkspaceTab } from '@/lib/workspace-tabs-store'
 import {
+  activeSpaceSummary,
   apiUrl,
   fetchAccountAuthStatus,
   logoutMeshHub,
+  OPEN_SPACE_SWITCHER_EVENT,
   SPACE_SWITCHED_EVENT,
 } from '@/server-base'
 import { WORKBENCH_THEMES, isLightTheme, nextCycleTheme, useTheme, type Theme } from '@/theme'
@@ -106,7 +119,21 @@ function themeLabel(theme: Theme): string {
 let lastDesktopAgent = ''
 
 export function ensureMessagesRoster() {
+  try {
+    localStorage.setItem('astmora-roster-open', 'open')
+  } catch {
+    // ignore storage errors
+  }
   window.dispatchEvent(new CustomEvent('astmora:ensure-roster'))
+}
+
+export function collapseMessagesRoster() {
+  try {
+    localStorage.setItem('astmora-roster-open', 'closed')
+  } catch {
+    // ignore storage errors
+  }
+  window.dispatchEvent(new CustomEvent('astmora:collapse-roster'))
 }
 
 export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean } = {}) {
@@ -120,6 +147,20 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       return typeof search.id === 'string' ? search.id.trim() : ''
     },
   })
+  const homeRouteAgent = useRouterState({
+    select: (state) => {
+      if (!state.location.pathname.startsWith('/home')) return ''
+      const search = state.location.search as { agent?: unknown }
+      return typeof search.agent === 'string' ? search.agent : ''
+    },
+  })
+  const homeRouteWindow = useRouterState({
+    select: (state) => {
+      if (!state.location.pathname.startsWith('/home')) return ''
+      const search = state.location.search as { window?: unknown }
+      return typeof search.window === 'string' ? search.window : ''
+    },
+  })
   const activeAgent = useRouterState({
     select: (state) => {
       if (state.location.pathname !== '/') return ''
@@ -127,6 +168,37 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       return typeof search.agent === 'string' ? search.agent : ''
     },
   })
+  const activeWindow = useRouterState({
+    select: (state) => {
+      if (state.location.pathname !== '/') return ''
+      const search = state.location.search as { window?: unknown }
+      return typeof search.window === 'string' ? search.window : ''
+    },
+  })
+  const [rosterOpenState, setRosterOpenState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('astmora-roster-open') !== 'closed'
+    } catch {
+      return true
+    }
+  })
+
+  useEffect(() => {
+    const onEnsure = () => setRosterOpenState(true)
+    const onCollapse = () => setRosterOpenState(false)
+    const onChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ open?: boolean }>).detail
+      if (typeof detail?.open === 'boolean') setRosterOpenState(detail.open)
+    }
+    window.addEventListener('astmora:ensure-roster', onEnsure)
+    window.addEventListener('astmora:collapse-roster', onCollapse)
+    window.addEventListener('astmora:roster-changed', onChanged)
+    return () => {
+      window.removeEventListener('astmora:ensure-roster', onEnsure)
+      window.removeEventListener('astmora:collapse-roster', onCollapse)
+      window.removeEventListener('astmora:roster-changed', onChanged)
+    }
+  }, [])
   const fileClient = useRouterState({
     select: (state) => {
       if (!state.location.pathname.startsWith('/files')) return ''
@@ -134,9 +206,11 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       return typeof search.client === 'string' ? search.client : ''
     },
   })
-  const { isMobile, setOpenMobile } = useSidebar()
+  const { isMobile, setOpenMobile, state } = useSidebar()
+  const expanded = state === 'expanded'
   const statusBarVisible = useStatusBarVisible()
   const { theme, setTheme } = useTheme()
+  const [spaceSummary, setSpaceSummary] = useState(() => activeSpaceSummary())
 
   useEffect(() => {
     if (!isMobile && activeAgent) {
@@ -147,12 +221,19 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   useEffect(() => {
     const resetAgent = () => {
       lastDesktopAgent = ''
+      setSpaceSummary(activeSpaceSummary())
     }
     window.addEventListener(SPACE_SWITCHED_EVENT, resetAgent)
     return () => window.removeEventListener(SPACE_SWITCHED_EVENT, resetAgent)
   }, [])
 
   const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents, staleTime: 15_000 })
+  const clientsQuery = useQuery({
+    queryKey: ['clients'],
+    queryFn: listClients,
+    staleTime: 15_000,
+    retry: false,
+  })
   const authStatusQuery = useQuery({
     queryKey: ['account-auth-status'],
     queryFn: fetchAccountAuthStatus,
@@ -189,7 +270,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     | {
         kind: 'builtin'
         label: string
-        to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings'
+        to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
         search?: Record<string, unknown>
         hideableId?: HideableBuiltinNavId
         x: number
@@ -255,7 +336,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     e: ReactMouseEvent,
     cfg: {
       label: string
-      to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings'
+      to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
       search?: Record<string, unknown>
       hideableId?: HideableBuiltinNavId
     },
@@ -266,7 +347,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   }
 
   const openInNewWorkspaceTab = (
-    to: '/home' | '/apps' | '/remote-control' | '/ext' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings',
+    to: '/home' | '/apps' | '/remote-control' | '/ext' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings',
     search?: Record<string, unknown>,
   ) => {
     createWorkspaceTab(to)
@@ -482,6 +563,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const filesActive = path.startsWith('/files')
   const worldActive = path === '/world' || path.startsWith('/world/')
   const credentialsActive = path.startsWith('/credentials')
+  const triggersActive = path.startsWith('/triggers')
   const libraryActive = path.startsWith('/library')
   const pluginsActive = path.startsWith('/plugins')
   const settingsActive = path.startsWith('/settings') || path.startsWith('/devices')
@@ -774,211 +856,271 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     )
   }
 
-  const hasVisibleWorkGroup =
-    !hiddenBuiltinSet.has('files') ||
-    !hiddenBuiltinSet.has('world') ||
-    !hiddenBuiltinSet.has('library')
+  const onlineClientCount = useMemo(
+    () => (clientsQuery.data ?? []).filter((c) => c.online).length,
+    [clientsQuery.data],
+  )
+
+  const recentSidebarSessions = useMemo(
+    () => selectCleanRecentSessions(agents.data ?? [], 6),
+    [agents.data],
+  )
+  const [closingSessionKey, setClosingSessionKey] = useState('')
+
+  const handleCloseRecentSession = async (
+    e: ReactMouseEvent,
+    agentId: string,
+    windowId: string,
+    key: string,
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (!windowId || closingSessionKey) return
+    setClosingSessionKey(key)
+    try {
+      await closeWindow(agentId, windowId)
+      await queryClient.invalidateQueries({ queryKey: ['agents'] })
+      if (homeActive && homeRouteAgent === agentId && normalizedHomeWindow === windowId) {
+        void navigate({ to: '/home', search: {} })
+      }
+    } catch {
+      // ignore transient close failure
+    } finally {
+      setClosingSessionKey('')
+    }
+  }
+
+  const normalizedActiveWindow =
+    !activeWindow || activeWindow === 'main' || activeWindow === `user:${activeAgent}`
+      ? ''
+      : activeWindow
+  const normalizedHomeWindow =
+    !homeRouteWindow || homeRouteWindow === 'main' || homeRouteWindow === `user:${homeRouteAgent}`
+      ? ''
+      : homeRouteWindow
+  const homeNewSessionActive = homeActive && !homeRouteAgent
+  const messagesNavHighlighted = messagesActive && (!expanded || rosterOpenState)
 
   return (
-    <Sidebar variant="sidebar" collapsible="offcanvas">
+    <Sidebar variant="inset" collapsible="icon">
       <div
-        className="flex h-full flex-col items-center py-1.5"
+        className={`flex h-full flex-col py-1.5 ${expanded ? 'px-1.5' : 'items-center'}`}
         onContextMenu={openRailContextMenu}
       >
         {!hideBrandLogo && (
-          <div className="flex h-10 shrink-0 items-center justify-center">
+          <div className={`flex h-10 shrink-0 items-center ${expanded ? 'justify-between px-1.5' : 'justify-center'}`}>
             <Link
               to="/"
               search={{ agent: activeAgent || lastDesktopAgent, window: '' }}
               onClick={() => ensureMessagesRoster()}
               aria-label="Astmora"
-              className="inline-flex size-8 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-sidebar-accent"
+              className="inline-flex items-center gap-2 rounded-lg px-1.5 py-1 text-foreground transition-colors hover:bg-sidebar-accent"
             >
-              <AstmoraLogo className="size-[19px]" />
+              <AstmoraLogo className="size-[19px] text-brand dark:text-brand-bright" />
+              {expanded && <span className="text-[14.5px] font-semibold tracking-tight">Astmora</span>}
             </Link>
           </div>
         )}
 
-        {!statusBarVisible && <HostSpaceSwitcher variant="rail" />}
+        {!expanded && (
+          <div className="mb-1 flex justify-center">
+            {!statusBarVisible && <HostSpaceSwitcher variant="rail" />}
+          </div>
+        )}
 
-        <nav aria-label="功能导航" className="mt-1 flex shrink-0 flex-col items-center gap-1.5">
-          <RailLink
-            to="/home"
-            active={homeActive}
-            icon={Home}
-            label="首页 · 个人中枢"
-            onContextMenu={(e) =>
-              openBuiltinContextMenu(e, { label: '首页', to: '/home' })
-            }
-          />
-          <RailLink
-            to="/"
-            search={{ agent: activeAgent || lastDesktopAgent, window: '' }}
-            active={messagesActive}
-            icon={MessageSquare}
-            label={
-              totalMessagesUnread > 0
-                ? `消息（${groupUnread.loudUnread > 0 ? `${groupUnread.loudUnread} 条未读群消息` : ''}${groupUnread.loudUnread > 0 && noticeUnread > 0 ? ' · ' : ''}${noticeUnread > 0 ? `${noticeUnread} 条未读服务通知` : ''}）`
-                : groupUnread.hasMutedUnread
-                  ? '消息（免打扰群有新消息）'
-                  : '消息'
-            }
-            dot={anyRunning ? 'running' : undefined}
-            badge={totalMessagesUnread}
-            onClick={() => ensureMessagesRoster()}
-            onContextMenu={(e) =>
-              openBuiltinContextMenu(e, {
-                label: '消息',
-                to: '/',
-                search: { agent: activeAgent || lastDesktopAgent, window: '' },
-              })
-            }
-          />
-          {!hiddenBuiltinSet.has('contacts') && (
-            <RailLink
-              to="/contacts"
-              search={{ agent: '' }}
-              active={contactsActive}
-              icon={Users}
-              label="通讯录"
-              onContextMenu={(e) =>
-                openBuiltinContextMenu(e, {
-                  label: '通讯录',
-                  to: '/contacts',
-                  search: { agent: '' },
-                  hideableId: 'contacts',
-                })
-              }
-            />
-          )}
-          <RailLink
-            to="/apps"
-            search={{}}
-            active={appsActive}
-            icon={LayoutGrid}
-            label="应用 · 工作台应用、软件与网页"
-            onContextMenu={(e) =>
-              openBuiltinContextMenu(e, { label: '应用', to: '/apps', search: {} })
-            }
-          />
-          <RailLink
-            to="/remote-control"
-            search={{}}
-            active={remoteControlActive}
-            icon={MonitorPlay}
-            label="远程控制 · 邀请码直连控机"
-            onContextMenu={(e) =>
-              openBuiltinContextMenu(e, { label: '远程控制', to: '/remote-control', search: {} })
-            }
-          />
+        {expanded && (
+          <div className="mb-2 px-0.5 pt-0.5">
+            <Link
+              to="/home"
+              search={{}}
+              aria-current={homeNewSessionActive ? 'page' : undefined}
+              className={`flex h-9 w-full items-center gap-2 rounded-xl px-2.5 text-[13.5px] transition-all duration-150 ${
+                homeNewSessionActive
+                  ? 'bg-card font-semibold text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04),0_4px_12px_-4px_rgba(15,23,42,0.07)] ring-1 ring-border/80'
+                  : 'border border-border/75 bg-card/75 font-medium text-foreground/90 shadow-[0_1px_2px_rgba(15,23,42,0.02)] hover:border-brand/30 hover:bg-card'
+              }`}
+            >
+              <Plus size={15} strokeWidth={2.1} className="shrink-0 text-brand dark:text-brand-bright" />
+              <span className="truncate">新建会话</span>
+            </Link>
+          </div>
+        )}
 
-          {hasVisibleWorkGroup && (
-            <div className="my-0.5 h-px w-5 bg-sidebar-border/80" aria-hidden />
-          )}
-
-          {!hiddenBuiltinSet.has('files') && (
-            <RailLink
-              to="/files"
-              search={{ path: '', client: fileClient }}
-              active={filesActive}
-              icon={Folder}
-              label="文件管理"
-              onContextMenu={(e) =>
-                openBuiltinContextMenu(e, {
-                  label: '文件管理',
-                  to: '/files',
-                  search: { path: '', client: fileClient },
-                  hideableId: 'files',
-                })
-              }
-            />
-          )}
-          {!hiddenBuiltinSet.has('world') && (
-            <RailLink
-              to="/world"
-              active={worldActive}
-              icon={Globe}
-              label="数字世界 · 3D 智能体办公空间"
-              dot={anyRunning ? 'running' : undefined}
-              onContextMenu={(e) =>
-                openBuiltinContextMenu(e, {
-                  label: '数字世界',
-                  to: '/world',
-                  hideableId: 'world',
-                })
-              }
-            />
-          )}
-          {!hiddenBuiltinSet.has('library') && (
-            <RailLink
-              to="/library"
-              active={libraryActive}
-              icon={BookOpen}
-              label="资料库 · 记忆、文档与媒体"
-              onContextMenu={(e) =>
-                openBuiltinContextMenu(e, {
-                  label: '资料库',
-                  to: '/library',
-                  hideableId: 'library',
-                })
-              }
-            />
-          )}
-
-          <div className="my-0.5 h-px w-5 bg-sidebar-border/80" aria-hidden />
-
-          <RailLink
-            to="/plugins"
-            active={pluginsActive}
-            icon={Puzzle}
-            label={pluginsLabel}
-            dot={pluginsOnline ? 'online' : undefined}
-            badge={capabilityAttentionTotal}
-            onContextMenu={(e) =>
-              openBuiltinContextMenu(e, { label: '能力中心', to: '/plugins' })
-            }
-          />
-          {!hiddenBuiltinSet.has('credentials') && (
-            <RailLink
-              to="/credentials"
-              active={credentialsActive}
-              icon={KeyRound}
-              label="凭证管理"
-              onContextMenu={(e) =>
-                openBuiltinContextMenu(e, {
-                  label: '凭证管理',
-                  to: '/credentials',
-                  hideableId: 'credentials',
-                })
-              }
-            />
-          )}
-          {hiddenBuiltinSet.size > 0 && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="更多工具"
-                  aria-expanded={moreToolsPoint !== null}
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect()
-                    setMoreToolsPoint((prev) =>
-                      prev ? null : { x: rect.right + 8, y: rect.top },
-                    )
-                  }}
-                  className={`inline-flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors ${
-                    moreToolsPoint || worldActive || credentialsActive || path.startsWith('/triggers')
-                      ? 'bg-sidebar-accent text-foreground'
-                      : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
-                  }`}
-                >
-                  <MoreHorizontal size={18} strokeWidth={1.5} />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="right" sideOffset={8}>
-                更多工具（{hiddenBuiltinSet.size} 项已收纳）
-              </TooltipContent>
-            </Tooltip>
+        <nav
+          aria-label="功能导航"
+          className={`flex shrink-0 flex-col ${expanded ? 'w-full gap-0.5' : 'mt-0.5 items-center gap-1'}`}
+        >
+          {!expanded ? (
+            <>
+              <RailLink
+                to="/home"
+                search={{}}
+                active={homeActive || messagesActive}
+                expanded={false}
+                icon={MessageSquare}
+                shortLabel="对话与协作"
+                label={
+                  totalMessagesUnread > 0
+                    ? `对话与协作（${totalMessagesUnread} 条未读）`
+                    : '对话与协作 · 新建会话与群聊'
+                }
+                dot={anyRunning ? 'running' : undefined}
+                badge={totalMessagesUnread}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '对话与协作', to: '/home' })
+                }
+              />
+              <RailLink
+                to="/remote-control"
+                search={{}}
+                active={remoteControlActive}
+                expanded={false}
+                icon={MonitorPlay}
+                shortLabel="远程控制"
+                label="远程控制 · 邀请码直连控机"
+                dot={onlineClientCount > 0 ? 'online' : undefined}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '远程控制', to: '/remote-control', search: {} })
+                }
+              />
+              <RailLink
+                to="/triggers"
+                search={{}}
+                active={triggersActive}
+                expanded={false}
+                icon={Zap}
+                shortLabel="自动化"
+                label="自动化 · 定时任务与规则"
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '自动化', to: '/triggers' })
+                }
+              />
+              <RailLink
+                to="/plugins"
+                active={pluginsActive}
+                expanded={false}
+                icon={Puzzle}
+                shortLabel="能力中心"
+                label={pluginsLabel}
+                dot={pluginsOnline ? 'online' : undefined}
+                badge={capabilityAttentionTotal}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '能力中心', to: '/plugins' })
+                }
+              />
+              <RailLink
+                to="/library"
+                active={libraryActive}
+                expanded={false}
+                icon={BookOpen}
+                shortLabel="资料库"
+                label="资料库 · 记忆、文档与媒体"
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, {
+                    label: '资料库',
+                    to: '/library',
+                    hideableId: 'library',
+                  })
+                }
+              />
+              <RailLink
+                to="/apps"
+                search={{}}
+                active={appsActive}
+                expanded={false}
+                icon={LayoutGrid}
+                shortLabel="应用"
+                label="应用 · 工作台应用、软件与网页"
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '应用', to: '/apps', search: {} })
+                }
+              />
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label="更多工具"
+                    aria-expanded={moreToolsPoint !== null}
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      setMoreToolsPoint((prev) =>
+                        prev ? null : { x: rect.right + 8, y: rect.top },
+                      )
+                    }}
+                    className={`inline-flex size-[34px] shrink-0 items-center justify-center rounded-[10px] transition-colors ${
+                      moreToolsPoint || contactsActive || filesActive || worldActive || credentialsActive
+                        ? 'bg-sidebar-accent text-foreground'
+                        : 'text-muted-foreground/80 hover:bg-sidebar-accent/65 hover:text-foreground'
+                    }`}
+                  >
+                    <MoreHorizontal size={16.5} strokeWidth={1.6} />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right" sideOffset={8}>
+                  更多（通讯录 · 文件 · 数字世界 · 凭证 · 经典消息页）
+                </TooltipContent>
+              </Tooltip>
+            </>
+          ) : (
+            <>
+              <RailLink
+                to="/"
+                search={{ agent: activeAgent || lastDesktopAgent, window: '' }}
+                active={messagesNavHighlighted}
+                expanded={expanded}
+                icon={MessageSquare}
+                shortLabel="消息与群聊"
+                label="消息"
+                dot={anyRunning ? 'running' : undefined}
+                badge={totalMessagesUnread}
+                onClick={() => ensureMessagesRoster()}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, {
+                    label: '消息',
+                    to: '/',
+                    search: { agent: activeAgent || lastDesktopAgent, window: '' },
+                  })
+                }
+              />
+              <RailLink
+                to="/remote-control"
+                search={{}}
+                active={remoteControlActive}
+                expanded={expanded}
+                icon={MonitorPlay}
+                shortLabel="远程控制"
+                label="远程控制 · 邀请码直连控机"
+                dot={onlineClientCount > 0 ? 'online' : undefined}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '远程控制', to: '/remote-control', search: {} })
+                }
+              />
+              <RailLink
+                to="/plugins"
+                active={pluginsActive}
+                expanded={expanded}
+                icon={Puzzle}
+                shortLabel="能力中心"
+                label={pluginsLabel}
+                dot={pluginsOnline ? 'online' : undefined}
+                badge={capabilityAttentionTotal}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '能力中心', to: '/plugins' })
+                }
+              />
+              <RailLink
+                to="/apps"
+                search={{}}
+                active={appsActive}
+                expanded={expanded}
+                icon={LayoutGrid}
+                shortLabel="应用"
+                label="应用 · 工作台应用、软件与网页"
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '应用', to: '/apps', search: {} })
+                }
+              />
+            </>
           )}
         </nav>
 
@@ -992,94 +1134,161 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             <div className="px-2.5 py-1 text-[10.5px] font-medium text-muted-foreground">
               更多工作台工具
             </div>
-            {HIDEABLE_BUILTIN_NAV_META.filter((m) => hiddenBuiltinSet.has(m.id)).map((meta) => {
-              const Icon =
-                meta.id === 'contacts'
-                  ? Users
-                  : meta.id === 'files'
-                    ? Folder
-                    : meta.id === 'world'
-                      ? Globe
-                      : meta.id === 'library'
-                        ? BookOpen
-                        : meta.id === 'triggers'
-                          ? Zap
-                          : KeyRound
-              const goTarget = () => {
-                setMoreToolsPoint(null)
-                if (meta.id === 'contacts') {
-                  void navigate({ to: '/contacts', search: { agent: '' } })
-                } else if (meta.id === 'files') {
-                  void navigate({ to: '/files', search: { path: '', client: fileClient } })
-                } else if (meta.id === 'world') {
-                  void navigate({ to: '/world' })
-                } else if (meta.id === 'library') {
-                  void navigate({ to: '/library' })
-                } else if (meta.id === 'triggers') {
-                  void navigate({ to: '/triggers' })
-                } else if (meta.id === 'credentials') {
-                  void navigate({ to: '/credentials' })
-                }
-              }
+            {(
+              [
+                { id: 'contacts', label: '通讯录', icon: Users, go: () => void navigate({ to: '/contacts', search: { agent: '' } }) },
+                { id: 'files', label: '文件管理', icon: Folder, go: () => void navigate({ to: '/files', search: { path: '', client: fileClient } }) },
+                { id: 'world', label: '数字世界', icon: Globe, go: () => void navigate({ to: '/world' }) },
+                { id: 'credentials', label: '凭证管理', icon: KeyRound, go: () => void navigate({ to: '/credentials' }) },
+                {
+                  id: 'classic-messages',
+                  label: '经典消息工作台',
+                  icon: MessageSquare,
+                  go: () => {
+                    ensureMessagesRoster()
+                    void navigate({ to: '/', search: { agent: activeAgent || lastDesktopAgent, window: '' } })
+                  },
+                },
+              ] as const
+            ).map((entry) => {
+              const Icon = entry.icon
               return (
-                <div
-                  key={meta.id}
-                  className="flex items-center justify-between gap-1 rounded-lg px-1 py-0.5 hover:bg-menu-hover"
+                <button
+                  key={entry.id}
+                  type="button"
+                  onClick={() => {
+                    setMoreToolsPoint(null)
+                    entry.go()
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-menu-hover"
                 >
-                  <button
-                    type="button"
-                    onClick={goTarget}
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs text-foreground"
-                  >
-                    <Icon size={13.5} className="shrink-0 text-muted-foreground" />
-                    <span className="truncate">{meta.label}</span>
-                  </button>
-                  <button
-                    type="button"
-                    title={`固定「${meta.label}」到左侧导航栏`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      toggleSidebarBuiltinHidden(meta.id)
-                    }}
-                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-foreground"
-                  >
-                    <Pin size={12} />
-                  </button>
-                </div>
+                  <Icon size={13.5} className="shrink-0 text-muted-foreground" />
+                  <span className="truncate">{entry.label}</span>
+                </button>
               )
             })}
-            <div className="mt-1 border-t border-border/70 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  restoreAllSidebarBuiltins()
-                  setMoreToolsPoint(null)
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] text-muted-foreground hover:bg-menu-hover hover:text-foreground"
-              >
-                <RotateCcw size={12} />
-                <span>全部展开到侧边栏</span>
-              </button>
-            </div>
           </ContextMenuSurface>
         )}
 
-        {/* Pinned Workbench & Web Apps Slot */}
-        <div className="my-1.5 h-px w-5 shrink-0 bg-sidebar-border/80" aria-hidden />
+        {/* Recent Sessions & Pinned Apps Scrollable Region */}
         <div
-          aria-label="已固定应用"
-          className="no-scrollbar flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto py-0.5"
-        >
-          {sidebarNavItems.map((item, idx) => {
-            const active = activeExtId === item.entryKey
-            const tooltipText =
-              item.source === 'plugin'
-                ? `${item.title} · 工作台应用（右键可管理）`
-                : `${item.title} · 固定应用（右键可管理）`
-            return (
-              <Tooltip key={item.entryKey}>
-                <TooltipTrigger asChild>
+          className={
+            expanded
+              ? 'my-2 h-px w-full shrink-0 bg-sidebar-border/70'
+              : 'my-1.5 h-px w-5 shrink-0 bg-sidebar-border/80'
+          }
+          aria-hidden
+        />
+        <div className={`no-scrollbar flex min-h-0 w-full flex-1 flex-col overflow-y-auto py-0.5 ${expanded ? 'gap-2.5' : 'items-center gap-1.5'}`}>
+          {expanded && recentSidebarSessions.length > 0 && (
+            <div aria-label="最近会话" className="flex flex-col gap-0.5">
+              <div className="flex items-center justify-between px-2.5 pb-1 text-[11px] font-medium text-muted-foreground/75">
+                <span>最近</span>
+              </div>
+              {recentSidebarSessions.map((item) => {
+                const isStandaloneMatch =
+                  homeActive &&
+                  homeRouteAgent === item.agentId &&
+                  normalizedHomeWindow === item.windowId
+                const isMessagesMatch =
+                  messagesActive &&
+                  !rosterOpenState &&
+                  activeAgent === item.agentId &&
+                  normalizedActiveWindow === item.windowId
+                const isSessionSelected = isStandaloneMatch || isMessagesMatch
+                const relTime = item.running
+                  ? '进行中'
+                  : formatRelativeSessionTime(item.updatedAt)
+                return (
+                  <div
+                    key={item.key}
+                    className={`group/recent relative flex h-8 w-full items-center rounded-xl transition-all ${
+                      isSessionSelected
+                        ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] ring-1 ring-border/75'
+                        : 'text-foreground/80 hover:bg-sidebar-accent/70 hover:text-foreground'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      title={`${item.title} · ${item.agentLabel}`}
+                      aria-current={isSessionSelected ? 'page' : undefined}
+                      onClick={() => {
+                        void navigate({
+                          to: '/home',
+                          search: {
+                            agent: item.agentId,
+                            window: item.windowId || 'main',
+                          },
+                        })
+                      }}
+                      className="flex h-full min-w-0 flex-1 items-center justify-between gap-2 px-2.5 text-left text-[12.5px]"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {item.running && (
+                          <span className="size-1.5 shrink-0 rounded-full bg-status-running shadow-[0_0_0_3px_color-mix(in_srgb,var(--status-running)_18%,transparent)]" />
+                        )}
+                        <span className="truncate">{item.title}</span>
+                      </span>
+                      <span
+                        className={`shrink-0 text-[10.5px] text-muted-foreground/70 ${
+                          item.closable ? 'group-hover/recent:hidden' : ''
+                        }`}
+                      >
+                        {relTime}
+                      </span>
+                    </button>
+                    {item.closable && (
+                      <button
+                        type="button"
+                        aria-label={`归档会话 ${item.title}`}
+                        title="归档此会话"
+                        disabled={closingSessionKey === item.key}
+                        onClick={(e) =>
+                          void handleCloseRecentSession(e, item.agentId, item.windowId, item.key)
+                        }
+                        className="mr-1.5 hidden size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground group-hover/recent:inline-flex disabled:opacity-40"
+                      >
+                        <X size={12} strokeWidth={1.7} />
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          {(!expanded || sidebarNavItems.length > 0) && (
+            <div
+              aria-label="已固定应用"
+              className={expanded ? 'flex flex-col gap-0.5' : 'flex w-full flex-col items-center gap-1.5'}
+            >
+              {expanded && (
+                <div className="flex items-center justify-between px-2.5 pb-0.5 text-[11px] font-medium text-muted-foreground/75">
+                  <span>已固定应用</span>
                   <button
+                    type="button"
+                    aria-label="固定应用到侧栏"
+                    onClick={() => {
+                      setEditingAppItem(null)
+                      setAppModalOpen(true)
+                    }}
+                    className="inline-flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                  >
+                    <Plus size={12} strokeWidth={1.9} />
+                  </button>
+                </div>
+              )}
+
+            {sidebarNavItems.map((item, idx) => {
+              const active = activeExtId === item.entryKey
+              const tooltipText =
+                item.source === 'plugin'
+                  ? `${item.title} · 工作台应用（右键可管理）`
+                  : `${item.title} · 固定应用（右键可管理）`
+              if (expanded) {
+                return (
+                  <button
+                    key={item.entryKey}
                     type="button"
                     aria-label={tooltipText}
                     aria-current={active ? 'page' : undefined}
@@ -1090,137 +1299,319 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                       setConfirmingRemoveId('')
                       setContextMenu({ kind: 'ext', item, index: idx, x: e.clientX, y: e.clientY })
                     }}
-                    className={`relative inline-flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                    className={`flex h-8.5 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-left text-[13px] transition-all ${
                       active
-                        ? 'bg-sidebar-accent text-foreground'
-                        : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
+                        ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] ring-1 ring-border/70'
+                        : 'text-muted-foreground hover:bg-sidebar-accent/65 hover:text-foreground'
                     }`}
                   >
-                    <SidebarNavItemGlyph item={item} size={18} />
-                    {active ? (
-                      <span
-                        className="absolute -start-1.5 h-4 w-[2.5px] rounded-full bg-foreground"
-                        aria-hidden
-                      />
-                    ) : null}
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <SidebarNavItemGlyph item={item} size={16} />
+                      <span className="truncate">{item.title}</span>
+                    </span>
                     {item.badge && item.badge > 0 ? (
-                      <span className="absolute -end-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                      <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
                         {item.badge > 99 ? '99+' : item.badge}
                       </span>
                     ) : item.dot === 'warning' ? (
-                      <span className="absolute end-1.5 top-1.5 size-1.5 rounded-full bg-amber-500" />
+                      <span className="size-1.5 shrink-0 rounded-full bg-amber-500" />
                     ) : null}
+                  </button>
+                )
+              }
+              return (
+                <Tooltip key={item.entryKey}>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label={tooltipText}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => openSidebarNavItem(item)}
+                      onContextMenu={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setConfirmingRemoveId('')
+                        setContextMenu({ kind: 'ext', item, index: idx, x: e.clientX, y: e.clientY })
+                      }}
+                      className={`relative inline-flex size-[34px] shrink-0 items-center justify-center rounded-[10px] transition-all ${
+                        active
+                          ? 'bg-sidebar-accent text-foreground opacity-100'
+                          : 'text-muted-foreground opacity-85 hover:bg-sidebar-accent/70 hover:text-foreground hover:opacity-100'
+                      }`}
+                    >
+                      <SidebarNavItemGlyph item={item} size={19} />
+                      {active ? (
+                        <span
+                          className="absolute -start-2 h-3.5 w-[2.5px] rounded-full bg-foreground"
+                          aria-hidden
+                        />
+                      ) : null}
+                      {item.badge && item.badge > 0 ? (
+                        <span className="absolute -end-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                          {item.badge > 99 ? '99+' : item.badge}
+                        </span>
+                      ) : item.dot === 'warning' ? (
+                        <span className="absolute end-1.5 top-1.5 size-1.5 rounded-full bg-amber-500" />
+                      ) : null}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right" sideOffset={8}>
+                    {tooltipText}
+                  </TooltipContent>
+                </Tooltip>
+              )
+            })}
+
+            {!expanded && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label="固定应用到侧栏"
+                    onClick={() => {
+                      setEditingAppItem(null)
+                      setAppModalOpen(true)
+                    }}
+                    onContextMenu={openRailContextMenu}
+                    className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-dashed border-sidebar-border/80 text-muted-foreground/75 transition-colors hover:border-sidebar-border hover:bg-sidebar-accent/60 hover:text-foreground"
+                  >
+                    <Plus size={14} strokeWidth={1.75} />
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="right" sideOffset={8}>
-                  {tooltipText}
+                  固定网页 / 软件到侧栏（右键可逛应用商店或自定义导航）
                 </TooltipContent>
               </Tooltip>
-            )
-          })}
-
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-label="固定应用到侧栏"
-                onClick={() => {
-                  setEditingAppItem(null)
-                  setAppModalOpen(true)
-                }}
-                onContextMenu={openRailContextMenu}
-                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-dashed border-sidebar-border/80 text-muted-foreground/75 transition-colors hover:border-sidebar-border hover:bg-sidebar-accent/60 hover:text-foreground"
-              >
-                <Plus size={14} strokeWidth={1.75} />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right" sideOffset={8}>
-              固定网页 / 软件到侧栏（右键可逛应用商店或自定义导航）
-            </TooltipContent>
-          </Tooltip>
+            )}
+            </div>
+          )}
         </div>
 
-        <div className="mt-1 flex shrink-0 flex-col items-center gap-1.5 border-t border-sidebar-border/70 pt-2 pb-2">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-label="搜索 (Ctrl K)"
-                onClick={openCommandMenu}
-                className="inline-flex size-9 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent/60 hover:text-foreground"
-              >
-                <Search size={18} strokeWidth={1.5} />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right" sideOffset={8}>
-              搜索 (Ctrl K)
-            </TooltipContent>
-          </Tooltip>
+        {expanded ? (
+          <div className="mt-1.5 shrink-0 border-t border-sidebar-border/70 pt-2">
+            {!statusBarVisible ? (
+              <div className="flex items-center justify-between gap-1.5 rounded-xl border border-border/75 bg-card/85 px-2.5 py-2 shadow-[0_1px_4px_rgba(15,23,42,0.03)]">
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent(OPEN_SPACE_SWITCHER_EVENT))}
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left transition-opacity hover:opacity-80"
+                  title="切换主机空间与 Mesh 节点"
+                >
+                  <span className="size-2 shrink-0 rounded-full bg-status-online shadow-[0_0_0_3px_color-mix(in_srgb,var(--status-online)_16%,transparent)]" />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate text-[12px] font-medium leading-tight text-foreground">
+                      {spaceSummary.name}
+                    </span>
+                    <span className="truncate text-[10.5px] leading-tight text-muted-foreground">
+                      {onlineClientCount > 0 ? `${onlineClientCount} 台设备在线` : spaceSummary.isRemote ? '远程空间' : '本地空间'}
+                    </span>
+                  </span>
+                </button>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={themeTooltip}
+                        onClick={() => setTheme(nextTheme(theme))}
+                        className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                      >
+                        <ThemeIcon size={14.5} strokeWidth={1.65} />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top" sideOffset={6}>
+                      {themeTooltip}
+                    </TooltipContent>
+                  </Tooltip>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Link
+                        to="/settings"
+                        aria-label="设置"
+                        aria-current={settingsActive ? 'page' : undefined}
+                        onContextMenu={(e) =>
+                          openBuiltinContextMenu(e, { label: '设置', to: '/settings' })
+                        }
+                        className={`inline-flex size-7 items-center justify-center rounded-lg transition-colors ${
+                          settingsActive
+                            ? 'bg-brand/12 text-brand dark:text-brand-bright'
+                            : 'text-muted-foreground hover:bg-sidebar-accent hover:text-foreground'
+                        }`}
+                      >
+                        <Settings size={14.5} strokeWidth={1.65} />
+                      </Link>
+                    </TooltipTrigger>
+                    <TooltipContent side="top" sideOffset={6}>
+                      设置
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-1 px-0.5">
+                {authStatusQuery.data?.authenticated ? (
+                  <button
+                    type="button"
+                    aria-label={`账号：@${authStatusQuery.data.account_handle || 'user'}`}
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      setAccountMenuPoint({ x: rect.right + 8, y: rect.top - 10 })
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-sidebar-accent/70"
+                  >
+                    <span className="inline-flex size-6.5 shrink-0 items-center justify-center overflow-hidden rounded-full border border-brand/30 bg-brand/12 text-[10.5px] font-semibold text-brand dark:text-brand-bright">
+                      {authStatusQuery.data.account_avatar_url ? (
+                        <img
+                          src={authStatusQuery.data.account_avatar_url}
+                          alt=""
+                          className="size-full object-cover"
+                        />
+                      ) : (
+                        (
+                          authStatusQuery.data.account_display_name ||
+                          authStatusQuery.data.account_handle ||
+                          'A'
+                        )
+                          .slice(0, 1)
+                          .toUpperCase()
+                      )}
+                    </span>
+                    <span className="truncate text-[12.5px] font-medium text-foreground/90">
+                      {authStatusQuery.data.account_display_name ||
+                        authStatusQuery.data.account_handle ||
+                        '已登录'}
+                    </span>
+                  </button>
+                ) : (
+                  <Link
+                    to="/settings"
+                    aria-current={settingsActive ? 'page' : undefined}
+                    onContextMenu={(e) =>
+                      openBuiltinContextMenu(e, { label: '设置', to: '/settings' })
+                    }
+                    className={`flex h-8 min-w-0 flex-1 items-center gap-2 rounded-xl px-2 text-[13px] transition-colors ${
+                      settingsActive
+                        ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] ring-1 ring-border/75'
+                        : 'text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground'
+                    }`}
+                  >
+                    <Settings size={15} strokeWidth={1.65} className="shrink-0" />
+                    <span className="truncate">设置</span>
+                  </Link>
+                )}
 
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-label={themeTooltip}
-                onClick={() => setTheme(nextTheme(theme))}
-                className="inline-flex size-9 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent/60 hover:text-foreground"
-              >
-                <ThemeIcon size={18} strokeWidth={1.5} />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right" sideOffset={8}>
-              {themeTooltip}
-            </TooltipContent>
-          </Tooltip>
-
-          <RailLink
-            to="/settings"
-            active={settingsActive}
-            icon={Settings}
-            label="设置"
-            onContextMenu={(e) =>
-              openBuiltinContextMenu(e, { label: '设置', to: '/settings' })
-            }
-          />
-
-          {authStatusQuery.data?.authenticated && (
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={themeTooltip}
+                        onClick={() => setTheme(nextTheme(theme))}
+                        className="inline-flex size-7.5 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                      >
+                        <ThemeIcon size={15} strokeWidth={1.65} />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top" sideOffset={6}>
+                      {themeTooltip}
+                    </TooltipContent>
+                  </Tooltip>
+                  {authStatusQuery.data?.authenticated && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Link
+                          to="/settings"
+                          aria-label="设置"
+                          aria-current={settingsActive ? 'page' : undefined}
+                          onContextMenu={(e) =>
+                            openBuiltinContextMenu(e, { label: '设置', to: '/settings' })
+                          }
+                          className={`inline-flex size-7.5 items-center justify-center rounded-lg transition-colors ${
+                            settingsActive
+                              ? 'bg-card text-brand shadow-xs ring-1 ring-border/70 dark:text-brand-bright'
+                              : 'text-muted-foreground hover:bg-sidebar-accent hover:text-foreground'
+                          }`}
+                        >
+                          <Settings size={15} strokeWidth={1.65} />
+                        </Link>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" sideOffset={6}>
+                        设置
+                      </TooltipContent>
+                    </Tooltip>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 pt-2 pb-1">
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
                   type="button"
-                  aria-label={`账号：@${authStatusQuery.data.account_handle || 'user'}`}
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect()
-                    setAccountMenuPoint({ x: rect.right + 8, y: rect.bottom - 10 })
-                  }}
-                  className="inline-flex size-8 items-center justify-center overflow-hidden rounded-full border border-brand/30 bg-brand/12 text-[11px] font-semibold text-brand transition-colors hover:bg-brand/20 dark:text-brand-bright"
+                  aria-label={themeTooltip}
+                  onClick={() => setTheme(nextTheme(theme))}
+                  className="inline-flex size-[34px] items-center justify-center rounded-[10px] text-muted-foreground/80 transition-colors hover:bg-sidebar-accent/65 hover:text-foreground"
                 >
-                  {authStatusQuery.data.account_avatar_url ? (
-                    <img
-                      src={authStatusQuery.data.account_avatar_url}
-                      alt=""
-                      className="size-full object-cover"
-                    />
-                  ) : (
-                    (
-                      authStatusQuery.data.account_display_name ||
-                      authStatusQuery.data.account_handle ||
-                      'A'
-                    )
-                      .slice(0, 1)
-                      .toUpperCase()
-                  )}
+                  <ThemeIcon size={16} strokeWidth={1.6} />
                 </button>
               </TooltipTrigger>
               <TooltipContent side="right" sideOffset={8}>
-                @{authStatusQuery.data.account_handle}
-                {authStatusQuery.data.account_email
-                  ? ` · ${authStatusQuery.data.account_email}`
-                  : ''}
+                {themeTooltip}
               </TooltipContent>
             </Tooltip>
-          )}
-        </div>
+
+            <RailLink
+              to="/settings"
+              active={settingsActive}
+              expanded={false}
+              icon={Settings}
+              label="设置"
+              onContextMenu={(e) =>
+                openBuiltinContextMenu(e, { label: '设置', to: '/settings' })
+              }
+            />
+
+            {authStatusQuery.data?.authenticated && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={`账号：@${authStatusQuery.data.account_handle || 'user'}`}
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      setAccountMenuPoint({ x: rect.right + 8, y: rect.bottom - 10 })
+                    }}
+                    className="mt-0.5 inline-flex size-[26px] items-center justify-center overflow-hidden rounded-full border border-border/80 bg-sidebar-accent text-[11px] font-semibold text-foreground transition-colors hover:border-border-accent"
+                  >
+                    {authStatusQuery.data.account_avatar_url ? (
+                      <img
+                        src={authStatusQuery.data.account_avatar_url}
+                        alt=""
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      (
+                        authStatusQuery.data.account_display_name ||
+                        authStatusQuery.data.account_handle ||
+                        'A'
+                      )
+                        .slice(0, 1)
+                        .toUpperCase()
+                    )}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right" sideOffset={8}>
+                  @{authStatusQuery.data.account_handle}
+                  {authStatusQuery.data.account_email
+                    ? ` · ${authStatusQuery.data.account_email}`
+                    : ''}
+                </TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        )}
       </div>
 
       {accountMenuPoint && authStatusQuery.data?.authenticated && (
@@ -1698,23 +2089,67 @@ function RailLink({
   to,
   search,
   active,
+  expanded = false,
   icon: Icon,
+  shortLabel,
   label,
   dot,
   badge,
   onClick,
   onContextMenu,
 }: {
-  to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings'
+  to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
   search?: Record<string, unknown>
   active: boolean
+  expanded?: boolean
   icon: typeof MessageSquare
+  shortLabel?: string
   label: string
   dot?: 'online' | 'running'
   badge?: number
   onClick?: () => void
   onContextMenu?: (event: ReactMouseEvent) => void
 }) {
+  if (expanded) {
+    return (
+      <Link
+        to={to}
+        search={search as never}
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        title={label}
+        aria-current={active ? 'page' : undefined}
+        className={`flex h-9 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-[13.5px] transition-all duration-150 ${
+          active
+            ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04),0_4px_12px_-4px_rgba(15,23,42,0.07)] ring-1 ring-border/75'
+            : 'font-normal text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground'
+        }`}
+      >
+        <span className="flex min-w-0 items-center gap-2.5">
+          <Icon
+            size={16}
+            strokeWidth={active ? 1.9 : 1.65}
+            className={`shrink-0 ${active ? 'text-brand dark:text-brand-bright' : ''}`}
+          />
+          <span className="truncate">{shortLabel || label}</span>
+        </span>
+        {badge && badge > 0 ? (
+          <span className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-brand/12 px-1.5 text-[10.5px] leading-none font-semibold text-brand tabular-nums dark:bg-brand/20 dark:text-brand-bright">
+            {badge > 99 ? '99+' : badge}
+          </span>
+        ) : dot ? (
+          <span
+            className={`size-1.5 shrink-0 rounded-full ${
+              dot === 'online'
+                ? 'bg-status-online shadow-[0_0_0_3px_color-mix(in_srgb,var(--status-online)_15%,transparent)]'
+                : 'bg-status-running shadow-[0_0_0_3px_color-mix(in_srgb,var(--status-running)_15%,transparent)]'
+            }`}
+          />
+        ) : null}
+      </Link>
+    )
+  }
+
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -1725,27 +2160,25 @@ function RailLink({
           onContextMenu={onContextMenu}
           aria-label={label}
           aria-current={active ? 'page' : undefined}
-          className={`relative inline-flex size-9 items-center justify-center rounded-xl transition-all duration-150 ${
+          className={`relative inline-flex size-[34px] items-center justify-center rounded-[10px] transition-colors ${
             active
-              ? 'bg-brand/12 text-brand ring-1 ring-brand/20 dark:bg-brand/18 dark:text-brand-bright dark:ring-brand-bright/22'
-              : 'text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground'
+              ? 'bg-sidebar-accent text-foreground'
+              : 'text-muted-foreground/80 hover:bg-sidebar-accent/65 hover:text-foreground'
           }`}
         >
-          <Icon size={18} strokeWidth={active ? 1.9 : 1.55} />
+          <Icon size={16.5} strokeWidth={active ? 1.85 : 1.6} />
           {active ? (
             <span
-              className="absolute -start-1.5 h-4.5 w-[3px] rounded-full bg-brand dark:bg-brand-bright dark:shadow-[0_0_8px_rgba(90,212,151,0.55)]"
+              className="absolute -start-2 h-3.5 w-[2.5px] rounded-full bg-foreground"
               aria-hidden
             />
           ) : null}
           {badge && badge > 0 ? (
-            <span className="absolute -end-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
-              {badge > 99 ? '99+' : badge}
-            </span>
+            <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-brand ring-2 ring-sidebar dark:bg-brand-bright" />
           ) : dot ? (
             <span
-              className={`absolute end-1.5 size-1.5 rounded-full ${
-                dot === 'online' ? 'bottom-1.5 bg-status-online' : 'top-1.5 bg-status-running'
+              className={`absolute right-1.5 top-1.5 size-1.5 rounded-full ring-2 ring-sidebar ${
+                dot === 'online' ? 'bg-status-online' : 'bg-status-running'
               }`}
             />
           ) : null}

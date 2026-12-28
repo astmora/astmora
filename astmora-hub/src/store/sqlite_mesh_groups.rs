@@ -764,6 +764,78 @@ impl SqliteHubStore {
                 .map_err(map_sqlite_err)?;
             }
 
+            // Mirror cleanup for the old account's built-in E2EE mesh-all chat group so an
+            // unbound device immediately loses membership, agents, and peer visibility.
+            tx.execute(
+                "DELETE FROM group_agents
+                 WHERE node_id = ?1
+                   AND group_id IN (
+                       SELECT id FROM groups
+                       WHERE owner_account_id = ?2 AND is_account_mesh_all = 1
+                   )",
+                params![node_id, old_account_id],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "DELETE FROM group_members
+                 WHERE node_id = ?1
+                   AND group_id IN (
+                       SELECT id FROM groups
+                       WHERE owner_account_id = ?2 AND is_account_mesh_all = 1
+                   )",
+                params![node_id, old_account_id],
+            )
+            .map_err(map_sqlite_err)?;
+            if let Some(ref new_owner_nid) = next_owner {
+                tx.execute(
+                    "UPDATE groups
+                     SET owner_node_id = ?3, updated_at = ?4
+                     WHERE owner_account_id = ?2 AND is_account_mesh_all = 1 AND owner_node_id = ?1",
+                    params![node_id, old_account_id, new_owner_nid, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.execute(
+                    "UPDATE group_members
+                     SET role = 'owner'
+                     WHERE node_id = ?1
+                       AND group_id IN (
+                           SELECT id FROM groups
+                           WHERE owner_account_id = ?2 AND is_account_mesh_all = 1
+                       )",
+                    params![new_owner_nid, old_account_id],
+                )
+                .map_err(map_sqlite_err)?;
+            } else {
+                let mut empty_stmt = tx
+                    .prepare(
+                        "SELECT id FROM groups
+                         WHERE owner_account_id = ?1 AND is_account_mesh_all = 1 AND owner_node_id = ?2",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let empty_gids: Vec<String> = empty_stmt
+                    .query_map(params![old_account_id, node_id], |r| r.get(0))
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?;
+                drop(empty_stmt);
+                for gid in empty_gids {
+                    for sql in [
+                        "DELETE FROM group_default_opt_outs WHERE group_id = ?1",
+                        "DELETE FROM group_event_mentions WHERE group_id = ?1",
+                        "DELETE FROM group_events WHERE group_id = ?1",
+                        "DELETE FROM group_summaries WHERE group_id = ?1",
+                        "DELETE FROM group_tasks WHERE group_id = ?1",
+                        "DELETE FROM group_join_requests WHERE group_id = ?1",
+                        "DELETE FROM group_files WHERE group_id = ?1",
+                        "DELETE FROM group_agents WHERE group_id = ?1",
+                        "DELETE FROM group_members WHERE group_id = ?1",
+                        "DELETE FROM groups WHERE id = ?1",
+                    ] {
+                        tx.execute(sql, params![gid]).map_err(map_sqlite_err)?;
+                    }
+                }
+            }
+
             // Re-point device to its fresh anonymous account.
             tx.execute(
                 "UPDATE devices SET account_id = ?2, last_seen_at = ?3 WHERE node_id = ?1",

@@ -180,6 +180,7 @@ internal fun resolveLiveContextPillLabel(
 private data class SelectedAppMenuState(
     val app: LauncherAppEntry,
     val fromHomeGrid: Boolean,
+    val anchorBounds: Rect? = null,
 )
 
 private data class AddToFolderDialogState(
@@ -251,6 +252,7 @@ internal fun AstmoraHomeScreen(
     var expandedFolderId by remember { mutableStateOf<String?>(null) }
     var addToFolderState by remember { mutableStateOf<AddToFolderDialogState?>(null) }
     var standByModeOpen by remember { mutableStateOf(false) }
+    var dockManagerOpen by remember { mutableStateOf(false) }
 
     var hasEverPaused by remember { mutableStateOf(false) }
     val homeMotionScale = remember { Animatable(1f) }
@@ -265,7 +267,8 @@ internal fun AstmoraHomeScreen(
     val drawerVisible by remember { derivedStateOf { drawerProgress.value > 0.005f } }
     val drawerBlurActive by remember { derivedStateOf { drawerProgress.value > 0.08f } }
     val modalOverlayOpen = aiSheetOpen || customizeSheetOpen || widgetPickerOpen ||
-        appMenuState != null || expandedFolderId != null || addToFolderState != null || standByModeOpen
+        appMenuState != null || expandedFolderId != null || addToFolderState != null ||
+        standByModeOpen || dockManagerOpen
     val modalRecessionState = animateFloatAsState(
         targetValue = if (modalOverlayOpen) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.86f, stiffness = 400f),
@@ -553,6 +556,7 @@ internal fun AstmoraHomeScreen(
             expandedFolderId = null
             addToFolderState = null
             standByModeOpen = false
+            dockManagerOpen = false
             widgetEditMode = false
             pinnedPackages = OverlayPreferences.pinnedPackages(context)
             recentPackages = OverlayPreferences.recentPackages(context)
@@ -720,6 +724,7 @@ internal fun AstmoraHomeScreen(
     BackHandler {
         when {
             standByModeOpen -> standByModeOpen = false
+            dockManagerOpen -> dockManagerOpen = false
             addToFolderState != null -> addToFolderState = null
             expandedFolderId != null -> expandedFolderId = null
             appMenuState != null -> appMenuState = null
@@ -748,8 +753,16 @@ internal fun AstmoraHomeScreen(
     val primaryDockExcludedSet = remember(primaryDockApps, pinnedPackages) {
         primaryDockApps.map { it.packageName }.toSet() + pinnedPackages.toSet()
     }
-    val page0Widgets = remember(launcherConfig.widgets) { launcherConfig.widgets.take(1) }
-    val page1Widgets = remember(launcherConfig.widgets) { launcherConfig.widgets.drop(1) }
+    val page0WidgetCount = if (launcherConfig.widgets.size >= 2 &&
+        launcherConfig.widgets[0].size == LauncherWidgetSize.HalfSquare &&
+        launcherConfig.widgets[1].size == LauncherWidgetSize.HalfSquare
+    ) 2 else 1
+    val page0Widgets = remember(launcherConfig.widgets, page0WidgetCount) {
+        launcherConfig.widgets.take(page0WidgetCount)
+    }
+    val page1Widgets = remember(launcherConfig.widgets, page0WidgetCount) {
+        launcherConfig.widgets.drop(page0WidgetCount)
+    }
     val gridColumns = launcherConfig.gridColumns.coerceIn(4, 5)
     val homeIconSize = if (gridColumns >= 5) 48.dp else 55.dp
     val page0Cap = if (page0Widgets.isEmpty()) gridColumns * 4 else gridColumns * 3
@@ -1262,6 +1275,9 @@ internal fun AstmoraHomeScreen(
     val hubSettledActive by remember(pagerState) {
         derivedStateOf { pagerState.settledPage == 0 }
     }
+    val page2SettledActive by remember(pagerState) {
+        derivedStateOf { pagerState.settledPage == 2 }
+    }
 
     val phoneUnreadTotal = remember(badgeCounts) { badgeCounts.values.sum() }
     val liveUserTurns = remember(robotState.turns) { robotState.turns.count { it.isUser } }
@@ -1276,6 +1292,7 @@ internal fun AstmoraHomeScreen(
             isResumed &&
             launcherConfig.autoStandByOnCharge &&
             !standByModeOpen &&
+            !dockManagerOpen &&
             drawerProgress.value < 0.08f &&
             !aiSheetOpen &&
             !customizeSheetOpen &&
@@ -1311,18 +1328,49 @@ internal fun AstmoraHomeScreen(
         )
     }
 
+    val pinchMinSpanPx = with(density) { 108.dp.toPx() }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(backdropBrush)
             .onSizeChanged { rootWidthPx = it.width.toFloat() }
-            .pointerInput(dragController) {
+            .pointerInput(dragController, pinchMinSpanPx) {
                 awaitPointerEventScope {
+                    var pinchStartSpan = 0f
+                    var pinchTriggered = false
                     while (true) {
                         val ev = awaitPointerEvent(PointerEventPass.Initial)
                         val pt = ev.changes.firstOrNull()?.position
                         if (pt != null) {
                             dragController.recordRootPointer(pt.x, pt.y)
+                        }
+                        val pressed = ev.changes.filter { it.pressed }
+                        if (pressed.size == 2 &&
+                            pagerState.currentPage != 0 &&
+                            !drawerOpen &&
+                            !modalOverlayOpen &&
+                            !isDragActive
+                        ) {
+                            val p0 = pressed[0].position
+                            val p1 = pressed[1].position
+                            val span = hypot((p1.x - p0.x).toDouble(), (p1.y - p0.y).toDouble()).toFloat()
+                            if (pinchStartSpan <= 0f) {
+                                pinchStartSpan = span
+                            } else if (!pinchTriggered &&
+                                pinchStartSpan >= pinchMinSpanPx &&
+                                span <= pinchStartSpan * 0.78f
+                            ) {
+                                pinchTriggered = true
+                                pressed.forEach { it.consume() }
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                customizeSheetOpen = true
+                            } else if (pinchTriggered) {
+                                pressed.forEach { it.consume() }
+                            }
+                        } else if (pressed.size < 2) {
+                            pinchStartSpan = 0f
+                            pinchTriggered = false
                         }
                     }
                 }
@@ -1510,29 +1558,43 @@ internal fun AstmoraHomeScreen(
                                 Spacer(modifier = Modifier.height(14.dp))
                             }
 
-                            // Optional Primary System Widget (Frameless flagship presentation; long-press to resize/remove)
-                            page0Widgets.forEach { entry ->
-                                key(entry.appWidgetId, entry.size) {
-                                    HostedAppWidgetCard(
-                                        context = context,
-                                        entry = entry,
-                                        widgetManager = widgetManager,
-                                        editMode = widgetEditMode,
-                                        glass = glass,
-                                        onRequestEditMode = { widgetEditMode = true },
-                                        onDoneEditMode = { widgetEditMode = false },
-                                        onCycleSize = {
-                                            AstmoraLauncherPreferences.cycleWidgetSize(context, entry.appWidgetId)
-                                            launcherConfig = AstmoraLauncherPreferences.read(context)
-                                        },
-                                        onRemove = {
-                                            widgetManager.deleteWidgetId(entry.appWidgetId)
-                                            AstmoraLauncherPreferences.removeWidget(context, entry.appWidgetId)
-                                            launcherConfig = AstmoraLauncherPreferences.read(context)
-                                        },
+                            // Optional Primary System Widgets (supports 2×2 side-by-side HalfSquare or full-width!)
+                            if (widgetEditMode) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = "小组件编辑中",
+                                        color = Color(0xE8FFFFFF),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f),
                                     )
+                                    GlassActionPill(label = "+ 添加小组件", accent = glass.accent) { widgetPickerOpen = true }
+                                    GlassActionPill(label = "完成") { widgetEditMode = false }
                                 }
                             }
+                            HostedWidgetRows(
+                                widgets = page0Widgets,
+                                context = context,
+                                widgetManager = widgetManager,
+                                editMode = widgetEditMode,
+                                glass = glass,
+                                onRequestEditMode = { widgetEditMode = true },
+                                onDoneEditMode = { widgetEditMode = false },
+                                onAddCompanionWidget = { widgetPickerOpen = true },
+                                onCycleSize = { widgetId ->
+                                    AstmoraLauncherPreferences.cycleWidgetSize(context, widgetId)
+                                    launcherConfig = AstmoraLauncherPreferences.read(context)
+                                },
+                                onRemove = { widgetId ->
+                                    widgetManager.deleteWidgetId(widgetId)
+                                    AstmoraLauncherPreferences.removeWidget(context, widgetId)
+                                    launcherConfig = AstmoraLauncherPreferences.read(context)
+                                },
+                            )
 
                             // Balanced Floating Retina App & Folder Grid (4 or 5 columns, merge-to-folder, draggable folders)
                             FloatingHomeSlotGrid(
@@ -1548,8 +1610,12 @@ internal fun AstmoraHomeScreen(
                                 onLaunchApp = { app, anchorView, bounds ->
                                     launchAppWithChoreography(app, anchorView, bounds, fromDrawer = false)
                                 },
-                                onLongPressApp = { app ->
-                                    appMenuState = SelectedAppMenuState(app = app, fromHomeGrid = true)
+                                onLongPressApp = { app, bounds ->
+                                    appMenuState = SelectedAppMenuState(
+                                        app = app,
+                                        fromHomeGrid = true,
+                                        anchorBounds = bounds,
+                                    )
                                 },
                                 onStartDragApp = { app -> beginIconDrag(app, LauncherDragSource.HomeGrid) },
                                 onStartDragFolder = { folder -> beginFolderDrag(folder) },
@@ -1598,7 +1664,20 @@ internal fun AstmoraHomeScreen(
                                 }
                             }
 
-                            if (page1Widgets.isEmpty() && page1Apps.isEmpty()) {
+                            if (launcherConfig.showAstmoraMeshCard) {
+                                AstmoraNativeDesktopCard(
+                                    context = context,
+                                    glass = glass,
+                                    hostConnected = ui.wsConnected,
+                                    skills = skills,
+                                    active = isResumed && page2SettledActive,
+                                    onRunSkill = { cmd -> submitCommand(cmd) },
+                                    onOpenAiAssistant = { openAiSheet(startVoice = false) },
+                                    onOpenStandBy = { standByModeOpen = true },
+                                )
+                            }
+
+                            if (page1Widgets.isEmpty() && page1Apps.isEmpty() && !launcherConfig.showAstmoraMeshCard) {
                                 val shape = RoundedCornerShape(22.dp)
                                 SpringPressableBox(pressedScale = 0.97f, onClick = { widgetPickerOpen = true }) {
                                     Row(
@@ -1625,33 +1704,30 @@ internal fun AstmoraHomeScreen(
                                         }
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text("添加系统小组件或拖入应用", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                            Text("长按小组件可切换大小或移除，长按空白处随时定制桌面", color = Color(0xA8E2E8F0), fontSize = 11.5.sp)
+                                            Text("长按小组件可切换大小或移除，双指捏合随时定制桌面", color = Color(0xA8E2E8F0), fontSize = 11.5.sp)
                                         }
                                     }
                                 }
-                            } else {
-                                page1Widgets.forEach { entry ->
-                                    key(entry.appWidgetId, entry.size) {
-                                        HostedAppWidgetCard(
-                                            context = context,
-                                            entry = entry,
-                                            widgetManager = widgetManager,
-                                            editMode = widgetEditMode,
-                                            glass = glass,
-                                            onRequestEditMode = { widgetEditMode = true },
-                                            onDoneEditMode = { widgetEditMode = false },
-                                            onCycleSize = {
-                                                AstmoraLauncherPreferences.cycleWidgetSize(context, entry.appWidgetId)
-                                                launcherConfig = AstmoraLauncherPreferences.read(context)
-                                            },
-                                            onRemove = {
-                                                widgetManager.deleteWidgetId(entry.appWidgetId)
-                                                AstmoraLauncherPreferences.removeWidget(context, entry.appWidgetId)
-                                                launcherConfig = AstmoraLauncherPreferences.read(context)
-                                            },
-                                        )
-                                    }
-                                }
+                            } else if (page1Widgets.isNotEmpty()) {
+                                HostedWidgetRows(
+                                    widgets = page1Widgets,
+                                    context = context,
+                                    widgetManager = widgetManager,
+                                    editMode = widgetEditMode,
+                                    glass = glass,
+                                    onRequestEditMode = { widgetEditMode = true },
+                                    onDoneEditMode = { widgetEditMode = false },
+                                    onAddCompanionWidget = { widgetPickerOpen = true },
+                                    onCycleSize = { widgetId ->
+                                        AstmoraLauncherPreferences.cycleWidgetSize(context, widgetId)
+                                        launcherConfig = AstmoraLauncherPreferences.read(context)
+                                    },
+                                    onRemove = { widgetId ->
+                                        widgetManager.deleteWidgetId(widgetId)
+                                        AstmoraLauncherPreferences.removeWidget(context, widgetId)
+                                        launcherConfig = AstmoraLauncherPreferences.read(context)
+                                    },
+                                )
                             }
 
                             if (page1Apps.isNotEmpty()) {
@@ -1669,8 +1745,12 @@ internal fun AstmoraHomeScreen(
                                     onLaunch = { app, anchorView, bounds ->
                                         launchAppWithChoreography(app, anchorView, bounds, fromDrawer = false)
                                     },
-                                    onLongPress = { app ->
-                                        appMenuState = SelectedAppMenuState(app = app, fromHomeGrid = true)
+                                    onLongPress = { app, bounds ->
+                                        appMenuState = SelectedAppMenuState(
+                                            app = app,
+                                            fromHomeGrid = true,
+                                            anchorBounds = bounds,
+                                        )
                                     },
                                     onStartDrag = { app -> beginIconDrag(app, LauncherDragSource.HomeGrid) },
                                     onDragMove = { updateIconDragHover() },
@@ -1853,8 +1933,12 @@ internal fun AstmoraHomeScreen(
                     onLaunchApp = { entry, anchorView, bounds ->
                         launchAppWithChoreography(entry, anchorView, bounds, fromDrawer = false)
                     },
-                    onLongPressApp = { entry ->
-                        appMenuState = SelectedAppMenuState(app = entry, fromHomeGrid = false)
+                    onLongPressApp = { entry, bounds ->
+                        appMenuState = SelectedAppMenuState(
+                            app = entry,
+                            fromHomeGrid = false,
+                            anchorBounds = bounds,
+                        )
                     },
                     onStartDragApp = { entry -> beginIconDrag(entry, LauncherDragSource.Dock) },
                     onDragMoveApp = { updateIconDragHover() },
@@ -1917,8 +2001,12 @@ internal fun AstmoraHomeScreen(
                     onLaunchApp = { app, anchorView, bounds ->
                         launchAppWithChoreography(app, anchorView, bounds, fromDrawer = true)
                     },
-                    onLongPressApp = { app ->
-                        appMenuState = SelectedAppMenuState(app = app, fromHomeGrid = false)
+                    onLongPressApp = { app, bounds ->
+                        appMenuState = SelectedAppMenuState(
+                            app = app,
+                            fromHomeGrid = false,
+                            anchorBounds = bounds,
+                        )
                     },
                     onStartDragAppToHome = { app -> beginIconDrag(app, LauncherDragSource.AppDrawer) },
                     onDragMoveAppToHome = { updateIconDragHover() },
@@ -1987,7 +2075,7 @@ internal fun AstmoraHomeScreen(
             )
         }
 
-        // 6. Desktop Customize Sheet (Long-press blank desktop)
+        // 6. Desktop Customize Sheet (Long-press blank desktop or 2-finger pinch-in)
         AnimatedVisibility(
             visible = customizeSheetOpen,
             enter = fadeIn() + slideInVertically(
@@ -2000,11 +2088,17 @@ internal fun AstmoraHomeScreen(
                 context = context,
                 config = launcherConfig,
                 installedApps = installedApps,
+                pinnedDockPackages = pinnedPackages,
                 glass = glass,
                 onDismiss = { customizeSheetOpen = false },
                 onOpenWidgetPicker = { widgetPickerOpen = true },
                 onOpenNewFolder = { addToFolderState = AddToFolderDialogState(app = null) },
                 onOpenStandBy = { standByModeOpen = true },
+                onOpenDockManager = { dockManagerOpen = true },
+                onRestoreDockPackages = { restored ->
+                    OverlayPreferences.setPinnedPackages(context, restored)
+                    pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                },
                 onConfigUpdated = { updated ->
                     launcherConfig = updated
                     onLauncherConfigChanged()
@@ -2012,20 +2106,44 @@ internal fun AstmoraHomeScreen(
             )
         }
 
-        // 7. App Context Action & Native Shortcuts Sheet
+        // 6b. Visual Multi-Page Circular Dock Manager Sheet
         AnimatedVisibility(
-            visible = appMenuState != null,
+            visible = dockManagerOpen,
             enter = fadeIn() + slideInVertically(
-                animationSpec = spring(dampingRatio = 0.86f, stiffness = 440f),
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
                 initialOffsetY = { it / 3 },
             ),
             exit = fadeOut() + slideOutVertically { it / 3 },
+        ) {
+            LauncherDockManagerSheet(
+                context = context,
+                dockApps = dockApps,
+                allApps = installedApps,
+                dockPageCount = effectiveDockPages,
+                glass = glass,
+                onDismiss = { dockManagerOpen = false },
+                onUpdateDockPackages = { nextPackages ->
+                    OverlayPreferences.setPinnedPackages(context, nextPackages)
+                    pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                },
+            )
+        }
+
+        // 7. Anchored Liquid-Glass Context Popover & Native Shortcuts Menu
+        AnimatedVisibility(
+            visible = appMenuState != null,
+            enter = fadeIn(spring(stiffness = 560f)) + scaleIn(
+                initialScale = 0.88f,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 500f),
+            ),
+            exit = fadeOut(spring(stiffness = 620f)) + scaleOut(targetScale = 0.92f),
         ) {
             appMenuState?.let { menu ->
                 val pkg = menu.app.packageName
                 LauncherAppActionSheet(
                     context = context,
                     app = menu.app,
+                    anchorBounds = menu.anchorBounds,
                     isPinnedDock = pinnedPackages.contains(pkg),
                     isPinnedHome = homeGridPackageSet.contains(pkg),
                     isHidden = launcherConfig.hiddenPackages.contains(pkg),
@@ -2265,7 +2383,7 @@ private fun LauncherCircularDock(
     glass: LauncherGlassPalette,
     dragController: LauncherDragController,
     onLaunchApp: (LauncherAppEntry, View, Rect?) -> Unit,
-    onLongPressApp: (LauncherAppEntry) -> Unit,
+    onLongPressApp: (LauncherAppEntry, Rect?) -> Unit,
     onStartDragApp: (LauncherAppEntry) -> Unit,
     onDragMoveApp: () -> Unit,
     onEndDragApp: () -> Unit,
@@ -2348,7 +2466,8 @@ private fun LauncherCircularDock(
                                 }
                             },
                         onLaunch = onLaunchApp,
-                        onLongPress = onLongPressApp,
+                        onLongPress = { entry -> onLongPressApp(entry, null) },
+                        onLongPressWithBounds = onLongPressApp,
                         onDragStart = onStartDragApp,
                         onDragMove = onDragMoveApp,
                         onDragEnd = onEndDragApp,
@@ -2547,7 +2666,7 @@ private fun FloatingHomeSlotGrid(
     badgeStyle: LauncherBadgeStyle,
     dragController: LauncherDragController,
     onLaunchApp: (LauncherAppEntry, View, Rect?) -> Unit,
-    onLongPressApp: (LauncherAppEntry) -> Unit,
+    onLongPressApp: (LauncherAppEntry, Rect?) -> Unit,
     onStartDragApp: (LauncherAppEntry) -> Unit,
     onStartDragFolder: (LauncherFolderEntry) -> Unit,
     onDragMoveApp: () -> Unit,
@@ -2642,7 +2761,8 @@ private fun FloatingHomeSlotGrid(
                                         )
                                     },
                                 onLaunch = onLaunchApp,
-                                onLongPress = onLongPressApp,
+                                onLongPress = { entry -> onLongPressApp(entry, null) },
+                                onLongPressWithBounds = onLongPressApp,
                                 onDragStart = onStartDragApp,
                                 onDragMove = onDragMoveApp,
                                 onDragEnd = onEndDragApp,
@@ -2672,7 +2792,7 @@ private fun FloatingAppGrid(
     badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
     dragController: LauncherDragController,
     onLaunch: (LauncherAppEntry, View, Rect?) -> Unit,
-    onLongPress: (LauncherAppEntry) -> Unit,
+    onLongPress: (LauncherAppEntry, Rect?) -> Unit,
     onStartDrag: (LauncherAppEntry) -> Unit,
     onDragMove: () -> Unit,
     onEndDrag: () -> Unit,
@@ -2725,7 +2845,8 @@ private fun FloatingAppGrid(
                                 )
                             },
                         onLaunch = onLaunch,
-                        onLongPress = onLongPress,
+                        onLongPress = { entry -> onLongPress(entry, null) },
+                        onLongPressWithBounds = onLongPress,
                         onDragStart = onStartDrag,
                         onDragMove = onDragMove,
                         onDragEnd = onEndDrag,
@@ -2806,9 +2927,133 @@ private class WidgetLongPressFrameLayout(
 }
 
 /**
+ * Renders desktop widgets in rows, pairing consecutive [LauncherWidgetSize.HalfSquare]
+ * widgets cleanly side-by-side (2×2 + 2×2) while keeping full-width widgets edge-to-edge.
+ */
+@Composable
+private fun HostedWidgetRows(
+    widgets: List<LauncherWidgetEntry>,
+    context: Context,
+    widgetManager: LauncherWidgetManager,
+    editMode: Boolean,
+    glass: LauncherGlassPalette,
+    onRequestEditMode: () -> Unit,
+    onDoneEditMode: () -> Unit,
+    onAddCompanionWidget: () -> Unit,
+    onCycleSize: (Int) -> Unit,
+    onRemove: (Int) -> Unit,
+) {
+    val rows = remember(widgets) { groupWidgetsIntoRows(widgets) }
+    if (rows.isEmpty()) return
+    Column(
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        rows.forEach { rowEntries ->
+            if (rowEntries.size == 2) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    rowEntries.forEach { entry ->
+                        key(entry.appWidgetId, entry.size) {
+                            HostedAppWidgetCard(
+                                context = context,
+                                entry = entry,
+                                widgetManager = widgetManager,
+                                editMode = editMode,
+                                glass = glass,
+                                modifier = Modifier.weight(1f),
+                                onRequestEditMode = onRequestEditMode,
+                                onDoneEditMode = onDoneEditMode,
+                                onCycleSize = { onCycleSize(entry.appWidgetId) },
+                                onRemove = { onRemove(entry.appWidgetId) },
+                            )
+                        }
+                    }
+                }
+            } else {
+                val entry = rowEntries.first()
+                if (entry.size == LauncherWidgetSize.HalfSquare) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        key(entry.appWidgetId, entry.size) {
+                            HostedAppWidgetCard(
+                                context = context,
+                                entry = entry,
+                                widgetManager = widgetManager,
+                                editMode = editMode,
+                                glass = glass,
+                                modifier = Modifier.weight(1f),
+                                onRequestEditMode = onRequestEditMode,
+                                onDoneEditMode = onDoneEditMode,
+                                onCycleSize = { onCycleSize(entry.appWidgetId) },
+                                onRemove = { onRemove(entry.appWidgetId) },
+                            )
+                        }
+                        if (editMode) {
+                            val addShape = remember { RoundedCornerShape(26.dp) }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(entry.size.heightDp.dp)
+                                    .clip(addShape)
+                                    .background(Color(0x280E1525))
+                                    .border(1.dp, Color(0x527DD3FC), addShape)
+                                    .clickable { onAddCompanionWidget() }
+                                    .padding(12.dp),
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_lucide_plus),
+                                        contentDescription = "添加并排小组件",
+                                        tint = Color(0xFF7DD3FC),
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    Text(
+                                        text = "添加并排 2×2",
+                                        color = Color(0xE8FFFFFF),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                } else {
+                    key(entry.appWidgetId, entry.size) {
+                        HostedAppWidgetCard(
+                            context = context,
+                            entry = entry,
+                            widgetManager = widgetManager,
+                            editMode = editMode,
+                            glass = glass,
+                            modifier = Modifier.fillMaxWidth(),
+                            onRequestEditMode = onRequestEditMode,
+                            onDoneEditMode = onDoneEditMode,
+                            onCycleSize = { onCycleSize(entry.appWidgetId) },
+                            onRemove = { onRemove(entry.appWidgetId) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Frameless Flagship System Widget Host:
  * Renders modern Material You / ColorOS widgets directly onto the OLED wallpaper with ZERO
- * outer gray box or double-bezel padding. Long-press any widget to cycle height (紧凑/标准/宽大) or remove.
+ * outer gray box or double-bezel padding. Long-press any widget to cycle size (紧凑/半宽 2×2/标准/宽大) or remove.
  */
 @Composable
 private fun HostedAppWidgetCard(
@@ -2817,6 +3062,7 @@ private fun HostedAppWidgetCard(
     widgetManager: LauncherWidgetManager,
     editMode: Boolean,
     glass: LauncherGlassPalette,
+    modifier: Modifier = Modifier,
     onRequestEditMode: () -> Unit,
     onDoneEditMode: () -> Unit,
     onCycleSize: () -> Unit,
@@ -2826,10 +3072,11 @@ private fun HostedAppWidgetCard(
     val cornerRadiusDp = 26.dp
     val cornerRadiusPx = with(density) { cornerRadiusDp.toPx() }
     val widgetShape = remember { RoundedCornerShape(cornerRadiusDp) }
+    val isHalfWidth = entry.size == LauncherWidgetSize.HalfSquare
 
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier,
     ) {
         if (editMode) {
             Row(
@@ -2840,18 +3087,24 @@ private fun HostedAppWidgetCard(
                     .clip(CircleShape)
                     .background(Color(0xB80E1525))
                     .border(0.6.dp, Color(0x38FFFFFF), CircleShape)
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                    .padding(horizontal = if (isHalfWidth) 8.dp else 12.dp, vertical = 5.dp),
             ) {
-                Text(
-                    text = "尺寸：${entry.size.label}",
-                    color = Color(0xE8FFFFFF),
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f),
-                )
-                GlassActionPill(label = "切换大小", accent = glass.accent) { onCycleSize() }
-                GlassActionPill(label = "移除", accent = Color(0xFFEF4444)) { onRemove() }
-                GlassActionPill(label = "完成") { onDoneEditMode() }
+                if (isHalfWidth) {
+                    GlassActionPill(label = "2×2 切换", accent = glass.accent) { onCycleSize() }
+                    Spacer(modifier = Modifier.weight(1f))
+                    GlassActionPill(label = "移除", accent = Color(0xFFEF4444)) { onRemove() }
+                } else {
+                    Text(
+                        text = "尺寸：${entry.size.label}",
+                        color = Color(0xE8FFFFFF),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    GlassActionPill(label = "切换大小", accent = glass.accent) { onCycleSize() }
+                    GlassActionPill(label = "移除", accent = Color(0xFFEF4444)) { onRemove() }
+                    GlassActionPill(label = "完成") { onDoneEditMode() }
+                }
             }
         }
         BoxWithConstraints(
@@ -2874,7 +3127,7 @@ private fun HostedAppWidgetCard(
                     },
                 ),
         ) {
-            val widthDp = maxWidth.value.toInt().coerceAtLeast(160)
+            val widthDp = maxWidth.value.toInt().coerceAtLeast(120)
             val heightDp = entry.size.heightDp
             AndroidView(
                 factory = { ctx ->

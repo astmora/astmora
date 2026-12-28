@@ -2329,9 +2329,11 @@ export function GroupChatPane({
           }
           title={groupTitle}
           subtitle={
-            isLocalChat
-              ? `本地群聊 · ${groupAgents.length} 个智能体`
-              : `${members.length || group?.member_count || 0} 人${groupAgents.length > 0 ? ` · ${groupAgents.length} 智能体` : ''}`
+            group?.is_account_mesh_all
+              ? `组网全员 · ${members.length || group?.member_count || 0} 设备 · ${groupAgents.length} 智能体`
+              : isLocalChat
+                ? `本地群聊 · ${groupAgents.length} 个智能体`
+                : `${members.length || group?.member_count || 0} 人${groupAgents.length > 0 ? ` · ${groupAgents.length} 智能体` : ''}`
           }
           actions={
             <div className="flex items-center gap-0.5">
@@ -2353,7 +2355,7 @@ export function GroupChatPane({
               >
                 <FolderOpen size={17} strokeWidth={1.5} />
               </button>
-              {!isLocalOnly && (
+              {!isLocalOnly && !group?.is_account_mesh_all && (
                 <button
                   type="button"
                   aria-label="邀请入群"
@@ -2389,7 +2391,7 @@ export function GroupChatPane({
 
         {/* Desktop Header: 100% aligned with Astmora 1v1 h-11 calm ghost toolbar */}
         <DesktopHeaderTag
-          className={`hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3 md:flex ${
+          className={`hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-3.5 md:flex ${
             embeddedInDock ? 'bg-card/60' : 'bg-background'
           }`}
         >
@@ -2424,8 +2426,11 @@ export function GroupChatPane({
             {isLocalChat ? (
               embeddedInDock ? null : (
                 <>
-                  <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300">
-                    本地群聊 · 离线可用
+                  <span
+                    title="本机离线多智能体群聊"
+                    className="shrink-0 rounded-full border border-border/70 bg-secondary/70 px-2 py-0.5 text-[10.5px] font-medium leading-none text-muted-foreground"
+                  >
+                    本地群
                   </span>
                   <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                     ({groupAgents.length} 智能体)
@@ -2434,13 +2439,23 @@ export function GroupChatPane({
               )
             ) : (
               <>
+                {group?.is_account_mesh_all && (
+                  <span
+                    title="同账号 Astmora Mesh 组网内所有设备自动入群并同步全部共享智能体"
+                    className="shrink-0 rounded-full bg-brand/12 px-2 py-0.5 text-[10.5px] font-medium leading-none text-brand dark:bg-brand/18 dark:text-brand-bright"
+                  >
+                    组网全员 · 自动同步
+                  </span>
+                )}
                 {group?.is_default && (
                   <span className="shrink-0 rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-sky-600 dark:text-sky-400">
                     官方
                   </span>
                 )}
                 <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                  ({members.length || group?.member_count || 0})
+                  {group?.is_account_mesh_all
+                    ? `(${members.length || group?.member_count || 0} 设备 · ${groupAgents.length} 智能体)`
+                    : `(${members.length || group?.member_count || 0})`}
                 </span>
                 <span
                   title={
@@ -2579,7 +2594,7 @@ export function GroupChatPane({
               <Settings2 size={14} strokeWidth={1.5} />
               {!embeddedInDock && <span>设置</span>}
             </button>
-            {!isLocalOnly && !embeddedInDock && (
+            {!isLocalOnly && !embeddedInDock && !group?.is_account_mesh_all && (
               <button
                 type="button"
                 onClick={() => setInviteOpen(true)}
@@ -2735,7 +2750,7 @@ export function GroupChatPane({
                   data-testid="group-message-search-panel"
                   className="shrink-0 border-b border-border bg-card/95 px-3.5 py-2.5 shadow-xs backdrop-blur-xs sm:px-5"
                 >
-                  <div className="mx-auto max-w-3xl space-y-2">
+                  <div className="mx-auto max-w-[1440px] space-y-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <div className="relative min-w-[180px] flex-1">
                         <Search
@@ -2950,10 +2965,10 @@ export function GroupChatPane({
               <div
                 ref={scrollBoxRef}
                 onScroll={handleScroll}
-                className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+                className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-8"
               >
               {eventsQuery.isLoading ? (
-                <div className="mx-auto max-w-3xl space-y-5 py-6">
+                <div className="mx-auto max-w-[1440px] space-y-5 py-6">
                   {[0, 1, 2].map((idx) => (
                     <div key={idx} className="flex items-start gap-3 animate-pulse">
                       <div className="size-7 rounded-full bg-muted" />
@@ -2990,18 +3005,20 @@ export function GroupChatPane({
                       <Bot size={13.5} />
                       添加智能体
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setInviteOpen(true)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-accent px-3 text-xs text-foreground transition-colors hover:bg-muted"
-                    >
-                      <QrCode size={13.5} />
-                      邀请入群
-                    </button>
+                    {!group?.is_account_mesh_all && (
+                      <button
+                        type="button"
+                        onClick={() => setInviteOpen(true)}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-accent px-3 text-xs text-foreground transition-colors hover:bg-muted"
+                      >
+                        <QrCode size={13.5} />
+                        邀请入群
+                      </button>
+                    )}
                   </div>
                 </div>
               ) : (
-                <div className="mx-auto flex max-w-3xl flex-col">
+                <div className="mx-auto flex max-w-[1440px] flex-col">
                   {eventsQuery.data?.hasMore && (
                     <div className="mb-4 flex justify-center">
                       <button
@@ -3101,7 +3118,7 @@ export function GroupChatPane({
                         {mine ? (
                           /* My Message: Exact Astmora 1v1 MineBubble */
                           <div className="flex w-full justify-end">
-                            <div className="group/mine relative flex min-w-0 max-w-[min(86%,40rem)] flex-col items-end">
+                            <div className="group/mine relative flex min-w-0 max-w-[min(84%,56rem)] flex-col items-end">
                               <div
                                 className={`w-fit max-w-full rounded-[16px] rounded-tr-[5px] border px-3.5 py-2.5 text-[14.5px] leading-[1.58] transition-shadow ${
                                   isHighlighted ? 'ring-2 ring-brand/60' : ''
@@ -3388,7 +3405,7 @@ export function GroupChatPane({
                               </button>
                             )}
 
-                            <div className="min-w-0 max-w-[min(82%,38rem)]">
+                            <div className="min-w-0 max-w-[min(84%,52rem)]">
                               {!groupedWithPrev && (
                                 <div className="mb-1 flex items-center gap-2 text-xs">
                                   <button
@@ -3625,8 +3642,8 @@ export function GroupChatPane({
             </div>
 
             {/* Composer */}
-            <div className="shrink-0 bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-1.5 sm:px-6">
-              <div className="mx-auto max-w-3xl">
+            <div className="shrink-0 bg-background px-5 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-1.5 sm:px-8">
+              <div className="mx-auto max-w-[1440px]">
                 <div className="composer-shell relative rounded-2xl border border-border-accent/90 bg-card px-4 pt-3 pb-2.5 shadow-[var(--shadow-card)] transition-all duration-150 focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/14 dark:focus-within:border-brand-bright/45 dark:focus-within:ring-brand-bright/14">
                   {/* Inline @ Autocomplete Popup — exact match to 1v1 slashPopupOpen */}
                   {mentionMenuOpen && (
@@ -4297,6 +4314,11 @@ export function GroupChatPane({
                         <span>群内智能体 ({groupAgents.length})</span>
                         <span>输入 @ 触发</span>
                       </div>
+                      {group?.is_account_mesh_all && (
+                        <p className="rounded-lg border border-border/70 bg-muted/25 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                          同账号组网内所有在线设备的共享智能体会自动同步入群，新建或下线智能体也会自动更新。
+                        </p>
+                      )}
                       {groupAgents.length === 0 ? (
                         <div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
                           <p>暂未添加智能体</p>

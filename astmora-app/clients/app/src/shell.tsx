@@ -10,6 +10,7 @@ import { GlobalGroupNotifier } from '@/components/group-notifier'
 import { GlobalGroupVoiceController } from '@/components/group-voice-call-overlay'
 import { GlobalHubIncomingCallController } from '@/components/hub-incoming-call-overlay'
 import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
+import { HomeConversationRail } from '@/components/home/conversation-rail'
 import { AppSidebar } from '@/components/layout/app-sidebar'
 import { DesktopStatusBar } from '@/components/layout/desktop-statusbar'
 import { DESKTOP_TITLEBAR_HEIGHT_PX, DesktopTitlebar } from '@/components/layout/desktop-titlebar'
@@ -25,11 +26,11 @@ import { useWorkspaceTabsState } from '@/lib/workspace-tabs-store'
 import { registerWebBackHandler } from './interaction'
 import { fetchDesktopConnectionState, SPACE_SWITCHED_EVENT } from './server-base'
 
-const SIDEBAR_OPEN_KEY = 'astmora.sidebar.open'
+const CONV_RAIL_OPEN_KEY = 'astmora.home.conv-open'
 
-function readSidebarOpen(): boolean {
+function readConvRailOpen(): boolean {
   try {
-    const raw = localStorage.getItem(SIDEBAR_OPEN_KEY)
+    const raw = localStorage.getItem(CONV_RAIL_OPEN_KEY)
     if (raw === '0' || raw === 'false') return false
   } catch {
     // Ignore storage read errors.
@@ -54,10 +55,53 @@ export function Shell({ children }: { children: ReactNode }) {
   locationRef.current = location
   const tabsState = useWorkspaceTabsState()
   const activeWorkspaceTab = tabsState.tabs.find((t) => t.id === tabsState.activeId)
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(readSidebarOpen)
+  const [convRailOpen, setConvRailOpen] = useState<boolean>(readConvRailOpen)
   const [attachReconnecting, setAttachReconnecting] = useState(false)
   const syncRevRef = useRef(1)
   const statusBarVisible = useStatusBarVisible()
+  const isHomeRoute = location.pathname === '/home' || location.pathname.startsWith('/home/')
+
+  const handleToggleConvRail = () => {
+    if (location.pathname === '/' || location.pathname === '') {
+      window.dispatchEvent(new CustomEvent('astmora:toggle-roster'))
+      return
+    }
+    if (!isHomeRoute) {
+      setConvRailOpen(true)
+      try {
+        localStorage.setItem(CONV_RAIL_OPEN_KEY, '1')
+      } catch {
+        // Ignore storage errors.
+      }
+      void navigate({ to: '/home', search: {} })
+      return
+    }
+    setConvRailOpen((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem(CONV_RAIL_OPEN_KEY, next ? '1' : '0')
+      } catch {
+        // Ignore storage write errors.
+      }
+      return next
+    })
+  }
+
+  // Global Ctrl+N / Cmd+N shortcut -> jump to clean New Session launcher
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'n') {
+        const target = event.target as HTMLElement | null
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+          return
+        }
+        event.preventDefault()
+        void navigate({ to: '/home', search: {} })
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [navigate])
 
   // M2 Attach-mode State Sync v1 live channel & non-intrusive reconnect indicator
   useEffect(() => {
@@ -108,15 +152,6 @@ export function Shell({ children }: { children: ReactNode }) {
   useEffect(() => {
     syncRoutePageContext(location.pathname, location.search, activeWorkspaceTab?.title)
   }, [activeWorkspaceTab?.title, location.pathname, location.search])
-
-  const handleSidebarOpenChange = (next: boolean) => {
-    setSidebarOpen(next)
-    try {
-      localStorage.setItem(SIDEBAR_OPEN_KEY, next ? '1' : '0')
-    } catch {
-      // Ignore storage write errors.
-    }
-  }
 
   useEffect(() => {
     void fetchDesktopConnectionState()
@@ -203,30 +238,36 @@ export function Shell({ children }: { children: ReactNode }) {
 
   return (
     <div
-      className="flex h-[var(--app-height,100svh)] flex-col overflow-hidden bg-background"
+      className="flex h-[var(--app-height,100svh)] flex-col overflow-hidden bg-background md:bg-sidebar"
       style={{
         height: 'var(--app-height, 100svh)',
         maxHeight: 'var(--app-height, 100svh)',
       }}
     >
       <DesktopTitlebar
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => handleSidebarOpenChange(!sidebarOpen)}
+        sidebarOpen={isHomeRoute ? convRailOpen : true}
+        onToggleSidebar={handleToggleConvRail}
       />
       <SidebarProvider
-        open={sidebarOpen}
-        onOpenChange={handleSidebarOpenChange}
+        open={false}
+        onOpenChange={() => undefined}
         className="min-h-0 flex-1 overflow-hidden"
         style={
           {
-            '--sidebar-width': '3.5rem',
+            '--sidebar-width': '14.5rem',
+            '--sidebar-width-icon': '2.125rem',
             minHeight: 0,
             overflow: 'hidden',
           } as CSSProperties
         }
       >
         <AppSidebar hideBrandLogo={true} />
-        <SidebarInset className="min-h-0 overflow-hidden bg-background">
+        {isHomeRoute && convRailOpen && <HomeConversationRail />}
+        <SidebarInset
+          className={`min-h-0 overflow-hidden bg-background md:mb-0.5 md:me-2.5 md:rounded-[14px] md:border md:border-border/75 md:shadow-[0_1px_2px_rgba(15,23,42,0.03),0_12px_32px_-14px_rgba(15,23,42,0.08)] dark:md:shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_16px_40px_-16px_rgba(0,0,0,0.6)] ${
+            isHomeRoute && convRailOpen ? 'md:ms-0' : 'md:ms-0.5'
+          }`}
+        >
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
             <AppErrorBoundary scope="chrome" label="global-copilot" silent>

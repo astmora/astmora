@@ -356,7 +356,7 @@ function ContactList() {
         }
       />
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-5 md:pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-        <div className="mx-auto w-full max-w-7xl">
+        <div className="mx-auto w-full max-w-[1680px]">
           <div className="mb-3 md:hidden">
             <label className="flex h-8 w-full items-center rounded-md border border-border bg-card px-2.5 focus-within:border-border-accent">
               <Search size={14} strokeWidth={1.5} className="me-2 shrink-0 text-muted-foreground" />
@@ -432,7 +432,7 @@ function ContactList() {
                   <span className="ms-1.5 tabular-nums opacity-80">({visible.length})</span>
                 </h3>
               </div>
-              <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
                 {visible.map((item) => {
                   const title = agentTitle(item)
                   const peer = item.deviceId
@@ -627,7 +627,7 @@ function ContactList() {
                         <span className="font-medium text-foreground">{peer.device_name}</span>
                         <span>{peer.node_online ? '在线' : '离线（缓存快照）'}</span>
                       </div>
-                      <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                      <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
                         {peerAgents.map((ra) => {
                           const title = ra.nickname?.trim() || ra.name || ra.id
                           return (
@@ -719,7 +719,7 @@ function ContactList() {
                   {spawnError}
                 </p>
               )}
-              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
                 {visibleBlueprints.map((bp) => {
                   const busy = spawningBp === bp.id
                   return (
@@ -1044,7 +1044,7 @@ function ContactProfile({ agentId }: { agentId: string }) {
         }
       />
       <div className="shrink-0 border-b border-border bg-muted/20 px-4 py-3 md:px-6">
-        <div className="mx-auto flex w-full max-w-5xl items-center justify-between gap-4">
+        <div className="mx-auto flex w-full max-w-[1440px] items-center justify-between gap-4">
           <AgentAvatarPicker
             agentId={agentId}
             name={title}
@@ -1054,7 +1054,7 @@ function ContactProfile({ agentId }: { agentId: string }) {
         </div>
       </div>
       <div className="shrink-0 border-b border-border px-3 md:px-6">
-        <div role="tablist" aria-label="智能体资料" className="mx-auto flex w-full max-w-5xl gap-1 overflow-x-auto">
+        <div role="tablist" aria-label="智能体资料" className="mx-auto flex w-full max-w-[1440px] gap-1 overflow-x-auto">
           {tabs.map((item) => {
             const selected = tab === item.id
             return (
@@ -1097,7 +1097,7 @@ function ContactProfile({ agentId }: { agentId: string }) {
         )}
         {tab === 'json' && (
           <div className="flex min-h-0 flex-1 flex-col px-4 py-3 md:px-6">
-            <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col">
+            <div className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col">
               <div className="flex shrink-0 items-center justify-between gap-3 pb-2.5">
                 <p className="text-xs text-muted-foreground">这一份是磁盘上的 agent.json。会话原文在「会话」里。</p>
                 <button
@@ -1124,7 +1124,7 @@ function ContactProfile({ agentId }: { agentId: string }) {
         )}
         {profile && tab === 'memory' && (
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
-            <ul className="mx-auto grid w-full max-w-5xl gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <ul className="mx-auto grid w-full max-w-[1440px] gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {profile.memories.map((item, index) => (
                 <li key={`${item.at}-${index}`} className="rounded-lg border border-border bg-card px-4 py-3">
                   <p className="text-sm break-all whitespace-pre-wrap">{item.summary}</p>
@@ -1145,7 +1145,7 @@ function FactsPanel({ facts }: { facts: Fact[] }) {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-5">
-      <div className="mx-auto w-full max-w-5xl space-y-3">
+      <div className="mx-auto w-full max-w-[1440px] space-y-3">
         {compact.length > 0 && (
           <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-border bg-card p-4 sm:grid-cols-3 lg:grid-cols-4">
             {compact.map((fact) => (
@@ -2229,7 +2229,7 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-5">
-      <div className="mx-auto w-full max-w-5xl">
+      <div className="mx-auto w-full max-w-[1440px]">
         <div className="space-y-4 rounded-xl border border-border bg-card p-5">
           <div className="space-y-1">
             <label className="block space-y-1">

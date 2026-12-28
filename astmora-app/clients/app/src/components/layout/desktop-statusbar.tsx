@@ -659,6 +659,21 @@ export function DesktopStatusBar() {
     void navigate({ to: '/ext', search: { id: item.entryKey } })
   }
 
+  const urgentRightSlots = useMemo(
+    () =>
+      rightSlots.filter(
+        (item) => item.tone === 'warn' || item.tone === 'danger' || item.pulse,
+      ),
+    [rightSlots],
+  )
+  const foldedRightSlots = useMemo(
+    () =>
+      rightSlots.filter(
+        (item) => !(item.tone === 'warn' || item.tone === 'danger' || item.pulse),
+      ),
+    [rightSlots],
+  )
+
   if (!visible) return null
 
   const showDockedPip = virtualScreen.pipOpen && virtualScreen.pipMinimized
@@ -673,7 +688,7 @@ export function DesktopStatusBar() {
 
   return (
     <footer
-      className="relative z-30 hidden w-full shrink-0 select-none items-center justify-between gap-2 border-t border-border bg-sidebar px-2 text-[11px] text-muted-foreground md:flex"
+      className="relative z-30 hidden w-full shrink-0 select-none items-center justify-between gap-2 bg-sidebar px-3 text-[11px] text-muted-foreground/85 md:flex"
       style={{ height: `${DESKTOP_STATUSBAR_HEIGHT_PX}px` }}
       role="contentinfo"
       aria-label="系统底栏"
@@ -968,10 +983,10 @@ export function DesktopStatusBar() {
                               setRunsOpen(false)
                               if (run.agentId) {
                                 void navigate({
-                                  to: '/',
+                                  to: '/home',
                                   search: {
                                     agent: run.agentId,
-                                    window: run.sessionId === 'main' ? '' : run.sessionId,
+                                    window: run.sessionId || 'main',
                                   },
                                 })
                               }
@@ -1007,9 +1022,9 @@ export function DesktopStatusBar() {
         ))}
       </div>
 
-      {/* Right: Custom right slots, pending credentials/decisions, docked virtual screen PiP, update badge, command menu */}
-      <div className="flex shrink-0 items-center gap-1">
-        {rightSlots.map((item) => (
+      {/* Right: Urgent slots, pending credentials/decisions, docked virtual screen PiP, update badge, quick UI launcher, command menu */}
+      <div className="flex shrink-0 items-center gap-1.5">
+        {urgentRightSlots.map((item) => (
           <ContributionButton key={item.id} item={item} />
         ))}
 
@@ -1172,7 +1187,7 @@ export function DesktopStatusBar() {
                     暂无已固定应用，点击右上角「应用商店」安装或前往应用中心固定。
                   </p>
                 ) : (
-                  <div className="max-h-40 space-y-1 overflow-y-auto">
+                  <div className="max-h-56 space-y-1 overflow-y-auto">
                     {quickNavItems.map((item) => {
                       const isActive =
                         pageCtx.pathname.startsWith('/ext') &&
@@ -1228,6 +1243,19 @@ export function DesktopStatusBar() {
                 )}
               </div>
 
+              {foldedRightSlots.length > 0 && (
+                <div className="border-b border-border/80 px-3 py-2">
+                  <p className="mb-1.5 text-[10.5px] font-medium text-muted-foreground">
+                    扩展状态项
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {foldedRightSlots.map((slot) => (
+                      <ContributionButton key={slot.id} item={slot} />
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Built-in Workbench Panels */}
               <div className="px-3 py-2">
                 <p className="mb-1.5 text-[10.5px] font-medium text-muted-foreground">
@@ -1235,11 +1263,12 @@ export function DesktopStatusBar() {
                 </p>
                 <div className="grid grid-cols-3 gap-1.5">
                   {[
-                    { label: '消息', to: '/' as const, icon: MessageSquare, active: pageCtx.routeKind === 'chat' },
+                    { label: '对话协作', to: '/home' as const, icon: MessageSquare, active: pageCtx.pathname.startsWith('/home') || pageCtx.routeKind === 'chat' },
+                    { label: '远程控制', to: '/remote-control' as const, icon: MonitorPlay, active: pageCtx.pathname.startsWith('/remote-control') },
                     { label: '资料库', to: '/library' as const, icon: BookOpen, active: pageCtx.routeKind === 'library' },
                     { label: '文件', to: '/files' as const, icon: Folder, active: pageCtx.routeKind === 'files' },
                     { label: '应用中心', to: '/apps' as const, icon: LayoutGrid, active: pageCtx.routeKind === 'apps' },
-                    { label: '插件能力', to: '/plugins' as const, icon: Puzzle, active: pageCtx.routeKind === 'plugins' },
+                    { label: '能力中心', to: '/plugins' as const, icon: Puzzle, active: pageCtx.routeKind === 'plugins' },
                   ].map((entry) => {
                     const Icon = entry.icon
                     return (
@@ -1273,7 +1302,7 @@ export function DesktopStatusBar() {
           aria-pressed={copilotOpen}
           title={`唤起 AI 副驾驶 · 当前页面：${pageCtx.title} (${isMac ? '⌘J' : 'Ctrl+J'})`}
           onClick={() => toggleGlobalCopilotDrawer()}
-          className={`inline-flex h-5 max-w-[190px] items-center gap-1 rounded-md px-1.5 text-[11px] leading-none transition-colors ${
+          className={`inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-[11px] leading-none transition-colors ${
             copilotOpen || pageCtx.embedded?.activeLease
               ? 'bg-brand/15 font-medium text-brand hover:bg-brand/22 dark:text-brand-bright'
               : 'text-muted-foreground hover:bg-sidebar-accent hover:text-foreground'
@@ -1284,11 +1313,8 @@ export function DesktopStatusBar() {
           ) : (
             <Sparkles size={11} strokeWidth={1.8} className="shrink-0" />
           )}
-          <span className="shrink-0">AI</span>
-          <span className="hidden truncate text-[10px] opacity-80 xl:inline">
-            · {pageCtx.title}
-          </span>
-          <span className="hidden shrink-0 font-mono text-[9.5px] opacity-65 lg:inline">
+          <span className="shrink-0">副驾驶</span>
+          <span className="hidden shrink-0 font-mono text-[9.5px] opacity-60 lg:inline">
             {isMac ? '⌘J' : '^J'}
           </span>
         </button>

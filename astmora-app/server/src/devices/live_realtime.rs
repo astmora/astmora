@@ -4,11 +4,13 @@
 //! - Google Gemini Live (`BidiGenerateContent` WebSocket)
 //! - OpenAI Realtime (`v1/realtime` WebSocket)
 //! - Qwen-Omni-Realtime (DashScope / local OpenAI-compatible realtime WebSocket with video frames)
+//! - MiniCPM-o Local Omni (`llama.cpp-omni` `/backend` full-duplex WebSocket with audio + video frames)
 //! with native Barge-in interruption and 6 live tools (`act`, `find`, `draw`, `say`, `task`, `motor`).
 
 use std::{future::Future, sync::Arc, time::Duration};
 
 use axum::extract::ws::{Message as ClientWsMsg, WebSocket as ClientWebSocket};
+use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,6 +43,7 @@ pub enum RealtimeVendor {
     GeminiLive,
     OpenAiRealtime,
     QwenOmniRealtime,
+    MiniCpmOmni,
 }
 
 impl RealtimeVendor {
@@ -51,6 +54,10 @@ impl RealtimeVendor {
             "qwen" | "qwen-omni" | "qwen_omni" | "qwen-omni-realtime" | "qwen_omni_realtime" | "dashscope" => {
                 Some(Self::QwenOmniRealtime)
             }
+            "minicpm" | "minicpm-o" | "minicpm_o" | "minicpm-omni" | "minicpm_omni"
+            | "llama-omni" | "llama_omni" | "local-omni" | "local_omni" => {
+                Some(Self::MiniCpmOmni)
+            }
             _ => None,
         }
     }
@@ -60,13 +67,20 @@ impl RealtimeVendor {
             Self::GeminiLive => "gemini_live",
             Self::OpenAiRealtime => "openai_realtime",
             Self::QwenOmniRealtime => "qwen_omni_realtime",
+            Self::MiniCpmOmni => "minicpm_omni",
         }
     }
 
     pub fn supports_video_stream(&self) -> bool {
-        matches!(self, Self::GeminiLive | Self::QwenOmniRealtime)
+        matches!(
+            self,
+            Self::GeminiLive | Self::QwenOmniRealtime | Self::MiniCpmOmni
+        )
     }
 }
+
+/// 1.0 second of 16 kHz mono signed 16-bit PCM (32,000 bytes) — one full-duplex unit for `llama-omni-server`.
+pub const MINICPM_DUPLEX_UNIT_PCM16_BYTES: usize = 32_000;
 
 #[derive(Clone, Debug)]
 pub struct RealtimeSessionConfig {
@@ -415,18 +429,26 @@ pub fn parse_openai_server_message(raw_json: &str) -> Vec<RealtimeDownstreamEven
     let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "input_audio_buffer.speech_started" => vec![RealtimeDownstreamEvent::Interrupted],
-        "response.audio.delta" => val
+        "response.audio.delta" | "response.output_audio.delta" => val
             .get("delta")
+            .or_else(|| val.get("audio"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|d| {
+                let rate = val
+                    .get("sample_rate_hz")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(24_000);
                 vec![RealtimeDownstreamEvent::AudioDelta {
                     audio_b64: d.to_owned(),
-                    mime: "audio/pcm;rate=24000".to_owned(),
+                    mime: format!("audio/pcm;rate={rate}"),
                 }]
             })
             .unwrap_or_default(),
-        "response.audio_transcript.delta" | "response.text.delta" => val
+        "response.audio_transcript.delta"
+        | "response.output_audio_transcript.delta"
+        | "response.text.delta"
+        | "response.output_text.delta" => val
             .get("delta")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -452,6 +474,139 @@ pub fn parse_openai_server_message(raw_json: &str) -> Vec<RealtimeDownstreamEven
             }
         }
         "response.done" => vec![RealtimeDownstreamEvent::TurnComplete],
+        _ => Vec::new(),
+    }
+}
+
+/// Converts little-endian signed 16-bit PCM bytes into base64-encoded little-endian IEEE-754 float32 PCM.
+pub fn pcm16_le_bytes_to_f32_le_b64(pcm16_bytes: &[u8]) -> String {
+    let n_samples = pcm16_bytes.len() / 2;
+    let mut f32_bytes = Vec::with_capacity(n_samples * 4);
+    for chunk in pcm16_bytes.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        let norm = (sample as f32) / 32768.0;
+        f32_bytes.extend_from_slice(&norm.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(f32_bytes)
+}
+
+/// Converts base64-encoded little-endian IEEE-754 float32 PCM into raw signed 16-bit PCM LE bytes.
+pub fn f32_le_b64_to_pcm16_le_bytes(f32_b64: &str) -> Option<Vec<u8>> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(f32_b64.trim())
+        .ok()?;
+    let n_samples = raw.len() / 4;
+    if n_samples == 0 {
+        return None;
+    }
+    let mut pcm16_bytes = Vec::with_capacity(n_samples * 2);
+    for chunk in raw.chunks_exact(4) {
+        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let clamped = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let i16_val = (clamped * 32767.0).round() as i16;
+        pcm16_bytes.extend_from_slice(&i16_val.to_le_bytes());
+    }
+    Some(pcm16_bytes)
+}
+
+/// Converts base64-encoded little-endian IEEE-754 float32 PCM into base64-encoded signed 16-bit PCM.
+pub fn f32_le_b64_to_pcm16_le_b64(f32_b64: &str) -> Option<String> {
+    let pcm16_bytes = f32_le_b64_to_pcm16_le_bytes(f32_b64)?;
+    Some(base64::engine::general_purpose::STANDARD.encode(pcm16_bytes))
+}
+
+/// Builds the `session.init` frame for `llama.cpp-omni` (`/backend`) in full-duplex mode.
+/// Preserves MiniCPM-o 4.5's `<|audio_end|>...<|im_end|>\n` duplex prompt slot when a custom prompt is provided.
+pub fn build_minicpm_omni_session_init(system_prompt: &str) -> Value {
+    let trimmed = system_prompt.trim();
+    let mut payload = json!({
+        "mode": "full_duplex",
+        "use_tts": true,
+    });
+    if !trimmed.is_empty() {
+        let formatted = if trimmed.starts_with("<|audio_end|>") {
+            trimmed.to_owned()
+        } else {
+            format!("<|audio_end|>{trimmed}<|im_end|>\n")
+        };
+        payload["system_prompt"] = json!(formatted);
+    }
+    json!({
+        "type": "session.init",
+        "payload": payload,
+    })
+}
+
+/// Builds one full-duplex `input.append` unit (1s float32 16kHz PCM + optional JPEG screen frame) for `llama.cpp-omni`.
+pub fn build_minicpm_omni_input_append(
+    audio_f32_b64: &str,
+    video_frame_b64: Option<&str>,
+    force_listen: bool,
+) -> Value {
+    let mut input = json!({
+        "audio_base64": audio_f32_b64,
+        "sample_rate": 16000,
+        "force_listen": force_listen,
+    });
+    if let Some(frame) = video_frame_b64.filter(|s| !s.is_empty()) {
+        input["video_frames"] = json!([frame]);
+    }
+    json!({
+        "type": "input.append",
+        "input": input,
+    })
+}
+
+/// Parses downstream WebSocket JSON frames emitted by `llama.cpp-omni` (`/backend`).
+pub fn parse_minicpm_omni_server_message(
+    raw_json: &str,
+    was_speaking: &mut bool,
+) -> Vec<RealtimeDownstreamEvent> {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "response.output.delta" => match val.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "text" => val
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|t| {
+                    *was_speaking = true;
+                    vec![RealtimeDownstreamEvent::TextDelta { text: t.to_owned() }]
+                })
+                .unwrap_or_default(),
+            "audio" => val
+                .get("audio")
+                .and_then(Value::as_str)
+                .and_then(f32_le_b64_to_pcm16_le_b64)
+                .map(|pcm16_b64| {
+                    *was_speaking = true;
+                    vec![RealtimeDownstreamEvent::AudioDelta {
+                        audio_b64: pcm16_b64,
+                        mime: "audio/pcm;rate=24000".to_owned(),
+                    }]
+                })
+                .unwrap_or_default(),
+            "listen" => {
+                if *was_speaking {
+                    *was_speaking = false;
+                    vec![RealtimeDownstreamEvent::Interrupted]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        },
+        "response.done" => {
+            *was_speaking = false;
+            vec![RealtimeDownstreamEvent::TurnComplete]
+        }
         _ => Vec::new(),
     }
 }
@@ -501,6 +656,12 @@ pub fn resolve_realtime_config(
         }
     }
 
+    let custom_minicpm_url = std::env::var("ASTMORA_MINICPM_OMNI_URL")
+        .or_else(|_| std::env::var("ASTMORA_LOCAL_OMNI_URL"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let custom_qwen_url = std::env::var("ASTMORA_QWEN_REALTIME_URL")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -508,8 +669,10 @@ pub fn resolve_realtime_config(
 
     let vendor = if let Some(rv) = raw_vendor {
         RealtimeVendor::parse(rv).ok_or_else(|| {
-            format!("不支持的实时多模态供应商 `{rv}`（可选：gemini_live / openai_realtime / qwen_omni_realtime）")
+            format!("不支持的实时多模态供应商 `{rv}`（可选：minicpm_omni / gemini_live / openai_realtime / qwen_omni_realtime）")
         })?
+    } else if custom_minicpm_url.is_some() {
+        RealtimeVendor::MiniCpmOmni
     } else if custom_qwen_url.is_some() || qwen_key.is_some() {
         RealtimeVendor::QwenOmniRealtime
     } else if gemini_key.is_some() {
@@ -517,7 +680,7 @@ pub fn resolve_realtime_config(
     } else if openai_key.is_some() {
         RealtimeVendor::OpenAiRealtime
     } else {
-        return Err("未检测到 DASHSCOPE_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY（可在环境变量或工作台凭证中添加）".to_owned());
+        return Err("未检测到 ASTMORA_MINICPM_OMNI_URL / DASHSCOPE_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY（可在环境变量或工作台凭证中添加）".to_owned());
     };
 
     match vendor {
@@ -578,6 +741,21 @@ pub fn resolve_realtime_config(
                 vendor,
                 model,
                 api_key,
+                ws_url,
+            })
+        }
+        RealtimeVendor::MiniCpmOmni => {
+            let model = model_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("MiniCPM-o-4.5")
+                .to_owned();
+            let ws_url = custom_minicpm_url
+                .unwrap_or_else(|| "ws://127.0.0.1:11441/backend".to_owned());
+            Ok(RealtimeSessionConfig {
+                vendor,
+                model,
+                api_key: String::new(),
                 ws_url,
             })
         }
@@ -888,6 +1066,7 @@ pub async fn run_realtime_bridge(
         RealtimeVendor::GeminiLive => build_gemini_setup_frame(&cfg.model, &sys_prompt, &tools),
         RealtimeVendor::OpenAiRealtime => build_openai_session_update(&sys_prompt, &tools),
         RealtimeVendor::QwenOmniRealtime => build_qwen_omni_session_update(&sys_prompt, &tools),
+        RealtimeVendor::MiniCpmOmni => build_minicpm_omni_session_init(""),
     };
     if up_tx
         .send(UpstreamWsMsg::Text(init_frame.to_string().into()))
@@ -1002,6 +1181,9 @@ pub async fn run_realtime_bridge(
     let mut last_sent_seq = 0u64;
     let mut frame_tick = tokio::time::interval(Duration::from_millis(800));
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut minicpm_pcm16_buf: Vec<u8> = Vec::with_capacity(MINICPM_DUPLEX_UNIT_PCM16_BYTES * 2);
+    let mut minicpm_latest_jpeg: Option<String> = None;
+    let mut minicpm_speaking = false;
 
     loop {
         tokio::select! {
@@ -1012,12 +1194,20 @@ pub async fn run_realtime_bridge(
                         if let Some(frame) = LiveFrameRing::global().latest_fresh_frame(&device_id, display_id, Duration::from_secs(5)) {
                             if frame.seq > last_sent_seq {
                                 last_sent_seq = frame.seq;
-                                let chunk = match cfg.vendor {
-                                    RealtimeVendor::GeminiLive => build_gemini_video_chunk(&frame.jpeg_b64),
-                                    RealtimeVendor::QwenOmniRealtime => build_qwen_omni_video_append(&frame.jpeg_b64),
+                                match cfg.vendor {
+                                    RealtimeVendor::GeminiLive => {
+                                        let chunk = build_gemini_video_chunk(&frame.jpeg_b64);
+                                        let _ = up_out_tx.send(UpstreamWsMsg::Text(chunk.to_string().into()));
+                                    }
+                                    RealtimeVendor::QwenOmniRealtime => {
+                                        let chunk = build_qwen_omni_video_append(&frame.jpeg_b64);
+                                        let _ = up_out_tx.send(UpstreamWsMsg::Text(chunk.to_string().into()));
+                                    }
+                                    RealtimeVendor::MiniCpmOmni => {
+                                        minicpm_latest_jpeg = Some(frame.jpeg_b64.clone());
+                                    }
                                     RealtimeVendor::OpenAiRealtime => continue,
-                                };
-                                let _ = up_out_tx.send(UpstreamWsMsg::Text(chunk.to_string().into()));
+                                }
                             }
                         }
                     }
@@ -1027,12 +1217,20 @@ pub async fn run_realtime_bridge(
                 if let Some(frame) = LiveFrameRing::global().latest_fresh_frame(&device_id, display_id, Duration::from_secs(5)) {
                     if frame.seq > last_sent_seq {
                         last_sent_seq = frame.seq;
-                        let chunk = match cfg.vendor {
-                            RealtimeVendor::GeminiLive => build_gemini_video_chunk(&frame.jpeg_b64),
-                            RealtimeVendor::QwenOmniRealtime => build_qwen_omni_video_append(&frame.jpeg_b64),
+                        match cfg.vendor {
+                            RealtimeVendor::GeminiLive => {
+                                let chunk = build_gemini_video_chunk(&frame.jpeg_b64);
+                                let _ = up_out_tx.send(UpstreamWsMsg::Text(chunk.to_string().into()));
+                            }
+                            RealtimeVendor::QwenOmniRealtime => {
+                                let chunk = build_qwen_omni_video_append(&frame.jpeg_b64);
+                                let _ = up_out_tx.send(UpstreamWsMsg::Text(chunk.to_string().into()));
+                            }
+                            RealtimeVendor::MiniCpmOmni => {
+                                minicpm_latest_jpeg = Some(frame.jpeg_b64.clone());
+                            }
                             RealtimeVendor::OpenAiRealtime => continue,
-                        };
-                        let _ = up_out_tx.send(UpstreamWsMsg::Text(chunk.to_string().into()));
+                        }
                     }
                 }
             }
@@ -1043,6 +1241,9 @@ pub async fn run_realtime_bridge(
                             RealtimeVendor::GeminiLive => parse_gemini_server_message(&txt),
                             RealtimeVendor::OpenAiRealtime | RealtimeVendor::QwenOmniRealtime => {
                                 parse_openai_server_message(&txt)
+                            }
+                            RealtimeVendor::MiniCpmOmni => {
+                                parse_minicpm_omni_server_message(&txt, &mut minicpm_speaking)
                             }
                         };
                         for ev in events {
@@ -1120,6 +1321,7 @@ pub async fn run_realtime_bridge(
                                                     let _ = up_tx_c.send(UpstreamWsMsg::Text(frame.to_string().into()));
                                                 }
                                             }
+                                            RealtimeVendor::MiniCpmOmni => {}
                                         }
                                     });
                                 }
@@ -1143,23 +1345,54 @@ pub async fn run_realtime_bridge(
                         match val.get("type").and_then(Value::as_str).unwrap_or("") {
                             "audio_chunk" => {
                                 if let Some(b64) = val.get("audio_b64").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                    let frame = match cfg.vendor {
-                                        RealtimeVendor::GeminiLive => build_gemini_audio_chunk(b64),
+                                    match cfg.vendor {
+                                        RealtimeVendor::GeminiLive => {
+                                            let frame = build_gemini_audio_chunk(b64);
+                                            let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
+                                        }
                                         RealtimeVendor::OpenAiRealtime
-                                        | RealtimeVendor::QwenOmniRealtime => build_openai_audio_append(b64),
-                                    };
-                                    let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
+                                        | RealtimeVendor::QwenOmniRealtime => {
+                                            let frame = build_openai_audio_append(b64);
+                                            let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
+                                        }
+                                        RealtimeVendor::MiniCpmOmni => {
+                                            if let Ok(raw_pcm16) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                                                minicpm_pcm16_buf.extend_from_slice(&raw_pcm16);
+                                                while minicpm_pcm16_buf.len() >= MINICPM_DUPLEX_UNIT_PCM16_BYTES {
+                                                    let unit: Vec<u8> = minicpm_pcm16_buf
+                                                        .drain(..MINICPM_DUPLEX_UNIT_PCM16_BYTES)
+                                                        .collect();
+                                                    let f32_b64 = pcm16_le_bytes_to_f32_le_b64(&unit);
+                                                    let jpeg = minicpm_latest_jpeg.take();
+                                                    let frame = build_minicpm_omni_input_append(
+                                                        &f32_b64,
+                                                        jpeg.as_deref(),
+                                                        false,
+                                                    );
+                                                    let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             "frame" => {
                                 if cfg.vendor.supports_video_stream() {
                                     if let Some(b64) = val.get("image_b64").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                        let frame = match cfg.vendor {
-                                            RealtimeVendor::GeminiLive => build_gemini_video_chunk(b64),
-                                            RealtimeVendor::QwenOmniRealtime => build_qwen_omni_video_append(b64),
+                                        match cfg.vendor {
+                                            RealtimeVendor::GeminiLive => {
+                                                let frame = build_gemini_video_chunk(b64);
+                                                let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
+                                            }
+                                            RealtimeVendor::QwenOmniRealtime => {
+                                                let frame = build_qwen_omni_video_append(b64);
+                                                let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
+                                            }
+                                            RealtimeVendor::MiniCpmOmni => {
+                                                minicpm_latest_jpeg = Some(b64.to_owned());
+                                            }
                                             RealtimeVendor::OpenAiRealtime => continue,
-                                        };
-                                        let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
+                                        }
                                     }
                                 }
                             }
@@ -1175,6 +1408,12 @@ pub async fn run_realtime_bridge(
                                             for frame in build_openai_text_item(txt) {
                                                 let _ = up_out_tx.send(UpstreamWsMsg::Text(frame.to_string().into()));
                                             }
+                                        }
+                                        RealtimeVendor::MiniCpmOmni => {
+                                            let _ = cli_out_tx.send(json!({
+                                                "type": "live_say",
+                                                "text": "本地 MiniCPM-o 全双工模式仅接受实时麦克风语音（文字请切普通模式发送）",
+                                            }));
                                         }
                                     }
                                 }
@@ -1317,6 +1556,88 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0]["item"]["call_id"], "fc_9");
         assert_eq!(frames[1]["type"], "response.create");
+    }
+
+    #[test]
+    fn minicpm_omni_framing_pcm_conversion_and_listen_transitions_work() {
+        assert_eq!(
+            RealtimeVendor::parse("minicpm_omni"),
+            Some(RealtimeVendor::MiniCpmOmni)
+        );
+        assert!(RealtimeVendor::MiniCpmOmni.supports_video_stream());
+
+        let init = build_minicpm_omni_session_init("");
+        assert_eq!(init["type"], "session.init");
+        assert_eq!(init["payload"]["mode"], "full_duplex");
+        assert_eq!(init["payload"]["use_tts"], true);
+        assert!(init["payload"].get("system_prompt").is_none());
+
+        let init_custom = build_minicpm_omni_session_init("简短回复");
+        assert_eq!(
+            init_custom["payload"]["system_prompt"],
+            "<|audio_end|>简短回复<|im_end|>\n"
+        );
+
+        // Round-trip PCM16 <-> f32 base64 conversion
+        let pcm_in: Vec<u8> = [0i16, 16384i16, -16384i16, 32767i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let f32_b64 = pcm16_le_bytes_to_f32_le_b64(&pcm_in);
+        let input_frame = build_minicpm_omni_input_append(&f32_b64, Some("JPEGDATA"), false);
+        assert_eq!(input_frame["type"], "input.append");
+        assert_eq!(input_frame["input"]["audio_base64"], f32_b64);
+        assert_eq!(input_frame["input"]["video_frames"][0], "JPEGDATA");
+        assert_eq!(input_frame["input"]["sample_rate"], 16000);
+
+        let pcm_back_b64 = f32_le_b64_to_pcm16_le_b64(&f32_b64).unwrap();
+        let pcm_back = base64::engine::general_purpose::STANDARD
+            .decode(pcm_back_b64)
+            .unwrap();
+        assert_eq!(pcm_back.len(), pcm_in.len());
+
+        let mut speaking = false;
+        // Listen while idle should NOT spam Interrupted
+        let idle_listen = parse_minicpm_omni_server_message(
+            &json!({ "type": "response.output.delta", "kind": "listen" }).to_string(),
+            &mut speaking,
+        );
+        assert!(idle_listen.is_empty());
+
+        let txt_ev = parse_minicpm_omni_server_message(
+            &json!({ "type": "response.output.delta", "kind": "text", "text": "你好" }).to_string(),
+            &mut speaking,
+        );
+        assert_eq!(
+            txt_ev,
+            vec![RealtimeDownstreamEvent::TextDelta {
+                text: "你好".to_owned()
+            }]
+        );
+        assert!(speaking);
+
+        let aud_ev = parse_minicpm_omni_server_message(
+            &json!({ "type": "response.output.delta", "kind": "audio", "audio": f32_b64 }).to_string(),
+            &mut speaking,
+        );
+        assert!(matches!(
+            aud_ev.as_slice(),
+            [RealtimeDownstreamEvent::AudioDelta { mime, .. }] if mime == "audio/pcm;rate=24000"
+        ));
+
+        // Transition speaking -> listen emits Interrupted once
+        let barge_ev = parse_minicpm_omni_server_message(
+            &json!({ "type": "response.output.delta", "kind": "listen" }).to_string(),
+            &mut speaking,
+        );
+        assert_eq!(barge_ev, vec![RealtimeDownstreamEvent::Interrupted]);
+        assert!(!speaking);
+
+        let done_ev = parse_minicpm_omni_server_message(
+            &json!({ "type": "response.done", "text": "你好" }).to_string(),
+            &mut speaking,
+        );
+        assert_eq!(done_ev, vec![RealtimeDownstreamEvent::TurnComplete]);
     }
 
     #[tokio::test]

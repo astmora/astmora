@@ -34,6 +34,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { SYSTEM_CAPABILITIES_QUERY_KEY } from '@/lib/system-capabilities'
 
 const SOURCE_LABELS: Record<ConfigItemView['source'], { text: string; tone: string }> = {
   database: { text: '已保存', tone: 'bg-status-online/15 text-status-online' },
@@ -83,6 +84,7 @@ export function ConfigCenter() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['config-center'] }),
       queryClient.invalidateQueries({ queryKey: ['model-catalog'] }),
+      queryClient.invalidateQueries({ queryKey: SYSTEM_CAPABILITIES_QUERY_KEY }),
     ])
   }
 

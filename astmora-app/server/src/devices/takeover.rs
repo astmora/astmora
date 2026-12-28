@@ -182,6 +182,7 @@ pub fn is_mutating_control_action(action: &str) -> bool {
             | "desktop.ui_action"
             | "desktop.open_url"
             | "desktop.open_app"
+            | "desktop.window.shuttle"
             | "browser.cdp"
             | "control.act"
             | "control.batch"

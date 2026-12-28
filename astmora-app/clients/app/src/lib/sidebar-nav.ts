@@ -676,7 +676,7 @@ export type SidebarNavPrefs = {
 
 const DEFAULT_SIDEBAR_NAV_PREFS: SidebarNavPrefs = {
   order: [],
-  hiddenBuiltins: ['world', 'triggers', 'credentials'],
+  hiddenBuiltins: ['contacts', 'files', 'world', 'triggers', 'credentials'],
 }
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>

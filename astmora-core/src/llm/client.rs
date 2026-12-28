@@ -610,7 +610,12 @@ impl ApiLlmClient {
             })
             .map(|route| ProviderConfig {
                 id: route.provider_id.clone(),
-                vendor: route.vendor.as_str().to_owned(),
+                vendor: if matches!(route.provider_id.as_str(), "env-default" | "responses-direct")
+                {
+                    String::new()
+                } else {
+                    route.vendor.as_str().to_owned()
+                },
                 base_url: route.base_url.clone(),
                 api_key: route.api_key.clone(),
                 default_protocol: route.protocol,
@@ -799,7 +804,12 @@ impl ApiLlmClient {
         for route in self.memory_routes.load().values() {
             endpoints.push(ProviderConfig {
                 id: route.provider_id.clone(),
-                vendor: route.vendor.as_str().to_owned(),
+                vendor: if matches!(route.provider_id.as_str(), "env-default" | "responses-direct")
+                {
+                    String::new()
+                } else {
+                    route.vendor.as_str().to_owned()
+                },
                 base_url: route.base_url.clone(),
                 api_key: route.api_key.clone(),
                 default_protocol: route.protocol,
@@ -5393,5 +5403,67 @@ mod tests {
             enabled: true,
         };
         assert!(!is_compute_share_proxy_endpoint(&normal));
+    }
+
+    #[tokio::test]
+    async fn env_default_upstream_scan_resolves_per_model_vendor_instead_of_stamping_default_vendor() {
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "data": [
+                        { "id": "glm-5.3" },
+                        { "id": "MiniMax-M4" },
+                        { "id": "kimi-k3.2-flash-free" },
+                        { "id": "DeepSeek-Flash" }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = ApiLlmClient::new(None, "glm-5.3").unwrap();
+        client
+            .register_route(ModelRoute {
+                model_id: "glm-5.3".into(),
+                provider_id: "env-default".into(),
+                vendor: Vendor::Glm,
+                protocol: Protocol::OpenAiResponses,
+                upstream_model: "glm-5.3".into(),
+                base_url: format!("http://{addr}/v1"),
+                endpoint_path: None,
+                api_key: "sk-local".into(),
+                extra_headers: json!({}),
+                context_tokens: 200_000,
+                strict_protocol: false,
+            })
+            .await;
+
+        let scanned = client.scan_upstream_models(true).await;
+        let mm = scanned.get("MiniMax-M4").expect("MiniMax-M4 discovered");
+        assert_eq!(mm.vendor, Vendor::MiniMax);
+        assert_eq!(mm.context_tokens, 200_000);
+        assert_eq!(mm.effective_protocol(), Protocol::OpenAiChat);
+
+        let kimi = scanned
+            .get("kimi-k3.2-flash-free")
+            .expect("kimi discovered");
+        assert_eq!(kimi.vendor, Vendor::Kimi);
+        assert_eq!(kimi.context_tokens, 256_000);
+
+        let ds = scanned
+            .get("DeepSeek-Flash")
+            .expect("DeepSeek-Flash discovered");
+        assert_eq!(ds.vendor, Vendor::DeepSeek);
+
+        let glm = scanned.get("glm-5.3").expect("glm-5.3 discovered");
+        assert_eq!(glm.vendor, Vendor::Glm);
+        assert_eq!(glm.context_tokens, 200_000);
+
+        server.abort();
     }
 }

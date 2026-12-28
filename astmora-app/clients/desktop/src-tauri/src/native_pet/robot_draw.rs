@@ -43,6 +43,58 @@ const VISOR_TILT_RAD: f64 = 0.0;
 thread_local! {
     static BOY_ROBOT_SURFACE: RefCell<Option<ImageSurface>> = const { RefCell::new(None) };
     static GIRL_ROBOT_SURFACE: RefCell<Option<ImageSurface>> = const { RefCell::new(None) };
+    // Pre-scaled 2x HiDPI sprite caches keyed by (target_w_px, target_h_px) so idle redraws
+    // avoid running CPU Pixman `Filter::Best` downsampling on the full 384x480 PNG every frame.
+    static BOY_SCALED_CACHE: RefCell<Option<(i32, i32, ImageSurface)>> = const { RefCell::new(None) };
+    static GIRL_SCALED_CACHE: RefCell<Option<(i32, i32, ImageSurface)>> = const { RefCell::new(None) };
+}
+
+fn with_scaled_robot_surface<F: FnOnce(&ImageSurface)>(
+    is_girl: bool,
+    logical_w: f64,
+    logical_h: f64,
+    f: F,
+) -> bool {
+    let tw = ((logical_w * 2.0).round() as i32).clamp(64, 768);
+    let th = ((logical_h * 2.0).round() as i32).clamp(80, 960);
+    let cache_slot = if is_girl {
+        &GIRL_SCALED_CACHE
+    } else {
+        &BOY_SCALED_CACHE
+    };
+    cache_slot.with(|cell| {
+        let needs_build = match *cell.borrow() {
+            Some((cw, ch, _)) => cw != tw || ch != th,
+            None => true,
+        };
+        if needs_build {
+            let mut built = None;
+            with_robot_surface(is_girl, |raw| {
+                let sw = raw.width() as f64;
+                let sh = raw.height() as f64;
+                if sw > 1.0 && sh > 1.0 {
+                    if let Ok(dst) = ImageSurface::create(cairo::Format::ARgb32, tw, th) {
+                        if let Ok(ctx) = Context::new(&dst) {
+                            ctx.scale(tw as f64 / sw, th as f64 / sh);
+                            let _ = ctx.set_source_surface(raw, 0.0, 0.0);
+                            ctx.source().set_filter(cairo::Filter::Best);
+                            let _ = ctx.paint();
+                            built = Some((tw, th, dst));
+                        }
+                    }
+                }
+            });
+            if built.is_some() {
+                *cell.borrow_mut() = built;
+            }
+        }
+        if let Some((_, _, ref surf)) = *cell.borrow() {
+            f(surf);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn with_robot_surface<F: FnOnce(&ImageSurface)>(is_girl: bool, f: F) -> bool {
@@ -2080,15 +2132,15 @@ fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderSta
     cr.scale(sx, sy);
     cr.translate(-rect.w * 0.5, -rect.h * 0.5);
 
-    // Paint embedded Living Boy or Girl Hoodie Robot sprite
-    let painted = with_robot_surface(state.persona_girl, |surf| {
+    // Paint embedded Living Boy or Girl Hoodie Robot sprite from pre-scaled 2x HiDPI cache
+    let painted = with_scaled_robot_surface(state.persona_girl, rect.w, rect.h, |surf| {
         let sw = surf.width() as f64;
         let sh = surf.height() as f64;
         if sw > 1.0 && sh > 1.0 {
             let _ = cr.save();
             cr.scale(rect.w / sw, rect.h / sh);
             let _ = cr.set_source_surface(surf, 0.0, 0.0);
-            cr.source().set_filter(cairo::Filter::Best);
+            cr.source().set_filter(cairo::Filter::Bilinear);
             let _ = cr.paint();
             let _ = cr.restore();
         }

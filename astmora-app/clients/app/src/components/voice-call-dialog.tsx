@@ -82,6 +82,11 @@ const INITIAL_SNAPSHOT: VoiceSessionSnapshot = {
   ttsConfigured: false,
   voiceprintEnabled: true,
   voiceprintNotice: '',
+  originDeviceId: '',
+  originDeviceName: '',
+  activeTargetDeviceId: '',
+  activeTargetDeviceName: '',
+  pendingConfirms: [],
 }
 
 export function VoiceCallDialog({
@@ -149,8 +154,8 @@ export function VoiceCallDialog({
         callId,
         openingLine,
         mode: storedMode,
-        continuousVad: Boolean(status?.asr.vad) || true,
-        streamPcm: Boolean(status?.tts.streaming) || true,
+        continuousVad: Boolean(status?.asr.vad) && status?.asr.transport !== 'http',
+        streamPcm: Boolean(status?.tts.streaming),
         onUpdate: (next) => {
           if (!cancelled) setSnap(next)
         },
@@ -354,7 +359,11 @@ export function VoiceCallDialog({
                     }`}
                   />
                   ASR {audioStatus?.asr.model || (asrOk ? '就绪' : '未连')}
-                  {audioStatus?.asr.vad ? ' · Silero VAD' : ''}
+                  {audioStatus?.asr.vad
+                    ? ' · Silero VAD'
+                    : audioStatus?.asr.transport === 'http'
+                      ? ' · 标准 HTTP'
+                      : ''}
                 </span>
                 <span className="inline-flex items-center gap-1">
                   <span
@@ -467,17 +476,67 @@ export function VoiceCallDialog({
             />
           </button>
 
-          {/* Status label + active tool badge */}
+          {/* Status label + active target & tool badges */}
           <div className="mt-3 flex flex-col items-center gap-1.5 text-center">
             <div className="text-sm font-medium text-foreground">{statusHeadline}</div>
-            {snap.activeToolLabel && (
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-600/25 bg-emerald-600/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                <Wrench size={11} className="animate-pulse" />
-                <span>{snap.activeToolLabel}</span>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {snap.activeTargetDeviceName && (
+                <div className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/50 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                  <span className="size-1.5 rounded-full bg-emerald-500" />
+                  <span>焦点设备：{snap.activeTargetDeviceName}</span>
+                </div>
+              )}
+              {snap.activeToolLabel && (
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-600/25 bg-emerald-600/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                  <Wrench size={11} className="animate-pulse" />
+                  <span>{snap.activeToolLabel}</span>
+                </div>
+              )}
+            </div>
           </div>
         </div>
+
+        {/* Cross-device high-risk Confirm Pill mirrored from target device */}
+        {snap.pendingConfirms.length > 0 && (
+          <div className="mx-5 mb-3 space-y-2">
+            {snap.pendingConfirms.map((cfm) => (
+              <div
+                key={cfm.confirmId}
+                className="flex flex-col gap-2 rounded-xl border border-amber-500/45 bg-amber-500/10 px-3.5 py-2.5 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-amber-800 dark:text-amber-300">
+                      跨设备高危确认 · {cfm.deviceId || snap.activeTargetDeviceName || '目标设备'}
+                    </div>
+                    <div className="mt-0.5 text-foreground">{cfm.summary}</div>
+                    {cfm.command && (
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                        {cfm.command}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => clientRef.current?.resolveConfirm(cfm.confirmId, false, '用户在语音对话取消')}
+                    className="rounded-lg border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => clientRef.current?.resolveConfirm(cfm.confirmId, true, '用户在语音对话确认')}
+                    className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
+                  >
+                    确认执行
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Live transcript stream */}
         <div className="mx-5 mb-3 max-h-44 min-h-24 overflow-y-auto rounded-xl border border-border/60 bg-muted/25 px-3.5 py-2.5">

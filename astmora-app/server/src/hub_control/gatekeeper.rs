@@ -533,7 +533,7 @@ impl HubControlService {
         }
     }
 
-    fn attached_groups(&self) -> Option<crate::groups::GroupManager> {
+    pub(super) fn attached_groups(&self) -> Option<crate::groups::GroupManager> {
         self.0.groups.read().ok().and_then(|g| g.clone())
     }
 

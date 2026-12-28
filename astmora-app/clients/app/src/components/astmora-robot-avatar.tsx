@@ -313,6 +313,15 @@ export function AstmoraRobotAvatar({
           transform-origin: center;
           animation: astmoraWave 0.68s ease-in-out infinite;
         }
+        @media (prefers-reduced-motion: reduce) {
+          .astmora-robot-float-${uid},
+          .astmora-slit-blink-${uid},
+          .astmora-beam-scan-${uid},
+          .astmora-think-dot-${uid},
+          .astmora-wave-bar-${uid} {
+            animation: none !important;
+          }
+        }
       `}</style>
 
       {/* Grounded contact shadow for full-body `living` form (disabled when host renders custom 3D floor optics) */}

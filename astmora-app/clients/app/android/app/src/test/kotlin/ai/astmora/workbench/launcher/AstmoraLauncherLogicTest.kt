@@ -972,4 +972,124 @@ class AstmoraLauncherLogicTest {
         assertEquals(LauncherBadgeStyle.Dot, LauncherBadgeStyle.fromKey("dot"))
         assertEquals(LauncherSwipeDownAction.Search, LauncherSwipeDownAction.fromKey("search"))
     }
+
+    @Test
+    fun groupsHalfSquareWidgetsClassifiesAppsAnchorsPopoversAndRoundTripsLayoutBackup() {
+        // 1. 2x2 HalfSquare widget pairing & size cycling
+        assertEquals(LauncherWidgetSize.HalfSquare, LauncherWidgetSize.Compact.next())
+        assertEquals(LauncherWidgetSize.Medium, LauncherWidgetSize.HalfSquare.next())
+        val widgets = listOf(
+            LauncherWidgetEntry(1, LauncherWidgetSize.HalfSquare),
+            LauncherWidgetEntry(2, LauncherWidgetSize.HalfSquare),
+            LauncherWidgetEntry(3, LauncherWidgetSize.Medium),
+            LauncherWidgetEntry(4, LauncherWidgetSize.HalfSquare),
+            LauncherWidgetEntry(5, LauncherWidgetSize.Compact),
+            LauncherWidgetEntry(6, LauncherWidgetSize.HalfSquare),
+            LauncherWidgetEntry(7, LauncherWidgetSize.HalfSquare),
+        )
+        val rows = groupWidgetsIntoRows(widgets)
+        assertEquals(5, rows.size)
+        assertEquals(listOf(1, 2), rows[0].map { it.appWidgetId })
+        assertEquals(listOf(3), rows[1].map { it.appWidgetId })
+        assertEquals(listOf(4), rows[2].map { it.appWidgetId })
+        assertEquals(listOf(5), rows[3].map { it.appWidgetId })
+        assertEquals(listOf(6, 7), rows[4].map { it.appWidgetId })
+
+        // 2. Local Smart App Category classifier
+        assertEquals(
+            LauncherAppCategory.Social,
+            LauncherAppClassifier.classify(LauncherAppEntry("com.tencent.mm", "", "微信")),
+        )
+        assertEquals(
+            LauncherAppCategory.Work,
+            LauncherAppClassifier.classify(LauncherAppEntry("com.ss.android.lark", "", "飞书")),
+        )
+        assertEquals(
+            LauncherAppCategory.Media,
+            LauncherAppClassifier.classify(LauncherAppEntry("tv.danmaku.bili", "", "哔哩哔哩")),
+        )
+        assertEquals(
+            LauncherAppCategory.Life,
+            LauncherAppClassifier.classify(LauncherAppEntry("com.eg.android.AlipayGphone", "", "支付宝")),
+        )
+        assertEquals(
+            LauncherAppCategory.Tools,
+            LauncherAppClassifier.classify(LauncherAppEntry("com.example.calc", "", "科学计算器")),
+        )
+
+        // 3. Anchored context popover placement (opens above bottom/Dock, below top, clamps left/right edges)
+        val dockPopover = resolveContextPopoverPlacement(
+            anchorLeft = 20,
+            anchorTop = 2100,
+            anchorRight = 180,
+            anchorBottom = 2280,
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            popoverWidthPx = 700,
+            popoverHeightPx = 560,
+            marginPx = 36,
+            topSafePx = 120,
+            bottomSafePx = 140,
+            gapPx = 24,
+        )
+        assertTrue(dockPopover.opensAbove)
+        assertEquals(36, dockPopover.xPx) // clamped to left margin
+        assertEquals(2100 - 560 - 24, dockPopover.yPx)
+
+        val topRightPopover = resolveContextPopoverPlacement(
+            anchorLeft = 880,
+            anchorTop = 220,
+            anchorRight = 1040,
+            anchorBottom = 400,
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            popoverWidthPx = 700,
+            popoverHeightPx = 560,
+            marginPx = 36,
+            topSafePx = 120,
+            bottomSafePx = 140,
+            gapPx = 24,
+        )
+        assertFalse(topRightPopover.opensAbove)
+        assertEquals(1080 - 700 - 36, topRightPopover.xPx) // clamped to right margin
+        assertEquals(400 + 24, topRightPopover.yPx)
+
+        // 4. Desktop layout JSON backup & restore round-trip + malformed JSON safety
+        val cfg = LauncherConfig(
+            backdropStyle = LauncherBackdropStyle.Immersive,
+            defaultHomePage = 1,
+            showHomeClock = false,
+            showHomeLabels = false,
+            showDockLabels = true,
+            showAstmoraMeshCard = false,
+            gridColumns = 5,
+            badgeStyle = LauncherBadgeStyle.Dot,
+            swipeDownAction = LauncherSwipeDownAction.Search,
+            dockPageCount = 3,
+            homeApps = listOf("com.tencent.mm", "tv.danmaku.bili"),
+            hiddenPackages = setOf("com.example.calc"),
+            folders = listOf(LauncherFolderEntry("f1", "社交", listOf("com.tencent.mm", "com.tencent.mobileqq"))),
+        )
+        val backupJson = AstmoraLauncherPreferences.serializeLayoutBackup(
+            config = cfg,
+            dockPinnedApps = listOf("com.android.dialer", "ai.astmora", "com.android.dialer"),
+        )
+        val parsed = AstmoraLauncherPreferences.parseLayoutBackup(backupJson)
+        assertTrue(parsed != null)
+        assertEquals(LauncherBackdropStyle.Immersive.key, parsed!!.backdropStyle)
+        assertEquals(false, parsed.showHomeClock)
+        assertEquals(false, parsed.showAstmoraMeshCard)
+        assertEquals(5, parsed.gridColumns)
+        assertEquals(3, parsed.dockPageCount)
+        assertEquals(listOf("com.android.dialer", "ai.astmora"), parsed.dockPinnedApps)
+        assertEquals(listOf("com.tencent.mm", "tv.danmaku.bili"), parsed.homeApps)
+        assertEquals(listOf("com.example.calc"), parsed.hiddenPackages)
+        assertEquals(1, parsed.folders.size)
+        assertEquals("社交", parsed.folders[0].name)
+
+        // Malformed / non-JSON safety
+        assertEquals(null, AstmoraLauncherPreferences.parseLayoutBackup(null))
+        assertEquals(null, AstmoraLauncherPreferences.parseLayoutBackup("not json"))
+        assertEquals(null, AstmoraLauncherPreferences.parseLayoutBackup("{broken"))
+    }
 }

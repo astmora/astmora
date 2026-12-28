@@ -1631,11 +1631,35 @@ async fn register_device(State(state): State<AppState>, req: Request) -> Result<
             .collect();
         mesh_groups_http::notify_mesh_group_changed(&state, "", "account_device_joined", &targets);
     }
+    notify_account_mesh_all_member_joined(&state, &device.node_id).await;
 
     let mut view = device_to_view(device);
     view.account_handle = Some(account.handle);
     view.account_auth_kind = Some(account.auth_kind);
     Ok(Json(view))
+}
+
+async fn notify_account_mesh_all_member_joined(state: &AppState, joined_node_id: &str) {
+    let Ok(groups) = state.store.list_groups(joined_node_id, false).await else {
+        return;
+    };
+    for grp in groups.into_iter().filter(|g| g.is_account_mesh_all) {
+        if let Ok(members) = state.store.list_active_group_member_ids(&grp.id).await {
+            for member_id in members {
+                if member_id == joined_node_id {
+                    continue;
+                }
+                state.bell_hub.notify_node(
+                    &member_id,
+                    astmora_mesh::proto::HubBellEvent::GroupActivity {
+                        group_id: grp.id.clone(),
+                        seq: grp.latest_seq,
+                        kind: "member.joined".to_owned(),
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// Device enrollment / Ed25519 reconnect:
@@ -1733,6 +1757,8 @@ async fn enroll_device(State(state): State<AppState>, req: Request) -> Result<Js
             capabilities: body.capabilities,
         })
         .await?;
+
+    notify_account_mesh_all_member_joined(&state, &device.node_id).await;
 
     Ok(Json(
         device_to_view_with_account(state.store.as_ref(), device).await,
@@ -2370,6 +2396,7 @@ async fn redeem_pair_invite(
         .store
         .redeem_pair_invite(&sha256_hex(code), &redeemer.node_id, Utc::now())
         .await?;
+    notify_account_mesh_all_member_joined(&state, &redeemer.node_id).await;
 
     Ok(Json(grant_to_view(grant)))
 }

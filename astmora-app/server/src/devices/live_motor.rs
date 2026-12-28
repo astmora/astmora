@@ -137,11 +137,45 @@ pub struct LocalMotorConfig {
 
 impl LocalMotorConfig {
     pub fn from_env() -> Self {
-        let endpoint = std::env::var("ASTMORA_MOTOR_ENDPOINT")
+        let flag = std::env::var("ASTMORA_MOTOR_ENABLED")
             .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_MOTOR_ENDPOINT.to_owned());
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let explicit_disabled = flag
+            .as_deref()
+            .is_some_and(|v| matches!(v, "0" | "false" | "off" | "no" | "disabled"));
+        let explicit_enabled = flag
+            .as_deref()
+            .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "enabled"));
+        let cloud_only = std::env::var("ASTMORA_LOCAL_MODELS_MODE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "cloud_only" | "cloud" | "off" | "none" | "disabled"
+                )
+            });
+
+        // Never implicitly probe `127.0.0.1:11440` when unconfigured or disabled; pure-cloud
+        // SaaS installs skip visual-motor at 0ms and fall back cleanly to accessibility + cloud VLM.
+        let endpoint = if explicit_disabled {
+            String::new()
+        } else {
+            let raw = std::env::var("ASTMORA_MOTOR_ENDPOINT")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            if raw.is_empty()
+                || (cloud_only
+                    && !explicit_enabled
+                    && crate::http::audio::is_local_or_private_endpoint(&raw))
+            {
+                String::new()
+            } else {
+                raw
+            }
+        };
         let model = std::env::var("ASTMORA_MOTOR_MODEL")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -168,6 +202,10 @@ impl LocalMotorConfig {
             timeout_ms,
             history_turns,
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.endpoint.trim().is_empty()
     }
 }
 
@@ -901,11 +939,7 @@ async fn ground_objective_via_local_vlm(
     {
         return None;
     }
-    let endpoint = std::env::var("ASTMORA_SCREEN_VLM_ENDPOINT")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_LOCAL_GROUNDER_ENDPOINT.to_owned());
+    let endpoint = crate::devices::live_text_screen::configured_vlm_endpoint()?;
     let model = std::env::var("ASTMORA_SCREEN_VLM_MODEL")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -1073,6 +1107,17 @@ pub fn build_motor_chat_messages(
     messages
 }
 
+fn motor_health_cache() -> &'static Mutex<HashMap<String, (Instant, MotorHealthStatus)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, MotorHealthStatus)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_motor_health_cache() {
+    if let Ok(mut cache) = motor_health_cache().lock() {
+        cache.clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct LocalMotorClient {
     config: LocalMotorConfig,
@@ -1085,12 +1130,18 @@ impl LocalMotorClient {
     }
 
     pub fn new(config: LocalMotorConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(config.timeout_ms))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(config.timeout_ms));
+        if config.endpoint.is_empty()
+            || crate::http::audio::is_local_or_private_endpoint(&config.endpoint)
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self { config, http }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.config.is_enabled()
     }
 
     pub fn config(&self) -> &LocalMotorConfig {
@@ -1098,13 +1149,30 @@ impl LocalMotorClient {
     }
 
     pub async fn health(&self) -> MotorHealthStatus {
+        if !self.is_enabled() {
+            return MotorHealthStatus {
+                healthy: false,
+                endpoint: String::new(),
+                configured_model: self.config.model.clone(),
+                loaded_models: Vec::new(),
+                latency_ms: 0,
+                error: Some("visual_motor_disabled".to_owned()),
+            };
+        }
+        if let Ok(cache) = motor_health_cache().lock() {
+            if let Some((checked_at, status)) = cache.get(&self.config.endpoint) {
+                if checked_at.elapsed() < Duration::from_secs(15) {
+                    return status.clone();
+                }
+            }
+        }
         let started = Instant::now();
         let url = format!("{}/models", self.config.endpoint);
         let mut req = self.http.get(&url).timeout(Duration::from_secs(4));
         if let Some(ref key) = self.config.api_key {
             req = req.bearer_auth(key);
         }
-        match req.send().await {
+        let result = match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                 let mut loaded = Vec::new();
@@ -1140,7 +1208,11 @@ impl LocalMotorClient {
                 latency_ms: started.elapsed().as_millis() as u64,
                 error: Some(err.to_string()),
             },
+        };
+        if let Ok(mut cache) = motor_health_cache().lock() {
+            cache.insert(self.config.endpoint.clone(), (Instant::now(), result.clone()));
         }
+        result
     }
 
     pub async fn infer_step(

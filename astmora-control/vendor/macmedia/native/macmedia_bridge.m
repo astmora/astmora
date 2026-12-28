@@ -18,6 +18,7 @@
 #include <stdatomic.h>
 #include <math.h>
 #include <dlfcn.h>
+#include <sys/sysctl.h>
 #include <time.h>
 
 typedef struct {
@@ -168,6 +169,37 @@ int32_t macmedia_display_restore_resolution(void) {
     }
 }
 
+static BOOL macmedia_is_opd2515(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        size_t opdLen = 0;
+        cached = (sysctlbyname("kern.opd2515.build_info", NULL, &opdLen, NULL, 0) == 0 && opdLen > 0) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+int32_t macmedia_is_opd2515_host(void) {
+    return macmedia_is_opd2515() ? 1 : 0;
+}
+
+static BOOL macmedia_should_skip_resolution_change(CGDirectDisplayID did) {
+    const char *env = getenv("ASTMORA_MAC_DISABLE_VIRTUAL_DISPLAY");
+    if (env && (strcmp(env, "1") == 0 || strcasecmp(env, "true") == 0)) {
+        return YES;
+    }
+    // Preserve native display mode & ColorSync profile on UniXNU/OPD2515 synthetic panels
+    // where CoreGraphics display reconfiguration or CGVirtualDisplay resets Display P3 to (null).
+    if (macmedia_is_opd2515()) {
+        return YES;
+    }
+    if (did != kCGNullDirectDisplay &&
+        CGDisplayVendorNumber(did) == 0x0610u &&
+        CGDisplayModelNumber(did) == 0x2515u) {
+        return YES;
+    }
+    return NO;
+}
+
 int32_t macmedia_display_set_resolution(
     uint32_t target_display_id,
     uint32_t pixel_w,
@@ -238,6 +270,23 @@ int32_t macmedia_display_set_resolution(
             origMain = (target_display_id != 0 && target_display_id != g_vdisp_id)
                 ? target_display_id
                 : CGMainDisplayID();
+        }
+
+        if (macmedia_should_skip_resolution_change(origMain)) {
+            CGDisplayModeRef cur = CGDisplayCopyDisplayMode(origMain);
+            CGRect bounds = CGDisplayBounds(origMain);
+            uint32_t cw = cur ? (uint32_t)CGDisplayModeGetWidth(cur) : (uint32_t)llround(bounds.size.width);
+            uint32_t ch = cur ? (uint32_t)CGDisplayModeGetHeight(cur) : (uint32_t)llround(bounds.size.height);
+            uint32_t cpw = cur ? (uint32_t)CGDisplayModeGetPixelWidth(cur) : cw;
+            uint32_t cph = cur ? (uint32_t)CGDisplayModeGetPixelHeight(cur) : ch;
+            if (cur) CGDisplayModeRelease(cur);
+            if (out_active_display_id) *out_active_display_id = origMain;
+            if (out_logical_w) *out_logical_w = cw;
+            if (out_logical_h) *out_logical_h = ch;
+            if (out_pixel_w) *out_pixel_w = cpw;
+            if (out_pixel_h) *out_pixel_h = cph;
+            os_unfair_lock_unlock(&g_vdisp_lock);
+            return 0;
         }
 
         // Fast path: prefer a matching native mode on origMain (single-display, zero virtual
@@ -1126,16 +1175,21 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     CFDictionaryRef frameProps = NULL;
     if (atomic_exchange(&_forceIdr, false)) {
-        const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
-        const void *vals[] = { kCFBooleanTrue };
-        frameProps = CFDictionaryCreate(
-            kCFAllocatorDefault,
-            keys,
-            vals,
-            1,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks
-        );
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t lastKfNs = atomic_load(&_lastKeyframeNs);
+        // Avoid back-to-back duplicate IDR bursts within 250ms (which cause decoder stalls & trails).
+        if (lastKfNs == 0 || nowNs <= lastKfNs || (nowNs - lastKfNs) >= 250000000ULL) {
+            const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+            const void *vals[] = { kCFBooleanTrue };
+            frameProps = CFDictionaryCreate(
+                kCFAllocatorDefault,
+                keys,
+                vals,
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks
+            );
+        }
     }
 
     atomic_fetch_add(&_inFlightEncodes, 1);
@@ -1193,7 +1247,20 @@ void *macmedia_stream_start(
         uint32_t srcH = (uint32_t)scDisp.height;
         uint32_t w = (out_w >= 2 ? out_w : srcW) & ~1u;
         uint32_t h = (out_h >= 2 ? out_h : srcH) & ~1u;
-        uint32_t safeFps = fps < 5 ? 5 : (fps > 120 ? 120 : fps);
+        BOOL isOpd = macmedia_is_opd2515();
+        if (isOpd) {
+            // Keep capture bounded to <=1680px long edge on OPD2515 so ScreenCaptureKit + VTEncoder
+            // never saturate WindowServer/memory bandwidth or trigger pacing drops & motion trails.
+            uint32_t longEdge = w > h ? w : h;
+            if (longEdge > 1680u) {
+                double scale = 1680.0 / (double)longEdge;
+                w = ((uint32_t)llround((double)w * scale)) & ~1u;
+                h = ((uint32_t)llround((double)h * scale)) & ~1u;
+                if (w < 2) w = 2;
+                if (h < 2) h = 2;
+            }
+        }
+        uint32_t safeFps = fps < 5 ? 5 : (fps > (isOpd ? 60u : 120u) ? (isOpd ? 60u : 120u) : fps);
         uint32_t safeBitrate = bitrate_bps < 400000 ? 400000 : bitrate_bps;
 
         AstmoraMacVideoStream *holder = [[AstmoraMacVideoStream alloc] init];
@@ -1264,7 +1331,11 @@ void *macmedia_stream_start(
         CFRelease(delayNum);
 
         if (@available(macOS 14.0, *)) {
-            VTSessionSetProperty(vt, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
+            VTSessionSetProperty(
+                vt,
+                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                isOpd ? kCFBooleanTrue : kCFBooleanFalse
+            );
         }
 
         // Match Linux VAAPI / Windows MFT 10-second GOP to avoid frequent 200KB keyframe spikes.

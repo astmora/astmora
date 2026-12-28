@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn macmedia_has_screen_permission() -> i32;
     fn macmedia_request_screen_permission() -> i32;
     fn macmedia_has_accessibility_permission() -> i32;
+    fn macmedia_is_opd2515_host() -> i32;
     fn macmedia_free_buf(ptr: *mut u8);
     fn macmedia_list_displays(out: *mut RawMacDisplayInfo, max_count: i32) -> i32;
     fn macmedia_display_virtual_id() -> u32;
@@ -820,8 +821,13 @@ pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8
 pub fn compute_capture_dims(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u32) {
     let sw = src_w.max(2);
     let sh = src_h.max(2);
-    let max_e = max_edge.clamp(320, 3840);
-    if max_e >= 1920 && sw <= 2560 && sh <= 2560 {
+    let opd_capped = unsafe { macmedia_is_opd2515_host() != 0 };
+    let max_e = if opd_capped {
+        max_edge.clamp(320, 1680)
+    } else {
+        max_edge.clamp(320, 3840)
+    };
+    if !opd_capped && max_e >= 1920 && sw <= 2560 && sh <= 2560 {
         return ((sw & !1).max(2), (sh & !1).max(2));
     }
     let long_edge = sw.max(sh);

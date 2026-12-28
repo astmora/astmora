@@ -90,6 +90,47 @@ pub struct NewVoiceCall {
     pub participant_count: Option<u32>,
 }
 
+/// Desktop-pet-only proactive spoken dialogue cue.
+///
+/// Unlike [`VoiceCallInvite`], this is NEVER broadcast on `/ws` as an incoming phone `voice_call`,
+/// never rings mobile devices, and never triggers a missed-call warning notice on timeout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PetProactiveCue {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub session_id: String,
+    pub reason: String,
+    pub opening_line: String,
+    pub urgency: VoiceCallUrgency,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPetProactiveCue {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub session_id: String,
+    pub reason: String,
+    pub opening_line: String,
+    pub urgency: VoiceCallUrgency,
+}
+
+impl PetProactiveCue {
+    pub fn from_new(req: NewPetProactiveCue) -> Self {
+        Self {
+            id: format!("pet-proactive-{}", Uuid::new_v4().simple()),
+            agent_id: req.agent_id,
+            agent_name: req.agent_name,
+            session_id: req.session_id,
+            reason: req.reason,
+            opening_line: req.opening_line,
+            urgency: req.urgency,
+            created_at: Utc::now(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct VoiceCallBroker {
     inner: Arc<Mutex<HashMap<String, VoiceCallInvite>>>,

@@ -6,7 +6,7 @@ import {
   redirect,
   RouterProvider,
 } from '@tanstack/react-router'
-import { StrictMode, Suspense, createContext, lazy, useContext, useEffect, useRef, useState, type ComponentType } from 'react'
+import { StrictMode, Suspense, createContext, useContext, useEffect, useRef, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { closeAllLiveSockets } from './api'
@@ -14,6 +14,7 @@ import { resetClientsEndpointState } from './client'
 import { AuthGateScreen } from './components/auth-gate-screen'
 import { AppErrorBoundary, RootRouterErrorFallback } from './components/error-boundary'
 import { KeepAliveOutlet, type KeepAliveScreenRegistry } from './components/layout/keep-alive-outlet'
+import { installChunkErrorRecovery, lazyWithRecovery } from './lib/lazy-recovery'
 import { Home } from './screens/home'
 import { Messages } from './screens/messages'
 
@@ -21,7 +22,7 @@ function withLazyScreen(
   loader: () => Promise<{ default: ComponentType }>,
   label = '正在加载模块…',
 ) {
-  const LazyScreen = lazy(loader)
+  const LazyScreen = lazyWithRecovery(loader)
   return function LazyRouteWrapper() {
     return (
       <Suspense
@@ -97,11 +98,15 @@ import {
   validateContactsSearch,
   validateExtSearch,
   validateFilesSearch,
+  validateHomeSearch,
   validateMessagesSearch,
   validatePluginsSearch,
   validateSettingsSearch,
 } from './lib/route-search'
-import { resetWorkspaceTabs } from './lib/workspace-tabs-store'
+import {
+  resetWorkspaceTabs,
+  WORKSPACE_TABS_STORAGE_KEY,
+} from './lib/workspace-tabs-store'
 import { useDesktopWindowDrag } from './lib/window-drag'
 import { installWebInteraction } from './interaction'
 import {
@@ -205,6 +210,7 @@ const filesRoute = createRoute({
 const homeRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/home',
+  validateSearch: validateHomeSearch,
   component: Home,
 })
 
@@ -228,7 +234,7 @@ const libraryRoute = createRoute({
   component: LibraryScreen,
 })
 
-const LazyWorldScreen = lazy(() => import('./screens/world'))
+const LazyWorldScreen = lazyWithRecovery(() => import('./screens/world'))
 
 function WorldRouteScreen() {
   return (
@@ -270,6 +276,26 @@ const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
   '/remote-control': RemoteControlScreen,
   '/settings': Settings,
   '/files': Files,
+}
+
+// On a fresh desktop launch at root `/` with no query string and no restored session tabs,
+// land directly in the v3 Dual-Tier Focused Command Center (`/home`) instead of the legacy
+// 260px IM roster at `/` (while preserving explicit `/` links, deep links, and mobile `/`).
+if (
+  typeof window !== 'undefined' &&
+  (window.location.pathname === '/' || window.location.pathname === '') &&
+  !window.location.search &&
+  window.matchMedia('(min-width: 768px)').matches
+) {
+  let hasStoredTabs = false
+  try {
+    hasStoredTabs = Boolean(window.sessionStorage.getItem(WORKSPACE_TABS_STORAGE_KEY))
+  } catch {
+    hasStoredTabs = false
+  }
+  if (!hasStoredTabs) {
+    window.history.replaceState(null, '', '/home')
+  }
 }
 
 const router = createRouter({
@@ -725,6 +751,7 @@ function RemoteWindowRoot() {
 
 installWebInteraction()
 installAuthFetchInterceptor()
+installChunkErrorRecovery()
 
 const root = document.getElementById('root')
 if (!root) throw new Error('missing root')

@@ -1145,6 +1145,7 @@ fn read_local_group_row(r: &rusqlite::Row<'_>) -> Result<GroupView, rusqlite::Er
         visibility: GroupVisibility::InviteOnly,
         require_approval: false,
         is_default: is_system != 0,
+        is_account_mesh_all: false,
         owner_node_id: LOCAL_NODE_ID.to_owned(),
         owner_account_id: "local".to_owned(),
         member_count: (1 + agent_count.max(0)) as u64,

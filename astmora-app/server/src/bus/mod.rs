@@ -33,8 +33,9 @@ pub use notices::{
     ServiceNoticeStore,
 };
 pub use voice_call::{
-    NewVoiceCall, VoiceCallBroker, VoiceCallInvite, VoiceCallKind, VoiceCallStatus,
-    VoiceCallUrgency, DEFAULT_CALL_TIMEOUT_SECS, MAX_CALL_TIMEOUT_SECS, MIN_CALL_TIMEOUT_SECS,
+    NewPetProactiveCue, NewVoiceCall, PetProactiveCue, VoiceCallBroker, VoiceCallInvite,
+    VoiceCallKind, VoiceCallStatus, VoiceCallUrgency, DEFAULT_CALL_TIMEOUT_SECS,
+    MAX_CALL_TIMEOUT_SECS, MIN_CALL_TIMEOUT_SECS,
 };
 
 const DEFAULT_CHOICE_TIMEOUT_SECS: u64 = 300;
@@ -65,6 +66,10 @@ pub enum BusSignal {
     VoiceCall {
         event: &'static str,
         call: Box<VoiceCallInvite>,
+    },
+    /// Desktop-pet-only proactive spoken cue (consumed by `/api/live-control/ws`, ignored on `/ws`).
+    PetProactive {
+        cue: Box<PetProactiveCue>,
     },
     DeviceControl {
         payload: Value,
@@ -199,6 +204,17 @@ impl AttentionBus {
 
     pub fn voice_calls(&self) -> &VoiceCallBroker {
         &self.voice_calls
+    }
+
+    /// Emit a desktop-pet-only proactive speech cue without initiating a cross-device `voice_call`.
+    /// Only `/api/live-control/ws` forwards this signal; `/ws` (Android/Web) ignores it so mobile
+    /// devices never ring or pop up `IncomingCallActivity` on ambient check-ins or companion notices.
+    pub fn emit_pet_proactive(&self, req: NewPetProactiveCue) -> PetProactiveCue {
+        let cue = PetProactiveCue::from_new(req);
+        let _ = self.signals.send(BusSignal::PetProactive {
+            cue: Box::new(cue.clone()),
+        });
+        cue
     }
 
     /// Initiate a proactive outbound voice call to the owner's connected devices (Android/Web/Desktop).
@@ -1488,5 +1504,40 @@ fn call_user_tool_def() -> ToolDefinition {
                 }
             }
         }),
+    }
+}
+
+#[cfg(test)]
+mod pet_proactive_tests {
+    use super::*;
+
+    #[test]
+    fn emit_pet_proactive_does_not_create_voice_call() {
+        let bus = AttentionBus::in_memory().expect("bus");
+        let mut rx = bus.subscribe();
+        let cue = bus.emit_pet_proactive(NewPetProactiveCue {
+            agent_id: HUB_AGENT_ID.to_owned(),
+            agent_name: "傻妞".to_owned(),
+            session_id: "main".to_owned(),
+            reason: "主动对话 (idle_checkin)".to_owned(),
+            opening_line: "下午好，看你在琢磨 Paseo 呢。".to_owned(),
+            urgency: VoiceCallUrgency::Normal,
+        });
+        assert!(cue.id.starts_with("pet-proactive-"));
+        assert!(
+            bus.voice_calls().list_active().is_empty(),
+            "pet proactive cue must not register an active VoiceCall"
+        );
+        match rx.try_recv().expect("expected PetProactive signal") {
+            BusSignal::PetProactive { cue: got } => {
+                assert_eq!(got.id, cue.id);
+                assert_eq!(got.opening_line, "下午好，看你在琢磨 Paseo 呢。");
+            }
+            other => panic!("expected BusSignal::PetProactive, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "emit_pet_proactive must not emit any secondary VoiceCall signal"
+        );
     }
 }

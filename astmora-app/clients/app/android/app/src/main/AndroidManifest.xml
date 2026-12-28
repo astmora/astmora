@@ -73,6 +73,7 @@
             android:label="语音来电"
             android:launchMode="singleTop"
             android:showWhenLocked="true"
+            android:taskAffinity="ai.astmora.call"
             android:theme="@style/AppTheme.NoActionBar"
             android:turnScreenOn="true" />
 

@@ -10,6 +10,12 @@ export type MessagesRouteSearch = {
   line?: number
 }
 
+export type HomeRouteSearch = {
+  agent?: string
+  window?: string
+  group?: string
+}
+
 export type ContactsRouteSearch = {
   agent: string
 }
@@ -47,7 +53,7 @@ export type ExtRouteSearch = {
 
 export type RouteSearchMap = {
   '/': MessagesRouteSearch
-  '/home': Record<string, never>
+  '/home': HomeRouteSearch
   '/apps': AppsRouteSearch
   '/ext': ExtRouteSearch
   '/contacts': ContactsRouteSearch
@@ -114,6 +120,17 @@ function parsePluginTab(value: unknown): PluginWorkspaceTab | undefined {
     return value
   }
   return undefined
+}
+
+export function validateHomeSearch(search: Record<string, unknown>): HomeRouteSearch {
+  const agent = typeof search.agent === 'string' ? search.agent.trim() : ''
+  const window = typeof search.window === 'string' ? search.window.trim() : ''
+  const group = typeof search.group === 'string' ? search.group.trim() : ''
+  return {
+    ...(agent ? { agent } : {}),
+    ...(window ? { window } : {}),
+    ...(group ? { group } : {}),
+  }
 }
 
 export function validateMessagesSearch(search: Record<string, unknown>): MessagesRouteSearch {
@@ -240,6 +257,8 @@ export function validateRouteSearchForKey<K extends KeepAliveRouteKey>(
   switch (routeKey) {
     case '/':
       return validateMessagesSearch(record) as RouteSearchMap[K]
+    case '/home':
+      return validateHomeSearch(record) as RouteSearchMap[K]
     case '/contacts':
       return validateContactsSearch(record) as RouteSearchMap[K]
     case '/plugins':

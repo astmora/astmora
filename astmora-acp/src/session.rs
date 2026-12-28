@@ -653,7 +653,19 @@ impl LiveAcpSession {
         }
 
         if let Some(model) = desired_model {
-            if self.current_model.as_deref() != Some(model) {
+            let model_supported = self.discovered_caps.models.is_empty()
+                || self
+                    .discovered_caps
+                    .models
+                    .iter()
+                    .any(|m| m.id == model || m.name == model);
+            if !model_supported {
+                tracing::debug!(
+                    model,
+                    current = ?self.current_model,
+                    "skipping unsupported acp model override (likely residual API model name)"
+                );
+            } else if self.current_model.as_deref() != Some(model) {
                 let first = tokio::time::timeout(
                     Duration::from_secs(5),
                     self.rpc_call(

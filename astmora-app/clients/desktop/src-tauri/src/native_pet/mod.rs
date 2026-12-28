@@ -3583,6 +3583,45 @@ fn build_controller_inner(
                             };
                             set_whisper_styled(&mut s, &rf, &clipped, 7000, style);
                         }
+                        LiveInbound::PetProactive(cue) => {
+                            let already_handled = s
+                                .last_handled_call_id
+                                .as_deref()
+                                .is_some_and(|cid| cid == cue.id);
+                            let sleeping = matches!(s.reaction, Some((ReactionKind::Sleep, _)));
+                            let can_speak = !already_handled
+                                && s.pet_visible
+                                && !s.external_voice_busy
+                                && s.proactive_dialogue_enabled
+                                && s.tts_reply_enabled
+                                && s.voice_ready
+                                && !s.human_takeover
+                                && !sleeping
+                                && (matches!(s.voice_phase, VoicePhase::Idle | VoicePhase::Standby)
+                                    || (cue.urgency.eq_ignore_ascii_case("urgent")
+                                        && s.voice_mode == VoiceMode::LiveControl
+                                        && s.voice_phase == VoicePhase::Listening));
+                            let opening = if cue.opening_line.trim().is_empty() {
+                                cue.reason.clone()
+                            } else {
+                                cue.opening_line.clone()
+                            };
+                            if can_speak && !opening.trim().is_empty() {
+                                s.last_handled_call_id = Some(cue.id);
+                                start_proactive_voice_dialogue(
+                                    &mut s,
+                                    &rf,
+                                    None,
+                                    opening,
+                                    22,
+                                    true,
+                                );
+                                voice_dirty = true;
+                            } else if !already_handled && !opening.trim().is_empty() {
+                                s.last_handled_call_id = Some(cue.id);
+                                set_whisper_text(&mut s, &rf, &opening, 5500);
+                            }
+                        }
                         LiveInbound::VoiceCall { event, call } => {
                             if event == "ringing" {
                                 let already_handled = s
@@ -3762,7 +3801,9 @@ fn build_controller_inner(
                     || s.reaction.is_some()
                     || s.drag_down.is_some()
                     || s.human_takeover;
-                redraw_pet = s.pet_visible && s.screenshot_rx.is_none() && (high_fps || (s.tick_count % 3 == 0));
+                redraw_pet = s.pet_visible
+                    && s.screenshot_rx.is_none()
+                    && (high_fps || (s.tick_count % 6 == 0));
             }
 
             if !pet_visible_now {

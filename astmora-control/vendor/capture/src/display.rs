@@ -1023,6 +1023,50 @@ fn parse_drm_connector_entry(entry_name: &str) -> Option<(String, String)> {
     Some((card_num.to_string(), conn_name.to_string()))
 }
 
+fn env_configured_primary_drm_cards(drm_root: &Path) -> HashSet<String> {
+    let mut cards = HashSet::new();
+    if let Ok(raw) = std::env::var("WLR_DRM_DEVICES") {
+        for part in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved = std::fs::canonicalize(part).unwrap_or_else(|_| PathBuf::from(part));
+            if let Some(name) = resolved.file_name().and_then(|s| s.to_str()) {
+                if let Some(num) = name.strip_prefix("card") {
+                    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                        cards.insert(num.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("DRM_CARD") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let drm_dir = Path::new(trimmed).join("drm");
+            if let Ok(entries) = std::fs::read_dir(&drm_dir) {
+                for ent in entries.flatten() {
+                    if let Ok(name) = ent.file_name().into_string() {
+                        if let Some(num) = name.strip_prefix("card") {
+                            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                                cards.insert(num.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(num) = Path::new(trimmed)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("card"))
+            {
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                    cards.insert(num.to_string());
+                }
+            }
+        }
+    }
+    // Keep only cards that actually exist under drm_root.
+    cards.retain(|num| drm_root.join(format!("card{num}")).exists());
+    cards
+}
+
 fn drm_connector_sort_key(cand: &DrmCandidate, preferred_heads: &HashSet<String>) -> (u8, u8, u8, std::cmp::Reverse<u32>, String) {
     let lower = cand.head_name.to_ascii_lowercase();
     let card_match = u8::from(!preferred_heads.contains(&cand.card_num));
@@ -1066,7 +1110,7 @@ fn collect_drm_candidates(drm_root: &Path, active_names: &[String]) -> Vec<DrmCa
     let Ok(entries) = std::fs::read_dir(drm_root) else {
         return Vec::new();
     };
-    let mut preferred_cards = HashSet::new();
+    let mut connected_cards = HashSet::new();
     let mut raw = Vec::new();
     for entry in entries.flatten() {
         let Ok(entry_name) = entry.file_name().into_string() else {
@@ -1084,7 +1128,7 @@ fn collect_drm_candidates(drm_root: &Path, active_names: &[String]) -> Vec<DrmCa
         };
         let st = status.trim().to_ascii_lowercase();
         if st == "connected" || active_names.iter().any(|a| a.eq_ignore_ascii_case(&head_name)) {
-            preferred_cards.insert(card_num.clone());
+            connected_cards.insert(card_num.clone());
         }
         if st != "disconnected" {
             continue;
@@ -1108,6 +1152,15 @@ fn collect_drm_candidates(drm_root: &Path, active_names: &[String]) -> Vec<DrmCa
             status_path,
         });
     }
+    // On multi-GPU desktops where the compositor explicitly specifies a primary render GPU
+    // (`WLR_DRM_DEVICES` / `DRM_CARD`), prefer free connectors on that render GPU first to avoid
+    // contending with physical 4K display pipelines on another GPU and avoid cross-GPU copies.
+    let env_cards = env_configured_primary_drm_cards(drm_root);
+    let preferred_cards = if env_cards.iter().any(|c| raw.iter().any(|r| &r.card_num == c && r.has_render)) {
+        env_cards
+    } else {
+        connected_cards
+    };
     sort_drm_candidates(&mut raw, &preferred_cards);
     raw
 }

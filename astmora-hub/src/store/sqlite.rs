@@ -298,6 +298,13 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         )
         .map_err(map_sqlite_err)?;
     }
+    if !gcols.iter().any(|c| c == "is_account_mesh_all") {
+        conn.execute(
+            "ALTER TABLE groups ADD COLUMN is_account_mesh_all INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+    }
     conn.execute(
         "CREATE TABLE IF NOT EXISTS group_default_opt_outs (
             group_id     TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
@@ -1839,10 +1846,16 @@ impl HubStore for SqliteHubStore {
                     .map_err(map_sqlite_err)?;
                     tx.execute(
                         "UPDATE groups SET owner_account_id = ?2
-                         WHERE owner_node_id = ?1",
+                         WHERE owner_node_id = ?1 AND is_account_mesh_all = 0",
                         params![input.node_id, input.account_id],
                     )
                     .map_err(map_sqlite_err)?;
+                    super::sqlite_groups::merge_account_mesh_all_group_on_account_merge_sync(
+                        &tx,
+                        &existing.account_id,
+                        &input.account_id,
+                        &now,
+                    )?;
                     tx.execute(
                         "UPDATE pair_invites SET issuer_account_id = ?2
                          WHERE issuer_node_id = ?1",
@@ -1909,6 +1922,11 @@ impl HubStore for SqliteHubStore {
                 &now,
             )?;
             super::sqlite_groups::ensure_default_groups_for_node_sync(
+                &tx,
+                &input.node_id,
+                &now,
+            )?;
+            super::sqlite_groups::ensure_account_mesh_all_group_sync(
                 &tx,
                 &input.node_id,
                 &now,
@@ -1988,6 +2006,11 @@ impl HubStore for SqliteHubStore {
             }
 
             super::sqlite_groups::ensure_default_groups_for_node_sync(
+                &tx,
+                &input.node_id,
+                &now,
+            )?;
+            super::sqlite_groups::ensure_account_mesh_all_group_sync(
                 &tx,
                 &input.node_id,
                 &now,
@@ -2663,10 +2686,17 @@ impl HubStore for SqliteHubStore {
                     )
                     .map_err(map_sqlite_err)?;
                     tx.execute(
-                        "UPDATE groups SET owner_account_id = ?1 WHERE owner_account_id = ?2",
+                        "UPDATE groups SET owner_account_id = ?1
+                         WHERE owner_account_id = ?2 AND is_account_mesh_all = 0",
                         params![target_account_id, old_account_id],
                     )
                     .map_err(map_sqlite_err)?;
+                    super::sqlite_groups::merge_account_mesh_all_group_on_account_merge_sync(
+                        &tx,
+                        &old_account_id,
+                        &target_account_id,
+                        &now_str,
+                    )?;
                     tx.execute(
                         "UPDATE pair_invites SET issuer_account_id = ?1 WHERE issuer_account_id = ?2",
                         params![target_account_id, old_account_id],
@@ -2686,6 +2716,11 @@ impl HubStore for SqliteHubStore {
                     Some(&redeemer_node_id),
                     &now_str,
                     hub_sk.as_ref(),
+                )?;
+                super::sqlite_groups::ensure_account_mesh_all_group_sync(
+                    &tx,
+                    &redeemer_node_id,
+                    &now_str,
                 )?;
 
                 let ring_id = format!("ring_{}", &Uuid::new_v4().simple().to_string()[..12]);

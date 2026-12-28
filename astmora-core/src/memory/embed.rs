@@ -105,6 +105,24 @@ impl MemoryEmbedder {
     }
 
     pub fn from_env() -> Self {
+        let flag = first_nonempty_env(&["ASTMORA_EMBED_ENABLED", "ASTMORA_MEMORY_EMBED_ENABLED"])
+            .map(|s| s.to_ascii_lowercase());
+        if flag
+            .as_deref()
+            .is_some_and(|v| matches!(v, "0" | "false" | "off" | "no" | "disabled"))
+        {
+            return Self::disabled();
+        }
+        let explicit_enabled = flag
+            .as_deref()
+            .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "enabled"));
+        let cloud_only = first_nonempty_env(&["ASTMORA_LOCAL_MODELS_MODE"]).is_some_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "cloud_only" | "cloud" | "off" | "none" | "disabled"
+            )
+        });
+
         let endpoint =
             first_nonempty_env(&["ASTMORA_EMBED_ENDPOINT", "ASTMORA_MEMORY_EMBED_ENDPOINT"]);
         let model = first_nonempty_env(&["ASTMORA_EMBED_MODEL", "ASTMORA_MEMORY_EMBED_MODEL"]);
@@ -115,7 +133,13 @@ impl MemoryEmbedder {
             "ASTMORA_LLM_API_KEY",
         ]);
         let mut embedder = match (endpoint, model) {
-            (Some(ep), Some(m)) => Self::new(ep, m, api_key),
+            (Some(ep), Some(m)) => {
+                if cloud_only && !explicit_enabled && is_local_or_private_url(&ep) {
+                    Self::disabled()
+                } else {
+                    Self::new(ep, m, api_key)
+                }
+            }
             _ => Self::disabled(),
         };
         if let Some(raw_prefix) = first_raw_env(&[
@@ -309,6 +333,26 @@ fn resolve_embeddings_url(endpoint: &str) -> String {
     } else {
         format!("{trimmed}/embeddings")
     }
+}
+
+fn is_local_or_private_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".lan") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    false
 }
 
 fn first_nonempty_env(keys: &[&str]) -> Option<String> {

@@ -93,9 +93,29 @@ export function resolveRoutePageContext(
     title = routeDisplayTitle?.trim() || (agent ? `消息工作台 · ${agent}` : '消息工作台')
     subtitle = file ? `文件：${file}` : agent ? `对话对象：${agent}` : '主对话与协同工作区'
   } else if (path.startsWith('/home')) {
-    routeKind = 'home'
-    title = '首页'
-    subtitle = '工作台总览'
+    const agent = cleanString(search.agent)
+    const windowId = cleanString(search.window)
+    const groupId = cleanString(search.group)
+    if (groupId) {
+      routeKind = 'chat'
+      details['协作群聊'] = groupId
+      title = routeDisplayTitle?.trim() || `群聊 ${groupId.slice(0, 8)}`
+      subtitle = '多智能体协作群聊'
+    } else if (agent) {
+      routeKind = 'chat'
+      details['当前智能体'] = agent
+      if (windowId && windowId !== 'main') details['会话窗口'] = windowId
+      title = routeDisplayTitle?.trim() || agent
+      subtitle = `独立会话 · ${agent}`
+    } else {
+      routeKind = 'home'
+      title = routeDisplayTitle?.trim() || '指挥台 · 新会话'
+      subtitle = '新建对话与多智能体协作入口'
+    }
+  } else if (path.startsWith('/remote-control')) {
+    routeKind = 'other'
+    title = routeDisplayTitle?.trim() || '远程控制'
+    subtitle = '邀请码直连控机与设备协作'
   } else if (path.startsWith('/ext')) {
     routeKind = 'embedded-app'
     const entryId = cleanString(search.id)
@@ -423,6 +443,8 @@ export function pageBindingKey(ctx: PageContextSnapshot): string {
     if (project) return `project:${project}`
   }
   if (ctx.routeKind === 'chat') {
+    const group = cleanString(ctx.search.group)
+    if (group) return `group:${group}`
     const agent = cleanString(ctx.search.agent)
     if (agent) return `chat:${agent}`
   }

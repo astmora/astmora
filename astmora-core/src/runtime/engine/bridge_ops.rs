@@ -547,8 +547,32 @@ impl Runtime {
                 let scope = crate::domain::HubForkRole::plugin_capability(session.capability.as_deref())
                     .and_then(crate::capability::parse_capability_id);
                 let (_cancel_tx, mut cancel_rx) = watch::channel(false);
-                self.exec_mcp_call_scoped(agent, &session, args, &mut cancel_rx, scope)
-                    .await
+                let mut out = self
+                    .exec_mcp_call_scoped(agent, &session, args, &mut cancel_rx, scope)
+                    .await;
+                if action == "list_servers" && out.ok {
+                    if let Ok(mut parsed) = serde_json::from_str::<Value>(&out.content) {
+                        let empty_servers = parsed
+                            .get("servers")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty);
+                        if empty_servers
+                            && self
+                                .hidden_host_tools(agent, &session)
+                                .iter()
+                                .any(|t| t.name == "app_call")
+                        {
+                            if let Some(obj) = parsed.as_object_mut() {
+                                obj.insert(
+                                    "workbench_apps_hint".to_owned(),
+                                    json!("No external MCP servers mounted. Installed Astmora Workbench Apps (e.g. mijia-home, ops-studio, astmora-studio) are directly callable via mcp_call(action='call_host', tool_name='app_call', arguments={'action':'list'|'methods'|'call', ...}) without spawning a fork."),
+                                );
+                                out = ToolExecutionOutput::ok_json(parsed);
+                            }
+                        }
+                    }
+                }
+                out
             }
         }
     }

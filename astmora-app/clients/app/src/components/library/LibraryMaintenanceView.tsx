@@ -303,7 +303,7 @@ export function LibraryMaintenanceView({
       {/* Tab 1: Knowledge Governance & Health */}
       {tab === 'health' && (
         <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
-          <div className="mx-auto max-w-4xl space-y-6">
+          <div className="mx-auto max-w-[1360px] space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card p-4">
               <div className="flex flex-wrap gap-6 text-xs">
                 <div>
@@ -482,7 +482,7 @@ export function LibraryMaintenanceView({
       {/* Tab 3: Vector Reindex, Batch Media AI & Directory Sync */}
       {tab === 'index' && (
         <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
-          <div className="mx-auto max-w-3xl space-y-4">
+          <div className="mx-auto max-w-[1160px] space-y-4">
             <div className="rounded-2xl border border-border bg-card p-5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>

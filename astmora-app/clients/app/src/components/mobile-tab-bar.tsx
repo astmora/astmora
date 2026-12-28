@@ -17,6 +17,7 @@ export function MobileTabBar() {
   const navigate = useNavigate()
   const { pathname, search } = useRouterState({ select: (state) => state.location })
   const agent = typeof search.agent === 'string' ? search.agent : ''
+  const group = typeof (search as { group?: unknown }).group === 'string' ? (search as { group: string }).group : ''
   const fileClient = pathname.startsWith('/files') && typeof (search as { client?: unknown }).client === 'string'
     ? (search as { client: string }).client
     : ''
@@ -37,7 +38,7 @@ export function MobileTabBar() {
   const groupUnread = computeGroupUnreadSummary(groupsQuery.data)
   const totalMessagesUnread = noticeUnread + groupUnread.loudUnread
 
-  if ((pathname === '/' || pathname.startsWith('/contacts')) && agent) return null
+  if ((pathname === '/' || pathname.startsWith('/contacts') || pathname.startsWith('/home')) && (agent || group)) return null
 
   return (
     <nav

@@ -140,7 +140,7 @@ export function LibraryHomeView({
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-background">
-      <div className="mx-auto w-full max-w-5xl px-7 py-7">
+      <div className="mx-auto w-full max-w-[1520px] px-6 py-6 lg:px-8">
         {/* Top Clean Craft Header + Global Search */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>

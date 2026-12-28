@@ -53,6 +53,22 @@ class HubVoiceCallClientTest {
         assertTrue(url3.contains("continuous=true"))
         assertTrue(url3.contains("call_id=vcall-abc123"))
         assertTrue(url3.contains("opening_line="))
+
+        val url4 = HubVoiceCallClient.buildVoiceSessionWsUrl(
+            baseUrl = "http://192.168.31.110:8000",
+            deviceToken = "",
+            agentId = "intelligence-hub",
+            sessionId = "main",
+            voice = "vivian",
+            language = "zh",
+            originDeviceId = "android-native-xiaomi12s",
+            originDeviceName = "Xiaomi 12S Pro",
+            originPlatform = "android",
+            targetDeviceId = "workstation",
+        )
+        assertTrue(url4.contains("origin_device_id=android-native-xiaomi12s"))
+        assertTrue(url4.contains("origin_platform=android"))
+        assertTrue(url4.contains("target_device_id=workstation"))
     }
 
     @Test

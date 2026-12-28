@@ -72,6 +72,24 @@ async fn boot_server_node_with_client(
     device_name: &str,
     custom_client: Option<Arc<dyn LlmClient>>,
 ) -> TestServerNode {
+    boot_server_node_with_auth(hub_url, handle, device_name, custom_client, false).await
+}
+
+async fn boot_server_node_login_same_account(
+    hub_url: reqwest::Url,
+    handle: &str,
+    device_name: &str,
+) -> TestServerNode {
+    boot_server_node_with_auth(hub_url, handle, device_name, None, true).await
+}
+
+async fn boot_server_node_with_auth(
+    hub_url: reqwest::Url,
+    handle: &str,
+    device_name: &str,
+    custom_client: Option<Arc<dyn LlmClient>>,
+    login_existing: bool,
+) -> TestServerNode {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join(".data");
     let db_path = data_dir.join("test.db");
@@ -157,10 +175,17 @@ async fn boot_server_node_with_client(
 
     let kp = DeviceKeypair::generate(device_name);
     let client = astmora_mesh::HubClient::new(hub_url.clone(), kp.secret_key.clone()).unwrap();
-    let acc = client
-        .register_account(handle, "pass123456")
-        .await
-        .expect("register hub account");
+    let acc = if login_existing {
+        client
+            .login(handle, "pass123456")
+            .await
+            .expect("login existing hub account")
+    } else {
+        client
+            .register_account(handle, "pass123456")
+            .await
+            .expect("register hub account")
+    };
     client
         .register_device(&RegisterDeviceRequest {
             name: device_name.into(),
@@ -402,11 +427,16 @@ async fn group_collab_e2e_security_bell_and_xfer() {
             .all(|g| g["group_kind"] != "state_machine"),
         "legacy state_machine groups should no longer be seeded: {same_owner_groups:?}"
     );
-    let mesh_groups_count = same_owner_groups
+    let custom_mesh_groups_count = same_owner_groups
         .iter()
-        .filter(|g| g["group_kind"] == "mesh_e2ee")
+        .filter(|g| g["group_kind"] == "mesh_e2ee" && !g["is_account_mesh_all"].as_bool().unwrap_or(false))
         .count();
-    assert_eq!(mesh_groups_count, 1);
+    let auto_mesh_all_count = same_owner_groups
+        .iter()
+        .filter(|g| g["group_kind"] == "mesh_e2ee" && g["is_account_mesh_all"].as_bool().unwrap_or(false))
+        .count();
+    assert_eq!(custom_mesh_groups_count, 1);
+    assert_eq!(auto_mesh_all_count, 1);
 
     // 3c. WS Bell -> auto-sync `(W, S, L]` catch-up + injection-escaped `<untrusted_group_data>` envelope
     let posted = host_a
@@ -2590,4 +2620,191 @@ async fn group_dynamic_tools_coalescing_and_double_cursor_retry_e2e() {
     let _ = m1;
 
     groups.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_mesh_all_group_converges_e2ee_key_and_syncs_all_agents_across_same_account_devices()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = HubConfig::default();
+    cfg.db_path = Some(dir.path().join("hub.db"));
+    cfg.http_bind = "127.0.0.1:0".parse().unwrap();
+    cfg.relay_bind = "127.0.0.1:0".parse().unwrap();
+    cfg.allow_anonymous_enroll = true;
+    let hub = HubServer::start(cfg).await.expect("start hub");
+    let hub_url = hub.http_url();
+
+    // Boot 2 devices under the SAME account + 1 outsider under another account.
+    let node_a = boot_server_node(hub_url.clone(), "mesh_all_team", "WorkstationA").await;
+    let node_b =
+        boot_server_node_login_same_account(hub_url.clone(), "mesh_all_team", "LaptopB").await;
+    let node_c = boot_server_node(hub_url.clone(), "mesh_all_stranger", "OutsiderC").await;
+
+    // Seed additional agents on A and B (plus an internal governance agent that MUST be excluded).
+    let now = Utc::now();
+    let mut coder_a = AgentConfig::default_hub();
+    coder_a.id = "coder-a".into();
+    coder_a.name = "代码专家 A".into();
+    coder_a.description = "负责主站代码".into();
+    coder_a.is_hub = false;
+    coder_a.created_at = now;
+    coder_a.updated_at = now;
+    node_a.runtime.agents().create(coder_a).unwrap();
+
+    let mut gov_a = AgentConfig::default_hub();
+    gov_a.id = "audit-officer".into();
+    gov_a.name = "审校官".into();
+    gov_a.is_hub = false;
+    gov_a.created_at = now;
+    gov_a.updated_at = now;
+    node_a.runtime.agents().create(gov_a).unwrap();
+
+    let mut designer_b = AgentConfig::default_hub();
+    designer_b.id = "designer-b".into();
+    designer_b.name = "设计专家 B".into();
+    designer_b.description = "负责 UI 设计".into();
+    designer_b.is_hub = false;
+    designer_b.created_at = now;
+    designer_b.updated_at = now;
+    node_b.runtime.agents().create(designer_b).unwrap();
+
+    // 1. Reconcile A (owner) -> generates E2EE key, posts wrapped envelope for B, registers A's agents.
+    node_a.groups.reconcile_account_mesh_all_groups().await;
+    // 2. Reconcile B -> unwraps A's E2EE key automatically (zero manual invite!) and registers B's agents.
+    node_b.groups.reconcile_account_mesh_all_groups().await;
+
+    let meta_a = node_a.groups.list_groups_with_meta(None).await.unwrap();
+    let meta_b = node_b.groups.list_groups_with_meta(None).await.unwrap();
+    let grp_a = meta_a
+        .groups
+        .iter()
+        .find(|g| g.is_account_mesh_all)
+        .expect("A should list built-in account mesh-all group");
+    let grp_b = meta_b
+        .groups
+        .iter()
+        .find(|g| g.is_account_mesh_all)
+        .expect("B should list built-in account mesh-all group");
+    assert_eq!(grp_a.id, grp_b.id);
+    assert!(
+        meta_a.pinned_groups.contains(&grp_a.id),
+        "account mesh-all group should be pinned by default on A"
+    );
+    assert!(
+        meta_b.pinned_groups.contains(&grp_b.id),
+        "account mesh-all group should be pinned by default on B"
+    );
+
+    // Exact same 32B E2EE key converged across A and B with zero manual steps!
+    let key_a = node_a
+        .groups
+        .group_key_for(&grp_a.id)
+        .expect("A must hold E2EE key");
+    let key_b = node_b
+        .groups
+        .group_key_for(&grp_b.id)
+        .expect("B must hold E2EE key");
+    assert_eq!(key_a, key_b, "A and B must converge on the exact same E2EE key");
+
+    // Verify all eligible agents from BOTH A and B are registered in the shared group, and governance is excluded.
+    let agents_in_group = node_a.groups.list_agents(&grp_a.id).await.unwrap();
+    assert!(agents_in_group
+        .iter()
+        .any(|a| a.node_id == node_a.node_id && a.agent_id == HUB_AGENT_ID));
+    assert!(agents_in_group
+        .iter()
+        .any(|a| a.node_id == node_a.node_id && a.agent_id == "coder-a"));
+    assert!(agents_in_group
+        .iter()
+        .any(|a| a.node_id == node_b.node_id && a.agent_id == HUB_AGENT_ID));
+    assert!(agents_in_group
+        .iter()
+        .any(|a| a.node_id == node_b.node_id && a.agent_id == "designer-b"));
+    assert!(
+        !agents_in_group.iter().any(|a| a.agent_id == "audit-officer"),
+        "governance agents must never be synced into user-facing mesh-all group"
+    );
+
+    // 3. E2EE message posted on A is decrypted seamlessly on B!
+    node_a
+        .groups
+        .post_event(
+            &grp_a.id,
+            &PostGroupEventRequest {
+                kind: EVENT_MESSAGE.into(),
+                task_id: None,
+                body: "全员集合：开始多端协作".into(),
+                payload: json!({}),
+                mentions: vec![],
+                artifact: None,
+            },
+        )
+        .await
+        .unwrap();
+    let page_b = node_b
+        .groups
+        .list_events_readonly(&grp_b.id, 0, 50)
+        .await
+        .unwrap();
+    assert!(
+        page_b
+            .events
+            .iter()
+            .any(|e| e.kind == EVENT_MESSAGE && e.body == "全员集合：开始多端协作"),
+        "B must decrypt A's E2EE message automatically"
+    );
+
+    // 4. Turning off mesh_shared on designer-b removes it on next reconcile; adding reviewer-b adds it.
+    let mut prefs = astmora_server::mesh_agents::load_share_prefs(&node_b.config);
+    prefs.shared_overrides.insert("designer-b".into(), false);
+    astmora_server::mesh_agents::save_share_prefs(&node_b.config, &prefs).unwrap();
+
+    let mut reviewer_b = AgentConfig::default_hub();
+    reviewer_b.id = "reviewer-b".into();
+    reviewer_b.name = "评审专家 B".into();
+    reviewer_b.is_hub = false;
+    reviewer_b.created_at = now;
+    reviewer_b.updated_at = now;
+    node_b.runtime.agents().create(reviewer_b).unwrap();
+
+    node_b.groups.reconcile_account_mesh_all_groups().await;
+    let updated_agents = node_a.groups.list_agents(&grp_a.id).await.unwrap();
+    assert!(!updated_agents.iter().any(|a| a.agent_id == "designer-b"));
+    assert!(updated_agents
+        .iter()
+        .any(|a| a.node_id == node_b.node_id && a.agent_id == "reviewer-b"));
+
+    // 5. Same-account Mesh RPC key endpoint allows same-account peer and blocks cross-account peer.
+    let mut ok_req = Request::builder()
+        .uri(format!("/api/mesh/rpc/groups/{}/key", grp_a.id))
+        .body(Body::empty())
+        .unwrap();
+    ok_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: node_b.node_id.clone(),
+        account_id: node_a.account_id.clone(),
+        is_same_account: true,
+        is_same_mesh_group: true,
+        scopes: vec![SCOPE_GROUP.to_owned()],
+    });
+    let ok_resp = node_a.app.clone().oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    let mut bad_req = Request::builder()
+        .uri(format!("/api/mesh/rpc/groups/{}/key", grp_a.id))
+        .body(Body::empty())
+        .unwrap();
+    bad_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: node_c.node_id.clone(),
+        account_id: node_c.account_id.clone(),
+        is_same_account: false,
+        is_same_mesh_group: true,
+        scopes: vec![SCOPE_GROUP.to_owned(), SCOPE_WORKBENCH.to_owned()],
+    });
+    let bad_resp = node_a.app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+    node_a.groups.shutdown().await;
+    node_b.groups.shutdown().await;
+    node_c.groups.shutdown().await;
+    hub.shutdown().await;
 }

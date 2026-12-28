@@ -493,6 +493,7 @@ internal fun InteractiveAppIconTile(
     modifier: Modifier = Modifier,
     onLaunch: (LauncherAppEntry, View, Rect?) -> Unit,
     onLongPress: (LauncherAppEntry) -> Unit,
+    onLongPressWithBounds: ((LauncherAppEntry, Rect?) -> Unit)? = null,
     onDragStart: ((LauncherAppEntry) -> Unit)? = null,
     onDragMove: (() -> Unit)? = null,
     onDragEnd: (() -> Unit)? = null,
@@ -507,6 +508,7 @@ internal fun InteractiveAppIconTile(
     val currentEntry by rememberUpdatedState(entry)
     val currentOnLaunch by rememberUpdatedState(onLaunch)
     val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentOnLongPressWithBounds by rememberUpdatedState(onLongPressWithBounds)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
     val currentOnDragMove by rememberUpdatedState(onDragMove)
     val currentOnDragEnd by rememberUpdatedState(onDragEnd)
@@ -539,8 +541,20 @@ internal fun InteractiveAppIconTile(
         label = "iconPressAlpha",
     )
     // Store ONLY the LayoutCoordinates reference (non-State): ZERO boundsInRoot() matrix walks
-    // during 120Hz scrolling/swiping! Bounds are computed lazily ONLY at tap time to launch the app.
+    // during 120Hz scrolling/swiping! Bounds are computed lazily ONLY on tap or long-press.
     val latestCoordsRef = remember(entry.packageName) { arrayOfNulls<LayoutCoordinates>(1) }
+    fun captureRootBounds(): Rect? = latestCoordsRef[0]
+        ?.takeIf { it.isAttached }
+        ?.boundsInRoot()
+        ?.takeIf { it.width > 0f && it.height > 0f }
+        ?.let {
+            Rect(
+                it.left.roundToInt(),
+                it.top.roundToInt(),
+                it.right.roundToInt(),
+                it.bottom.roundToInt(),
+            )
+        }
 
     val highlightShape = remember { RoundedCornerShape(18.dp) }
     val mergeFolderShape = remember { RoundedCornerShape(20.dp) }
@@ -608,19 +622,7 @@ internal fun InteractiveAppIconTile(
                         if (tapCompleted) {
                             pressed = false
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val boundsSnapshot = latestCoordsRef[0]
-                                ?.takeIf { it.isAttached }
-                                ?.boundsInRoot()
-                                ?.takeIf { it.width > 0f && it.height > 0f }
-                                ?.let {
-                                    Rect(
-                                        it.left.roundToInt(),
-                                        it.top.roundToInt(),
-                                        it.right.roundToInt(),
-                                        it.bottom.roundToInt(),
-                                    )
-                                }
-                            currentOnLaunch(currentEntry, rootView, boundsSnapshot)
+                            currentOnLaunch(currentEntry, rootView, captureRootBounds())
                             return@awaitEachGesture
                         }
                         if (phase1Ended || !longPressReached) {
@@ -632,7 +634,12 @@ internal fun InteractiveAppIconTile(
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         if (!dragEnabled || currentOnDragStart == null) {
                             pressed = false
-                            currentOnLongPress(currentEntry)
+                            val withBounds = currentOnLongPressWithBounds
+                            if (withBounds != null) {
+                                withBounds(currentEntry, captureRootBounds())
+                            } else {
+                                currentOnLongPress(currentEntry)
+                            }
                             while (true) {
                                 val ev = awaitPointerEvent(PointerEventPass.Main)
                                 val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
@@ -651,7 +658,12 @@ internal fun InteractiveAppIconTile(
                             if (!ch.pressed) {
                                 pressed = false
                                 longPressArmed = false
-                                currentOnLongPress(currentEntry)
+                                val withBounds = currentOnLongPressWithBounds
+                                if (withBounds != null) {
+                                    withBounds(currentEntry, captureRootBounds())
+                                } else {
+                                    currentOnLongPress(currentEntry)
+                                }
                                 return@awaitEachGesture
                             }
                             val anchor = anchorAfterHold ?: ch.position.also { anchorAfterHold = it }

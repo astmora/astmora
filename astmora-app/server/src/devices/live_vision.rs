@@ -782,13 +782,18 @@ fn grounder_health_cache() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn invalidate_grounder_health_cache() {
+    if let Ok(mut cache) = grounder_health_cache().lock() {
+        cache.clear();
+    }
+}
+
 impl LocalVisualGrounder {
     pub fn from_env() -> Self {
-        let endpoint = std::env::var("ASTMORA_SCREEN_VLM_ENDPOINT")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_VISUAL_GROUNDER_ENDPOINT.to_owned());
+        // Never implicitly probe `127.0.0.1:11439` when unconfigured or disabled via
+        // `ASTMORA_SCREEN_VLM_ENABLED=false` / `ASTMORA_LOCAL_MODELS_MODE=cloud_only`.
+        let endpoint = crate::devices::live_text_screen::configured_vlm_endpoint()
+            .unwrap_or_default();
         let model = std::env::var("ASTMORA_SCREEN_VLM_MODEL")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -811,7 +816,14 @@ impl LocalVisualGrounder {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+    }
+
     pub async fn is_available(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
         if let Ok(cache) = grounder_health_cache().lock() {
             if let Some(&(checked_at, ok)) = cache.get(&self.endpoint) {
                 if checked_at.elapsed() < Duration::from_secs(15) {
@@ -819,8 +831,9 @@ impl LocalVisualGrounder {
                 }
             }
         }
+        let is_local = crate::http::audio::is_local_or_private_endpoint(&self.endpoint);
         let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(800));
-        if self.endpoint.contains("127.0.0.1") || self.endpoint.contains("localhost") {
+        if is_local {
             builder = builder.no_proxy();
         }
         let client = match builder.build() {
@@ -832,10 +845,10 @@ impl LocalVisualGrounder {
         if let Some(ref key) = self.api_key {
             rb = rb.bearer_auth(key);
         }
-        let ok = rb
-            .send()
-            .await
-            .is_ok_and(|resp| resp.status().is_success());
+        let ok = rb.send().await.is_ok_and(|resp| {
+            resp.status().is_success()
+                || (!is_local && matches!(resp.status().as_u16(), 400 | 401 | 403 | 404 | 405))
+        });
         if let Ok(mut cache) = grounder_health_cache().lock() {
             cache.insert(self.endpoint.clone(), (Instant::now(), ok));
         }
@@ -843,8 +856,11 @@ impl LocalVisualGrounder {
     }
 
     async fn infer_single_pass(&self, target: &str, jpeg_b64: &str) -> Result<RawGroundParse, String> {
+        if !self.is_enabled() {
+            return Err("视觉定位服务未启用".to_owned());
+        }
         let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(self.timeout_ms));
-        if self.endpoint.contains("127.0.0.1") || self.endpoint.contains("localhost") {
+        if crate::http::audio::is_local_or_private_endpoint(&self.endpoint) {
             builder = builder.no_proxy();
         }
         let client = builder

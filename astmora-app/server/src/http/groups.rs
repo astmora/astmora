@@ -354,6 +354,37 @@ pub async fn set_group_key(
     Ok(Json(json!({ "ok": true, "group_id": id })))
 }
 
+/// Same-account Mesh RPC: returns an ECDH-wrapped E2EE key envelope for the account's built-in
+/// 「组网全员协作群」 (`is_account_mesh_all = true`) so newly online devices decrypt immediately.
+pub async fn rpc_wrap_account_mesh_group_key(
+    Extension(groups): Extension<GroupManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let Some(peer) = crate::mesh::is_same_account_mesh_peer(req.extensions()) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许同账号 Astmora Mesh 设备拉取组网全员群密钥",
+        ));
+    };
+    let peer_node_id = peer.remote_node_id.trim().to_owned();
+    if peer_node_id.is_empty() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "缺少对端节点身份"));
+    }
+    let payload = groups
+        .wrap_account_mesh_all_key_for_same_account_peer(&id, &peer_node_id)
+        .await
+        .map_err(|e| {
+            let status = if e.contains("尚未持有") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            ApiError::new(status, e)
+        })?;
+    Ok(Json(payload))
+}
+
 pub async fn list_agents(
     Extension(groups): Extension<GroupManager>,
     Path(id): Path<String>,

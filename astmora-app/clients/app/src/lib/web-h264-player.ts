@@ -73,18 +73,18 @@ class WebGlFramePresenter {
 
   static tryCreate(canvas: HTMLCanvasElement, sharpen: boolean | number): WebGlFramePresenter | null {
     try {
-      const linuxWebKit = isLinuxWebKitGtk()
+      const webkitEngine = isLinuxWebKitGtk() || isAppleWebKit()
       const baseAttrs: WebGLContextAttributes = {
         alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
-        // On Linux WebKitGTK (XWayland + RadeonSI), `desynchronized: true` with
+        // On WebKit (Linux WebKitGTK / macOS WKWebView), `desynchronized: true` with
         // `preserveDrawingBuffer: false` races compositor swaps and flashes blank on odd VSync
         // ticks whenever the stream FPS (e.g. 30fps / VFR) is lower than the monitor refresh rate.
-        desynchronized: !linuxWebKit,
+        desynchronized: !webkitEngine,
         powerPreference: 'high-performance',
-        preserveDrawingBuffer: linuxWebKit,
+        preserveDrawingBuffer: webkitEngine,
       }
       const gl =
         canvas.getContext('webgl2', baseAttrs) ||
@@ -301,11 +301,26 @@ export function isLinuxWebKitGtk(): boolean {
   )
 }
 
+/**
+ * Apple WebKit (macOS Tauri WKWebView & Safari) decodes `<video>` MSE directly through CoreMedia /
+ * VideoToolbox -> IOSurface -> CoreAnimation with zero JS `texSubImage2D(VideoFrame)` copies or
+ * ANGLE/Metal WebGL2 shader overhead, avoiding heavy `WebKit.GPU` + `WindowServer` load.
+ */
+export function isAppleWebKit(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return (
+    /(Macintosh|Mac OS X|iPhone|iPad|iPod)/i.test(ua) &&
+    /AppleWebKit\//i.test(ua) &&
+    !/(Chrome|Chromium|Edg|OPR|Brave|Firefox|FxiOS|CriOS)/i.test(ua)
+  )
+}
+
 export function resolvePreferredH264Backend(
   preference: H264DecoderPreference,
   canWebCodecs: boolean,
   canMse: boolean,
-  linuxWebKitGtk = isLinuxWebKitGtk(),
+  preferMseWebKit = isLinuxWebKitGtk() || isAppleWebKit(),
 ): H264DecoderBackend {
   if (preference === 'mse') {
     return canMse ? 'mse' : canWebCodecs ? 'webcodecs' : 'none'
@@ -313,7 +328,7 @@ export function resolvePreferredH264Backend(
   if (preference === 'webcodecs') {
     return canWebCodecs ? 'webcodecs' : canMse ? 'mse' : 'none'
   }
-  if (linuxWebKitGtk && canMse) {
+  if (preferMseWebKit && canMse) {
     return 'mse'
   }
   return canWebCodecs ? 'webcodecs' : canMse ? 'mse' : 'none'
@@ -515,7 +530,7 @@ export class WebH264Player {
   private mseLastRateChangeAt = 0
   private mseRetriedPlayAfterData = false
   private mseLastWatchdogCheckAt = 0
-  private readonly mseAvoidPlaybackRateControl = isLinuxWebKitGtk()
+  private readonly mseAvoidPlaybackRateControl = isLinuxWebKitGtk() || isAppleWebKit()
   private avccScratch = { buf: new Uint8Array(65536) }
 
   constructor(
@@ -551,7 +566,7 @@ export class WebH264Player {
   }
 
   private computeCanvasBackingSize(fw: number, fh: number): [number, number] {
-    if (!this.glPresenter || typeof window === 'undefined') {
+    if (!this.glPresenter || typeof window === 'undefined' || isAppleWebKit()) {
       return [fw, fh]
     }
     const rect = this.canvas.getBoundingClientRect()

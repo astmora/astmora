@@ -147,6 +147,19 @@ test('resolveDefaultAgentForPage automatically binds ComfyUI page to comfyui-lea
   const libCtx = resolveRoutePageContext('/library', {})
   const libBind = resolveDefaultAgentForPage(libCtx, agents, 'intelligence-hub')
   assert.equal(libBind?.agentId, 'intelligence-hub')
+
+  const homeAgentCtx = resolveRoutePageContext('/home', { agent: 'proj-astmora', window: 'chat-1' }, '重构讨论')
+  assert.equal(homeAgentCtx.routeKind, 'chat')
+  assert.equal(homeAgentCtx.title, '重构讨论')
+  assert.equal(homeAgentCtx.details['当前智能体'], 'proj-astmora')
+  assert.equal(homeAgentCtx.details['会话窗口'], 'chat-1')
+  assert.equal(pageBindingKey(homeAgentCtx), 'chat:proj-astmora')
+  assert.equal(resolveDefaultAgentForPage(homeAgentCtx, agents, 'intelligence-hub')?.agentId, 'proj-astmora')
+
+  const homeGroupCtx = resolveRoutePageContext('/home', { group: 'lgrp_123' }, '研发协作群')
+  assert.equal(homeGroupCtx.routeKind, 'chat')
+  assert.equal(homeGroupCtx.title, '研发协作群')
+  assert.equal(pageBindingKey(homeGroupCtx), 'group:lgrp_123')
 })
 
 test('splitInjectedPageContext separates workbench page header from clean user question', () => {

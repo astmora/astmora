@@ -222,10 +222,38 @@ impl Default for DeviceTextScreenState {
 }
 
 pub fn configured_vlm_endpoint() -> Option<String> {
-    std::env::var("ASTMORA_SCREEN_VLM_ENDPOINT")
+    let flag = std::env::var("ASTMORA_SCREEN_VLM_ENABLED")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if flag
+        .as_deref()
+        .is_some_and(|v| matches!(v, "0" | "false" | "off" | "no" | "disabled"))
+    {
+        return None;
+    }
+    let explicit_enabled = flag
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "enabled"));
+    let cloud_only = std::env::var("ASTMORA_LOCAL_MODELS_MODE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "cloud_only" | "cloud" | "off" | "none" | "disabled"
+            )
+        });
+    let ep = std::env::var("ASTMORA_SCREEN_VLM_ENDPOINT")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    if cloud_only
+        && !explicit_enabled
+        && crate::http::audio::is_local_or_private_endpoint(&ep)
+    {
+        return None;
+    }
+    Some(ep)
 }
 
 pub fn configured_vlm_model() -> String {

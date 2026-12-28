@@ -17,7 +17,6 @@ import {
 } from 'lucide-react'
 import {
   Suspense,
-  lazy,
   useEffect,
   useMemo,
   useRef,
@@ -31,44 +30,45 @@ import { AppErrorBoundary } from '@/components/error-boundary'
 import { fetchPlugins } from '@/components/plugins/api'
 import type { ChangesSection } from '@/components/workbench-changes-pane'
 import type { WorkbenchFileMutation } from '@/components/workbench-files-pane'
+import { lazyWithRecovery } from '@/lib/lazy-recovery'
 import {
   collectPluginWorkbenchPanels,
   isWorkbenchPluginTabId,
 } from '@/lib/plugin-contributions'
 
-const AssistantPanel = lazy(() =>
+const AssistantPanel = lazyWithRecovery(() =>
   import('@/components/assistant-panel').then((m) => ({ default: m.AssistantPanel })),
 )
-const PluginAppFramePane = lazy(() =>
+const PluginAppFramePane = lazyWithRecovery(() =>
   import('@/components/plugins/plugin-app-frame-pane').then((m) => ({
     default: m.PluginAppFramePane,
   })),
 )
-const PluginHtmlSandboxPane = lazy(() =>
+const PluginHtmlSandboxPane = lazyWithRecovery(() =>
   import('@/components/plugins/plugin-html-sandbox-pane').then((m) => ({
     default: m.PluginHtmlSandboxPane,
   })),
 )
-const PluginNativeModulePane = lazy(() =>
+const PluginNativeModulePane = lazyWithRecovery(() =>
   import('@/components/plugins/plugin-native-module-pane').then((m) => ({
     default: m.PluginNativeModulePane,
   })),
 )
-const WorkbenchBrowserPane = lazy(() =>
+const WorkbenchBrowserPane = lazyWithRecovery(() =>
   import('@/components/workbench-browser-pane').then((m) => ({ default: m.WorkbenchBrowserPane })),
 )
-const WorkbenchChangesPane = lazy(() =>
+const WorkbenchChangesPane = lazyWithRecovery(() =>
   import('@/components/workbench-changes-pane').then((m) => ({ default: m.WorkbenchChangesPane })),
 )
-const WorkbenchFilesPane = lazy(() =>
+const WorkbenchFilesPane = lazyWithRecovery(() =>
   import('@/components/workbench-files-pane').then((m) => ({ default: m.WorkbenchFilesPane })),
 )
-const WorkbenchTerminalPane = lazy(() =>
+const WorkbenchTerminalPane = lazyWithRecovery(() =>
   import('@/components/workbench-terminal-pane').then((m) => ({
     default: m.WorkbenchTerminalPane,
   })),
 )
-const WorkbenchVirtualScreenPane = lazy(() =>
+const WorkbenchVirtualScreenPane = lazyWithRecovery(() =>
   import('@/components/workbench-virtual-screen-pane').then((m) => ({
     default: m.WorkbenchVirtualScreenPane,
   })),
@@ -542,95 +542,109 @@ export function RightWorkbench({
 
       {showAssistantTab && visited.has('assistant') && (
         <div className={effectiveTab === 'assistant' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <Suspense fallback={<PaneLoadingFallback label="正在加载助理面板…" />}>
-            <AssistantPanel
-              agentId={agentId}
-              coordinatorEnabled={coordinatorEnabled}
-              coordinatorWakeAt={coordinatorWakeAt}
-              visible={effectiveTab === 'assistant'}
-              onOpenCoordinator={() => onOpenCoordinator?.()}
-              onOpenFile={(path) => onSelectFile(path, 'file')}
-              onQuickReply={(text) => onQuickReply?.(text)}
-            />
-          </Suspense>
+          <AppErrorBoundary scope="panel" label="助理" resetKeys={[effectiveTab, agentId, sessionId]}>
+            <Suspense fallback={<PaneLoadingFallback label="正在加载助理面板…" />}>
+              <AssistantPanel
+                agentId={agentId}
+                coordinatorEnabled={coordinatorEnabled}
+                coordinatorWakeAt={coordinatorWakeAt}
+                visible={effectiveTab === 'assistant'}
+                onOpenCoordinator={() => onOpenCoordinator?.()}
+                onOpenFile={(path) => onSelectFile(path, 'file')}
+                onQuickReply={(text) => onQuickReply?.(text)}
+              />
+            </Suspense>
+          </AppErrorBoundary>
         </div>
       )}
 
       <div className={effectiveTab === 'process' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-        {processBody}
+        <AppErrorBoundary scope="panel" label="面板" resetKeys={[effectiveTab, agentId, sessionId]}>
+          {processBody}
+        </AppErrorBoundary>
       </div>
 
       {visited.has('changes') && (
         <div className={effectiveTab === 'changes' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <Suspense fallback={<PaneLoadingFallback label="正在加载变更面板…" />}>
-            <WorkbenchChangesPane
-              agentId={agentId}
-              sessionId={sessionId}
-              visible={effectiveTab === 'changes'}
-              section={changesSection}
-              onSectionChange={onChangesSectionChange}
-              onRewound={onRewound}
-              onWorktreesChanged={onWorktreesChanged}
-            />
-          </Suspense>
+          <AppErrorBoundary scope="panel" label="变更" resetKeys={[effectiveTab, agentId, sessionId]}>
+            <Suspense fallback={<PaneLoadingFallback label="正在加载变更面板…" />}>
+              <WorkbenchChangesPane
+                agentId={agentId}
+                sessionId={sessionId}
+                visible={effectiveTab === 'changes'}
+                section={changesSection}
+                onSectionChange={onChangesSectionChange}
+                onRewound={onRewound}
+                onWorktreesChanged={onWorktreesChanged}
+              />
+            </Suspense>
+          </AppErrorBoundary>
         </div>
       )}
 
       {visited.has('terminal') && (
         <div className={effectiveTab === 'terminal' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <Suspense fallback={<PaneLoadingFallback label="正在加载终端…" />}>
-            <WorkbenchTerminalPane
-              agentId={agentId}
-              workspace={workspace}
-              visible={effectiveTab === 'terminal'}
-            />
-          </Suspense>
+          <AppErrorBoundary scope="panel" label="终端" resetKeys={[effectiveTab, agentId, sessionId]}>
+            <Suspense fallback={<PaneLoadingFallback label="正在加载终端…" />}>
+              <WorkbenchTerminalPane
+                agentId={agentId}
+                workspace={workspace}
+                visible={effectiveTab === 'terminal'}
+              />
+            </Suspense>
+          </AppErrorBoundary>
         </div>
       )}
 
       {visited.has('browser') && (
         <div className={effectiveTab === 'browser' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <Suspense fallback={<PaneLoadingFallback label="正在加载内置浏览器…" />}>
-            <WorkbenchBrowserPane
-              agentId={agentId}
-              visible={effectiveTab === 'browser'}
-              onInsertContext={onInsertContext}
-              onQuickReply={onQuickReply}
-            />
-          </Suspense>
+          <AppErrorBoundary scope="panel" label="浏览器" resetKeys={[effectiveTab, agentId, sessionId]}>
+            <Suspense fallback={<PaneLoadingFallback label="正在加载内置浏览器…" />}>
+              <WorkbenchBrowserPane
+                agentId={agentId}
+                visible={effectiveTab === 'browser'}
+                onInsertContext={onInsertContext}
+                onQuickReply={onQuickReply}
+              />
+            </Suspense>
+          </AppErrorBoundary>
         </div>
       )}
 
       {visited.has('screen') && (
         <div className={effectiveTab === 'screen' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <Suspense fallback={<PaneLoadingFallback label="正在加载隔离屏…" />}>
-            <WorkbenchVirtualScreenPane
-              agentId={agentId}
-              workClient={workClient}
-              visible={effectiveTab === 'screen'}
-              onInsertContext={onInsertContext}
-            />
-          </Suspense>
+          <AppErrorBoundary scope="panel" label="隔离屏" resetKeys={[effectiveTab, agentId, sessionId]}>
+            <Suspense fallback={<PaneLoadingFallback label="正在加载隔离屏…" />}>
+              <WorkbenchVirtualScreenPane
+                agentId={agentId}
+                workClient={workClient}
+                visible={effectiveTab === 'screen'}
+                onInsertContext={onInsertContext}
+              />
+            </Suspense>
+          </AppErrorBoundary>
         </div>
       )}
 
       {visited.has('files') && (
         <div className={effectiveTab === 'files' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <Suspense fallback={<PaneLoadingFallback label="正在加载文件面板…" />}>
-            <WorkbenchFilesPane
-              agentId={agentId}
-              agentWorkspace={workspace}
-              agentRelRoot={agentRelRoot}
-              workClient={workClient}
-              activeFilePath={activeFilePath}
-              onSelectFile={onSelectFile}
-              onOpenInFilesApp={onOpenInFilesApp}
-              onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
-              onFileMutated={onFileMutated}
-              onBindWorkspace={onBindWorkspace}
-              visible={effectiveTab === 'files'}
-            />
-          </Suspense>
+          <AppErrorBoundary scope="panel" label="文件" resetKeys={[effectiveTab, agentId, sessionId]}>
+            <Suspense fallback={<PaneLoadingFallback label="正在加载文件面板…" />}>
+              <WorkbenchFilesPane
+                agentId={agentId}
+                agentWorkspace={workspace}
+                agentRelRoot={agentRelRoot}
+                workClient={workClient}
+                activeFilePath={activeFilePath}
+                onSelectFile={onSelectFile}
+                onOpenInFilesApp={onOpenInFilesApp}
+                onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+                onFileMutated={onFileMutated}
+                onBindWorkspace={onBindWorkspace}
+                visible={effectiveTab === 'files'}
+              />
+            </Suspense>
+          </AppErrorBoundary>
         </div>
       )}
 

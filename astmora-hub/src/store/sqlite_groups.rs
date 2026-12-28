@@ -24,18 +24,19 @@ use super::{
 
 pub(super) const GROUPS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS groups (
-    id               TEXT PRIMARY KEY,
-    name             TEXT NOT NULL,
-    description      TEXT NOT NULL DEFAULT '',
-    visibility       TEXT NOT NULL DEFAULT 'invite_only',
-    require_approval INTEGER NOT NULL DEFAULT 1,
-    is_default       INTEGER NOT NULL DEFAULT 0,
-    owner_node_id    TEXT NOT NULL REFERENCES devices(node_id),
-    owner_account_id TEXT NOT NULL REFERENCES accounts(id),
-    latest_seq       INTEGER NOT NULL DEFAULT 0,
-    last_summary_seq INTEGER NOT NULL DEFAULT 0,
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    visibility          TEXT NOT NULL DEFAULT 'invite_only',
+    require_approval    INTEGER NOT NULL DEFAULT 1,
+    is_default          INTEGER NOT NULL DEFAULT 0,
+    is_account_mesh_all INTEGER NOT NULL DEFAULT 0,
+    owner_node_id       TEXT NOT NULL REFERENCES devices(node_id),
+    owner_account_id    TEXT NOT NULL REFERENCES accounts(id),
+    latest_seq          INTEGER NOT NULL DEFAULT 0,
+    last_summary_seq    INTEGER NOT NULL DEFAULT 0,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS group_default_opt_outs (
@@ -271,6 +272,7 @@ fn read_group_row(r: &rusqlite::Row<'_>) -> Result<GroupView, rusqlite::Error> {
     let vis_s: String = r.get(3)?;
     let req_app: i64 = r.get(4)?;
     let is_def: i64 = r.get(12)?;
+    let is_mesh_all: i64 = r.get(13)?;
     Ok(GroupView {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -281,6 +283,7 @@ fn read_group_row(r: &rusqlite::Row<'_>) -> Result<GroupView, rusqlite::Error> {
         visibility: parse_visibility(&vis_s),
         require_approval: req_app != 0,
         is_default: is_def != 0,
+        is_account_mesh_all: is_mesh_all != 0,
         owner_node_id: r.get(5)?,
         owner_account_id: r.get(6)?,
         latest_seq: r.get(7)?,
@@ -300,7 +303,8 @@ fn fetch_group_sync(conn: &Connection, group_id: &str) -> Result<Option<GroupVie
                  FROM group_members gm
                  JOIN devices d ON d.node_id = gm.node_id
                  WHERE gm.group_id = g.id AND d.revoked_at IS NULL) AS member_count,
-                g.is_default
+                g.is_default,
+                g.is_account_mesh_all
          FROM groups g
          WHERE g.id = ?1",
         params![group_id],
@@ -308,6 +312,143 @@ fn fetch_group_sync(conn: &Connection, group_id: &str) -> Result<Option<GroupVie
     )
     .optional()
     .map_err(map_sqlite_err)
+}
+
+/// Ensures the account owning `node_id` has its built-in private E2EE 「组网全员协作群」
+/// (`is_account_mesh_all = 1`) and auto-enrolls all active devices under that account.
+/// Returns `Some((group_id, newly_enrolled_any))` when provisioned.
+pub(super) fn ensure_account_mesh_all_group_sync(
+    conn: &Connection,
+    node_id: &str,
+    now_str: &str,
+) -> Result<Option<(String, bool)>, StoreError> {
+    let account_id: Option<String> = conn
+        .query_row(
+            "SELECT account_id FROM devices WHERE node_id = ?1 AND revoked_at IS NULL",
+            params![node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    let Some(account_id) = account_id else {
+        return Ok(None);
+    };
+
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, owner_node_id FROM groups
+             WHERE owner_account_id = ?1 AND is_account_mesh_all = 1
+             ORDER BY created_at ASC LIMIT 1",
+            params![account_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    let (group_id, owner_node_id) = if let Some((id, owner)) = existing {
+        (id, owner)
+    } else {
+        let id = format!("grp_mesh_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        conn.execute(
+            "INSERT INTO groups
+                (id, name, description, visibility, require_approval, is_default, is_account_mesh_all,
+                 owner_node_id, owner_account_id, latest_seq, last_summary_seq, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'invite_only', 1, 0, 1, ?4, ?5, 0, 0, ?6, ?6)",
+            params![
+                id,
+                "组网全员协作群",
+                "同账号 Astmora Mesh 组网自动同步群：名下所有设备自动入群并同步全员智能体，端到端加密，多端消息一致。",
+                node_id,
+                account_id,
+                now_str,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        (id, node_id.to_owned())
+    };
+
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO group_members (group_id, node_id, role, speak_policy, joined_at)
+             SELECT ?1, d.node_id,
+                    CASE WHEN d.node_id = ?2 THEN 'owner' ELSE 'admin' END,
+                    'mention_only',
+                    ?3
+             FROM devices d
+             WHERE d.account_id = ?4 AND d.revoked_at IS NULL",
+            params![group_id, owner_node_id, now_str, account_id],
+        )
+        .map_err(map_sqlite_err)?;
+
+    replace_stale_same_machine_members_tx(conn, &group_id, node_id, now_str)?;
+
+    Ok(Some((group_id, inserted > 0)))
+}
+
+/// Keeps strictly one `is_account_mesh_all = 1` group per account when an anonymous `device_key`
+/// account is claimed or merged into `target_account_id`.
+pub(super) fn merge_account_mesh_all_group_on_account_merge_sync(
+    conn: &Connection,
+    old_account_id: &str,
+    target_account_id: &str,
+    now_str: &str,
+) -> Result<(), StoreError> {
+    if old_account_id == target_account_id {
+        return Ok(());
+    }
+    let old_gid: Option<String> = conn
+        .query_row(
+            "SELECT id FROM groups
+             WHERE owner_account_id = ?1 AND is_account_mesh_all = 1
+             ORDER BY created_at ASC LIMIT 1",
+            params![old_account_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    let Some(old_gid) = old_gid else {
+        return Ok(());
+    };
+    let target_has_one: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE owner_account_id = ?1 AND is_account_mesh_all = 1)",
+            params![target_account_id],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    if !target_has_one {
+        conn.execute(
+            "UPDATE groups SET owner_account_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![old_gid, target_account_id, now_str],
+        )
+        .map_err(map_sqlite_err)?;
+    } else {
+        let old_has_remaining_devices: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE account_id = ?1 AND revoked_at IS NULL)",
+                params![old_account_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        if !old_has_remaining_devices {
+            for sql in [
+                "DELETE FROM group_default_opt_outs WHERE group_id = ?1",
+                "DELETE FROM group_event_mentions WHERE group_id = ?1",
+                "DELETE FROM group_events WHERE group_id = ?1",
+                "DELETE FROM group_summaries WHERE group_id = ?1",
+                "DELETE FROM group_tasks WHERE group_id = ?1",
+                "DELETE FROM group_join_requests WHERE group_id = ?1",
+                "DELETE FROM group_files WHERE group_id = ?1",
+                "DELETE FROM group_agents WHERE group_id = ?1",
+                "DELETE FROM group_members WHERE group_id = ?1",
+                "DELETE FROM groups WHERE id = ?1",
+            ] {
+                conn.execute(sql, params![old_gid])
+                    .map_err(map_sqlite_err)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Silently enrolls an active device into every platform-default group (`is_default = 1`,
@@ -860,8 +1001,19 @@ impl SqliteHubStore {
                 Some(raw) => raw.trim().chars().take(500).collect::<String>(),
                 None => current.description.clone(),
             };
-            let next_vis = visibility_str(req.visibility.unwrap_or(current.visibility)).to_owned();
-            let next_req_approval = if req.require_approval.unwrap_or(current.require_approval) {
+            let next_vis = if current.is_account_mesh_all {
+                if req.visibility == Some(GroupVisibility::Public) {
+                    return Err(StoreError::Forbidden(
+                        "同账号组网全员群不可设为公开群".into(),
+                    ));
+                }
+                "invite_only".to_owned()
+            } else {
+                visibility_str(req.visibility.unwrap_or(current.visibility)).to_owned()
+            };
+            let next_req_approval = if current.is_account_mesh_all {
+                1i64
+            } else if req.require_approval.unwrap_or(current.require_approval) {
                 1i64
             } else {
                 0i64
@@ -890,6 +1042,11 @@ impl SqliteHubStore {
         self.run(move |conn| {
             let current = fetch_group_sync(conn, &group_id)?
                 .ok_or_else(|| StoreError::NotFound("group not found".into()))?;
+            if current.is_account_mesh_all {
+                return Err(StoreError::Forbidden(
+                    "同账号组网全员群不可标记为全平台默认群".into(),
+                ));
+            }
             if is_default
                 && (current.visibility != GroupVisibility::Public || current.require_approval)
             {
@@ -955,6 +1112,11 @@ impl SqliteHubStore {
         self.run(move |conn| {
             let group = fetch_group_sync(conn, &group_id)?
                 .ok_or_else(|| StoreError::NotFound("group not found".into()))?;
+            if group.is_account_mesh_all {
+                return Err(StoreError::Forbidden(
+                    "系统内置同账号组网全员群不可解散".into(),
+                ));
+            }
             let actor = fetch_member_sync(conn, &group_id, &actor_node_id, &now_str)?
                 .ok_or_else(|| StoreError::Forbidden("not a member of this group".into()))?;
             if actor.role != GroupMemberRole::Owner && group.owner_node_id != actor_node_id {
@@ -1020,28 +1182,31 @@ impl SqliteHubStore {
         let now_str = Utc::now().to_rfc3339();
         self.run(move |conn| {
             let _ = ensure_default_groups_for_node_sync(conn, &requester_node_id, &now_str);
+            let _ = ensure_account_mesh_all_group_sync(conn, &requester_node_id, &now_str);
             let sql = if public_only {
                 "SELECT g.id, g.name, g.description, g.visibility, g.require_approval,
                         g.owner_node_id, g.owner_account_id, g.latest_seq, g.last_summary_seq,
                         g.created_at, g.updated_at,
                         (SELECT COUNT(*) FROM group_members gm JOIN devices d ON d.node_id = gm.node_id
                          WHERE gm.group_id = g.id AND d.revoked_at IS NULL) AS member_count,
-                        g.is_default
+                        g.is_default,
+                        g.is_account_mesh_all
                  FROM groups g
                  WHERE g.visibility = 'public'
                     OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.node_id = ?1)
-                 ORDER BY g.is_default DESC, g.updated_at DESC"
+                 ORDER BY g.is_account_mesh_all DESC, g.is_default DESC, g.updated_at DESC"
             } else {
                 "SELECT g.id, g.name, g.description, g.visibility, g.require_approval,
                         g.owner_node_id, g.owner_account_id, g.latest_seq, g.last_summary_seq,
                         g.created_at, g.updated_at,
                         (SELECT COUNT(*) FROM group_members gm2 JOIN devices d ON d.node_id = gm2.node_id
                          WHERE gm2.group_id = g.id AND d.revoked_at IS NULL) AS member_count,
-                        g.is_default
+                        g.is_default,
+                        g.is_account_mesh_all
                  FROM groups g
                  JOIN group_members gm ON gm.group_id = g.id
                  WHERE gm.node_id = ?1
-                 ORDER BY g.is_default DESC, g.updated_at DESC"
+                 ORDER BY g.is_account_mesh_all DESC, g.is_default DESC, g.updated_at DESC"
             };
             let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
             let rows = stmt
@@ -1229,9 +1394,16 @@ impl SqliteHubStore {
                 }
             }
 
-            let is_default_group = fetch_group_sync(conn, &group_id)?
-                .map(|g| g.is_default)
-                .unwrap_or(false);
+            let group_meta = fetch_group_sync(conn, &group_id)?;
+            if group_meta
+                .as_ref()
+                .is_some_and(|g| g.is_account_mesh_all && target.account_id == g.owner_account_id)
+            {
+                return Err(StoreError::Forbidden(
+                    "系统内置同账号组网全员群不支持退群或移除同账号设备".into(),
+                ));
+            }
+            let is_default_group = group_meta.map(|g| g.is_default).unwrap_or(false);
 
             let tx = conn.transaction().map_err(map_sqlite_err)?;
             tx.execute(
@@ -1279,6 +1451,11 @@ impl SqliteHubStore {
             let now_str = Utc::now().to_rfc3339();
             let group = fetch_group_sync(conn, &group_id)?
                 .ok_or_else(|| StoreError::NotFound("group not found".into()))?;
+            if group.is_account_mesh_all && requester.account_id != group.owner_account_id {
+                return Err(StoreError::Forbidden(
+                    "同账号组网全员群仅限本账号设备自动加入，不支持跨账号申请".into(),
+                ));
+            }
 
             if fetch_member_sync(conn, &group_id, &requester.node_id, &now_str)?.is_some() {
                 return Err(StoreError::Conflict("already a member of this group".into()));

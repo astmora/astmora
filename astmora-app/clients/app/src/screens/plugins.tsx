@@ -46,8 +46,7 @@ import {
 } from '@/components/plugins/plugin-visuals'
 import { BlueprintsPane } from '@/components/skills/blueprints-pane'
 import { McpPane } from '@/components/skills/mcp-pane'
-import { Separator } from '@/components/ui/separator'
-import { SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
+import { SidebarTrigger } from '@/components/ui/sidebar'
 import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/lib/categories'
 import {
   appProvidesAgentCapabilities,
@@ -74,7 +73,6 @@ export function Plugins() {
   } = useTabRouteSearch('/plugins')
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const { open: sidebarOpen } = useSidebar()
 
   const activeTab: PluginTab = searchTab ?? 'plugins'
 
@@ -449,13 +447,7 @@ export function Plugins() {
         {/* LEFT SIDEBAR (md+) */}
         <aside className="hidden min-h-0 flex-col border-e border-border md:flex md:bg-panel">
           {/* Flush h-11 Header */}
-          <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3">
-            {!sidebarOpen && (
-              <>
-                <SidebarTrigger className="size-7 text-muted-foreground hover:text-foreground" />
-                <Separator orientation="vertical" className="h-3.5" />
-              </>
-            )}
+          <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border/70 px-3.5">
             <h2 className="text-sm font-medium text-foreground">能力中心</h2>
           </div>
 

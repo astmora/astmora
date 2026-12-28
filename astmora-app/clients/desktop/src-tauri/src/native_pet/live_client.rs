@@ -183,6 +183,24 @@ pub struct VoiceCallInvite {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize)]
+pub struct PetProactiveCue {
+    pub id: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub opening_line: String,
+    #[serde(default)]
+    pub urgency: String,
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum LiveInbound {
     Connected {
@@ -205,6 +223,7 @@ pub enum LiveInbound {
         event: String,
         call: VoiceCallInvite,
     },
+    PetProactive(PetProactiveCue),
     Notice {
         title: String,
         detail: String,
@@ -620,7 +639,7 @@ async fn run_client_loop(
                                             "device_id": dev,
                                             "trigger": trigger,
                                             "include_screen": true,
-                                            "initiate_call": true,
+                                            "speak_on_pet": true,
                                         });
                                         if let Some(ctx) = context
                                             .as_deref()
@@ -838,6 +857,16 @@ fn handle_server_json(raw: &str, in_tx: &std_mpsc::Sender<LiveInbound>) {
                 let _ = in_tx.send(LiveInbound::ConfirmResolved {
                     confirm_id: cid.to_owned(),
                 });
+            }
+        }
+        "pet_proactive" => {
+            if let Some(cue) = val
+                .get("cue")
+                .and_then(|v| serde_json::from_value::<PetProactiveCue>(v.clone()).ok())
+            {
+                if !cue.id.trim().is_empty() {
+                    let _ = in_tx.send(LiveInbound::PetProactive(cue));
+                }
             }
         }
         "voice_call" => {
@@ -1117,6 +1146,35 @@ mod tests {
             }
         });
         assert_eq!(summarize_command_result(&plan_res, true), "无需操作");
+    }
+
+    #[test]
+    fn parses_inbound_pet_proactive_ws_frames() {
+        let (tx, rx) = std_mpsc::channel();
+        let raw = json!({
+            "type": "pet_proactive",
+            "cue": {
+                "id": "pet-proactive-123",
+                "agent_id": "intelligence-hub",
+                "agent_name": "傻妞",
+                "session_id": "main",
+                "reason": "主动对话 (idle_checkin)",
+                "opening_line": "下午好，看你在琢磨 Paseo 呢，要不要我帮你查查它底细？",
+                "urgency": "normal"
+            }
+        })
+        .to_string();
+        handle_server_json(&raw, &tx);
+        match rx.try_recv().expect("expected PetProactive event") {
+            LiveInbound::PetProactive(cue) => {
+                assert_eq!(cue.id, "pet-proactive-123");
+                assert_eq!(
+                    cue.opening_line,
+                    "下午好，看你在琢磨 Paseo 呢，要不要我帮你查查它底细？"
+                );
+            }
+            other => panic!("unexpected inbound event: {other:?}"),
+        }
     }
 
     #[test]

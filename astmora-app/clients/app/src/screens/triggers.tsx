@@ -805,7 +805,7 @@ export function TriggersScreen() {
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
-        <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
+        <div className="mx-auto flex w-full max-w-[1680px] flex-col gap-4">
           {/* Summary stat strip */}
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <div className="rounded-xl border border-border/70 bg-card px-3.5 py-2.5">
@@ -1218,7 +1218,7 @@ export function TriggersScreen() {
                   <h2 className="text-xs font-medium text-muted-foreground">
                     系统内置周期触发 ({filteredSystemBuiltins.length})
                   </h2>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
                     {filteredSystemBuiltins.map((b) => (
                       <div
                         key={b.id}

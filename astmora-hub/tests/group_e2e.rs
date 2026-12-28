@@ -1211,3 +1211,112 @@ async fn group_typing_relays_over_bell_ws_and_catchup_snapshot() {
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn account_mesh_all_group_auto_enrolls_same_account_and_blocks_cross_account() {
+    let hub = start_test_hub().await;
+    let hub_url = hub.http_url();
+
+    // Device A registers account -> automatically gets built-in private account mesh-all group.
+    let kp_a = DeviceKeypair::generate("WorkstationA");
+    let dev_a = HubClient::new(hub_url.clone(), kp_a.secret_key).unwrap();
+    dev_a.register_account("mesh_all_owner", "pass123456").await.unwrap();
+    dev_a
+        .register_device(&RegisterDeviceRequest {
+            name: "WorkstationA".into(),
+            legacy_device_id: None,
+            machine_id: Some("machine-a".into()),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "1.0.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+
+    let groups_a = dev_a.list_groups(None).await.unwrap().groups;
+    let mesh_all_a = groups_a
+        .iter()
+        .find(|g| g.is_account_mesh_all)
+        .expect("Device A should auto-receive its account mesh-all group");
+    assert!(mesh_all_a.id.starts_with("grp_mesh_"));
+    assert_eq!(mesh_all_a.visibility, GroupVisibility::InviteOnly);
+    assert!(mesh_all_a.require_approval);
+    assert!(!mesh_all_a.is_default);
+
+    // Device B logs into the SAME account -> auto-enrolled into the exact same group as admin.
+    let kp_b = DeviceKeypair::generate("LaptopB");
+    let dev_b = HubClient::new(hub_url.clone(), kp_b.secret_key).unwrap();
+    dev_b.login("mesh_all_owner", "pass123456").await.unwrap();
+    dev_b
+        .register_device(&RegisterDeviceRequest {
+            name: "LaptopB".into(),
+            legacy_device_id: None,
+            machine_id: Some("machine-b".into()),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            app_version: "1.0.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+
+    let groups_b = dev_b.list_groups(None).await.unwrap().groups;
+    let mesh_all_b = groups_b
+        .iter()
+        .find(|g| g.is_account_mesh_all)
+        .expect("Device B should see the exact same account mesh-all group");
+    assert_eq!(mesh_all_a.id, mesh_all_b.id);
+    assert_eq!(
+        groups_b.iter().filter(|g| g.is_account_mesh_all).count(),
+        1,
+        "account must have strictly one mesh-all group"
+    );
+
+    let members = dev_a.list_group_members(&mesh_all_a.id).await.unwrap().members;
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().any(|m| m.node_id == dev_a.node_id().to_string() && m.role == GroupMemberRole::Owner));
+    assert!(members.iter().any(|m| m.node_id == dev_b.node_id().to_string() && m.role == GroupMemberRole::Admin));
+
+    // Built-in account mesh-all group cannot be dissolved, left, or publicized.
+    assert!(dev_a.delete_group(&mesh_all_a.id).await.is_err());
+    assert!(dev_b
+        .remove_group_member(&mesh_all_a.id, &dev_b.node_id().to_string())
+        .await
+        .is_err());
+    assert!(dev_a
+        .update_group(
+            &mesh_all_a.id,
+            &astmora_mesh::proto::UpdateGroupRequest {
+                visibility: Some(GroupVisibility::Public),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err());
+    // Renaming is still permitted.
+    let renamed = dev_b
+        .update_group(
+            &mesh_all_a.id,
+            &astmora_mesh::proto::UpdateGroupRequest {
+                name: Some("我的组网全员群".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "我的组网全员群");
+    assert_eq!(renamed.visibility, GroupVisibility::InviteOnly);
+
+    // Cross-account device C cannot discover or request to join A&B's account mesh-all group.
+    let dev_c = register_user_device(&hub, "mesh_all_outsider", "OutsiderC").await;
+    let public_c = dev_c.list_groups(Some("public")).await.unwrap().groups;
+    assert!(!public_c.iter().any(|g| g.id == mesh_all_a.id));
+    assert!(dev_c.get_group(&mesh_all_a.id).await.is_err());
+    assert!(dev_c
+        .request_join_group(&mesh_all_a.id, "let me in")
+        .await
+        .is_err());
+
+    hub.shutdown().await;
+}

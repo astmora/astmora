@@ -528,6 +528,7 @@ export function PetWindowScreen() {
             active?: boolean
             event?: LivePlannerEventPayload | string
             call?: { call_id?: string; opening_line?: string; reason?: string }
+            cue?: { id?: string; opening_line?: string; reason?: string }
             notice?: {
               id?: string
               title?: string
@@ -560,6 +561,18 @@ export function PetWindowScreen() {
             if (busy && micActiveRef.current) {
               voiceClientRef.current?.disableMicrophone()
               setMicActive(false)
+            }
+          } else if (msg.type === 'pet_proactive' && msg.cue?.id) {
+            const cueId = msg.cue.id
+            const opening = (msg.cue.opening_line || msg.cue.reason || '').trim()
+            if (
+              cueId !== lastHandledCallIdRef.current &&
+              opening &&
+              !externalVoiceBusyRef.current &&
+              !micActiveRef.current
+            ) {
+              lastHandledCallIdRef.current = cueId
+              ensureSession({ startMic: true, openingLine: opening })
             }
           } else if (msg.type === 'voice_call' && msg.event === 'ringing' && msg.call?.call_id) {
             const cid = msg.call.call_id

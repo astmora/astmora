@@ -4992,6 +4992,127 @@ export async function upsertConfigItem(input: UpsertConfigItemInput): Promise<Co
   return parsed
 }
 
+export async function batchUpsertConfigItems(
+  items: UpsertConfigItemInput[],
+): Promise<{ updatedCount: number }> {
+  const response = await fetch(apiUrl('/api/config/batch'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '批量保存配置失败'))
+  const body = (await response.json()) as Row
+  return {
+    updatedCount: typeof body.updated_count === 'number' ? body.updated_count : items.length,
+  }
+}
+
+export type CapabilityRunMode = 'local' | 'cloud' | 'disabled'
+export type CapabilityToggleValue = 'auto' | 'true' | 'false'
+
+export type CapabilityStatusItem = {
+  enabled: boolean
+  toggle: CapabilityToggleValue
+  configured: boolean
+  available: boolean
+  mode: CapabilityRunMode
+  endpointHost: string | null
+  model: string | null
+  fallback?: string
+}
+
+export type VoiceCapabilityStatus = CapabilityStatusItem & {
+  asrConfigured: boolean
+  ttsConfigured: boolean
+  asrMode: 'auto' | 'http' | 'stream_ws'
+  transport: 'stream_ws' | 'http' | 'tts_only' | null
+  asrModel: string | null
+  asrEndpointHost: string | null
+  ttsModel: string | null
+  ttsVoice: string | null
+  ttsEndpointHost: string | null
+  fastLane: string
+  reasoningEffort: string
+}
+
+export type SystemCapabilitiesSnapshot = {
+  localModelsMode: 'auto' | 'cloud_only'
+  capabilities: {
+    voice: VoiceCapabilityStatus
+    decisionRouter: CapabilityStatusItem
+    embedding: CapabilityStatusItem
+    reranker: CapabilityStatusItem
+    screenVlm: CapabilityStatusItem
+    visualMotor: CapabilityStatusItem
+  }
+}
+
+function parseCapabilityMode(raw: unknown): CapabilityRunMode {
+  return raw === 'local' || raw === 'cloud' ? raw : 'disabled'
+}
+
+function parseCapabilityToggle(raw: unknown): CapabilityToggleValue {
+  return raw === 'true' || raw === 'false' ? raw : 'auto'
+}
+
+function parseCapabilityItem(raw: unknown): CapabilityStatusItem {
+  const row = (raw && typeof raw === 'object' ? raw : {}) as Row
+  return {
+    enabled: Boolean(row.enabled),
+    toggle: parseCapabilityToggle(row.toggle),
+    configured: Boolean(row.configured),
+    available: Boolean(row.available),
+    mode: parseCapabilityMode(row.mode),
+    endpointHost: typeof row.endpoint_host === 'string' ? row.endpoint_host : null,
+    model: typeof row.model === 'string' ? row.model : null,
+    fallback: typeof row.fallback === 'string' ? row.fallback : undefined,
+  }
+}
+
+export async function loadSystemCapabilities(probe = false): Promise<SystemCapabilitiesSnapshot> {
+  const qs = probe ? '?probe=true' : ''
+  const response = await fetch(apiUrl(`/api/system/capabilities${qs}`), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(await readError(response, '系统能力状态读取失败'))
+  const body = (await response.json()) as Row
+  const caps = (body.capabilities && typeof body.capabilities === 'object' ? body.capabilities : {}) as Row
+  const v = (caps.voice && typeof caps.voice === 'object' ? caps.voice : {}) as Row
+  const asrModeRaw = typeof v.asr_mode === 'string' ? v.asr_mode : 'auto'
+  const asrMode: VoiceCapabilityStatus['asrMode'] =
+    asrModeRaw === 'http' || asrModeRaw === 'stream_ws' ? asrModeRaw : 'auto'
+  const transportRaw = typeof v.transport === 'string' ? v.transport : null
+  const transport: VoiceCapabilityStatus['transport'] =
+    transportRaw === 'stream_ws' || transportRaw === 'http' || transportRaw === 'tts_only'
+      ? transportRaw
+      : null
+  return {
+    localModelsMode: body.local_models_mode === 'cloud_only' ? 'cloud_only' : 'auto',
+    capabilities: {
+      voice: {
+        ...parseCapabilityItem(v),
+        asrConfigured: Boolean(v.asr_configured),
+        ttsConfigured: Boolean(v.tts_configured),
+        asrMode,
+        transport,
+        asrModel: typeof v.asr_model === 'string' ? v.asr_model : null,
+        asrEndpointHost: typeof v.asr_endpoint_host === 'string' ? v.asr_endpoint_host : null,
+        ttsModel: typeof v.tts_model === 'string' ? v.tts_model : null,
+        ttsVoice: typeof v.tts_voice === 'string' ? v.tts_voice : null,
+        ttsEndpointHost: typeof v.tts_endpoint_host === 'string' ? v.tts_endpoint_host : null,
+        fastLane: typeof v.fast_lane === 'string' ? v.fast_lane : 'greeting_only',
+        reasoningEffort: typeof v.reasoning_effort === 'string' ? v.reasoning_effort : 'low',
+      },
+      decisionRouter: parseCapabilityItem(caps.decision_router),
+      embedding: parseCapabilityItem(caps.embedding),
+      reranker: parseCapabilityItem(caps.reranker),
+      screenVlm: parseCapabilityItem(caps.screen_vlm),
+      visualMotor: parseCapabilityItem(caps.visual_motor),
+    },
+  }
+}
+
 export async function importConfigDotenv(input: {
   dotenv: string
   category?: string
@@ -5761,6 +5882,7 @@ export type GroupView = {
   visibility: GroupVisibility
   require_approval: boolean
   is_default?: boolean
+  is_account_mesh_all?: boolean
   group_kind?: GroupKind
   state_machine_kind?: string | null
   target_agent_id?: string | null

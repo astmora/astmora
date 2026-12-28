@@ -1,212 +1,269 @@
-import { Select } from '@/components/ui/select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
-  AlarmClock,
-  ArrowUpRight,
-  BellRing,
-  BookmarkPlus,
+  ArrowUp,
   Check,
-  Compass,
-  Cpu,
-  Database,
-  ExternalLink,
-  Folder,
-  Globe,
-  LayoutGrid,
-  LocateFixed,
-  MessageSquare,
-  Minus,
-  MoonStar,
+  ChevronDown,
+  GitBranch,
+  Loader2,
+  Mic,
+  Monitor,
+  Paperclip,
   Plus,
-  Puzzle,
-  RefreshCw,
   Search,
-  Send,
+  ShieldAlert,
   ShieldCheck,
-  Sparkles,
-  Sun,
-  Sunset,
-  Trash2,
+  Smartphone,
+  Users,
   X,
 } from 'lucide-react'
-import { type FormEvent, useEffect, useMemo, useState } from 'react'
+import {
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 
 import {
   type Agent,
-  createSchedule,
-  getBoardSnapshot,
+  type AgentWindow,
+  type SecurityPermissionMode,
+  type UploadedChatFile,
+  composeAttachmentMessage,
   getHubGatekeeper,
+  getSecurityPolicy,
   listAgents,
+  listGroups,
   listLlmProviders,
   loadModelCatalog,
-  listServiceNotices,
-  SERVICE_NOTICES_ID,
+  openWindow,
+  postGroupMessage,
+  saveModel,
+  saveReasoning,
+  saveWindowWorkClient,
+  updateSecurityPolicy,
+  uploadChatFile,
 } from '@/api'
-import { listClients } from '@/client'
-import { resolveLlmReadiness } from '@/lib/llm-readiness'
-import { LlmSetupBanner } from '@/components/llm-setup-banner'
-import { HubGatekeeperDialog } from '@/components/home/hub-gatekeeper-dialog'
+import { listClients, type WorkClient } from '@/client'
+import { AstmoraRobotAvatar } from '@/components/astmora-robot-avatar'
 import { openCommandMenu } from '@/components/command-menu'
-import {
-  ActivityWaveChart,
-  DayRhythmArc,
-  LiveTopologyMap,
-  ProgressArcGauge,
-} from '@/components/home/home-visuals'
-import { api as libraryApi } from '@/components/library/api'
-import { fetchPlugins } from '@/components/plugins/api'
-import { fetchTriggersOverview } from '@/components/triggers/api'
+import { GroupChatPane } from '@/components/group-chat-pane'
+import { HubGatekeeperDialog } from '@/components/home/hub-gatekeeper-dialog'
+import { LlmSetupBanner } from '@/components/llm-setup-banner'
 import { SidebarTrigger } from '@/components/ui/sidebar'
-import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
-import { deviceId } from '@/device'
-import {
-  type HomeCanvasMode,
-  type HomeShortcut,
-  type HomeShortcutKind,
-  type HomeTodoFilter,
-  type HomeTodoItem,
-  loadHomeCanvasMode,
-  loadHomeNote,
-  loadHomeShortcuts,
-  loadHomeTodos,
-  saveHomeCanvasMode,
-  saveHomeNote,
-  saveHomeShortcuts,
-  saveHomeTodos,
-} from '@/lib/home-store'
+import { VoiceCallDialog } from '@/components/voice-call-dialog'
+import { queueLauncherPrompt } from '@/lib/launcher-handoff'
+import { resolveLlmReadiness } from '@/lib/llm-readiness'
+import { isCleanHumanSessionWindow } from '@/lib/recent-sessions'
+import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
+import { useIsTabActive, useTabRouteSearch } from '@/lib/tab-route-context'
 import { cleanAgentName, sortAgents } from '@/people'
-import { activeSpaceSummary, apiUrl, SPACE_SWITCHED_EVENT } from '@/server-base'
+import { Messages } from '@/screens/messages'
+import { SPACE_SWITCHED_EVENT } from '@/server-base'
 
-type LibraryHealthSummary = {
-  embedder?: string
-  llm_model?: string
-  core_memory_stats?: {
-    active_hot?: number
-    active_archive?: number
-    pinned?: number
-    embedded_active?: number
-  }
-  stats?: {
-    kb_active_docs?: number
-    kb_collections?: number
-    media_total_assets?: number
-  }
-}
+type LauncherPopover = 'agent' | 'session' | 'effort' | 'device' | 'security' | null
 
-const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
+const NEW_SESSION_VALUE = '__new__'
 
-const SUGGESTED_TODOS = ['整理今日工作重点', '检查在线设备与运行状态']
-
-function pad2(n: number) {
-  return String(Math.max(0, Math.floor(n))).padStart(2, '0')
-}
-
-function getGreetingInfo(now: Date) {
+function getTimeGreeting(now: Date): string {
   const h = now.getHours()
-  if (h >= 5 && h < 12) {
-    return { en: '早安，开启高效一天', zh: '早安', phase: '上午时段', icon: 'morning' as const }
-  }
-  if (h >= 12 && h < 18) {
-    return { en: '午安，工作进行中', zh: '午安', phase: '午后时段', icon: 'afternoon' as const }
-  }
-  return { en: '晚安，注意休息', zh: '晚安', phase: '夜间时段', icon: 'evening' as const }
+  if (h >= 5 && h < 12) return '早安，今天准备处理什么？'
+  if (h >= 12 && h < 18) return '午安，今天准备处理什么？'
+  return '晚安，今天准备处理什么？'
 }
 
-function formatScheduleTime(iso: string): string {
-  if (!iso) return ''
-  const parsed = new Date(iso)
-  if (Number.isNaN(parsed.getTime())) return ''
-  return `${pad2(parsed.getHours())}:${pad2(parsed.getMinutes())}`
+function effortDisplay(effort: string): string {
+  if (effort === 'max') return '最深'
+  if (effort === 'high') return '深度'
+  return '均衡'
 }
 
-function resolveSpaceKey() {
-  const space = activeSpaceSummary()
-  return {
-    id: space.daemonId || (space.isRemote ? space.url : 'local'),
-    name: space.name,
-    isRemote: space.isRemote,
-  }
+function securityDisplay(mode: SecurityPermissionMode): string {
+  if (mode === 'read_only') return '只读模式'
+  if (mode === 'danger_full_access') return '完全权限'
+  return '工作区可写'
 }
 
-async function dispatchAgentPrompt(agentId: string, message: string) {
-  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agentId)}/chat`), {
-    method: 'POST',
-    headers: {
-      accept: 'text/event-stream',
-      'content-type': 'application/json',
-      'x-astmora-device': deviceId(),
-    },
-    body: JSON.stringify({
-      message,
-      session_id: 'main',
-      interrupt: false,
-    }),
-  })
-  if (!response.ok) {
-    const detail = (await response.text()).trim()
-    throw new Error(detail || `发送失败 (HTTP ${response.status})`)
-  }
-  void response.body?.cancel().catch(() => undefined)
+function windowDisplayTitle(win: AgentWindow): string {
+  const raw = (win.title || '').trim()
+  if (raw) return raw
+  if (win.id === 'main') return '主会话'
+  return win.id
+}
+
+function shortModelName(model: string): string {
+  const clean = model.trim()
+  if (!clean) return ''
+  const parts = clean.split('/')
+  const tail = parts[parts.length - 1] || clean
+  return tail.length > 20 ? `${tail.slice(0, 18)}…` : tail
 }
 
 export function Home() {
+  const {
+    agent: routeAgent = '',
+    window: routeWindow = '',
+    group: routeGroup = '',
+  } = useTabRouteSearch('/home')
+
+  if (routeGroup) {
+    return <StandaloneGroupView groupId={routeGroup} />
+  }
+  if (routeAgent) {
+    return (
+      <Messages
+        standalone={{
+          agent: routeAgent,
+          window: routeWindow || 'main',
+        }}
+      />
+    )
+  }
+  return <HomeLauncher />
+}
+
+function StandaloneGroupView({ groupId }: { groupId: string }) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const groupsQuery = useQuery({
+    queryKey: ['groups'],
+    queryFn: () => listGroups('mine'),
+    staleTime: 10_000,
+    retry: false,
+  })
+  const group = (groupsQuery.data?.groups ?? []).find((g) => g.id === groupId) ?? null
+  return (
+    <main className="flex h-full min-h-0 flex-1 bg-background text-foreground">
+      <GroupChatPane
+        groupId={groupId}
+        group={group}
+        selfNodeId={groupsQuery.data?.selfNodeId}
+        selfDeviceName={groupsQuery.data?.selfDeviceName}
+        rosterOpen={true}
+        onOpenRoster={() => {}}
+        onBackMobile={() => void navigate({ to: '/home', search: {} })}
+        onGroupRemoved={() => {
+          void queryClient.invalidateQueries({ queryKey: ['groups'] })
+          void navigate({ to: '/home', search: {} })
+        }}
+      />
+    </main>
+  )
+}
+
+function HomeLauncher() {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const isTabActive = useIsTabActive()
 
   const [now, setNow] = useState(() => new Date())
-  const [spaceInfo, setSpaceInfo] = useState(resolveSpaceKey)
-  const [todos, setTodos] = useState<HomeTodoItem[]>(() => loadHomeTodos(resolveSpaceKey().id))
-  const [todoFilter, setTodoFilter] = useState<HomeTodoFilter>('today')
-  const [todoInput, setTodoInput] = useState('')
-  const [note, setNote] = useState(() => loadHomeNote(resolveSpaceKey().id))
-  const [noteSaving, setNoteSaving] = useState(false)
-  const [noteFeedback, setNoteFeedback] = useState<string | null>(null)
-  const [todoFeedback, setTodoFeedback] = useState<string | null>(null)
-  const [delegatingId, setDelegatingId] = useState<string | null>(null)
-  const [schedulingId, setSchedulingId] = useState<string | null>(null)
-
-  const [shortcuts, setShortcuts] = useState<HomeShortcut[]>(() =>
-    loadHomeShortcuts(resolveSpaceKey().id),
-  )
-  const [canvasMode, setCanvasMode] = useState<HomeCanvasMode>(() =>
-    loadHomeCanvasMode(resolveSpaceKey().id),
-  )
-  const [topologyZoom, setTopologyZoom] = useState(1)
-  const [showAddShortcut, setShowAddShortcut] = useState(false)
-  const [shortcutKind, setShortcutKind] = useState<HomeShortcutKind>('url')
-  const [shortcutTitle, setShortcutTitle] = useState('')
-  const [shortcutTarget, setShortcutTarget] = useState('')
-
-  const [commandInput, setCommandInput] = useState('')
-  const [selectedAgentId, setSelectedAgentId] = useState('')
-  const [sendingCommand, setSendingCommand] = useState(false)
-  const [commandError, setCommandError] = useState<string | null>(null)
+  const [prompt, setPrompt] = useState('')
+  const [agentSearch, setAgentSearch] = useState('')
+  const [selectedTarget, setSelectedTarget] = useState('')
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(NEW_SESSION_VALUE)
+  const [selectedClientId, setSelectedClientId] = useState<string>('')
+  const [useWorktree, setUseWorktree] = useState(false)
+  const [attachments, setAttachments] = useState<UploadedChatFile[]>([])
+  const [uploadingFiles, setUploadingFiles] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [statusError, setStatusError] = useState<string | null>(null)
+  const [openPopover, setOpenPopover] = useState<LauncherPopover>(null)
+  const [robotPoked, setRobotPoked] = useState(false)
+  const [voiceOpen, setVoiceOpen] = useState(false)
+  const voiceEnabled = useVoiceCapabilityEnabled()
   const [gatekeeperOpen, setGatekeeperOpen] = useState(false)
+  const [draggingFile, setDraggingFile] = useState(false)
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const launcherRootRef = useRef<HTMLDivElement | null>(null)
+  const composingRef = useRef(false)
+  const lastCompositionEndAtRef = useRef(0)
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 1000)
+    const timer = window.setInterval(() => setNow(new Date()), 60_000)
     return () => window.clearInterval(timer)
   }, [])
 
   useEffect(() => {
     const syncSpace = () => {
-      const next = resolveSpaceKey()
-      setSpaceInfo(next)
-      setTodos(loadHomeTodos(next.id))
-      setNote(loadHomeNote(next.id))
-      setShortcuts(loadHomeShortcuts(next.id))
-      setCanvasMode(loadHomeCanvasMode(next.id))
+      setSelectedClientId('')
+      setSelectedSessionId(NEW_SESSION_VALUE)
+      setUseWorktree(false)
     }
     window.addEventListener(SPACE_SWITCHED_EVENT, syncSpace)
     return () => window.removeEventListener(SPACE_SWITCHED_EVENT, syncSpace)
   }, [])
+
+  useEffect(() => {
+    if (!openPopover) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (!target) return
+      const activePopoverEl = launcherRootRef.current?.querySelector(
+        `[data-launcher-popover="${openPopover}"]`,
+      )
+      if (activePopoverEl?.contains(target)) return
+      setOpenPopover(null)
+    }
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setOpenPopover(null)
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [openPopover])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 50), 180)}px`
+  }, [prompt])
+
+  // Auto-focus composer when landing on /home launcher for keyboard-instant entry
+  useEffect(() => {
+    if (!isTabActive) return
+    const timer = window.setTimeout(() => {
+      const active = document.activeElement
+      if (!active || active === document.body || launcherRootRef.current?.contains(active)) {
+        textareaRef.current?.focus()
+      }
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [isTabActive])
 
   const agentsQuery = useQuery({
     queryKey: ['agents'],
     queryFn: listAgents,
     staleTime: 10_000,
     refetchInterval: 20_000,
+  })
+  const groupsQuery = useQuery({
+    queryKey: ['groups'],
+    queryFn: () => listGroups('mine'),
+    staleTime: 15_000,
+    retry: false,
+  })
+  const clientsQuery = useQuery({
+    queryKey: ['clients'],
+    queryFn: listClients,
+    staleTime: 10_000,
+    refetchInterval: 20_000,
+    retry: false,
+  })
+  const securityPolicyQuery = useQuery({
+    queryKey: ['security-policy'],
+    queryFn: getSecurityPolicy,
+    staleTime: 15_000,
+    retry: false,
   })
   const llmProvidersQuery = useQuery({
     queryKey: ['llm-providers'],
@@ -218,49 +275,6 @@ export function Home() {
     queryKey: ['model-catalog'],
     queryFn: () => loadModelCatalog(),
     staleTime: 30_000,
-    retry: false,
-  })
-  const llmReadiness = resolveLlmReadiness({
-    providersPending: llmProvidersQuery.isLoading,
-    providersCount: llmProvidersQuery.data?.length ?? 0,
-    providersError: llmProvidersQuery.isError,
-    envModels: modelCatalogQuery.data?.models ?? [],
-    acpAvailable: (modelCatalogQuery.data?.acpAgents ?? []).filter((agent) => agent.available).length,
-  })
-  const clientsQuery = useQuery({
-    queryKey: ['clients'],
-    queryFn: listClients,
-    staleTime: 10_000,
-    refetchInterval: 20_000,
-  })
-  const boardQuery = useQuery({
-    queryKey: ['board', ''],
-    queryFn: () => getBoardSnapshot(),
-    staleTime: 8_000,
-    refetchInterval: 15_000,
-  })
-  const triggersQuery = useQuery({
-    queryKey: ['triggers'],
-    queryFn: () => fetchTriggersOverview(false),
-    staleTime: 15_000,
-    refetchInterval: 30_000,
-  })
-  const noticesQuery = useQuery({
-    queryKey: ['service-notices'],
-    queryFn: () => listServiceNotices(50),
-    staleTime: 10_000,
-    refetchInterval: 20_000,
-  })
-  const pluginsQuery = useQuery({
-    queryKey: ['plugins'],
-    queryFn: fetchPlugins,
-    staleTime: 15_000,
-    retry: false,
-  })
-  const libraryQuery = useQuery({
-    queryKey: ['home-library-health'],
-    queryFn: () => libraryApi<LibraryHealthSummary>('/api/library/health'),
-    staleTime: 20_000,
     retry: false,
   })
   const gatekeeperQuery = useQuery({
@@ -278,1304 +292,1024 @@ export function Home() {
     return () => window.removeEventListener('astmora:hub-gatekeeper', onSignal)
   }, [queryClient])
 
+  const llmReadiness = resolveLlmReadiness({
+    providersPending: llmProvidersQuery.isLoading,
+    providersCount: llmProvidersQuery.data?.length ?? 0,
+    providersError: llmProvidersQuery.isError,
+    envModels: modelCatalogQuery.data?.models ?? [],
+    acpAvailable: (modelCatalogQuery.data?.acpAgents ?? []).filter((a) => a.available).length,
+  })
+
   const sortedAgents = useMemo(() => sortAgents(agentsQuery.data ?? []), [agentsQuery.data])
+  const groups = useMemo(() => groupsQuery.data?.groups ?? [], [groupsQuery.data?.groups])
+  const filteredPickerAgents = useMemo(() => {
+    const q = agentSearch.trim().toLowerCase()
+    if (!q) return sortedAgents
+    return sortedAgents.filter((a) =>
+      `${cleanAgentName(a)} ${a.id} ${a.roleName || ''}`.toLowerCase().includes(q),
+    )
+  }, [agentSearch, sortedAgents])
+  const filteredPickerGroups = useMemo(() => {
+    const q = agentSearch.trim().toLowerCase()
+    if (!q) return groups
+    return groups.filter((g) => (g.name || g.id).toLowerCase().includes(q))
+  }, [agentSearch, groups])
+
   const primaryAgent: Agent | null = useMemo(() => {
     if (sortedAgents.length === 0) return null
     return sortedAgents.find((a) => a.id === 'intelligence-hub') ?? sortedAgents[0]
   }, [sortedAgents])
 
-  const activeCommandAgentId = useMemo(() => {
-    if (selectedAgentId && sortedAgents.some((a) => a.id === selectedAgentId)) {
-      return selectedAgentId
-    }
-    return primaryAgent?.id ?? ''
-  }, [primaryAgent, selectedAgentId, sortedAgents])
-
-  const primaryClients = clientsQuery.data ?? []
-  const onlineClients = useMemo(
-    () => primaryClients.filter((c) => c.online),
-    [primaryClients],
+  const isGroupTarget = selectedTarget.startsWith('group:')
+  const selectedGroupId = isGroupTarget ? selectedTarget.slice('group:'.length) : ''
+  const activeGroup = useMemo(
+    () => (selectedGroupId ? groups.find((g) => g.id === selectedGroupId) ?? null : null),
+    [groups, selectedGroupId],
   )
-  const workClient =
-    onlineClients.find((c) => c.work) ??
-    primaryClients.find((c) => c.work) ??
-    onlineClients[0] ??
-    null
 
-  const runningAgents = sortedAgents.filter((a) => a.status === 'running')
-  const boardSnap = boardQuery.data
-  const busyWindows = boardSnap?.counts.busy_windows ?? 0
-  const runningNodes = boardSnap?.counts.running_nodes ?? 0
-  const upcomingFireTimes = useMemo(() => {
-    const times: string[] = []
-    for (const t of triggersQuery.data?.triggers ?? []) {
-      if (t.enabled && t.next_fire_at) times.push(t.next_fire_at)
+  const activeAgent: Agent | null = useMemo(() => {
+    if (isGroupTarget) return null
+    if (selectedTarget) {
+      const found = sortedAgents.find((a) => a.id === selectedTarget)
+      if (found) return found
     }
-    for (const s of triggersQuery.data?.agent_schedules ?? []) {
-      if (s.next_fire_at) times.push(s.next_fire_at)
+    return primaryAgent
+  }, [isGroupTarget, primaryAgent, selectedTarget, sortedAgents])
+
+  const agentHasWorkspace = Boolean(activeAgent?.workspace?.trim())
+  const showWorktreeOption =
+    !isGroupTarget && selectedSessionId === NEW_SESSION_VALUE && agentHasWorkspace
+
+  useEffect(() => {
+    if (!showWorktreeOption && useWorktree) {
+      setUseWorktree(false)
     }
-    return times.sort((a, b) => a.localeCompare(b))
-  }, [triggersQuery.data])
-  const activeTriggerCount =
-    (triggersQuery.data?.summary.enabled ?? 0) +
-    (triggersQuery.data?.summary.agent_schedule_count ?? 0)
-  const nextTriggerFireAt = upcomingFireTimes[0] ?? ''
-  const unreadNotices = noticesQuery.data?.unreadCount ?? 0
+  }, [showWorktreeOption, useWorktree])
 
-  const pluginsSummary = pluginsQuery.data?.summary
-  const pluginsEnabled = pluginsSummary?.enabled ?? 0
-  const pluginsTotal = pluginsSummary?.total ?? 0
-  const pluginsOnline = pluginsSummary?.online ?? 0
+  const agentSessions = useMemo(() => {
+    if (!activeAgent) return []
+    const clean = (activeAgent.windows ?? []).filter((w) =>
+      isCleanHumanSessionWindow(w, activeAgent.id),
+    )
+    return [...clean].sort((a, b) => {
+      if (a.status === 'running' && b.status !== 'running') return -1
+      if (b.status === 'running' && a.status !== 'running') return 1
+      if (a.id === 'main' && b.id !== 'main') return -1
+      if (b.id === 'main' && a.id !== 'main') return 1
+      return (b.updatedAt || '').localeCompare(a.updatedAt || '')
+    })
+  }, [activeAgent])
 
-  const memStats = libraryQuery.data?.core_memory_stats
-  const kbStats = libraryQuery.data?.stats
-  const activeHotMem = memStats?.active_hot ?? 0
-  const activeArchiveMem = memStats?.active_archive ?? 0
-  const kbDocs = kbStats?.kb_active_docs ?? 0
-  const totalKnowledge = activeHotMem + activeArchiveMem + kbDocs
+  const activeWindow = useMemo(() => {
+    if (!activeAgent || selectedSessionId === NEW_SESSION_VALUE) return null
+    return agentSessions.find((w) => w.id === selectedSessionId) ?? null
+  }, [activeAgent, agentSessions, selectedSessionId])
 
-  // Todo stats & filtering
-  const todayTodos = todos.filter((t) => t.scope === 'today')
-  const todayDone = todayTodos.filter((t) => t.done).length
-  const totalDone = todos.filter((t) => t.done).length
-  const progressBase = todayTodos.length > 0 ? todayTodos.length : todos.length
-  const progressCompleted = todayTodos.length > 0 ? todayDone : totalDone
-  const progressPercent =
-    progressBase > 0 ? Math.round((progressCompleted / progressBase) * 100) : 0
+  const onlineClients = useMemo(
+    () => (clientsQuery.data ?? []).filter((c) => c.online),
+    [clientsQuery.data],
+  )
 
-  const visibleTodos = useMemo(() => {
-    if (todoFilter === 'today') return todos.filter((t) => t.scope === 'today')
-    if (todoFilter === 'done') return todos.filter((t) => t.done)
-    return todos
-  }, [todoFilter, todos])
+  const selectedClient: WorkClient | null = useMemo(() => {
+    if (!selectedClientId) return null
+    return onlineClients.find((c) => c.id === selectedClientId) ?? null
+  }, [onlineClients, selectedClientId])
 
-  // Pulse wave series derived cleanly from real system activity + time cadence
-  const pulsePoints = useMemo(() => {
-    const base = 18 + sortedAgents.length * 6 + onlineClients.length * 5
-    const activeBoost = runningAgents.length * 22 + busyWindows * 10 + runningNodes * 14
-    const hourBias = (now.getHours() % 6) * 4
-    return [
-      base,
-      base + 12,
-      base + 6,
-      base + 22 + hourBias,
-      base + 15,
-      base + 26 + activeBoost * 0.45,
-      base + 18,
-      base + 30 + activeBoost * 0.65,
-      base + 21,
-      base + 36 + activeBoost,
-      base + 28 + activeBoost * 0.8,
-      base + 34 + activeBoost,
-    ]
-  }, [
-    busyWindows,
-    now,
-    onlineClients.length,
-    runningAgents.length,
-    runningNodes,
-    sortedAgents.length,
-  ])
+  const securityMode: SecurityPermissionMode =
+    securityPolicyQuery.data?.policy?.mode ?? 'workspace_write'
 
-  const dayProgress = useMemo(() => {
-    const minutes = now.getHours() * 60 + now.getMinutes()
-    const start = 6 * 60
-    const end = 24 * 60
-    return Math.min(1, Math.max(0, (minutes - start) / (end - start)))
-  }, [now])
+  const anyRunning = sortedAgents.some((a) => a.status === 'running')
+  const gatekeeperNeedsAttention =
+    (gatekeeperQuery.data?.pending_choices_count ?? 0) +
+    (gatekeeperQuery.data?.pending_approvals_count ?? 0)
 
-  const greeting = getGreetingInfo(now)
-  const clockHm = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`
-  const clockSec = pad2(now.getSeconds())
-  const dateText = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 · ${WEEKDAYS[now.getDay()]}`
+  const activeEffort = activeAgent?.reasoningEffort || 'low'
+  const activeModel = activeAgent?.model || modelCatalogQuery.data?.defaultModel || ''
 
-  const persistTodos = (next: HomeTodoItem[]) => {
-    setTodos(next)
-    saveHomeTodos(spaceInfo.id, next)
-  }
-
-  const showTransientTodoFeedback = (msg: string) => {
-    setTodoFeedback(msg)
-    window.setTimeout(() => {
-      setTodoFeedback((cur) => (cur === msg ? null : cur))
-    }, 2600)
-  }
-
-  const handleAddTodo = (titleRaw: string) => {
-    const title = titleRaw.trim()
-    if (!title) return
-    const newItem: HomeTodoItem = {
-      id: `td-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      title,
-      done: false,
-      createdAt: new Date().toISOString(),
-      scope: 'today',
+  const selectableModels = useMemo(() => {
+    const set = new Set<string>()
+    const def = modelCatalogQuery.data?.defaultModel?.trim()
+    if (def) set.add(def)
+    for (const m of modelCatalogQuery.data?.models ?? []) {
+      if (m.trim()) set.add(m.trim())
     }
-    persistTodos([newItem, ...todos])
-    setTodoInput('')
-    if (todoFilter === 'done') setTodoFilter('today')
-  }
+    for (const apiM of modelCatalogQuery.data?.apiModels ?? []) {
+      if (apiM.id?.trim()) set.add(apiM.id.trim())
+    }
+    return Array.from(set).slice(0, 14)
+  }, [modelCatalogQuery.data])
 
-  const handleToggleTodo = (id: string) => {
-    persistTodos(todos.map((item) => (item.id === id ? { ...item, done: !item.done } : item)))
-  }
-
-  const handleDeleteTodo = (id: string) => {
-    persistTodos(todos.filter((item) => item.id !== id))
-  }
-
-  const handleDelegateTodo = async (item: HomeTodoItem) => {
-    if (!primaryAgent || delegatingId) return
-    setDelegatingId(item.id)
+  const handleUploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList)
+    if (files.length === 0 || uploadingFiles) return
+    setUploadingFiles(true)
+    setStatusError(null)
     try {
-      await dispatchAgentPrompt(
-        primaryAgent.id,
-        `请帮我处理这项待办任务，并给出执行结果或下一步建议：\n「${item.title}」`,
-      )
-      persistTodos(
-        todos.map((t) => (t.id === item.id ? { ...t, delegatedAgentId: primaryAgent.id } : t)),
-      )
+      const uploaded: UploadedChatFile[] = []
+      for (const file of files) {
+        const res = await uploadChatFile(file)
+        uploaded.push(res)
+      }
+      setAttachments((prev) => [...prev, ...uploaded])
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : '附件上传失败')
+    } finally {
+      setUploadingFiles(false)
+    }
+  }
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData?.files ?? [])
+    if (files.length > 0) {
+      e.preventDefault()
+      void handleUploadFiles(files)
+    }
+  }
+
+  const handleDrop = (e: DragEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    setDraggingFile(false)
+    const files = Array.from(e.dataTransfer?.files ?? [])
+    if (files.length > 0) {
+      void handleUploadFiles(files)
+    }
+  }
+
+  const handleSelectEffort = async (effort: 'low' | 'high' | 'max') => {
+    if (!activeAgent) return
+    setOpenPopover(null)
+    setStatusError(null)
+    try {
+      await saveReasoning(activeAgent.id, effort)
       void queryClient.invalidateQueries({ queryKey: ['agents'] })
-      void queryClient.invalidateQueries({ queryKey: ['board', ''] })
-      void navigate({ to: '/', search: { agent: primaryAgent.id, window: '' } })
     } catch (err) {
-      showTransientTodoFeedback(`委派失败：${(err as Error).message}`)
-    } finally {
-      setDelegatingId(null)
+      setStatusError(err instanceof Error ? err.message : '思考深度切换失败')
     }
   }
 
-  const handleScheduleTodo = async (item: HomeTodoItem) => {
-    if (!primaryAgent || schedulingId) return
-    setSchedulingId(item.id)
+  const handleSelectModel = async (model: string) => {
+    if (!activeAgent) return
+    setOpenPopover(null)
+    setStatusError(null)
     try {
-      await createSchedule({
-        agentId: primaryAgent.id,
-        delay: { amount: 30, unit: 'minute' },
-        content: `待办提醒：${item.title}`,
-      })
-      const stamp = new Date(Date.now() + 30 * 60 * 1000).toISOString()
-      persistTodos(todos.map((t) => (t.id === item.id ? { ...t, scheduledAt: stamp } : t)))
-      void queryClient.invalidateQueries({ queryKey: ['schedules'] })
-    void queryClient.invalidateQueries({ queryKey: ['triggers'] })
-      void queryClient.invalidateQueries({ queryKey: ['board', ''] })
-      showTransientTodoFeedback('已设定 30 分钟后提醒')
-    } catch (err) {
-      showTransientTodoFeedback(`设定提醒失败：${(err as Error).message}`)
-    } finally {
-      setSchedulingId(null)
-    }
-  }
-
-  const handleNoteChange = (nextText: string) => {
-    setNote(nextText)
-    saveHomeNote(spaceInfo.id, nextText)
-  }
-
-  const handleSaveNoteToMemory = async () => {
-    const content = note.trim()
-    if (!content || noteSaving) return
-    setNoteSaving(true)
-    setNoteFeedback(null)
-    try {
-      await libraryApi('/api/memories', {
-        method: 'POST',
-        body: JSON.stringify({
-          scope: 'user',
-          kind: 'fact',
-          tier: 'hot',
-          content,
-          pinned: false,
-        }),
-      })
-      setNoteFeedback('已写入核心记忆')
-      void queryClient.invalidateQueries({ queryKey: ['home-library-health'] })
-      window.setTimeout(() => {
-        setNoteFeedback((cur) => (cur === '已写入核心记忆' ? null : cur))
-      }, 2800)
-    } catch (err) {
-      setNoteFeedback(`写入失败：${(err as Error).message}`)
-    } finally {
-      setNoteSaving(false)
-    }
-  }
-
-  const handleSwitchCanvasMode = (mode: HomeCanvasMode) => {
-    setCanvasMode(mode)
-    saveHomeCanvasMode(spaceInfo.id, mode)
-  }
-
-  const handleSendCommand = async (event: FormEvent) => {
-    event.preventDefault()
-    const msg = commandInput.trim()
-    const targetAgent = activeCommandAgentId
-    if (!msg || !targetAgent || sendingCommand) return
-    setSendingCommand(true)
-    setCommandError(null)
-    try {
-      await dispatchAgentPrompt(targetAgent, msg)
-      setCommandInput('')
+      await saveModel(activeAgent.id, model)
       void queryClient.invalidateQueries({ queryKey: ['agents'] })
-      void queryClient.invalidateQueries({ queryKey: ['board', ''] })
-      void navigate({ to: '/', search: { agent: targetAgent, window: '' } })
     } catch (err) {
-      setCommandError((err as Error).message)
+      setStatusError(err instanceof Error ? err.message : '模型切换失败')
+    }
+  }
+
+  const handleSelectSecurityMode = async (mode: SecurityPermissionMode) => {
+    setOpenPopover(null)
+    setStatusError(null)
+    try {
+      await updateSecurityPolicy({ mode })
+      void queryClient.invalidateQueries({ queryKey: ['security-policy'] })
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : '权限模式切换失败')
+    }
+  }
+
+  const handleSend = async (event?: FormEvent) => {
+    event?.preventDefault()
+    const rawText = prompt.trim()
+    const finalMessage = composeAttachmentMessage(rawText, attachments).trim()
+    if (!finalMessage || sending || uploadingFiles) return
+
+    setSending(true)
+    setStatusError(null)
+    try {
+      if (isGroupTarget && activeGroup) {
+        await postGroupMessage(activeGroup.id, finalMessage)
+        setPrompt('')
+        setAttachments([])
+        void queryClient.invalidateQueries({ queryKey: ['groups'] })
+        await navigate({
+          to: '/home',
+          search: { group: activeGroup.id },
+        })
+        return
+      }
+
+      const targetAgent = activeAgent ?? primaryAgent
+      if (!targetAgent) {
+        throw new Error('当前没有可用的智能体，请先在通讯录或设置中检查服务状态')
+      }
+
+      let targetWindowId = 'main'
+      if (selectedSessionId === NEW_SESSION_VALUE) {
+        const updatedAgent = await openWindow(
+          targetAgent.id,
+          '',
+          showWorktreeOption && useWorktree ? { worktree: true } : undefined,
+        )
+        const created = updatedAgent.windows[updatedAgent.windows.length - 1]
+        targetWindowId = created?.id || 'main'
+        queryClient.setQueryData<Agent[]>(['agents'], (prev) =>
+          prev
+            ? prev.map((a) => (a.id === updatedAgent.id ? updatedAgent : a))
+            : [updatedAgent],
+        )
+      } else {
+        targetWindowId = selectedSessionId || 'main'
+      }
+
+      if (selectedClientId) {
+        await saveWindowWorkClient(targetAgent.id, targetWindowId, selectedClientId).catch(
+          () => undefined,
+        )
+      }
+
+      queueLauncherPrompt({
+        agentId: targetAgent.id,
+        sessionId: targetWindowId,
+        message: finalMessage,
+      })
+      setPrompt('')
+      setAttachments([])
+      setUseWorktree(false)
+
+      await navigate({
+        to: '/home',
+        search: {
+          agent: targetAgent.id,
+          window: targetWindowId,
+        },
+      })
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : '发送失败')
     } finally {
-      setSendingCommand(false)
+      setSending(false)
     }
   }
 
-  const handleAddShortcut = (event: FormEvent) => {
-    event.preventDefault()
-    const title = shortcutTitle.trim()
-    const target = shortcutTarget.trim()
-    if (!title || !target) return
-    const nextItem: HomeShortcut = {
-      id: `sc-${Date.now()}`,
-      title,
-      subtitle: shortcutKind === 'url' ? '外部网址' : '站内捷径',
-      kind: shortcutKind,
-      target,
-    }
-    const next = [...shortcuts, nextItem].slice(0, 8)
-    setShortcuts(next)
-    saveHomeShortcuts(spaceInfo.id, next)
-    setShortcutTitle('')
-    setShortcutTarget('')
-    setShowAddShortcut(false)
-  }
-
-  const handleRemoveShortcut = (id: string) => {
-    const next = shortcuts.filter((s) => s.id !== id)
-    setShortcuts(next)
-    saveHomeShortcuts(spaceInfo.id, next)
-  }
-
-  const handleOpenShortcut = (item: HomeShortcut) => {
-    if (item.kind === 'url') {
-      const normalized = /^https?:\/\//i.test(item.target) ? item.target : `https://${item.target}`
-      window.open(normalized, '_blank', 'noopener,noreferrer')
-      return
-    }
-    if (item.kind === 'agent') {
-      void navigate({ to: '/', search: { agent: item.target, window: '' } })
-      return
-    }
-    if (item.target === '/files') {
-      void navigate({ to: '/files', search: { path: '', client: '' } })
-    } else if (item.target === '/contacts') {
-      void navigate({ to: '/contacts', search: { agent: '' } })
-    } else if (item.target === '/') {
-      void navigate({ to: '/', search: { agent: '', window: '' } })
-    } else if (isLegacyDevicesRoutePath(item.target)) {
-      void navigate({ to: '/settings', search: { tab: 'devices' } })
-    } else if (item.target === '/settings') {
-      void navigate({ to: '/settings', search: {} })
-    } else {
-      void navigate({ to: item.target as '/library' | '/plugins' | '/settings' })
+  const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    const isIme =
+      composingRef.current ||
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      Date.now() - lastCompositionEndAtRef.current < 120
+    if (e.key === 'Enter' && !e.shiftKey && !isIme) {
+      e.preventDefault()
+      void handleSend()
     }
   }
 
-  const handleRefreshAll = () => {
-    void queryClient.invalidateQueries({ queryKey: ['agents'] })
-    void queryClient.invalidateQueries({ queryKey: ['clients'] })
-    void queryClient.invalidateQueries({ queryKey: ['board', ''] })
-    void queryClient.invalidateQueries({ queryKey: ['schedules'] })
-    void queryClient.invalidateQueries({ queryKey: ['triggers'] })
-    void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
-    void queryClient.invalidateQueries({ queryKey: ['plugins'] })
-    void queryClient.invalidateQueries({ queryKey: ['home-library-health'] })
+  const handlePokeRobot = () => {
+    setRobotPoked(true)
+    window.setTimeout(() => setRobotPoked(false), 900)
   }
 
-  const deckWindows = useMemo(() => {
-    const windows = boardSnap?.windows ?? []
-    if (windows.length > 0) return windows.slice(0, 4)
-    return sortedAgents.slice(0, 4).map((agent) => ({
-      agent_id: agent.id,
-      agent_name: cleanAgentName(agent),
-      session_id: 'main',
-      session_kind: 'main',
-      running: agent.status === 'running',
-      goal: agent.roleName || agent.model || '主会话就绪',
-      current_focus: null,
-      deferred_stack: [],
-      updated_at: agent.updatedAt,
-    }))
-  }, [boardSnap?.windows, sortedAgents])
+  const targetDisplayName = isGroupTarget
+    ? activeGroup?.name || '协作群聊'
+    : activeAgent
+      ? cleanAgentName(activeAgent)
+      : '主脑'
+
+  const sessionDisplayName =
+    selectedSessionId === NEW_SESSION_VALUE
+      ? '新窗口'
+      : activeWindow
+        ? windowDisplayTitle(activeWindow)
+        : '主会话'
+
+  const modelEffortSummary = activeModel
+    ? `${shortModelName(activeModel)} · ${effortDisplay(activeEffort)}`
+    : effortDisplay(activeEffort)
+
+  const canSend =
+    (prompt.trim().length > 0 || attachments.length > 0) && !sending && !uploadingFiles
 
   return (
-    <main className="home-canvas flex h-full min-h-0 flex-col overflow-y-auto pb-20 md:pb-6">
-      {/* Mobile Header Strip */}
+    <main
+      ref={launcherRootRef}
+      className="home-launcher-canvas relative flex h-full min-h-0 flex-col overflow-y-auto pb-20 md:pb-6"
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void handleUploadFiles(e.target.files)
+            e.target.value = ''
+          }
+        }}
+      />
+
+      {/* Mobile Header */}
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-4 md:hidden">
         <div className="flex items-center gap-2">
           <SidebarTrigger className="size-8 text-muted-foreground hover:text-foreground" />
-          <span className="text-sm font-medium tracking-tight text-foreground">Astmora 首页</span>
+          <span className="text-sm font-semibold tracking-tight text-foreground">Astmora</span>
         </div>
         <button
           type="button"
           onClick={openCommandMenu}
           aria-label="全局搜索"
-          className="home-frosted-pill inline-flex size-8 items-center justify-center text-muted-foreground hover:text-foreground"
+          className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
         >
-          <Search size={15} strokeWidth={1.6} />
+          <Search size={15} strokeWidth={1.7} />
         </button>
       </header>
 
-      <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 px-4 py-4 md:px-7 md:py-6">
-        {llmReadiness === 'missing' && <LlmSetupBanner />}
-        <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-[minmax(310px,33%)_1fr]">
-          {/* ================= BLOCK 1: Top-Left Ambient Hero Card ================= */}
-          <section
-            aria-label="个人状态与时间"
-            className="home-glass-card home-hero-card flex min-h-[290px] flex-col justify-between p-5 sm:p-6"
+      {/* Actionable Gatekeeper Alert (ONLY shown when decisions/approvals are pending) */}
+      {gatekeeperNeedsAttention > 0 && (
+        <div className="hidden h-12 shrink-0 items-center justify-end gap-2 px-5 pt-2 md:flex">
+          <button
+            type="button"
+            onClick={() => setGatekeeperOpen(true)}
+            className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
           >
-            <div className="flex items-start justify-between gap-3">
-              <div className="relative flex items-center gap-3">
-                <span className="relative flex size-12 items-center justify-center rounded-2xl border border-border-accent bg-card/75 shadow-[0_0_28px_color-mix(in_srgb,var(--brand-bright)_22%,transparent)]">
-                  {greeting.icon === 'morning' ? (
-                    <Sun size={24} strokeWidth={1.6} className="text-amber-500 dark:text-amber-300" />
-                  ) : greeting.icon === 'afternoon' ? (
-                    <Sunset size={24} strokeWidth={1.6} className="text-status-running" />
-                  ) : (
-                    <MoonStar size={24} strokeWidth={1.6} className="text-status-running" />
-                  )}
-                  {runningAgents.length > 0 ? (
-                    <span
-                      title={`${runningAgents.length} 个智能体运行中`}
-                      className="absolute -end-1 -top-1 size-2.5 rounded-full bg-status-running shadow-[0_0_10px_color-mix(in_srgb,var(--status-running)_85%,transparent)]"
-                    />
-                  ) : null}
-                </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-secondary/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                    <span
-                      className={`size-1.5 rounded-full ${
-                        runningAgents.length > 0 ? 'bg-status-running' : 'bg-status-online'
-                      }`}
-                    />
-                    {runningAgents.length > 0
-                      ? `${runningAgents.length} 个任务运行中`
-                      : `${greeting.zh} · 中枢就绪`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setGatekeeperOpen(true)}
-                    title={
-                      (gatekeeperQuery.data?.recent_auto_count ?? 0) > 0
-                        ? `配置智能守护策略（近期自动处理 ${gatekeeperQuery.data?.recent_auto_count} 次）`
-                        : '配置智能守护与自动审批策略'
-                    }
-                    className="home-frosted-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-foreground transition hover:border-link/45"
-                  >
-                    <ShieldCheck
-                      size={12}
-                      className={
-                        gatekeeperQuery.data?.policy.enabled
-                          ? 'text-emerald-500'
-                          : 'text-muted-foreground'
-                      }
-                    />
-                    <span>
-                      智能守护
-                      {gatekeeperQuery.data?.policy.enabled ? ' · 平衡' : ' · 关闭'}
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={openCommandMenu}
-                aria-label="全局搜索 (Ctrl K)"
-                title="搜索与命令面板 (Ctrl K)"
-                className="home-frosted-pill inline-flex size-10 shrink-0 items-center justify-center rounded-full text-muted-foreground transition hover:scale-105 hover:text-foreground"
-              >
-                <Search size={16} strokeWidth={1.6} />
-              </button>
-            </div>
-
-            <div className="my-5 space-y-2">
-              <div className="flex items-baseline gap-2">
-                <span className="text-[52px] font-extralight leading-none tracking-tight text-foreground tabular-nums sm:text-[58px]">
-                  {clockHm}
-                </span>
-                <span className="text-sm font-light text-muted-foreground tabular-nums">
-                  :{clockSec}
-                </span>
-              </div>
-              <div className="text-lg font-medium tracking-tight text-foreground">
-                {greeting.en}
-              </div>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                {primaryAgent
-                  ? `${cleanAgentName(primaryAgent)}${primaryAgent.model ? ` · ${primaryAgent.model}` : ''} · ${sortedAgents.length} 个智能体待命`
-                  : '等待智能体接入...'}
-              </p>
-            </div>
-
-            <div className="space-y-2 border-t border-border pt-3.5 text-xs">
-              <button
-                type="button"
-                onClick={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
-                className="flex w-full items-center justify-between gap-2 rounded-lg py-0.5 text-left text-muted-foreground transition hover:text-foreground"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <span
-                    className={`size-2 shrink-0 rounded-full ${
-                      onlineClients.length > 0
-                        ? 'bg-status-online shadow-[0_0_8px_color-mix(in_srgb,var(--status-online)_75%,transparent)]'
-                        : 'bg-extra-muted/60'
-                    }`}
-                  />
-                  <span className="truncate font-medium text-foreground/90">{spaceInfo.name}</span>
-                  {workClient ? (
-                    <span className="truncate text-[11px] text-muted-foreground">
-                      · {workClient.name}
-                    </span>
-                  ) : null}
-                </span>
-                <span className="shrink-0 text-[11px] tabular-nums">
-                  {onlineClients.length}/{primaryClients.length} 在线
-                </span>
-              </button>
-
-              <div className="flex items-center justify-between gap-2 text-muted-foreground">
-                <span className="truncate">{dateText}</span>
-                {unreadNotices > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void navigate({ to: '/', search: { agent: SERVICE_NOTICES_ID, window: '' } })
-                    }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-destructive/15 px-2 py-0.5 text-[11px] font-medium text-destructive transition hover:bg-destructive/22"
-                  >
-                    <BellRing size={11} />
-                    <span>{unreadNotices} 条通知</span>
-                  </button>
-                ) : (
-                  <span className="shrink-0 text-[11px] text-muted-foreground/80">系统正常</span>
-                )}
-              </div>
-            </div>
-          </section>
-
-          {/* ================= BLOCK 2: Top-Right Today's Highlight (3+3) ================= */}
-          <section
-            aria-label="今日态势总览"
-            className="home-glass-card flex flex-col justify-between gap-3.5 p-5 sm:p-6"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-baseline gap-2.5">
-                <h2 className="text-sm font-medium tracking-tight text-foreground">
-                  今日工作台态势
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={handleRefreshAll}
-                title="刷新实时数据"
-                className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition hover:bg-menu-hover hover:text-foreground"
-              >
-                <RefreshCw size={13.5} strokeWidth={1.6} />
-              </button>
-            </div>
-
-            {/* Upper 3 glowing micro-chart sub-cards */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <button
-                type="button"
-                onClick={() =>
-                  void navigate({ to: '/', search: { agent: primaryAgent?.id ?? '', window: '' } })
-                }
-                className="home-sub-card flex flex-col justify-between p-3.5 text-left"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-foreground/90">智能体脉动</span>
-                  <span className="text-[10.5px] text-muted-foreground">24h</span>
-                </div>
-                <div className="my-1">
-                  <ActivityWaveChart points={pulsePoints} />
-                </div>
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-[22px] font-light tracking-tight text-foreground tabular-nums">
-                    {pad2(busyWindows || sortedAgents.length)}
-                    <span className="ms-1 text-[11px] font-normal text-muted-foreground">
-                      {busyWindows > 0 ? '活跃窗口' : '就绪中枢'}
-                    </span>
-                  </span>
-                  <span className="truncate text-[10.5px] text-muted-foreground">
-                    {runningAgents.length > 0 ? `${runningAgents.length} 运行中` : '空闲待命'}
-                  </span>
-                </div>
-              </button>
-
-              <div className="home-sub-card flex flex-col justify-between p-3.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-foreground/90">今日待办进度</span>
-                  <span className="text-[10.5px] text-muted-foreground tabular-nums">
-                    {progressPercent}%
-                  </span>
-                </div>
-                <div className="my-0.5 flex items-center justify-center">
-                  <ProgressArcGauge
-                    percent={progressPercent}
-                    centerText={`${progressCompleted}/${progressBase}`}
-                    subText={progressBase === 0 ? '待添加任务' : '已完成 / 总计'}
-                  />
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void navigate({ to: '/triggers' })}
-                className="home-sub-card flex flex-col justify-between p-3.5 text-left"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-foreground/90">今日节律与触发器</span>
-                  <span className="text-[10.5px] text-amber-600 dark:text-amber-300">
-                    {activeTriggerCount > 0 ? `${activeTriggerCount} 项` : greeting.phase}
-                  </span>
-                </div>
-                <div className="my-1">
-                  <DayRhythmArc progress={dayProgress} />
-                </div>
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="text-muted-foreground">
-                    下次触发{' '}
-                    <strong className="font-medium text-foreground tabular-nums">
-                      {nextTriggerFireAt ? formatScheduleTime(nextTriggerFireAt) || '已排期' : '暂无'}
-                    </strong>
-                  </span>
-                  <span className="text-muted-foreground/80">24:00</span>
-                </div>
-              </button>
-            </div>
-
-            {/* Lower 3 compact stat tiles */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <button
-                type="button"
-                onClick={() => void navigate({ to: '/library' })}
-                className="home-sub-card flex items-center justify-between gap-3 px-4 py-3 text-left"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11.5px] text-muted-foreground">资料库与记忆</div>
-                  <div className="mt-0.5 text-[24px] font-light leading-tight text-foreground tabular-nums">
-                    {pad2(totalKnowledge)}
-                  </div>
-                  <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground">
-                    热记忆 {activeHotMem} · 归档 {activeArchiveMem} · 文档 {kbDocs}
-                  </div>
-                </div>
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-secondary/75 text-link">
-                  <Database size={16} strokeWidth={1.6} />
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
-                className="home-sub-card flex items-center justify-between gap-3 px-4 py-3 text-left"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11.5px] text-muted-foreground">在线设备</div>
-                  <div className="mt-0.5 text-[24px] font-light leading-tight text-foreground tabular-nums">
-                    {pad2(onlineClients.length)}
-                  </div>
-                  <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground">
-                    {onlineClients.length > 0
-                      ? onlineClients
-                          .slice(0, 2)
-                          .map((c) => c.name)
-                          .join(' · ')
-                      : `共 ${primaryClients.length} 台离线`}
-                  </div>
-                </div>
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-secondary/75 text-status-running">
-                  <Cpu size={16} strokeWidth={1.6} />
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void navigate({ to: '/plugins' })}
-                className="home-sub-card flex items-center justify-between gap-3 px-4 py-3 text-left"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11.5px] text-muted-foreground">能力中心</div>
-                  <div className="mt-0.5 text-[24px] font-light leading-tight text-foreground tabular-nums">
-                    {pad2(pluginsEnabled)}
-                  </div>
-                  <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground">
-                    {pluginsEnabled}/{pluginsTotal} 已启用 · {pluginsOnline} 在线
-                  </div>
-                </div>
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-secondary/75 text-amber-600 dark:text-amber-400">
-                  <Puzzle size={16} strokeWidth={1.6} />
-                </span>
-              </button>
-            </div>
-          </section>
+            <span className="size-1.5 rounded-full bg-amber-500" />
+            <span>{gatekeeperNeedsAttention} 项待确认</span>
+          </button>
         </div>
+      )}
 
-        {/* ================= BOTTOM ROW: Todo/Notes (33%) + Dual Hub Canvas (67%) ================= */}
-        <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-[minmax(310px,33%)_1fr]">
-          {/* ================= BLOCK 3: Bottom-Left Personal Todo + Quick Note ================= */}
-          <section aria-label="个人待办与随手便签" className="flex min-h-0 flex-col gap-2.5">
-            <div className="flex items-center justify-between px-1">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-medium tracking-tight text-foreground">今日待办</h2>
-                <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground tabular-nums">
-                  {todos.filter((t) => !t.done).length}
-                </span>
-              </div>
-              <div className="inline-flex items-center rounded-full border border-border bg-card/75 p-0.5 text-[11px]">
-                {(
-                  [
-                    { id: 'today', label: '今日' },
-                    { id: 'all', label: '全部' },
-                    { id: 'done', label: '已完成' },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setTodoFilter(tab.id)}
-                    className={`rounded-full px-2.5 py-0.5 transition ${
-                      todoFilter === tab.id
-                        ? 'bg-secondary font-medium text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+      {llmReadiness === 'missing' && (
+        <div className="mx-auto w-full max-w-[820px] px-4 pt-2 2xl:max-w-[880px]">
+          <LlmSetupBanner />
+        </div>
+      )}
 
-            <div className="home-glass-card flex flex-1 flex-col justify-between gap-3.5 p-4 sm:p-5">
-              <div className="flex min-h-0 flex-col gap-3">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    handleAddTodo(todoInput)
-                  }}
-                  className="flex items-center gap-2 rounded-xl border border-border-accent/80 bg-background/85 px-3 py-1.5 transition-all focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/12 dark:bg-input/55 dark:focus-within:border-brand-bright/45"
-                >
-                  <Plus size={14} className="shrink-0 text-muted-foreground" />
-                  <input
-                    type="text"
-                    value={todoInput}
-                    onChange={(e) => setTodoInput(e.target.value)}
-                    placeholder="添加待办，回车创建..."
-                    className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
-                  />
-                  {todoInput.trim() ? (
-                    <button
-                      type="submit"
-                      className="rounded-md border border-brand/30 bg-brand/18 px-2 py-0.5 text-[11px] font-medium text-link transition hover:bg-brand/26"
-                    >
-                      添加
-                    </button>
-                  ) : null}
-                </form>
-
-                {todoFeedback ? (
-                  <div className="rounded-lg border border-link/30 bg-brand/12 px-2.5 py-1 text-[11px] text-link">
-                    {todoFeedback}
-                  </div>
-                ) : null}
-
-                <div className="max-h-[240px] min-h-[120px] space-y-1.5 overflow-y-auto pr-0.5">
-                  {visibleTodos.length === 0 ? (
-                    <div className="flex flex-col items-start gap-2.5 rounded-xl border border-dashed border-border p-3.5 text-xs text-muted-foreground">
-                      <span>
-                        {todoFilter === 'done'
-                          ? '还没有已完成的待办。'
-                          : '今天还没有待办事项，写一条或先试试：'}
-                      </span>
-                      {todoFilter !== 'done' ? (
-                        <div className="flex flex-wrap gap-1.5">
-                          {SUGGESTED_TODOS.map((sample) => (
-                            <button
-                              key={sample}
-                              type="button"
-                              onClick={() => handleAddTodo(sample)}
-                              className="rounded-full border border-border bg-secondary/70 px-2.5 py-1 text-[11px] text-foreground/85 transition hover:border-link/45 hover:text-foreground"
-                            >
-                              + {sample}
-                            </button>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : (
-                    visibleTodos.map((item) => (
-                      <div
-                        key={item.id}
-                        className="group flex items-center gap-2.5 rounded-xl px-2 py-1.5 transition hover:bg-menu-hover/70"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleToggleTodo(item.id)}
-                          aria-label={item.done ? '标记为未完成' : '标记为已完成'}
-                          className={`flex size-4 shrink-0 items-center justify-center rounded-full border transition ${
-                            item.done
-                              ? 'border-link bg-brand/20 text-link'
-                              : 'border-muted-foreground/45 text-transparent hover:border-link'
-                          }`}
-                        >
-                          <Check size={10} strokeWidth={2.5} />
-                        </button>
-
-                        <span
-                          className={`min-w-0 flex-1 truncate text-xs ${
-                            item.done ? 'text-muted-foreground line-through' : 'text-foreground/95'
-                          }`}
-                        >
-                          {item.title}
-                        </span>
-
-                        {item.delegatedAgentId ? (
-                          <span className="shrink-0 rounded-full bg-brand/18 px-1.5 py-0.5 text-[10px] text-link">
-                            AI 已接手
-                          </span>
-                        ) : item.scheduledAt ? (
-                          <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
-                            已设提醒
-                          </span>
-                        ) : null}
-
-                        <div className="flex shrink-0 items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-                          <button
-                            type="button"
-                            disabled={!primaryAgent || delegatingId === item.id}
-                            onClick={() => void handleDelegateTodo(item)}
-                            title="交给智能中枢处理"
-                            aria-label="交给智能中枢处理"
-                            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-brand/15 hover:text-link disabled:opacity-40"
-                          >
-                            <Sparkles size={12.5} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!primaryAgent || schedulingId === item.id}
-                            onClick={() => void handleScheduleTodo(item)}
-                            title="设定 30 分钟后提醒"
-                            aria-label="设定 30 分钟后提醒"
-                            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-amber-500/15 hover:text-amber-600 disabled:opacity-40 dark:hover:text-amber-300"
-                          >
-                            <AlarmClock size={12.5} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteTodo(item.id)}
-                            title="删除待办"
-                            aria-label="删除待办"
-                            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-destructive/15 hover:text-destructive"
-                          >
-                            <Trash2 size={12.5} />
-                          </button>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              {/* Bottom Elevated Spotlight Card: Quick Note */}
-              <div className="home-inset-card p-3.5">
-                <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-medium text-foreground">随手便签</span>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={!note.trim() || noteSaving}
-                    onClick={() => void handleSaveNoteToMemory()}
-                    className="inline-flex items-center gap-1 rounded-full border border-border bg-card/85 px-2.5 py-0.5 text-[11px] font-medium text-foreground/90 transition hover:border-link/45 hover:text-link disabled:opacity-40"
-                  >
-                    <BookmarkPlus size={11.5} />
-                    <span>{noteSaving ? '写入中...' : '存入记忆'}</span>
-                  </button>
-                </div>
-                <textarea
-                  rows={2}
-                  value={note}
-                  onChange={(e) => handleNoteChange(e.target.value)}
-                  placeholder="记一条临时想法、灵感或关键备忘（自动保存，可一键存入核心记忆）..."
-                  className="w-full resize-none bg-transparent text-xs leading-relaxed text-foreground/90 placeholder:text-muted-foreground/65 focus:outline-none"
-                />
-                {noteFeedback ? (
-                  <div className="mt-1 text-[11px] text-link">{noteFeedback}</div>
-                ) : null}
-              </div>
-            </div>
-          </section>
-
-          {/* ================= BLOCK 4: Bottom-Right Dual-Mode Hub Canvas ================= */}
-          <section aria-label="主脑中枢与实时星图" className="flex min-h-0 flex-col gap-2.5">
-            <div className="flex items-center justify-between px-1">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-medium tracking-tight text-foreground">
-                  {canvasMode === 'deck' ? '主脑中枢' : '设备与智能体星图'}
-                </h2>
-                <span className="text-[11px] text-muted-foreground">
-                  {canvasMode === 'deck' ? '快捷派活与近期会话' : '实时在线拓扑'}
-                </span>
-              </div>
-
-              <div className="inline-flex items-center rounded-full border border-border bg-card/75 p-0.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => handleSwitchCanvasMode('deck')}
-                  className={`rounded-full px-2.5 py-0.5 transition ${
-                    canvasMode === 'deck'
-                      ? 'bg-secondary font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  中枢工作台
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchCanvasMode('topology')}
-                  className={`rounded-full px-2.5 py-0.5 transition ${
-                    canvasMode === 'topology'
-                      ? 'bg-secondary font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  实时星图
-                </button>
-              </div>
-            </div>
-
-            <div className="home-glass-card home-dot-grid relative flex min-h-[380px] flex-1 flex-col justify-between overflow-hidden p-4 sm:p-5">
-              {/* Subtle volumetric ambient corner aura */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute -right-24 -bottom-24 size-72 rounded-full bg-brand/10 blur-3xl dark:bg-status-running/12"
+      {/* Centered Editorial Launcher Stage */}
+      <section className="flex flex-1 flex-col items-center px-4 py-4 md:px-10 md:pb-14">
+        <div className="my-auto flex w-full max-w-[820px] flex-col items-center py-2 2xl:max-w-[880px]">
+          {/* Original Living Hoodie Robot */}
+          <button
+            type="button"
+            onClick={handlePokeRobot}
+            aria-label="Astmora 智能中枢"
+            className="group relative mb-3 flex h-[132px] w-[124px] shrink-0 cursor-pointer items-end justify-center pb-1.5 focus:outline-none"
+          >
+            <span
+              aria-hidden="true"
+              className="home-launcher-aura pointer-events-none absolute -inset-x-5 top-3 bottom-1 rounded-full"
+            />
+            <div className="relative z-10 transition-transform duration-300 group-hover:-translate-y-0.5">
+              <AstmoraRobotAvatar
+                mood={sending ? 'thinking' : anyRunning ? 'guide' : 'idle'}
+                variant="living"
+                size={122}
+                clicked={robotPoked}
+                noBackdrop
               />
+            </div>
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-0 h-2 w-16 rounded-full bg-foreground/18 blur-[5px] dark:bg-black/50"
+            />
+          </button>
 
-              {canvasMode === 'deck' ? (
-                <div className="relative z-10 flex flex-1 flex-col justify-between gap-4 pr-10 sm:pr-12">
-                  {/* Direct Command Input */}
-                  <div className="space-y-2.5">
-                    <form
-                      onSubmit={(e) => void handleSendCommand(e)}
-                      className="flex flex-wrap items-center gap-2 rounded-2xl border border-border-accent/90 bg-card/90 p-2 shadow-[var(--shadow-card)] transition-all focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/14 dark:bg-input/65 dark:focus-within:border-brand-bright/45 sm:flex-nowrap"
+          {/* Calm Typographic Heading */}
+          <h1 className="mb-6 text-center text-[24px] font-semibold tracking-[-0.028em] text-foreground md:text-[26px]">
+            {getTimeGreeting(now)}
+          </h1>
+
+          {/* Tactile Borderless-Controls Composer */}
+          <div className="w-full">
+            <form
+              onSubmit={(e) => void handleSend(e)}
+              onDragOver={(e) => {
+                e.preventDefault()
+                setDraggingFile(true)
+              }}
+              onDragLeave={() => setDraggingFile(false)}
+              onDrop={handleDrop}
+              className={`home-launcher-composer relative flex min-h-[138px] flex-col justify-between rounded-[22px] px-5 pt-4.5 pb-3 md:px-5 ${
+                draggingFile ? 'ring-2 ring-brand/45' : ''
+              }`}
+            >
+              {attachments.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {attachments.map((file, idx) => (
+                    <span
+                      key={`${file.path}-${idx}`}
+                      className="inline-flex max-w-[220px] items-center gap-1.5 rounded-full border border-border bg-secondary/75 px-2.5 py-1 text-[11.5px] text-foreground"
                     >
-                      <Select aria-label="选择接收指令的智能体"
-                      value={activeCommandAgentId}
-                      onChange={(e) => setSelectedAgentId(e.target.value)}
-                      className="h-8 max-w-[160px] shrink-0 rounded-xl border border-border bg-popover px-2.5 text-xs font-medium text-popover-foreground focus:outline-none">{sortedAgents.length === 0 ? (
-                        <option value="">无可用智能体</option>
-                      ) : (
-                        sortedAgents.map((agent) => (
-                          <option key={agent.id} value={agent.id}>
-                            {cleanAgentName(agent)}
-                          </option>
-                        ))
-                      )}</Select>
-
-                      <input
-                        type="text"
-                        value={commandInput}
-                        onChange={(e) => setCommandInput(e.target.value)}
-                        placeholder="向主脑直接派活或提问，回车直达对话..."
-                        className="h-8 min-w-[180px] flex-1 bg-transparent px-1.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
-                      />
-
-                      <button
-                        type="submit"
-                        disabled={!commandInput.trim() || !activeCommandAgentId || sendingCommand}
-                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-brand px-3.5 text-xs font-medium text-on-brand shadow-[0_1px_2px_rgba(0,0,0,0.16),inset_0_1px_0_rgba(255,255,255,0.16)] transition hover:bg-brand/90 disabled:opacity-40"
-                      >
-                        <Send size={12.5} />
-                        <span>{sendingCommand ? '发送中...' : '发送'}</span>
-                      </button>
-                    </form>
-
-                    {commandError ? (
-                      <div className="text-[11px] text-destructive">{commandError}</div>
-                    ) : null}
-
-                    {unreadNotices > 0 ? (
+                      <Paperclip size={11.5} className="shrink-0 text-muted-foreground" />
+                      <span className="truncate">{file.name}</span>
                       <button
                         type="button"
+                        aria-label={`移除 ${file.name}`}
                         onClick={() =>
-                          void navigate({
-                            to: '/',
-                            search: { agent: SERVICE_NOTICES_ID, window: '' },
-                          })
+                          setAttachments((prev) => prev.filter((_, i) => i !== idx))
                         }
-                        className="flex w-full items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-left text-xs text-destructive transition hover:bg-destructive/15"
+                        className="rounded-full p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
                       >
-                        <span className="flex items-center gap-2">
-                          <BellRing size={13.5} />
-                          <span>当前有 {unreadNotices} 条未读服务通知待查看</span>
-                        </span>
-                        <ArrowUpRight size={13.5} />
+                        <X size={11} />
                       </button>
-                    ) : null}
-                  </div>
-
-                  {/* Active Windows & Agents Grid */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span>活跃窗口与最近会话</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void navigate({
-                            to: '/',
-                            search: { agent: primaryAgent?.id ?? '', window: '' },
-                          })
-                        }
-                        className="inline-flex items-center gap-1 hover:text-foreground"
-                      >
-                        <span>进入对话</span>
-                        <ArrowUpRight size={11.5} />
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      {deckWindows.map((win) => {
-                        const targetWindow =
-                          win.session_id === 'main' || win.session_id === `user:${win.agent_id}`
-                            ? ''
-                            : win.session_id
-                        const summary =
-                          win.current_focus?.title ||
-                          win.goal ||
-                          (win.running ? '正在执行任务...' : '点击续接该会话')
-                        return (
-                          <button
-                            key={`${win.agent_id}-${win.session_id}`}
-                            type="button"
-                            onClick={() =>
-                              void navigate({
-                                to: '/',
-                                search: { agent: win.agent_id, window: targetWindow },
-                              })
-                            }
-                            className="home-sub-card flex items-start justify-between gap-2.5 p-3 text-left"
-                          >
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className={`size-2 shrink-0 rounded-full ${
-                                    win.running
-                                      ? 'bg-status-running shadow-[0_0_8px_color-mix(in_srgb,var(--status-running)_80%,transparent)]'
-                                      : 'bg-status-online/80'
-                                  }`}
-                                />
-                                <span className="truncate text-xs font-medium text-foreground">
-                                  {win.agent_name}
-                                </span>
-                              </div>
-                              <p className="truncate text-[11px] text-muted-foreground">
-                                {summary}
-                              </p>
-                            </div>
-                            <ArrowUpRight
-                              size={13.5}
-                              className="mt-0.5 shrink-0 text-muted-foreground"
-                            />
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Floating Frosted Quick Access Pills */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span>快捷启动</span>
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={() => void navigate({ to: '/apps', search: {} })}
-                          className="inline-flex items-center gap-1 hover:text-foreground"
-                        >
-                          <LayoutGrid size={11.5} />
-                          <span>全部应用</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowAddShortcut((v) => !v)}
-                          className="inline-flex items-center gap-1 hover:text-foreground"
-                        >
-                          <Plus size={11.5} />
-                          <span>添加</span>
-                        </button>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-2.5">
-                      {shortcuts.map((item) => (
-                        <div
-                          key={item.id}
-                          className="home-frosted-pill group relative flex items-center gap-2 px-3 py-2 transition hover:border-link/45"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleOpenShortcut(item)}
-                            className="flex items-center gap-2 text-left"
-                          >
-                            <span className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-secondary text-link">
-                              {item.kind === 'url' ? (
-                                <Globe size={12.5} />
-                              ) : item.kind === 'agent' ? (
-                                <Sparkles size={12.5} />
-                              ) : (
-                                <Folder size={12.5} />
-                              )}
-                            </span>
-                            <span className="min-w-0">
-                              <span className="block truncate text-xs font-medium text-foreground">
-                                {item.title}
-                              </span>
-                              <span className="block truncate text-[10px] text-muted-foreground">
-                                {item.subtitle || item.target}
-                              </span>
-                            </span>
-                            {item.kind === 'url' ? (
-                              <ExternalLink size={11} className="ms-0.5 shrink-0 text-muted-foreground" />
-                            ) : null}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveShortcut(item.id)}
-                            aria-label={`删除快捷入口 ${item.title}`}
-                            className="ml-0.5 hidden size-4 items-center justify-center rounded-full text-muted-foreground hover:bg-menu-hover hover:text-foreground group-hover:inline-flex"
-                          >
-                            <X size={10} />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="relative z-10 flex flex-1 flex-col justify-between pr-10 sm:pr-12">
-                  <LiveTopologyMap
-                    agents={sortedAgents}
-                    clients={primaryClients}
-                    memoryCount={activeHotMem + activeArchiveMem}
-                    docCount={kbDocs}
-                    pluginsEnabled={pluginsEnabled}
-                    pluginsTotal={pluginsTotal}
-                    zoom={topologyZoom}
-                    onOpenAgent={(id) =>
-                      void navigate({ to: '/', search: { agent: id, window: '' } })
-                    }
-                    onNavigate={(path) =>
-                      path === '/projects'
-                        ? void navigate({ to: '/apps', search: {} })
-                        : path === '/devices'
-                          ? void navigate({ to: '/settings', search: { tab: 'devices' } })
-                          : void navigate({ to: path })
-                    }
-                  />
-
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void navigate({
-                          to: '/',
-                          search: { agent: primaryAgent?.id ?? '', window: '' },
-                        })
-                      }
-                      className="home-frosted-pill flex items-center gap-2 px-3 py-1.5 text-xs text-foreground transition hover:border-link/45"
-                    >
-                      <Sparkles size={12.5} className="text-link" />
-                      <span>{primaryAgent ? cleanAgentName(primaryAgent) : '进入主脑'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void navigate({ to: '/library' })}
-                      className="home-frosted-pill flex items-center gap-2 px-3 py-1.5 text-xs text-foreground transition hover:border-link/45"
-                    >
-                      <Database size={12.5} className="text-link" />
-                      <span>资料库 · {totalKnowledge}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
-                      className="home-frosted-pill flex items-center gap-2 px-3 py-1.5 text-xs text-foreground transition hover:border-link/45"
-                    >
-                      <Cpu size={12.5} className="text-status-online" />
-                      <span>设备 · {onlineClients.length} 在线</span>
-                    </button>
-                  </div>
+                    </span>
+                  ))}
                 </div>
               )}
 
-              {/* Add Shortcut Popover */}
-              {showAddShortcut && canvasMode === 'deck' ? (
-                <form
-                  onSubmit={handleAddShortcut}
-                  className="home-frosted-pill absolute right-14 bottom-4 z-20 w-[260px] space-y-2.5 p-3.5"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-foreground">新增快捷入口</span>
+              <textarea
+                ref={textareaRef}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onCompositionStart={() => {
+                  composingRef.current = true
+                }}
+                onCompositionEnd={() => {
+                  composingRef.current = false
+                  lastCompositionEndAtRef.current = Date.now()
+                }}
+                onKeyDown={handleTextareaKeyDown}
+                onPaste={handlePaste}
+                rows={2}
+                placeholder="交代任务、粘贴日志或图片，/ 调用技能，@ 呼叫助理或设备…"
+                className="w-full resize-none bg-transparent text-[15px] leading-relaxed tracking-[-0.008em] text-foreground placeholder:text-muted-foreground/55 focus:outline-none"
+              />
+
+              {/* Clean Borderless Ghost Controls Row */}
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="添加附件"
+                    title="添加文件或图片"
+                    disabled={uploadingFiles}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex size-[30px] items-center justify-center rounded-[9px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50"
+                  >
+                    {uploadingFiles ? (
+                      <Loader2 size={14.5} className="animate-spin" />
+                    ) : (
+                      <Plus size={15.5} strokeWidth={1.85} />
+                    )}
+                  </button>
+
+                  {/* Delicate Jade Accent Pill: Active Agent / Group */}
+                  <div className="relative" data-launcher-popover="agent">
                     <button
                       type="button"
-                      onClick={() => setShowAddShortcut(false)}
-                      className="text-muted-foreground hover:text-foreground"
+                      aria-haspopup="menu"
+                      aria-expanded={openPopover === 'agent'}
+                      onClick={() => {
+                        setAgentSearch('')
+                        setOpenPopover((cur) => (cur === 'agent' ? null : 'agent'))
+                      }}
+                      className="inline-flex h-[30px] max-w-[170px] items-center gap-1.5 rounded-full border border-brand/20 bg-brand/10 px-2.5 text-[12.5px] font-medium text-brand transition-colors hover:bg-brand/15 dark:border-brand-bright/22 dark:bg-brand/14 dark:text-brand-bright"
                     >
-                      <X size={13} />
+                      {isGroupTarget ? (
+                        <Users size={13} strokeWidth={1.85} className="shrink-0" />
+                      ) : (
+                        <span className="size-[5.5px] shrink-0 rounded-full bg-brand dark:bg-brand-bright" />
+                      )}
+                      <span className="truncate">{targetDisplayName}</span>
+                      <ChevronDown size={12} className="shrink-0 opacity-75" />
                     </button>
+
+                    {openPopover === 'agent' && (
+                      <div
+                        role="menu"
+                        className="absolute bottom-full left-0 z-40 mb-2 flex max-h-[min(320px,48vh)] w-68 flex-col rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
+                      >
+                        {sortedAgents.length > 6 && (
+                          <label className="mb-1.5 flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-secondary/75 px-2.5">
+                            <Search size={13} className="shrink-0 text-muted-foreground" />
+                            <input
+                              autoFocus
+                              value={agentSearch}
+                              onChange={(e) => setAgentSearch(e.target.value)}
+                              placeholder={`搜索 ${sortedAgents.length} 位智能体或群聊…`}
+                              className="w-full bg-transparent text-[12.5px] text-foreground placeholder:text-muted-foreground focus:outline-none"
+                            />
+                          </label>
+                        )}
+                        <div className="min-h-0 flex-1 overflow-y-auto">
+                        <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                          选择智能体
+                        </div>
+                        {filteredPickerAgents.map((agent) => {
+                          const selected = !isGroupTarget && activeAgent?.id === agent.id
+                          return (
+                            <button
+                              key={agent.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedTarget(agent.id)
+                                setSelectedSessionId(NEW_SESSION_VALUE)
+                                setOpenPopover(null)
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] transition-colors ${
+                                selected
+                                  ? 'bg-brand/10 font-medium text-foreground'
+                                  : 'text-foreground/90 hover:bg-menu-hover'
+                              }`}
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                <span
+                                  className={`size-2 shrink-0 rounded-full ${
+                                    agent.status === 'running'
+                                      ? 'bg-status-running'
+                                      : 'bg-status-online'
+                                  }`}
+                                />
+                                <span className="flex min-w-0 flex-col">
+                                  <span className="truncate">{cleanAgentName(agent)}</span>
+                                  {agent.roleName && (
+                                    <span className="truncate text-[11px] font-normal text-muted-foreground">
+                                      {agent.roleName}
+                                    </span>
+                                  )}
+                                </span>
+                              </span>
+                              {selected && (
+                                <Check
+                                  size={14}
+                                  className="shrink-0 text-brand dark:text-brand-bright"
+                                />
+                              )}
+                            </button>
+                          )
+                        })}
+
+                        {filteredPickerGroups.length > 0 && (
+                          <>
+                            <div className="my-1 h-px bg-border/80" />
+                            <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                              协作群聊
+                            </div>
+                            {filteredPickerGroups.map((group) => {
+                              const selected = isGroupTarget && activeGroup?.id === group.id
+                              return (
+                                <button
+                                  key={group.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTarget(`group:${group.id}`)
+                                    setOpenPopover(null)
+                                  }}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] transition-colors ${
+                                    selected
+                                      ? 'bg-brand/10 font-medium text-foreground'
+                                      : 'text-foreground/90 hover:bg-menu-hover'
+                                  }`}
+                                >
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <Users
+                                      size={13.5}
+                                      className="shrink-0 text-brand dark:text-brand-bright"
+                                    />
+                                    <span className="truncate">
+                                      {group.name || `群聊 ${group.id.slice(0, 6)}`}
+                                    </span>
+                                    {group.is_account_mesh_all && (
+                                      <span className="shrink-0 rounded bg-brand/12 px-1 py-0.5 text-[9.5px] font-medium leading-none text-brand dark:bg-brand/18 dark:text-brand-bright">
+                                        组网全员
+                                      </span>
+                                    )}
+                                  </span>
+                                  {selected && (
+                                    <Check
+                                      size={14}
+                                      className="shrink-0 text-brand dark:text-brand-bright"
+                                    />
+                                  )}
+                                </button>
+                              )
+                            })}
+                          </>
+                        )}
+                        {filteredPickerAgents.length === 0 && filteredPickerGroups.length === 0 && (
+                          <p className="py-4 text-center text-xs text-muted-foreground">未找到匹配项</p>
+                        )}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="grid grid-cols-2 gap-1 rounded-lg border border-border p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setShortcutKind('url')}
-                      className={`rounded-md py-1 ${
-                        shortcutKind === 'url'
-                          ? 'bg-secondary font-medium text-foreground'
-                          : 'text-muted-foreground'
-                      }`}
-                    >
-                      网址书签
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShortcutKind('route')}
-                      className={`rounded-md py-1 ${
-                        shortcutKind === 'route'
-                          ? 'bg-secondary font-medium text-foreground'
-                          : 'text-muted-foreground'
-                      }`}
-                    >
-                      站内页面
-                    </button>
-                  </div>
-                  <input
-                    type="text"
-                    value={shortcutTitle}
-                    onChange={(e) => setShortcutTitle(e.target.value)}
-                    placeholder="名称（如 GitHub / 插件中心）"
-                    className="w-full rounded-lg border border-border bg-background/75 px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-link/60 focus:outline-none"
-                  />
-                  {shortcutKind === 'url' ? (
-                    <input
-                      type="text"
-                      value={shortcutTarget}
-                      onChange={(e) => setShortcutTarget(e.target.value)}
-                      placeholder="https://..."
-                      className="w-full rounded-lg border border-border bg-background/75 px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-link/60 focus:outline-none"
-                    />
-                  ) : (
-                    <Select value={shortcutTarget}
-                    onChange={(e) => setShortcutTarget(e.target.value)}
-                    className="w-full rounded-lg border border-border bg-popover px-2.5 py-1.5 text-xs text-popover-foreground focus:border-link/60 focus:outline-none"><option value="">选择站内页面...</option>
-                    <option value="/library">资料库 (/library)</option>
-                    <option value="/files">文件管理 (/files)</option>
-                    <option value="/kanban">全局看板 (/kanban)</option>
-                    <option value="/projects">项目管理 (/projects)</option>
-                    <option value="/plugins">能力中心 (/plugins)</option>
-                    <option value="/settings?tab=devices">设备管理 (设置)</option>
-                    <option value="/settings">系统设置 (/settings)</option></Select>
+
+                  {/* Borderless Ghost Session Picker */}
+                  {!isGroupTarget && (
+                    <div className="relative" data-launcher-popover="session">
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={openPopover === 'session'}
+                        onClick={() =>
+                          setOpenPopover((cur) => (cur === 'session' ? null : 'session'))
+                        }
+                        className="inline-flex h-[30px] max-w-[160px] items-center gap-1 rounded-[9px] px-2.5 text-[12.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                      >
+                        <span className="truncate">{sessionDisplayName}</span>
+                        <ChevronDown size={12} className="shrink-0 opacity-70" />
+                      </button>
+
+                      {openPopover === 'session' && (
+                        <div
+                          role="menu"
+                          className="absolute bottom-full left-0 z-40 mb-2 max-h-[min(300px,46vh)] w-64 overflow-y-auto rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedSessionId(NEW_SESSION_VALUE)
+                              setOpenPopover(null)
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] transition-colors ${
+                              selectedSessionId === NEW_SESSION_VALUE
+                                ? 'bg-brand/10 font-medium text-foreground'
+                                : 'text-foreground/90 hover:bg-menu-hover'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <Plus size={14} className="text-brand dark:text-brand-bright" />
+                              <span>新建独立窗口</span>
+                            </span>
+                            {selectedSessionId === NEW_SESSION_VALUE && (
+                              <Check
+                                size={14}
+                                className="shrink-0 text-brand dark:text-brand-bright"
+                              />
+                            )}
+                          </button>
+
+                          {agentSessions.length > 0 && (
+                            <>
+                              <div className="my-1 h-px bg-border/80" />
+                              <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                                切换已有窗口
+                              </div>
+                              {agentSessions.map((win) => {
+                                const selected = selectedSessionId === win.id
+                                return (
+                                  <button
+                                    key={win.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedSessionId(win.id)
+                                      setOpenPopover(null)
+                                    }}
+                                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] transition-colors ${
+                                      selected
+                                        ? 'bg-brand/10 font-medium text-foreground'
+                                        : 'text-foreground/90 hover:bg-menu-hover'
+                                    }`}
+                                  >
+                                    <span className="flex min-w-0 items-center gap-2">
+                                      <span
+                                        className={`size-1.5 shrink-0 rounded-full ${
+                                          win.status === 'running'
+                                            ? 'bg-status-running'
+                                            : 'bg-muted-foreground/40'
+                                        }`}
+                                      />
+                                      <span className="truncate">{windowDisplayTitle(win)}</span>
+                                    </span>
+                                    {selected && (
+                                      <Check
+                                        size={14}
+                                        className="shrink-0 text-brand dark:text-brand-bright"
+                                      />
+                                    )}
+                                  </button>
+                                )
+                              })}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   )}
+                </div>
+
+                {/* Right Ghost Group + Monochrome High-Contrast Send */}
+                <div className="ms-auto flex items-center gap-1">
+                  {!isGroupTarget && (
+                    <div className="relative" data-launcher-popover="effort">
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={openPopover === 'effort'}
+                        disabled={!activeAgent}
+                        onClick={() =>
+                          setOpenPopover((cur) => (cur === 'effort' ? null : 'effort'))
+                        }
+                        className="inline-flex h-[30px] max-w-[200px] items-center gap-1 rounded-[9px] px-2.5 text-[12.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50"
+                      >
+                        <span className="truncate">{modelEffortSummary}</span>
+                        <ChevronDown size={12} className="shrink-0 opacity-70" />
+                      </button>
+
+                      {openPopover === 'effort' && (
+                        <div
+                          role="menu"
+                          className="absolute right-0 bottom-full z-40 mb-2 max-h-[min(320px,48vh)] w-64 overflow-y-auto rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
+                        >
+                          <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                            思考深度
+                          </div>
+                          {(
+                            [
+                              ['low', '均衡 · 快速响应'],
+                              ['high', '深度 · 复杂推理'],
+                              ['max', '最深 · 全力思考'],
+                            ] as const
+                          ).map(([val, text]) => {
+                            const selected = activeEffort === val
+                            return (
+                              <button
+                                key={val}
+                                type="button"
+                                onClick={() => void handleSelectEffort(val)}
+                                className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                                  selected
+                                    ? 'bg-brand/10 font-medium text-foreground'
+                                    : 'text-foreground/90 hover:bg-menu-hover'
+                                }`}
+                              >
+                                <span>{text}</span>
+                                {selected && (
+                                  <Check size={14} className="text-brand dark:text-brand-bright" />
+                                )}
+                              </button>
+                            )
+                          })}
+
+                          {selectableModels.length > 0 && (
+                            <>
+                              <div className="my-1.5 h-px bg-border/80" />
+                              <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                                模型引擎
+                              </div>
+                              {selectableModels.map((modelId) => {
+                                const selected = activeModel === modelId
+                                return (
+                                  <button
+                                    key={modelId}
+                                    type="button"
+                                    onClick={() => void handleSelectModel(modelId)}
+                                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                                      selected
+                                        ? 'bg-brand/10 font-medium text-foreground'
+                                        : 'text-foreground/85 hover:bg-menu-hover'
+                                    }`}
+                                  >
+                                    <span className="truncate">{shortModelName(modelId)}</span>
+                                    {selected && (
+                                      <Check
+                                        size={13.5}
+                                        className="shrink-0 text-brand dark:text-brand-bright"
+                                      />
+                                    )}
+                                  </button>
+                                )
+                              })}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {!isGroupTarget && voiceEnabled && (
+                    <button
+                      type="button"
+                      aria-label="语音通话"
+                      title="开启语音对话"
+                      disabled={!activeAgent}
+                      onClick={() => setVoiceOpen(true)}
+                      className="inline-flex size-[30px] items-center justify-center rounded-[9px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-45"
+                    >
+                      <Mic size={15} strokeWidth={1.7} />
+                    </button>
+                  )}
+
                   <button
                     type="submit"
-                    disabled={!shortcutTitle.trim() || !shortcutTarget.trim()}
-                    className="w-full rounded-lg border border-brand/30 bg-brand/18 py-1.5 text-xs font-medium text-link transition hover:bg-brand/26 disabled:opacity-40"
+                    aria-label="发送指令"
+                    disabled={!canSend}
+                    className="ml-1 inline-flex size-[32px] items-center justify-center rounded-full bg-foreground text-background transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30"
                   >
-                    保存快捷入口
+                    {sending ? (
+                      <Loader2 size={15} className="animate-spin" />
+                    ) : (
+                      <ArrowUp size={16} strokeWidth={2.2} />
+                    )}
                   </button>
-                </form>
-              ) : null}
+                </div>
+              </div>
+            </form>
 
-              {/* Right Floating Vertical Control Pill */}
-              <div className="home-frosted-pill absolute top-1/2 right-3.5 z-20 flex -translate-y-1/2 flex-col items-center gap-1 p-1.5">
-                {canvasMode === 'deck' ? (
-                  <>
+            {statusError && (
+              <div className="mt-2.5 flex items-center justify-between rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2 text-[12.5px] text-destructive">
+                <span className="truncate">{statusError}</span>
+                <button
+                  type="button"
+                  onClick={() => setStatusError(null)}
+                  className="ml-2 shrink-0 opacity-75 hover:opacity-100"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            )}
+
+            {/* Whisper-Quiet Unboxed Context Bar */}
+            <div className="mt-3.5 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[12px] text-muted-foreground/75">
+              <div className="relative" data-launcher-popover="device">
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={openPopover === 'device'}
+                  onClick={() =>
+                    setOpenPopover((cur) => (cur === 'device' ? null : 'device'))
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-accent/55 hover:text-foreground"
+                >
+                  {selectedClient?.kind === 'phone' || selectedClient?.kind === 'android' ? (
+                    <Smartphone size={13} strokeWidth={1.75} className="opacity-80" />
+                  ) : (
+                    <Monitor size={13} strokeWidth={1.75} className="opacity-80" />
+                  )}
+                  <span className="max-w-[140px] truncate">
+                    {selectedClient ? selectedClient.name || selectedClient.id : '本机执行'}
+                  </span>
+                  <ChevronDown size={11} className="opacity-60" />
+                </button>
+
+                {openPopover === 'device' && (
+                  <div
+                    role="menu"
+                    className="absolute bottom-full left-1/2 z-40 mb-2 w-60 -translate-x-1/2 rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
+                  >
+                    <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                      执行节点（{onlineClients.length} 台在线）
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setShowAddShortcut((v) => !v)}
-                      title="新增快捷入口"
-                      aria-label="新增快捷入口"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-foreground"
+                      onClick={() => {
+                        setSelectedClientId('')
+                        setOpenPopover(null)
+                      }}
+                      className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                        !selectedClientId
+                          ? 'bg-brand/10 font-medium text-foreground'
+                          : 'text-foreground/90 hover:bg-menu-hover'
+                      }`}
                     >
-                      <Plus size={15} />
+                      <span>本机执行（默认）</span>
+                      {!selectedClientId && (
+                        <Check size={13.5} className="text-brand dark:text-brand-bright" />
+                      )}
                     </button>
+                    {onlineClients.map((client) => {
+                      const selected = selectedClientId === client.id
+                      return (
+                        <button
+                          key={client.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedClientId(client.id)
+                            setOpenPopover(null)
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                            selected
+                              ? 'bg-brand/10 font-medium text-foreground'
+                              : 'text-foreground/90 hover:bg-menu-hover'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="size-1.5 shrink-0 rounded-full bg-status-online" />
+                            <span className="truncate">{client.name || client.id}</span>
+                          </span>
+                          {selected && (
+                            <Check
+                              size={13.5}
+                              className="shrink-0 text-brand dark:text-brand-bright"
+                            />
+                          )}
+                        </button>
+                      )
+                    })}
+                    <div className="my-1 h-px bg-border/80" />
                     <button
                       type="button"
-                      onClick={() => handleSwitchCanvasMode('topology')}
-                      title="切换至实时星图"
-                      aria-label="切换至实时星图"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-link"
+                      value="/settings?tab=devices"
+                      onClick={() => {
+                        setOpenPopover(null)
+                        void navigate({ to: '/settings', search: { tab: 'devices' } })
+                      }}
+                      className="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[12px] text-muted-foreground hover:bg-menu-hover hover:text-foreground"
                     >
-                      <Compass size={15} />
+                      <span>管理多端与 Mesh 设备…</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void navigate({ to: '/', search: { agent: '', window: '' } })}
-                      title="进入消息对话"
-                      aria-label="进入消息对话"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-foreground"
-                    >
-                      <MessageSquare size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleRefreshAll}
-                      title="刷新数据"
-                      aria-label="刷新数据"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-foreground"
-                    >
-                      <RefreshCw size={14} />
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setTopologyZoom((z) => Math.min(1.25, +(z + 0.1).toFixed(2)))}
-                      title="放大星图"
-                      aria-label="放大星图"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-foreground"
-                    >
-                      <Plus size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTopologyZoom((z) => Math.max(0.85, +(z - 0.1).toFixed(2)))}
-                      title="缩小星图"
-                      aria-label="缩小星图"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-foreground"
-                    >
-                      <Minus size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTopologyZoom(1)}
-                      title="重置缩放"
-                      aria-label="重置缩放"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-foreground"
-                    >
-                      <LocateFixed size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchCanvasMode('deck')}
-                      title="切回中枢工作台"
-                      aria-label="切回中枢工作台"
-                      className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-menu-hover hover:text-link"
-                    >
-                      <LayoutGrid size={15} />
-                    </button>
-                  </>
+                  </div>
+                )}
+              </div>
+
+              {showWorktreeOption && (
+                <>
+                  <span className="size-[3px] rounded-full bg-muted-foreground/35" aria-hidden />
+                  <button
+                    type="button"
+                    aria-pressed={useWorktree}
+                    onClick={() => setUseWorktree((v) => !v)}
+                    title="在独立 Git Worktree 分支中隔离改动，完成后可一键审查合并"
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 transition-colors ${
+                      useWorktree
+                        ? 'bg-brand/12 font-medium text-brand dark:bg-brand/18 dark:text-brand-bright'
+                        : 'hover:bg-accent/55 hover:text-foreground'
+                    }`}
+                  >
+                    <GitBranch size={12.5} strokeWidth={1.8} />
+                    <span>{useWorktree ? 'Worktree 隔离已开启' : 'Worktree 隔离'}</span>
+                  </button>
+                </>
+              )}
+
+              <span className="size-[3px] rounded-full bg-muted-foreground/35" aria-hidden />
+
+              <div className="relative" data-launcher-popover="security">
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={openPopover === 'security'}
+                  onClick={() =>
+                    setOpenPopover((cur) => (cur === 'security' ? null : 'security'))
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-accent/55 ${
+                    securityMode === 'danger_full_access'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'hover:text-foreground'
+                  }`}
+                >
+                  {securityMode === 'danger_full_access' ? (
+                    <ShieldAlert size={13} strokeWidth={1.8} />
+                  ) : (
+                    <ShieldCheck size={13} strokeWidth={1.8} className="opacity-80" />
+                  )}
+                  <span>{securityDisplay(securityMode)}</span>
+                  <ChevronDown size={11} className="opacity-60" />
+                </button>
+
+                {openPopover === 'security' && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 bottom-full z-40 mb-2 w-60 rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
+                  >
+                    <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                      执行权限模式
+                    </div>
+                    {(
+                      [
+                        ['read_only', '只读模式', '仅读取与分析，不修改文件'],
+                        ['workspace_write', '工作区可写', '允许在当前工作区读写与运行'],
+                        ['danger_full_access', '完全权限', '放开沙箱与系统级操作限制'],
+                      ] as const
+                    ).map(([mode, label, desc]) => {
+                      const selected = securityMode === mode
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => void handleSelectSecurityMode(mode)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                            selected
+                              ? 'bg-brand/10 text-foreground'
+                              : 'text-foreground/90 hover:bg-menu-hover'
+                          }`}
+                        >
+                          <span className="flex min-w-0 flex-col">
+                            <span className="text-[12.5px] font-medium">{label}</span>
+                            <span className="text-[11px] text-muted-foreground">{desc}</span>
+                          </span>
+                          {selected && (
+                            <Check
+                              size={13.5}
+                              className="shrink-0 text-brand dark:text-brand-bright"
+                            />
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
                 )}
               </div>
             </div>
-          </section>
+          </div>
         </div>
-      </div>
+      </section>
+
       <HubGatekeeperDialog open={gatekeeperOpen} onOpenChange={setGatekeeperOpen} />
+
+      {activeAgent && (
+        <VoiceCallDialog
+          open={voiceOpen}
+          onOpenChange={setVoiceOpen}
+          agentId={activeAgent.id}
+          agentName={cleanAgentName(activeAgent)}
+          sessionId={selectedSessionId === NEW_SESSION_VALUE ? 'main' : selectedSessionId}
+          sessionTitle={sessionDisplayName}
+          onOpenSettings={() => {
+            setVoiceOpen(false)
+            void navigate({ to: '/settings', search: { tab: 'models' } })
+          }}
+        />
+      )}
     </main>
   )
 }

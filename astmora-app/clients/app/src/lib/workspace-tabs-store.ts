@@ -102,7 +102,12 @@ export function defaultRouteDisplayInfo(
     }
     return { title: '消息工作台' }
   }
-  if (pathname.startsWith('/home')) return { title: '首页' }
+  if (pathname.startsWith('/home')) {
+    const groupId = typeof search.group === 'string' ? search.group.trim() : ''
+    if (groupId) return { title: `群聊 ${groupId.slice(0, 8)}` }
+    const agentId = typeof search.agent === 'string' ? search.agent.trim() : ''
+    return agentId ? { title: agentId, agentId } : { title: '指挥台' }
+  }
   if (pathname.startsWith('/apps')) return { title: '应用' }
   if (pathname.startsWith('/remote-control')) return { title: '远程控制' }
   if (pathname.startsWith('/ext')) {
@@ -587,16 +592,16 @@ export function closeWorkspaceTab(
     const freshId = makeWorkspaceTabId()
     const freshTab: WorkspaceTab = {
       id: freshId,
-      pathname: '/',
+      pathname: '/home',
       search: {},
-      title: '消息工作台',
+      title: '指挥台',
     }
-    const freshKey = makeKeepAliveSlotKey(freshId, '/')
+    const freshKey = makeKeepAliveSlotKey(freshId, '/home')
     const navToken = nextNavToken()
     pendingNav = {
       token: navToken,
       tabId: freshId,
-      pathname: '/',
+      pathname: '/home',
       searchKey: '{}',
       expiresAt: Date.now() + PENDING_NAV_TTL_MS,
     }
@@ -607,8 +612,8 @@ export function closeWorkspaceTab(
         {
           key: freshKey,
           tabId: freshId,
-          routeKey: '/',
-          pathname: '/',
+          routeKey: '/home',
+          pathname: '/home',
           search: {},
           lastActiveAt: nextLruTick(),
         },

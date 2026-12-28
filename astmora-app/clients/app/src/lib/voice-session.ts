@@ -1,4 +1,4 @@
-import { apiUrl, websocketUrl } from '../server-base'
+import { apiUrl, resolveLocalOriginDevice, websocketUrl } from '../server-base'
 
 export type VoiceCallState =
   | 'connecting'
@@ -45,6 +45,7 @@ export type AudioServiceStatus = {
     model: string | null
     endpointHost: string | null
     streaming: boolean | null
+    transport: 'stream_ws' | 'http' | null
     vad: string | null
     voiceprint: VoiceprintStatus | null
     probeError: string | null
@@ -69,6 +70,16 @@ export type VoiceTranscriptEntry = {
   timestamp: number
 }
 
+export type VoiceConfirmRequest = {
+  confirmId: string
+  deviceId: string
+  category: string
+  summary: string
+  command: string
+  timeoutSecs: number
+  expiresAtMs: number
+}
+
 export type VoiceSessionSnapshot = {
   connected: boolean
   state: VoiceCallState
@@ -89,6 +100,11 @@ export type VoiceSessionSnapshot = {
   ttsConfigured: boolean
   voiceprintEnabled: boolean
   voiceprintNotice: string
+  originDeviceId: string
+  originDeviceName: string
+  activeTargetDeviceId: string
+  activeTargetDeviceName: string
+  pendingConfirms: VoiceConfirmRequest[]
 }
 
 export async function fetchAudioStatus(probe = true): Promise<AudioServiceStatus> {
@@ -116,6 +132,7 @@ export async function fetchAudioStatus(probe = true): Promise<AudioServiceStatus
             ? body.endpoint_host
             : null,
       streaming: typeof asr.streaming === 'boolean' ? asr.streaming : null,
+      transport: asr.transport === 'http' || asr.transport === 'stream_ws' ? asr.transport : null,
       vad: typeof asr.vad === 'string' && asr.vad.trim() ? asr.vad.trim() : null,
       voiceprint:
         asr.voiceprint && typeof asr.voiceprint === 'object'
@@ -265,6 +282,10 @@ export type VoiceSessionOptions = {
   client?: string
   callId?: string
   openingLine?: string
+  originDeviceId?: string
+  originDeviceName?: string
+  originPlatform?: string
+  targetDeviceId?: string
   mode?: VoiceInteractionMode
   continuousVad?: boolean
   streamPcm?: boolean
@@ -301,6 +322,12 @@ export class HubVoiceSessionClient {
   private ttsConfigured = false
   private voiceprintEnabled = true
   private voiceprintNotice = ''
+  private originDeviceId = ''
+  private originDeviceName = ''
+  private originPlatform = ''
+  private activeTargetDeviceId = ''
+  private activeTargetDeviceName = ''
+  private pendingConfirms: VoiceConfirmRequest[] = []
 
   // Capture resources
   private mediaStream: MediaStream | null = null
@@ -340,6 +367,10 @@ export class HubVoiceSessionClient {
     this.mode = opts.mode ?? 'handsfree'
     this.voice = opts.voice?.trim() ?? ''
     this.ttsEnabled = opts.initialTtsEnabled ?? true
+    this.originDeviceId = opts.originDeviceId?.trim() ?? ''
+    this.originDeviceName = opts.originDeviceName?.trim() ?? ''
+    this.originPlatform = opts.originPlatform?.trim() ?? ''
+    this.activeTargetDeviceId = opts.targetDeviceId?.trim() ?? ''
   }
 
   public getSnapshot(): VoiceSessionSnapshot {
@@ -363,6 +394,11 @@ export class HubVoiceSessionClient {
       ttsConfigured: this.ttsConfigured,
       voiceprintEnabled: this.voiceprintEnabled,
       voiceprintNotice: this.voiceprintNotice,
+      originDeviceId: this.originDeviceId,
+      originDeviceName: this.originDeviceName,
+      activeTargetDeviceId: this.activeTargetDeviceId,
+      activeTargetDeviceName: this.activeTargetDeviceName,
+      pendingConfirms: this.pendingConfirms,
     }
   }
 
@@ -373,11 +409,47 @@ export class HubVoiceSessionClient {
 
   public async start(): Promise<void> {
     this.ensurePlaybackContext()
+    if (!this.originDeviceId) {
+      const localOrigin = await resolveLocalOriginDevice().catch(() => null)
+      if (localOrigin?.deviceId && !this.disposed) {
+        this.originDeviceId = localOrigin.deviceId
+        if (!this.originDeviceName && localOrigin.deviceName) {
+          this.originDeviceName = localOrigin.deviceName
+        }
+        if (!this.originPlatform && localOrigin.platform) {
+          this.originPlatform = localOrigin.platform
+        }
+      }
+    }
+    if (this.disposed) return
     this.connectWebSocket()
     if (this.opts.startMic !== false) {
       await this.startMicrophone()
     }
     this.startAssistantMeterLoop()
+  }
+
+  public setTargetDevice(deviceId: string, deviceName?: string): void {
+    const cleanId = deviceId.trim()
+    if (!cleanId) return
+    this.sendJson({
+      type: 'set_target_device',
+      device_id: cleanId,
+      ...(deviceName?.trim() ? { device_name: deviceName.trim() } : {}),
+    })
+  }
+
+  public resolveConfirm(confirmId: string, allow: boolean, reason?: string): void {
+    const cleanId = confirmId.trim()
+    if (!cleanId) return
+    this.pendingConfirms = this.pendingConfirms.filter((c) => c.confirmId !== cleanId)
+    this.sendJson({
+      type: 'resolve_confirm',
+      confirm_id: cleanId,
+      allow,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+    this.emit()
   }
 
   public async enableMicrophone(): Promise<void> {
@@ -581,6 +653,18 @@ export class HubVoiceSessionClient {
     if (this.opts.openingLine) {
       params.set('opening_line', this.opts.openingLine)
     }
+    if (this.originDeviceId) {
+      params.set('origin_device_id', this.originDeviceId)
+    }
+    if (this.originDeviceName) {
+      params.set('origin_device_name', this.originDeviceName)
+    }
+    if (this.originPlatform) {
+      params.set('origin_platform', this.originPlatform)
+    }
+    if (this.activeTargetDeviceId) {
+      params.set('target_device_id', this.activeTargetDeviceId)
+    }
 
     const url = websocketUrl(`/api/voice/session?${params.toString()}`)
     const ws = new WebSocket(url)
@@ -655,6 +739,18 @@ export class HubVoiceSessionClient {
         if (typeof msg.voice === 'string' && msg.voice.trim()) {
           this.voice = msg.voice.trim()
         }
+        if (typeof msg.origin_device_id === 'string' && msg.origin_device_id.trim()) {
+          this.originDeviceId = msg.origin_device_id.trim()
+        }
+        if (typeof msg.origin_device_name === 'string' && msg.origin_device_name.trim()) {
+          this.originDeviceName = msg.origin_device_name.trim()
+        }
+        if (typeof msg.active_target_device_id === 'string' && msg.active_target_device_id.trim()) {
+          this.activeTargetDeviceId = msg.active_target_device_id.trim()
+        }
+        if (typeof msg.active_target_device_name === 'string' && msg.active_target_device_name.trim()) {
+          this.activeTargetDeviceName = msg.active_target_device_name.trim()
+        }
         if (!this.ttsEnabled) {
           this.sendJson({ type: 'set_config', tts_enabled: false })
         }
@@ -675,6 +771,50 @@ export class HubVoiceSessionClient {
           this.voiceprintEnabled = msg.voiceprint_enabled
           this.emit()
         }
+        break
+      }
+      case 'target_device_changed': {
+        const devId = typeof msg.device_id === 'string' ? msg.device_id.trim() : ''
+        const devName = typeof msg.device_name === 'string' ? msg.device_name.trim() : ''
+        if (devId) this.activeTargetDeviceId = devId
+        if (devName || devId) this.activeTargetDeviceName = devName || devId
+        this.emit()
+        break
+      }
+      case 'confirm_requested': {
+        const raw = msg.confirm && typeof msg.confirm === 'object' ? (msg.confirm as Record<string, unknown>) : null
+        const cid = raw && typeof raw.confirm_id === 'string' ? raw.confirm_id.trim() : ''
+        if (raw && cid) {
+          const item: VoiceConfirmRequest = {
+            confirmId: cid,
+            deviceId: typeof raw.device_id === 'string' ? raw.device_id : '',
+            category: typeof raw.category === 'string' ? raw.category : '',
+            summary: typeof raw.summary === 'string' ? raw.summary : '高危操作确认',
+            command: typeof raw.command === 'string' ? raw.command : '',
+            timeoutSecs: typeof raw.timeout_secs === 'number' ? raw.timeout_secs : 30,
+            expiresAtMs: typeof raw.expires_at_ms === 'number' ? raw.expires_at_ms : Date.now() + 30_000,
+          }
+          this.pendingConfirms = [...this.pendingConfirms.filter((c) => c.confirmId !== cid), item]
+          this.playToolEarcon()
+          this.emit()
+        }
+        break
+      }
+      case 'confirm_resolved': {
+        const cid = typeof msg.confirm_id === 'string' ? msg.confirm_id.trim() : ''
+        if (cid) {
+          this.pendingConfirms = this.pendingConfirms.filter((c) => c.confirmId !== cid)
+          this.emit()
+        }
+        break
+      }
+      case 'confirm_voice_blocked': {
+        const message =
+          typeof msg.message === 'string' && msg.message.trim()
+            ? msg.message.trim()
+            : '声纹未验证通过，请在屏幕上点击确认高危操作'
+        this.voiceprintNotice = message
+        this.emit()
         break
       }
       case 'speaker_rejected': {

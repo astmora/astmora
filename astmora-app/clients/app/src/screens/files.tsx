@@ -88,8 +88,7 @@ import {
   type MarkdownTheme,
 } from '@/components/styled-markdown'
 import { PhoneBar } from '@/components/phone-bar'
-import { Separator } from '@/components/ui/separator'
-import { SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
+import { SidebarTrigger } from '@/components/ui/sidebar'
 import {
   copyFileApi,
   createFileApi,
@@ -1385,7 +1384,6 @@ function LocationMenu({
 export function Files() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const { open: sidebarOpen } = useSidebar()
   const { path, client, line } = useTabRouteSearch('/files')
   const clients = useQuery({ queryKey: ['clients'], queryFn: listClients, refetchInterval: 15_000 })
   const [query, setQuery] = useState('')
@@ -2662,13 +2660,7 @@ export function Files() {
           aria-label="文件树"
           className={`flex min-h-0 w-full flex-col overflow-hidden border-border md:h-full md:w-72 md:shrink-0 md:border-e md:bg-panel ${path ? 'h-[42%] border-b md:border-b-0' : 'h-full md:h-full'}`}
         >
-          <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-3 text-sm">
-            {!sidebarOpen && (
-              <>
-                <SidebarTrigger className="hidden size-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground md:inline-flex" />
-                <Separator orientation="vertical" className="hidden h-4 md:block" />
-              </>
-            )}
+          <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3.5 text-sm">
             <span className="shrink-0 text-xs text-muted-foreground">位置</span>
             <LocationMenu client={client} options={locationOptions} onChange={chooseLocation} />
             {!driveListRoot && (

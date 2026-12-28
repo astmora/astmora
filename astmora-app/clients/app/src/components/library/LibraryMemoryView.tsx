@@ -496,7 +496,7 @@ export function LibraryMemoryView({
                 暂无符合条件的记忆条目
               </div>
             ) : (
-              <div className="mx-auto max-w-4xl space-y-2.5">
+              <div className="mx-auto max-w-[1360px] space-y-2.5">
                 {displayedRecords.map((rec) => (
                   <div
                     key={rec.id}
@@ -669,10 +669,10 @@ export function LibraryMemoryView({
                   }
                 }}
                 spellCheck={false}
-                className="mx-auto block h-full min-h-[480px] w-full max-w-4xl resize-none rounded-xl border border-border bg-code-bg p-4 font-mono text-xs leading-relaxed text-foreground outline-none focus:border-[var(--brand)]"
+                className="mx-auto block h-full min-h-[480px] w-full max-w-[1360px] resize-none rounded-xl border border-border bg-code-bg p-4 font-mono text-xs leading-relaxed text-foreground outline-none focus:border-[var(--brand)]"
               />
             ) : (
-              <article className="library-prose mx-auto max-w-4xl text-[14px]">
+              <article className="library-prose mx-auto max-w-[1360px] text-[14px]">
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>
                   {markdown ||
                     '# 记忆库总览\n\n点击右上角「记一条」或选择具体作用域文件直接编辑 Markdown 真源。'}

@@ -1524,9 +1524,11 @@ fn build_rpc_invocation(
                 let rpc = match op.as_str() {
                     "status" | "list" => "display.virtual.status",
                     "apply" | "open" | "close" | "resize" => "display.virtual.apply",
+                    "windows" => "desktop.windows",
+                    "shuttle" | "move_window" => "desktop.window.shuttle",
                     other => {
                         return Err(format!(
-                            "桌面虚拟屏不支持 op=`{other}`（可选：status / apply）"
+                            "桌面虚拟屏不支持 op=`{other}`（可选：status / apply / windows / shuttle）"
                         ))
                     }
                 };
@@ -1540,6 +1542,15 @@ fn build_rpc_invocation(
                         "scale_percent",
                         "target_width",
                         "target_height",
+                        "id",
+                        "app",
+                        "title",
+                        "query",
+                        "target",
+                        "output",
+                        "display",
+                        "noFocus",
+                        "no_focus",
                     ],
                 );
                 Ok((rpc.to_owned(), Value::Object(map), true))
@@ -1882,7 +1893,7 @@ pub fn device_control_tool_def() -> ToolDefinition {
             },
             "op": {
                 "type": "string",
-                "description": "Sub-operation for `virtual` (phone: list|open|show|close|resize|mute; desktop: status|apply), `system` (boost|apps|app_open|url_open|volume|brightness|torch|alarm|timer|reminder|notify), or mouse sub-action (move|click|double_click|down|up|drag|scroll)."
+                "description": "Sub-operation for `virtual` (phone: list|open|show|close|resize|mute; desktop: status|apply|windows|shuttle — use `shuttle` with `app` and `target`=`virtual`|`main` to move an open desktop app zero-restart between main screen and virtual display), `system` (boost|apps|app_open|url_open|volume|brightness|torch|alarm|timer|reminder|notify), or mouse sub-action (move|click|double_click|down|up|drag|scroll)."
             },
             "input_kind": {
                 "type": "string",

@@ -19,7 +19,7 @@ pub use display::{
 };
 pub use drm_kms::{list_drm_displays, DrmKmsCapture};
 pub use portal_pipewire::PortalPipeWireCapture;
-pub use remote_input::RemoteInput;
+pub use remote_input::{has_ai_seat, RemoteInput, AI_SEAT_NAME};
 
 use anyhow::{anyhow, Context, Result};
 use media::color::packed32_to_nv12_bt709;

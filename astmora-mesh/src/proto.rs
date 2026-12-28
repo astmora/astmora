@@ -1148,6 +1148,8 @@ pub struct GroupView {
     pub require_approval: bool,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub is_account_mesh_all: bool,
     pub owner_node_id: String,
     pub owner_account_id: String,
     pub member_count: u64,

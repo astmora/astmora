@@ -1135,6 +1135,7 @@ pub struct UpdateSelfAgentMeshShareBody {
 /// `PATCH /api/mesh/agents/self/{agent_id}` — toggle whether a local agent is visible to same-account peers.
 pub async fn update_self_agent_mesh_share(
     State(state): State<AppState>,
+    groups: Option<Extension<crate::groups::GroupManager>>,
     Path(agent_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
@@ -1160,6 +1161,9 @@ pub async fn update_self_agent_mesh_share(
     prefs.shared_overrides.insert(agent_id.clone(), body.mesh_shared);
     save_share_prefs(&state.config, &prefs)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Some(Extension(groups)) = groups {
+        groups.spawn_account_mesh_all_reconcile(true);
+    }
 
     Ok(Json(json!({
         "ok": true,

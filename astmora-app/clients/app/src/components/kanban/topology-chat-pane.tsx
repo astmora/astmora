@@ -29,6 +29,7 @@ import {
 import { loadJournal, sendChat, stopChat, type JournalEntry, type RunEvent } from '@/api'
 import { ChatMarkdownBody } from '@/components/chat-markdown-body'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
+import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
 import { Face } from '@/face'
 import { classifySystemInjectedMessage } from '@/lib/chat-chrome'
 import { splitInjectedPageContext } from '@/lib/page-context'
@@ -116,6 +117,7 @@ export function TopologyChatPane({
   const [streamError, setStreamError] = useState('')
   const [expandedSysIds, setExpandedSysIds] = useState<Record<string, boolean>>({})
   const [voiceCallOpen, setVoiceCallOpen] = useState(false)
+  const voiceEnabled = useVoiceCapabilityEnabled()
 
   const abortRef = useRef<AbortController | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -565,15 +567,17 @@ export function TopologyChatPane({
             placeholder={composerPlaceholder || `给 ${agentLabel} 发指令…`}
             className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border bg-background/90 px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground/75 outline-none focus:border-brand/60"
           />
-          <button
-            type="button"
-            aria-label="语音对话"
-            title={`与 ${agentLabel} 实时语音对话`}
-            onClick={() => setVoiceCallOpen(true)}
-            className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-xl border border-border bg-background/90 text-muted-foreground transition-colors hover:border-emerald-600/45 hover:bg-emerald-600/10 hover:text-emerald-700 dark:hover:text-emerald-400"
-          >
-            <AudioLines size={15} strokeWidth={1.7} />
-          </button>
+          {voiceEnabled && (
+            <button
+              type="button"
+              aria-label="语音对话"
+              title={`与 ${agentLabel} 实时语音对话`}
+              onClick={() => setVoiceCallOpen(true)}
+              className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-xl border border-border bg-background/90 text-muted-foreground transition-colors hover:border-emerald-600/45 hover:bg-emerald-600/10 hover:text-emerald-700 dark:hover:text-emerald-400"
+            >
+              <AudioLines size={15} strokeWidth={1.7} />
+            </button>
+          )}
           {streaming ? (
             <button
               type="button"

@@ -415,6 +415,9 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         state.runtime.clone(),
         wecom.clone(),
     );
+    state
+        .runtime
+        .register_tool_provider(plugin_registry.tool_provider());
     let plugin_data_store = crate::plugins::PluginDataStore::new(state.shared_db.clone())
         .expect("initialize plugin_kv store");
     let hub_control = crate::hub_control::HubControlService::new(
@@ -762,6 +765,10 @@ fn mesh_and_compute_routes() -> Router<AppState> {
         .route(
             "/api/mesh/rpc/agents/{agent_id}/delegate/{directive_id}/stop",
             post(crate::mesh_agents::rpc_delegate_stop),
+        )
+        .route(
+            "/api/mesh/rpc/groups/{id}/key",
+            get(groups::rpc_wrap_account_mesh_group_key),
         )
         .route("/api/mesh/agents", get(crate::mesh_agents::list_mesh_agents))
         .route(
@@ -2110,6 +2117,7 @@ fn files_schedules_and_ops_routes() -> Router<AppState> {
             post(system_updates::rollback_system_update),
         )
         .route("/api/system/trace-diagnose", get(get_trace_diagnose))
+        .route("/api/system/capabilities", get(config::system_capabilities))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2776,6 +2784,7 @@ async fn list_agents(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
 
 async fn create_agent(
     State(state): State<AppState>,
+    groups: Option<Extension<GroupManager>>,
     Json(body): Json<CreateAgentBody>,
 ) -> Result<Json<Value>, ApiError> {
     let id = body.id.trim().to_owned();
@@ -2858,6 +2867,9 @@ async fn create_agent(
                 Some(initial_acp_device),
             )
             .await;
+    }
+    if let Some(Extension(groups)) = groups {
+        groups.spawn_account_mesh_all_reconcile(true);
     }
     Ok(Json(
         json!({ "ok": true, "agent": agent_summary_json(&state, &cfg) }),
@@ -3093,6 +3105,7 @@ fn normalize_collab_peers(self_id: &str, raw: Vec<String>) -> Vec<String> {
 
 async fn update_agent_empowerment(
     State(state): State<AppState>,
+    groups: Option<Extension<GroupManager>>,
     Path(id): Path<String>,
     Json(body): Json<UpdateEmpowermentBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -3153,6 +3166,9 @@ async fn update_agent_empowerment(
     }
     agent.updated_at = Utc::now();
     state.runtime.agents().save(&agent)?;
+    if let Some(Extension(groups)) = groups {
+        groups.spawn_account_mesh_all_reconcile(true);
+    }
     Ok(Json(
         json!({ "ok": true, "agent": agent_summary_json(&state, &agent) }),
     ))
@@ -3361,9 +3377,13 @@ async fn delete_agent_avatar(
 
 async fn retire_agent(
     State(state): State<AppState>,
+    groups: Option<Extension<GroupManager>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let summary = state.runtime.retire_agent(&id, None).await?;
+    if let Some(Extension(groups)) = groups {
+        groups.spawn_account_mesh_all_reconcile(true);
+    }
     Ok(Json(summary))
 }
 

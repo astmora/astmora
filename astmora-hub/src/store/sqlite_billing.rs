@@ -763,7 +763,7 @@ impl SqliteHubStore {
                 .map_err(map_sqlite_err)?;
             let owned_groups: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM groups WHERE owner_account_id = ?1 AND is_default = 0",
+                    "SELECT COUNT(*) FROM groups WHERE owner_account_id = ?1 AND is_default = 0 AND is_account_mesh_all = 0",
                     params![account_id],
                     |r| r.get(0),
                 )

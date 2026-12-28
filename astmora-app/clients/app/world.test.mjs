@@ -180,7 +180,7 @@ test('/world route is lazy-loaded, Keep-Alive aware, and isolated from non-world
   const worldSource = readFileSync(new URL('./src/screens/world.tsx', import.meta.url), 'utf8')
   const messagesSource = readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8')
 
-  assert.match(mainSource, /lazy\(\(\) => import\('\.\/screens\/world'\)\)/)
+  assert.match(mainSource, /lazy(?:WithRecovery)?\(\(\) => import\('\.\/screens\/world'\)\)/)
   assert.match(mainSource, /path:\s*'\/world'/)
   assert.match(worldSource, /useIsTabActive\(\)/)
   assert.doesNotMatch(worldSource, /useSearch\(\{/)

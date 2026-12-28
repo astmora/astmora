@@ -68,6 +68,16 @@ data class HubVoiceTranscriptItem(
     val speakerScore: Double? = null,
 )
 
+data class HubVoiceConfirmRequest(
+    val confirmId: String,
+    val deviceId: String,
+    val category: String,
+    val summary: String,
+    val command: String,
+    val timeoutSecs: Long,
+    val expiresAtMs: Long,
+)
+
 data class HubVoiceCallSnapshot(
     val connected: Boolean = false,
     val state: HubVoiceCallState = HubVoiceCallState.Connecting,
@@ -89,6 +99,11 @@ data class HubVoiceCallSnapshot(
     val voiceprintNotice: String = "",
     val lastSpeakerVerified: Boolean? = null,
     val lastSpeakerScore: Double? = null,
+    val originDeviceId: String = "",
+    val originDeviceName: String = "",
+    val activeTargetDeviceId: String = "",
+    val activeTargetDeviceName: String = "",
+    val pendingConfirms: List<HubVoiceConfirmRequest> = emptyList(),
 )
 
 /**
@@ -223,6 +238,10 @@ class HubVoiceCallClient(
             continuous: Boolean = false,
             callId: String = "",
             openingLine: String = "",
+            originDeviceId: String = "",
+            originDeviceName: String = "",
+            originPlatform: String = "",
+            targetDeviceId: String = "",
         ): String {
             val normalized = normalizeServerBaseUrl(baseUrl) ?: baseUrl.trim().trimEnd('/')
             val wsOrigin = when {
@@ -259,6 +278,18 @@ class HubVoiceCallClient(
                 }
                 if (openingLine.isNotBlank()) {
                     add("opening_line=${URLEncoder.encode(openingLine.trim(), "UTF-8")}")
+                }
+                if (originDeviceId.isNotBlank()) {
+                    add("origin_device_id=${URLEncoder.encode(originDeviceId.trim(), "UTF-8")}")
+                }
+                if (originDeviceName.isNotBlank()) {
+                    add("origin_device_name=${URLEncoder.encode(originDeviceName.trim(), "UTF-8")}")
+                }
+                if (originPlatform.isNotBlank()) {
+                    add("origin_platform=${URLEncoder.encode(originPlatform.trim(), "UTF-8")}")
+                }
+                if (targetDeviceId.isNotBlank()) {
+                    add("target_device_id=${URLEncoder.encode(targetDeviceId.trim(), "UTF-8")}")
                 }
             }
             return "$wsOrigin/api/voice/session?${params.joinToString("&")}"
@@ -484,6 +515,35 @@ class HubVoiceCallClient(
         }
     }
 
+    fun setTargetDevice(deviceId: String, deviceName: String = "") {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty()) return
+        val escapedId = escapeJsonString(cleanId)
+        val cleanName = deviceName.trim()
+        val payload = if (cleanName.isNotEmpty()) {
+            """{"type":"set_target_device","device_id":"$escapedId","device_name":"${escapeJsonString(cleanName)}"}"""
+        } else {
+            """{"type":"set_target_device","device_id":"$escapedId"}"""
+        }
+        sendJson(payload)
+    }
+
+    fun resolveConfirm(confirmId: String, allow: Boolean, reason: String = "") {
+        val cleanId = confirmId.trim()
+        if (cleanId.isEmpty()) return
+        val escapedId = escapeJsonString(cleanId)
+        val cleanReason = reason.trim()
+        val payload = if (cleanReason.isNotEmpty()) {
+            """{"type":"resolve_confirm","confirm_id":"$escapedId","allow":$allow,"reason":"${escapeJsonString(cleanReason)}"}"""
+        } else {
+            """{"type":"resolve_confirm","confirm_id":"$escapedId","allow":$allow}"""
+        }
+        sendJson(payload)
+        updateSnapshot { cur ->
+            cur.copy(pendingConfirms = cur.pendingConfirms.filterNot { it.confirmId == cleanId })
+        }
+    }
+
     /**
      * Captures a clean 16 kHz mono PCM16 WAV clip directly from the active AudioRecord loop
      * while pausing ASR forwarding so enrollment/verification never collides with the call mic.
@@ -660,6 +720,17 @@ class HubVoiceCallClient(
             candidateList[candidateIdx++]
         }
         val currentVoice = synchronized(stateLock) { snapshot.voice }
+        val localOriginId = runCatching { WorkbenchApi.deviceId(appContext) }.getOrDefault("")
+        val localOriginName = runCatching {
+            val mfg = Build.MANUFACTURER.orEmpty().trim().replaceFirstChar { it.uppercase() }
+            val model = Build.MODEL.orEmpty().trim()
+            when {
+                mfg.isNotEmpty() && model.startsWith(mfg, ignoreCase = true) -> model
+                mfg.isNotEmpty() && model.isNotEmpty() -> "$mfg $model"
+                model.isNotEmpty() -> model
+                else -> "Android"
+            }
+        }.getOrDefault("Android")
         val wsUrl = buildVoiceSessionWsUrl(
             baseUrl = ep.baseUrl,
             deviceToken = ep.deviceToken,
@@ -671,6 +742,9 @@ class HubVoiceCallClient(
             continuous = continuousVad,
             callId = callId,
             openingLine = openingLine,
+            originDeviceId = localOriginId,
+            originDeviceName = localOriginName,
+            originPlatform = "android",
         )
         val req = Request.Builder().url(wsUrl).build()
         val socket = wsClient.newWebSocket(
@@ -757,6 +831,10 @@ class HubVoiceCallClient(
                 val srvVoice = obj["voice"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val vadMode = obj["vad_mode"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val vpEnabled = (obj["voiceprint_enabled"] as? JsonPrimitive)?.booleanOrNull ?: true
+                val originId = obj["origin_device_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val originName = obj["origin_device_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val targetId = obj["active_target_device_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val targetName = obj["active_target_device_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 serverVadEnabled.set(vadMode == "silero_server")
                 updateSnapshot {
                     it.copy(
@@ -766,6 +844,10 @@ class HubVoiceCallClient(
                         ttsConfigured = ttsOk,
                         voice = srvVoice.ifBlank { it.voice },
                         voiceprintEnabled = vpEnabled,
+                        originDeviceId = originId.ifBlank { it.originDeviceId },
+                        originDeviceName = originName.ifBlank { it.originDeviceName },
+                        activeTargetDeviceId = targetId.ifBlank { it.activeTargetDeviceId },
+                        activeTargetDeviceName = targetName.ifBlank { it.activeTargetDeviceName },
                     )
                 }
             }
@@ -774,6 +856,48 @@ class HubVoiceCallClient(
                 if (vpEnabled != null) {
                     updateSnapshot { it.copy(voiceprintEnabled = vpEnabled) }
                 }
+            }
+            "target_device_changed" -> {
+                val devId = obj["device_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val devName = obj["device_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                updateSnapshot {
+                    it.copy(
+                        activeTargetDeviceId = devId.ifBlank { it.activeTargetDeviceId },
+                        activeTargetDeviceName = devName.ifBlank { devId.ifBlank { it.activeTargetDeviceName } },
+                    )
+                }
+            }
+            "confirm_requested" -> {
+                val cfmObj = obj["confirm"] as? JsonObject
+                val cid = cfmObj?.get("confirm_id")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (cfmObj != null && cid.isNotEmpty()) {
+                    val req = HubVoiceConfirmRequest(
+                        confirmId = cid,
+                        deviceId = cfmObj["device_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                        category = cfmObj["category"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                        summary = cfmObj["summary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "高危操作确认" },
+                        command = cfmObj["command"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                        timeoutSecs = (cfmObj["timeout_secs"] as? JsonPrimitive)?.longOrNull ?: 30L,
+                        expiresAtMs = (cfmObj["expires_at_ms"] as? JsonPrimitive)?.longOrNull
+                            ?: (System.currentTimeMillis() + 30_000L),
+                    )
+                    updateSnapshot { cur ->
+                        cur.copy(pendingConfirms = cur.pendingConfirms.filterNot { it.confirmId == cid } + req)
+                    }
+                }
+            }
+            "confirm_resolved" -> {
+                val cid = obj["confirm_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (cid.isNotEmpty()) {
+                    updateSnapshot { cur ->
+                        cur.copy(pendingConfirms = cur.pendingConfirms.filterNot { it.confirmId == cid })
+                    }
+                }
+            }
+            "confirm_voice_blocked" -> {
+                val msg = obj["message"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    .ifBlank { "声纹未验证通过，请在屏幕上点击确认高危操作" }
+                updateSnapshot { it.copy(voiceprintNotice = msg) }
             }
             "speaker_rejected" -> {
                 val score = (obj["score"] as? JsonPrimitive)?.doubleOrNull ?: 0.0

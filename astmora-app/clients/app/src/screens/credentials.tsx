@@ -713,7 +713,7 @@ export function Credentials() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-5 md:pb-6">
-        <div className="mx-auto max-w-7xl space-y-4">
+        <div className="mx-auto max-w-[1680px] space-y-4">
           {/* Vault architecture banner + summary stats */}
           <div className="grid gap-3 md:grid-cols-4">
             <div className="rounded-lg border border-border bg-card p-3.5 md:col-span-2">
@@ -864,7 +864,7 @@ export function Credentials() {
                   )}
                 </div>
               ) : (
-                <div className="grid gap-3 lg:grid-cols-2">
+                <div className="grid gap-3 lg:grid-cols-2 2xl:grid-cols-3">
                   {filteredItems.map((cred) => {
                     const revealed = revealedMap[cred.id]
                     const testRes = testResults[cred.id]

@@ -132,6 +132,12 @@ test('switching between desktop tabs keeps both routes mounted and closing a tab
   assert.equal(state.tabs.length, 1)
   assert.equal(state.keepAliveSlots.length, 1)
   assert.equal(state.keepAliveSlots[0].tabId, firstTab.id)
+
+  // Closing the last remaining tab lands cleanly on /home (指挥台)
+  const lastClose = closeWorkspaceTab(firstTab.id)
+  assert.equal(lastClose.navigateTo?.pathname, '/home')
+  assert.equal(getWorkspaceTabsState().tabs[0].pathname, '/home')
+  assert.equal(getWorkspaceTabsState().tabs[0].title, '指挥台')
 })
 
 test('sidebar navigation inside one tab keeps prior route alive and rapid tab switches ignore stale locations', () => {

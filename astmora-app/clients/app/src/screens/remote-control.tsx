@@ -377,7 +377,7 @@ export function RemoteControlScreen() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
-      <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-[1680px] space-y-5 px-5 py-6 sm:px-8">
         {/* Page Header */}
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
           <div className="space-y-1">

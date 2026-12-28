@@ -383,7 +383,192 @@ fn voiceprint_base_url(cfg: &AsrConfig) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsrTransportMode {
+    Auto,
+    StreamWs,
+    Http,
+}
+
+impl AsrTransportMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::StreamWs => "stream_ws",
+            Self::Http => "http",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "http" | "openai" | "rest" | "batch" => Self::Http,
+            "ws" | "stream" | "stream_ws" | "websocket" => Self::StreamWs,
+            _ => Self::Auto,
+        }
+    }
+}
+
+pub(crate) fn is_local_or_private_endpoint(raw_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".lan")
+        || host_lower.ends_with(".internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_private())
+            }
+        };
+    }
+    false
+}
+
+fn build_audio_http_client(url: &str, timeout: Duration) -> Result<reqwest::Client, ApiError> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if is_local_or_private_endpoint(url) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+pub(crate) fn is_voice_master_disabled(state: &AppState) -> bool {
+    read_effective_config(state, "ASTMORA_VOICE_ENABLED").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | "disabled"
+        )
+    })
+}
+
+pub(crate) fn resolve_asr_transport_mode(state: &AppState) -> AsrTransportMode {
+    read_effective_config(state, "ASTMORA_ASR_MODE")
+        .map(|v| AsrTransportMode::parse(&v))
+        .unwrap_or(AsrTransportMode::Auto)
+}
+
+pub(crate) fn encode_pcm16_le_to_wav(pcm16_le: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let sr = sample_rate.max(8_000);
+    let ch = channels.max(1);
+    let usable_len = pcm16_le.len() - (pcm16_le.len() % 2);
+    let data_len = usable_len as u32;
+    let byte_rate = sr.saturating_mul(u32::from(ch)).saturating_mul(2);
+    let block_align = ch.saturating_mul(2);
+    let riff_chunk_size = 36u32.saturating_add(data_len);
+
+    let mut wav = Vec::with_capacity(44 + usable_len);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_chunk_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&ch.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm16_le[..usable_len]);
+    wav
+}
+
+/// Calls any standard OpenAI-compatible `POST /v1/audio/transcriptions` HTTP endpoint with
+/// raw 16kHz mono PCM16 audio (wrapped into WAV), returning `(text, detected_language)`.
+pub(crate) async fn transcribe_pcm16_http_upstream(
+    cfg: &AsrConfig,
+    pcm16_le: &[u8],
+    sample_rate: u32,
+    language: Option<&str>,
+    prompt: Option<&str>,
+) -> Result<(String, String), String> {
+    if pcm16_le.len() < 3_200 {
+        return Ok((String::new(), language.unwrap_or("").to_owned()));
+    }
+    let wav_bytes = encode_pcm16_le_to_wav(pcm16_le, sample_rate, 1);
+    let file_part = reqwest::multipart::Part::bytes(wav_bytes)
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| format!("构造 WAV 表单失败: {e}"))?;
+
+    let mut form = reqwest::multipart::Form::new()
+        .part("file", file_part)
+        .text("model", cfg.model.clone())
+        .text("response_format", "json");
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        form = form.text("language", lang.to_owned());
+    }
+    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        form = form.text("prompt", p.to_owned());
+    }
+
+    let client = build_audio_http_client(
+        &cfg.transcriptions_url,
+        Duration::from_secs(ASR_REQUEST_TIMEOUT_SECS),
+    )
+    .map_err(|e| e.message)?;
+
+    let mut req = client.post(&cfg.transcriptions_url).multipart(form);
+    if let Some(key) = cfg.api_key.as_deref().filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("语音识别服务连接失败: {e}"))?;
+    let status = resp.status();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取语音识别响应失败: {e}"))?;
+    if !status.is_success() {
+        let preview: String = body_text.trim().chars().take(240).collect();
+        return Err(format!(
+            "语音识别接口返回错误 (HTTP {}): {preview}",
+            status.as_u16()
+        ));
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<Value>(&body_text) {
+        let text = parsed
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let detected_lang = parsed
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| language.unwrap_or(""))
+            .to_owned();
+        Ok((text, detected_lang))
+    } else {
+        Ok((body_text.trim().to_owned(), language.unwrap_or("").to_owned()))
+    }
+}
+
 pub(crate) fn resolve_asr_config(state: &AppState) -> Result<Option<AsrConfig>, ApiError> {
+    if is_voice_master_disabled(state) {
+        return Ok(None);
+    }
     let Some(raw_endpoint) = read_effective_config(state, "ASTMORA_ASR_ENDPOINT") else {
         return Ok(None);
     };
@@ -540,6 +725,9 @@ pub async fn set_robot_profile(
 }
 
 pub(crate) fn resolve_tts_config(state: &AppState) -> Result<Option<TtsConfig>, ApiError> {
+    if is_voice_master_disabled(state) {
+        return Ok(None);
+    }
     let Some(raw_endpoint) = read_effective_config(state, "ASTMORA_TTS_ENDPOINT") else {
         return Ok(None);
     };
@@ -602,13 +790,10 @@ async fn probe_health_endpoint(
     health_url: &str,
     api_key: Option<&str>,
 ) -> (bool, Option<String>, Option<Value>) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(ASR_PROBE_TIMEOUT_SECS))
-        .no_proxy()
-        .build()
-    {
+    let is_local = is_local_or_private_endpoint(health_url);
+    let client = match build_audio_http_client(health_url, Duration::from_secs(ASR_PROBE_TIMEOUT_SECS)) {
         Ok(c) => c,
-        Err(e) => return (false, Some(e.to_string()), None),
+        Err(e) => return (false, Some(e.message), None),
     };
     let mut req = client.get(health_url);
     if let Some(key) = api_key {
@@ -618,6 +803,14 @@ async fn probe_health_endpoint(
         Ok(resp) if resp.status().is_success() => {
             let body = resp.json::<Value>().await.ok();
             (true, None, body)
+        }
+        // Public cloud OpenAI-compatible gateways (OpenAI / Groq / SiliconFlow / etc.) do not
+        // expose a custom `/health` route and reply 401/403/404/405 when reachable.
+        Ok(resp)
+            if !is_local
+                && matches!(resp.status().as_u16(), 400 | 401 | 403 | 404 | 405) =>
+        {
+            (true, None, None)
         }
         Ok(resp) => (false, Some(format!("HTTP {}", resp.status().as_u16())), None),
         Err(err) => (false, Some(err.to_string()), None),
@@ -726,6 +919,27 @@ pub async fn status(
             Err(err) => (false, false, None, None, None, None, Some(err.message), None, None),
         };
 
+    let asr_mode = resolve_asr_transport_mode(&state);
+    let voice_enabled = !is_voice_master_disabled(&state);
+    let asr_transport = match asr_mode {
+        AsrTransportMode::Http => "http",
+        AsrTransportMode::StreamWs => "stream_ws",
+        AsrTransportMode::Auto => {
+            if asr_streaming == Some(true)
+                || asr_vad.is_some()
+                || resolve_asr_config(&state)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| is_local_or_private_endpoint(&c.transcriptions_url))
+                    && asr_streaming != Some(false)
+            {
+                "stream_ws"
+            } else {
+                "http"
+            }
+        }
+    };
+
     let mut payload = json!({
         // Backward-compatible top-level ASR fields
         "configured": asr_configured,
@@ -734,13 +948,16 @@ pub async fn status(
         "endpoint_host": asr_host,
         "probe_error": asr_probe_error,
         // Unified voice readiness & structured sub-objects
-        "voice_ready": asr_available && tts_available,
+        "enabled": voice_enabled,
+        "asr_mode": asr_mode.as_str(),
+        "voice_ready": voice_enabled && asr_available && tts_available,
         "asr": {
             "configured": asr_configured,
             "available": asr_available,
             "model": asr_model,
             "endpoint_host": asr_host,
             "streaming": asr_streaming,
+            "transport": if asr_configured { Some(asr_transport) } else { None },
             "vad": asr_vad,
             "voiceprint": asr_voiceprint,
             "probe_error": asr_probe_error,
@@ -813,13 +1030,15 @@ pub(crate) async fn synthesize_speech_stream_upstream(
             body["speed"] = json!(speed);
         }
     }
-    if let Some(lang) = req
-        .language
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        body["language"] = json!(lang);
+    if is_local_or_private_endpoint(&cfg.speech_url) {
+        if let Some(lang) = req
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["language"] = json!(lang);
+        }
     }
     if let Some(instr) = req
         .instructions
@@ -830,11 +1049,7 @@ pub(crate) async fn synthesize_speech_stream_upstream(
         body["instructions"] = json!(instr);
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
-        .no_proxy()
-        .build()
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let client = build_audio_http_client(&cfg.speech_url, Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))?;
 
     let mut upstream_req = client.post(&cfg.speech_url).json(&body);
     if let Some(key) = cfg.api_key.as_deref() {
@@ -934,13 +1149,15 @@ pub(crate) async fn synthesize_speech_upstream(
             body["speed"] = json!(speed);
         }
     }
-    if let Some(lang) = req
-        .language
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        body["language"] = json!(lang);
+    if is_local_or_private_endpoint(&cfg.speech_url) {
+        if let Some(lang) = req
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["language"] = json!(lang);
+        }
     }
     if let Some(instr) = req
         .instructions
@@ -951,11 +1168,7 @@ pub(crate) async fn synthesize_speech_upstream(
         body["instructions"] = json!(instr);
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
-        .no_proxy()
-        .build()
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let client = build_audio_http_client(&cfg.speech_url, Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))?;
 
     let mut upstream_req = client.post(&cfg.speech_url).json(&body);
     if let Some(key) = cfg.api_key.as_deref() {
@@ -1107,11 +1320,7 @@ pub async fn voices(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
             "voices": [],
         })));
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(ASR_PROBE_TIMEOUT_SECS))
-        .no_proxy()
-        .build()
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let client = build_audio_http_client(&cfg.voices_url, Duration::from_secs(ASR_PROBE_TIMEOUT_SECS))?;
     let mut req = client.get(&cfg.voices_url);
     if let Some(key) = cfg.api_key.as_deref() {
         req = req.bearer_auth(key);
@@ -1293,11 +1502,10 @@ pub async fn transcribe(
         form = form.text("prompt", p);
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(ASR_REQUEST_TIMEOUT_SECS))
-        .no_proxy()
-        .build()
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let client = build_audio_http_client(
+        &cfg.transcriptions_url,
+        Duration::from_secs(ASR_REQUEST_TIMEOUT_SECS),
+    )?;
 
     let mut upstream_req = client.post(&cfg.transcriptions_url).multipart(form);
     if let Some(key) = cfg.api_key.as_deref() {

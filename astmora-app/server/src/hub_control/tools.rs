@@ -842,6 +842,9 @@ impl HubControlToolProvider {
                 if let Err(err) = inner.runtime.agents().save(&cfg) {
                     return ToolExecutionOutput::err(err.to_string());
                 }
+                if let Some(groups) = self.service.attached_groups() {
+                    groups.spawn_account_mesh_all_reconcile(true);
+                }
                 json_out(json!({ "ok": true, "agent": cfg }))
             }
             "open_session" => {
@@ -877,6 +880,9 @@ impl HubControlToolProvider {
                 }
                 if let Err(err) = inner.runtime.agents().delete(aid) {
                     return ToolExecutionOutput::err(err.to_string());
+                }
+                if let Some(groups) = self.service.attached_groups() {
+                    groups.spawn_account_mesh_all_reconcile(true);
                 }
                 json_out(json!({ "ok": true, "retired": aid }))
             }

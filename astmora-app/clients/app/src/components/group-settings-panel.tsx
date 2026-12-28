@@ -274,6 +274,7 @@ export function GroupSettingsPanel({
   const effectiveHasKey = overview?.has_key ?? hasKey
   const groupKind = effectiveGroupKind(effectiveGroup ?? { id: groupId })
   const isLocalOnly = groupKind !== 'mesh_e2ee'
+  const isAccountMeshAll = Boolean(effectiveGroup?.is_account_mesh_all)
   const isOpenPublicGroup = Boolean(
     effectiveGroup?.is_default ||
       (effectiveGroup?.visibility === 'public' && !effectiveGroup?.require_approval),
@@ -325,9 +326,11 @@ export function GroupSettingsPanel({
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                {isLocalOnly
-                  ? '本地群聊 · 仅本机落盘，无需 Hub'
-                  : `${effectiveGroup?.member_count ?? 0} 位成员 · ${effectiveGroup?.visibility === 'public' ? '公开可发现' : '私密仅邀请'}`}
+                {isAccountMeshAll
+                  ? `同账号组网全员群 · ${effectiveGroup?.member_count ?? 0} 台设备自动入群并同步共享智能体`
+                  : isLocalOnly
+                    ? '本地群聊 · 仅本机落盘，无需 Hub'
+                    : `${effectiveGroup?.member_count ?? 0} 位成员 · ${effectiveGroup?.visibility === 'public' ? '公开可发现' : '私密仅邀请'}`}
               </p>
             </div>
           </div>
@@ -362,7 +365,7 @@ export function GroupSettingsPanel({
             />
           </div>
 
-          {!isLocalOnly && (
+          {!isLocalOnly && !isAccountMeshAll && (
             <>
               <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
                 <div className="min-w-0">
@@ -544,7 +547,7 @@ export function GroupSettingsPanel({
         </div>
 
         <div className={`grid gap-2 ${isLocalOnly ? 'grid-cols-1' : 'grid-cols-2'}`}>
-          {!isLocalOnly && (
+          {!isLocalOnly && !isAccountMeshAll && (
             <div className="rounded-lg border border-border/70 bg-background/70 p-2.5">
               <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
                 <Cloud size={11} className="text-sky-500" />
@@ -748,32 +751,38 @@ export function GroupSettingsPanel({
             </span>
           </div>
           <p className="text-[11px] leading-relaxed text-muted-foreground">
-            {effectiveHasKey
-              ? '群消息、智能体回复与群空间文件均在本机加密后再上传，中继 Hub 与对象存储均无法读取明文。'
-              : isOpenPublicGroup
-                ? '官方公开社区群默认对所有平台成员开放，无需导入端到端群密钥即可直接阅读历史消息、上传截图与 @产品体验官 交流。'
-                : '本主机暂未持有群密钥，请扫描群邀请二维码或手动导入密钥。'}
+            {isAccountMeshAll
+              ? effectiveHasKey
+                ? '同账号 Mesh 设备入群后自动通过 X25519 ECDH 端到端分发群密钥，并自动同步每台设备上开启共享的全部智能体；Hub 仅转发密文。'
+                : '正在从同账号在线设备自动同步端到端群密钥…（若其他设备离线，上线后将自动补发密钥并解锁历史消息）'
+              : effectiveHasKey
+                ? '群消息、智能体回复与群空间文件均在本机加密后再上传，中继 Hub 与对象存储均无法读取明文。'
+                : isOpenPublicGroup
+                  ? '官方公开社区群默认对所有平台成员开放，无需导入端到端群密钥即可直接阅读历史消息、上传截图与 @产品体验官 交流。'
+                  : '本主机暂未持有群密钥，请扫描群邀请二维码或手动导入密钥。'}
           </p>
-          <div className="flex gap-1.5">
-            <button
-              type="button"
-              onClick={onOpenInvite}
-              className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg bg-foreground px-2.5 text-[11.5px] font-medium text-background hover:opacity-90"
-            >
-              <QrCode size={12.5} />
-              邀请二维码
-            </button>
-            {(!isOpenPublicGroup || effectiveHasKey) && (
+          {!isAccountMeshAll && (
+            <div className="flex gap-1.5">
               <button
                 type="button"
-                onClick={onOpenImportKey}
-                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-[11.5px] text-foreground hover:bg-muted"
+                onClick={onOpenInvite}
+                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg bg-foreground px-2.5 text-[11.5px] font-medium text-background hover:opacity-90"
               >
-                <KeyRound size={12.5} />
-                导入密钥
+                <QrCode size={12.5} />
+                邀请二维码
               </button>
-            )}
-          </div>
+              {(!isOpenPublicGroup || effectiveHasKey) && (
+                <button
+                  type="button"
+                  onClick={onOpenImportKey}
+                  className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-[11.5px] text-foreground hover:bg-muted"
+                >
+                  <KeyRound size={12.5} />
+                  导入密钥
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-[11px]">
             <div className="flex items-center justify-between gap-2">
@@ -814,41 +823,43 @@ export function GroupSettingsPanel({
       )}
 
       {/* 5. Danger Zone */}
-      <section className="space-y-2 rounded-xl border border-destructive/25 bg-destructive/[0.04] p-3.5">
-        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-destructive/90 uppercase">
-          <AlertTriangle size={12} />
-          <span>危险操作</span>
-        </div>
-        {!isOwner && !isLocalOnly ? (
-          <button
-            type="button"
-            onClick={() => setLeaveConfirmOpen(true)}
-            className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-destructive/40 bg-background/80 px-3 text-[12px] font-medium text-destructive transition-colors hover:bg-destructive hover:text-white"
-          >
-            <LogOut size={13} />
-            退出此群聊
-          </button>
-        ) : (
-          <div className="space-y-1.5">
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              {isLocalOnly
-                ? '解散该群聊将清理本机该群消息记录与本地群文件，且无法恢复。'
-                : '你是该群群主。解散群聊将永久删除所有消息记录与云端群空间文件，且无法恢复。'}
-            </p>
+      {!isAccountMeshAll && (
+        <section className="space-y-2 rounded-xl border border-destructive/25 bg-destructive/[0.04] p-3.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-destructive/90 uppercase">
+            <AlertTriangle size={12} />
+            <span>危险操作</span>
+          </div>
+          {!isOwner && !isLocalOnly ? (
             <button
               type="button"
-              onClick={() => {
-                setDissolveNameInput('')
-                setDissolveConfirmOpen(true)
-              }}
+              onClick={() => setLeaveConfirmOpen(true)}
               className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-destructive/40 bg-background/80 px-3 text-[12px] font-medium text-destructive transition-colors hover:bg-destructive hover:text-white"
             >
-              <Trash2 size={13} />
-              解散群聊
+              <LogOut size={13} />
+              退出此群聊
             </button>
-          </div>
-        )}
-      </section>
+          ) : (
+            <div className="space-y-1.5">
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {isLocalOnly
+                  ? '解散该群聊将清理本机该群消息记录与本地群文件，且无法恢复。'
+                  : '你是该群群主。解散群聊将永久删除所有消息记录与云端群空间文件，且无法恢复。'}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setDissolveNameInput('')
+                  setDissolveConfirmOpen(true)
+                }}
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-destructive/40 bg-background/80 px-3 text-[12px] font-medium text-destructive transition-colors hover:bg-destructive hover:text-white"
+              >
+                <Trash2 size={13} />
+                解散群聊
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Leave Group Confirm Dialog */}
       <Dialog open={leaveConfirmOpen} onOpenChange={setLeaveConfirmOpen}>

@@ -38,13 +38,15 @@ internal enum class LauncherSwipeDownAction(val key: String, val label: String) 
     }
 }
 
-internal enum class LauncherWidgetSize(val key: String, val label: String, val heightDp: Int) {
-    Compact("compact", "紧凑", 96),
-    Medium("medium", "标准", 172),
-    Tall("tall", "宽大", 272);
+internal enum class LauncherWidgetSize(val key: String, val label: String, val heightDp: Int, val spanColumns: Int = 2) {
+    Compact("compact", "紧凑 4×1", 96, spanColumns = 2),
+    HalfSquare("half_square", "半宽 2×2", 168, spanColumns = 1),
+    Medium("medium", "标准 4×2", 172, spanColumns = 2),
+    Tall("tall", "宽大 4×3", 272, spanColumns = 2);
 
     fun next(): LauncherWidgetSize = when (this) {
-        Compact -> Medium
+        Compact -> HalfSquare
+        HalfSquare -> Medium
         Medium -> Tall
         Tall -> Compact
     }
@@ -53,6 +55,30 @@ internal enum class LauncherWidgetSize(val key: String, val label: String, val h
         fun fromKey(raw: String?): LauncherWidgetSize =
             entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: Medium
     }
+}
+
+/**
+ * Groups desktop widgets into visual rows so two consecutive [LauncherWidgetSize.HalfSquare]
+ * widgets sit cleanly side-by-side (2×2 + 2×2), while full-width widgets occupy their own row.
+ */
+internal fun groupWidgetsIntoRows(widgets: List<LauncherWidgetEntry>): List<List<LauncherWidgetEntry>> {
+    if (widgets.isEmpty()) return emptyList()
+    val rows = ArrayList<List<LauncherWidgetEntry>>()
+    var i = 0
+    while (i < widgets.size) {
+        val cur = widgets[i]
+        if (cur.size == LauncherWidgetSize.HalfSquare &&
+            i + 1 < widgets.size &&
+            widgets[i + 1].size == LauncherWidgetSize.HalfSquare
+        ) {
+            rows.add(listOf(cur, widgets[i + 1]))
+            i += 2
+        } else {
+            rows.add(listOf(cur))
+            i += 1
+        }
+    }
+    return rows
 }
 
 internal data class LauncherWidgetEntry(
@@ -67,6 +93,25 @@ internal data class LauncherFolderEntry(
     val packages: List<String> = emptyList(),
 )
 
+@Serializable
+internal data class LauncherLayoutBackup(
+    val version: Int = 1,
+    val backdropStyle: String = LauncherBackdropStyle.Balanced.key,
+    val defaultHomePage: Int = 1,
+    val showHomeClock: Boolean = true,
+    val showHomeLabels: Boolean = true,
+    val showDockLabels: Boolean = false,
+    val showAstmoraMeshCard: Boolean = true,
+    val gridColumns: Int = 4,
+    val badgeStyle: String = LauncherBadgeStyle.Count.key,
+    val swipeDownAction: String = LauncherSwipeDownAction.Notifications.key,
+    val dockPageCount: Int = 2,
+    val homeApps: List<String> = emptyList(),
+    val dockPinnedApps: List<String> = emptyList(),
+    val hiddenPackages: List<String> = emptyList(),
+    val folders: List<LauncherFolderEntry> = emptyList(),
+)
+
 internal data class LauncherConfig(
     val backdropStyle: LauncherBackdropStyle = LauncherBackdropStyle.Balanced,
     val defaultHomePage: Int = 1,
@@ -78,6 +123,7 @@ internal data class LauncherConfig(
     val showDockLabels: Boolean = false,
     val showHomeLabels: Boolean = true,
     val showHomeClock: Boolean = true,
+    val showAstmoraMeshCard: Boolean = true,
     val gridColumns: Int = 4,
     val badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
     val dockPageCount: Int = 2,
@@ -101,6 +147,7 @@ internal object AstmoraLauncherPreferences {
     private const val KEY_SHOW_DOCK_LABELS = "show_dock_labels"
     private const val KEY_SHOW_HOME_LABELS = "show_home_labels"
     private const val KEY_SHOW_HOME_CLOCK = "show_home_clock"
+    private const val KEY_SHOW_ASTMORA_MESH_CARD = "show_astmora_mesh_card"
     private const val KEY_GRID_COLUMNS = "grid_columns"
     private const val KEY_BADGE_STYLE = "badge_style"
     private const val KEY_DOCK_PAGE_COUNT = "dock_page_count"
@@ -148,6 +195,7 @@ internal object AstmoraLauncherPreferences {
             showDockLabels = sp.getBoolean(KEY_SHOW_DOCK_LABELS, false),
             showHomeLabels = sp.getBoolean(KEY_SHOW_HOME_LABELS, true),
             showHomeClock = sp.getBoolean(KEY_SHOW_HOME_CLOCK, true),
+            showAstmoraMeshCard = sp.getBoolean(KEY_SHOW_ASTMORA_MESH_CARD, true),
             gridColumns = sp.getInt(KEY_GRID_COLUMNS, 4).coerceIn(4, 5),
             badgeStyle = LauncherBadgeStyle.fromKey(sp.getString(KEY_BADGE_STYLE, null)),
             dockPageCount = sp.getInt(KEY_DOCK_PAGE_COUNT, 2).coerceIn(1, 4),
@@ -209,6 +257,86 @@ internal object AstmoraLauncherPreferences {
 
     fun setShowHomeClock(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_SHOW_HOME_CLOCK, enabled).apply()
+    }
+
+    fun setShowAstmoraMeshCard(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_ASTMORA_MESH_CARD, enabled).apply()
+    }
+
+    internal fun serializeLayoutBackup(
+        config: LauncherConfig,
+        dockPinnedApps: List<String>,
+    ): String {
+        val payload = LauncherLayoutBackup(
+            version = 1,
+            backdropStyle = config.backdropStyle.key,
+            defaultHomePage = config.defaultHomePage,
+            showHomeClock = config.showHomeClock,
+            showHomeLabels = config.showHomeLabels,
+            showDockLabels = config.showDockLabels,
+            showAstmoraMeshCard = config.showAstmoraMeshCard,
+            gridColumns = config.gridColumns,
+            badgeStyle = config.badgeStyle.key,
+            swipeDownAction = config.swipeDownAction.key,
+            dockPageCount = config.dockPageCount,
+            homeApps = config.homeApps,
+            dockPinnedApps = dockPinnedApps.distinct().take(20),
+            hiddenPackages = config.hiddenPackages.sorted(),
+            folders = config.folders,
+        )
+        return folderJson.encodeToString(payload)
+    }
+
+    internal fun parseLayoutBackup(raw: String?): LauncherLayoutBackup? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{")) return null
+        return runCatching {
+            folderJson.decodeFromString<LauncherLayoutBackup>(trimmed)
+        }.getOrNull()
+    }
+
+    fun exportLayoutBackupJson(context: Context, dockPinnedApps: List<String>): String {
+        val json = serializeLayoutBackup(read(context), dockPinnedApps)
+        runCatching {
+            java.io.File(context.applicationContext.filesDir, "launcher_layout_backup.json")
+                .writeText(json, Charsets.UTF_8)
+        }
+        return json
+    }
+
+    fun readSavedLocalBackupJson(context: Context): String? = runCatching {
+        val file = java.io.File(context.applicationContext.filesDir, "launcher_layout_backup.json")
+        if (file.exists()) file.readText(Charsets.UTF_8) else null
+    }.getOrNull()
+
+    fun applyLayoutBackup(
+        context: Context,
+        rawJson: String,
+        onDockPinnedRestored: (List<String>) -> Unit,
+    ): Boolean {
+        val parsed = parseLayoutBackup(rawJson) ?: return false
+        setBackdropStyle(context, LauncherBackdropStyle.fromKey(parsed.backdropStyle))
+        setDefaultHomePage(context, parsed.defaultHomePage)
+        setShowHomeClock(context, parsed.showHomeClock)
+        setShowHomeLabels(context, parsed.showHomeLabels)
+        setShowDockLabels(context, parsed.showDockLabels)
+        setShowAstmoraMeshCard(context, parsed.showAstmoraMeshCard)
+        setGridColumns(context, parsed.gridColumns)
+        setBadgeStyle(context, LauncherBadgeStyle.fromKey(parsed.badgeStyle))
+        setSwipeDownAction(context, LauncherSwipeDownAction.fromKey(parsed.swipeDownAction))
+        setDockPageCount(context, parsed.dockPageCount)
+        if (parsed.homeApps.isNotEmpty()) {
+            saveHomeApps(context, parsed.homeApps)
+        }
+        prefs(context).edit()
+            .putString(KEY_HIDDEN_APPS, parsed.hiddenPackages.distinct().sorted().joinToString("\n"))
+            .apply()
+        saveFolders(context, parsed.folders)
+        if (parsed.dockPinnedApps.isNotEmpty()) {
+            onDockPinnedRestored(parsed.dockPinnedApps.distinct().take(20))
+        }
+        return true
     }
 
     fun setGridColumns(context: Context, columns: Int) {

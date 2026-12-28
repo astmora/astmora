@@ -33,7 +33,7 @@ use astmora_core::{
 use chrono::{DateTime, Timelike, Utc};
 
 use crate::{
-    bus::{AttentionBus, BusSignal, NewVoiceCall, VoiceCallKind, VoiceCallUrgency},
+    bus::{AttentionBus, BusSignal, NewPetProactiveCue, VoiceCallUrgency},
     domain::{HUB_AGENT_ID, MAIN_SESSION_ID},
     devices::{
         control_tool::DeviceControlToolProvider,
@@ -1493,6 +1493,9 @@ pub struct ProactiveTriggerBody {
     #[serde(default)]
     pub include_screen: Option<bool>,
     #[serde(default)]
+    pub speak_on_pet: Option<bool>,
+    /// Legacy alias for `speak_on_pet`. Proactive pet triggers never initiate a global `voice_call`.
+    #[serde(default)]
     pub initiate_call: Option<bool>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
@@ -1697,8 +1700,8 @@ fn should_skip_idle_checkin(
 }
 
 /// `POST /api/live-control/proactive-trigger`
-/// Generates a short, context-aware spoken opening line and optionally fires a live `VoiceCall`
-/// over `AttentionBus` so the desktop pet proactively speaks and listens for the user's reply.
+/// Generates a short, context-aware spoken opening line and optionally emits a desktop-pet-only
+/// `PetProactive` cue over `/api/live-control/ws` (never a cross-device `voice_call` that rings phones).
 pub async fn trigger_proactive_dialogue(
     State(state): State<AppState>,
     mesh: Option<Extension<MeshManager>>,
@@ -1945,21 +1948,15 @@ pub async fn trigger_proactive_dialogue(
             .await;
     }
 
-    let initiate_call = body.initiate_call.unwrap_or(true);
-    let call = if initiate_call {
-        Some(state.bus.initiate_voice_call(NewVoiceCall {
-            kind: VoiceCallKind::Hub,
+    let speak_on_pet = body.speak_on_pet.or(body.initiate_call).unwrap_or(true);
+    let pet_proactive = if speak_on_pet {
+        Some(state.bus.emit_pet_proactive(NewPetProactiveCue {
             agent_id: HUB_AGENT_ID.to_owned(),
             agent_name: hub_display_name,
             session_id: MAIN_SESSION_ID.to_owned(),
             reason: format!("主动对话 ({trigger})"),
             opening_line: opening_line.clone(),
             urgency: VoiceCallUrgency::Normal,
-            timeout_secs: body.timeout_secs.unwrap_or(30).clamp(15, 90),
-            group_id: None,
-            group_name: None,
-            room_id: None,
-            participant_count: None,
         }))
     } else {
         None
@@ -1973,7 +1970,8 @@ pub async fn trigger_proactive_dialogue(
         "opening_line": opening_line,
         "context_hint": context_summary,
         "private_mode_respected": private_mode.enabled,
-        "call": call,
+        "pet_proactive": pet_proactive,
+        "call": null,
     }))
 }
 
@@ -2106,6 +2104,16 @@ async fn handle_live_ws(
                                 "type": "voice_call",
                                 "event": event,
                                 "call": call,
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    Ok(BusSignal::PetProactive { cue }) => {
+                        let _ = out_tx.send(Message::Text(
+                            json!({
+                                "type": "pet_proactive",
+                                "cue": cue,
                             })
                             .to_string()
                             .into(),
@@ -3188,11 +3196,13 @@ mod tests {
         let devices = DeviceHub::in_memory().expect("device hub");
         let config = ConfigStore::in_memory().expect("config store");
         let mesh = MeshManager::new(config.clone(), dir.path().join("mesh-proactive"));
+        let bus = AttentionBus::in_memory().unwrap();
+        let mut bus_rx = bus.subscribe();
         let state = AppState {
             llm,
             runtime,
             workspace_root: dir.path().to_path_buf(),
-            bus: AttentionBus::in_memory().unwrap(),
+            bus: bus.clone(),
             devices,
             shared_db: Arc::new(std::sync::Mutex::new(
                 rusqlite::Connection::open_in_memory().unwrap(),
@@ -3239,8 +3249,36 @@ mod tests {
             val["opening_line"],
             "代码写累了吧，要不要歇会儿聊聊进展？"
         );
-        assert_eq!(val["call"]["agent_id"], HUB_AGENT_ID);
-        assert_eq!(val["call"]["agent_name"], "傻妞");
+        assert!(
+            val["call"].is_null(),
+            "proactive-trigger must never initiate a cross-device voice_call"
+        );
+        assert!(
+            bus.voice_calls().list_active().is_empty(),
+            "VoiceCallBroker must remain empty after proactive-trigger"
+        );
+        assert_eq!(val["pet_proactive"]["agent_id"], HUB_AGENT_ID);
+        assert_eq!(val["pet_proactive"]["agent_name"], "傻妞");
+        assert_eq!(
+            val["pet_proactive"]["opening_line"],
+            "代码写累了吧，要不要歇会儿聊聊进展？"
+        );
+
+        let mut saw_pet_proactive = false;
+        while let Ok(sig) = bus_rx.try_recv() {
+            match sig {
+                BusSignal::VoiceCall { .. } => {
+                    panic!("proactive-trigger must never broadcast BusSignal::VoiceCall");
+                }
+                BusSignal::PetProactive { cue } => {
+                    assert_eq!(cue.agent_id, HUB_AGENT_ID);
+                    assert_eq!(cue.opening_line, "代码写累了吧，要不要歇会儿聊聊进展？");
+                    saw_pet_proactive = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_pet_proactive, "expected BusSignal::PetProactive signal");
 
         // Verify the proactive opening was persisted directly into `intelligence-hub/main`.
         let main = sessions.load_or_create_main(HUB_AGENT_ID).await.unwrap();
@@ -3250,5 +3288,205 @@ mod tests {
                 .any(|e| e.content.contains("代码写累了吧，要不要歇会儿聊聊进展？")),
             "expected Shaniu proactive opening in intelligence-hub/main"
         );
+    }
+
+    #[tokio::test]
+    async fn proactive_trigger_pushes_pet_proactive_to_pet_ws_and_never_voice_call_to_phone_ws() {
+        use crate::{
+            browser::BrowserManager,
+            bus::{NewVoiceCall, VoiceCallKind},
+            http::ws::{ws_handler, RunReplayHub},
+        };
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message as TMsg;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let mut hub = agents.get(HUB_AGENT_ID).unwrap();
+        hub.name = "傻妞".to_owned();
+        agents.save(&hub).unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+            AcpRuntime::default(),
+        );
+
+        struct PaseoProactiveLlm;
+        #[async_trait]
+        impl LlmClient for PaseoProactiveLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                Ok(CompletionResponse {
+                    id: "paseo-proactive".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "下午好，看你在琢磨 Paseo 呢，要不要我帮你查查它底细？".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let runtime = Runtime::with_custom_client(
+            Arc::new(PaseoProactiveLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let devices = DeviceHub::in_memory().expect("device hub");
+        let config = ConfigStore::in_memory().expect("config store");
+        let mesh = MeshManager::new(config.clone(), dir.path().join("mesh-ws-e2e"));
+        let bus = AttentionBus::in_memory().unwrap();
+        let browser = BrowserManager::new(dir.path().join(".data"));
+        let replay_hub = RunReplayHub::new(runtime.clone());
+        let state = AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: bus.clone(),
+            devices,
+            shared_db: Arc::new(std::sync::Mutex::new(
+                rusqlite::Connection::open_in_memory().unwrap(),
+            )),
+            config,
+        };
+
+        let app = Router::new()
+            .route("/ws", get(ws_handler))
+            .route("/api/live-control/ws", get(live_ws))
+            .route(
+                "/api/live-control/proactive-trigger",
+                post(trigger_proactive_dialogue),
+            )
+            .layer(Extension(browser))
+            .layer(Extension(replay_hub))
+            .layer(Extension(mesh))
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Connect simulated Android phone to `/ws` and desktop pet to `/api/live-control/ws`.
+        let (mut phone_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("connect phone /ws");
+        let (mut pet_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/live-control/ws?device_id=local"
+        ))
+        .await
+        .expect("connect pet /api/live-control/ws");
+
+        // Drain initial `init` frame on desktop pet WS.
+        let init_msg = tokio::time::timeout(Duration::from_secs(3), pet_ws.next())
+            .await
+            .expect("pet init timeout")
+            .expect("pet init stream")
+            .expect("pet init ok");
+        let init_json: Value = serde_json::from_str(&init_msg.into_text().unwrap()).unwrap();
+        assert_eq!(init_json["type"], "init");
+
+        // 2. Fire proactive trigger (even with legacy `initiate_call: true`).
+        let http = reqwest::Client::new();
+        let resp = http
+            .post(format!("http://{addr}/api/live-control/proactive-trigger"))
+            .json(&json!({
+                "device_id": "local",
+                "trigger": "manual",
+                "include_screen": false,
+                "initiate_call": true
+            }))
+            .send()
+            .await
+            .expect("post proactive-trigger");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["call"].is_null());
+        assert_eq!(
+            body["pet_proactive"]["opening_line"],
+            "下午好，看你在琢磨 Paseo 呢，要不要我帮你查查它底细？"
+        );
+
+        // 3. Desktop pet WS MUST receive `pet_proactive` (for bubble + TTS), NOT `voice_call`.
+        let pet_frame = tokio::time::timeout(Duration::from_secs(3), pet_ws.next())
+            .await
+            .expect("pet_proactive frame timeout")
+            .expect("pet stream open")
+            .expect("pet frame ok");
+        let pet_json: Value = serde_json::from_str(&pet_frame.into_text().unwrap()).unwrap();
+        assert_eq!(pet_json["type"], "pet_proactive");
+        assert_eq!(
+            pet_json["cue"]["opening_line"],
+            "下午好，看你在琢磨 Paseo 呢，要不要我帮你查查它底细？"
+        );
+
+        // 4. Phone `/ws` MUST NOT receive any `voice_call` frame for proactive triggers.
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout_at(drain_deadline, phone_ws.next()).await
+        {
+            if let TMsg::Text(txt) = msg {
+                let v: Value = serde_json::from_str(txt.as_str()).unwrap_or_default();
+                assert_ne!(
+                    v["type"], "voice_call",
+                    "phone /ws must never receive voice_call from proactive-trigger: {v}"
+                );
+            }
+        }
+
+        // 5. Control check: genuine `initiate_voice_call` (e.g. `call_user` tool) STILL reaches phone `/ws`.
+        let _real_call = bus.initiate_voice_call(NewVoiceCall {
+            kind: VoiceCallKind::Hub,
+            agent_id: HUB_AGENT_ID.to_owned(),
+            agent_name: "傻妞".to_owned(),
+            session_id: MAIN_SESSION_ID.to_owned(),
+            reason: "紧急告警来电测试".to_owned(),
+            opening_line: "老板，服务器有个紧急告警需要马上确认。".to_owned(),
+            urgency: VoiceCallUrgency::Urgent,
+            timeout_secs: 30,
+            group_id: None,
+            group_name: None,
+            room_id: None,
+            participant_count: None,
+        });
+        let mut saw_real_voice_call = false;
+        let call_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout_at(call_deadline, phone_ws.next()).await
+        {
+            if let TMsg::Text(txt) = msg {
+                let v: Value = serde_json::from_str(txt.as_str()).unwrap_or_default();
+                if v["type"] == "voice_call" && v["event"] == "ringing" {
+                    assert_eq!(v["call"]["reason"], "紧急告警来电测试");
+                    saw_real_voice_call = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_real_voice_call,
+            "genuine initiate_voice_call must still push voice_call ringing to phone /ws"
+        );
+
+        server_task.abort();
     }
 }

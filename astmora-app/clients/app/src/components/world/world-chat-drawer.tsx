@@ -55,6 +55,7 @@ import { ChatMarkdownBody } from '@/components/chat-markdown-body'
 import { SingleChoiceCard } from '@/components/choice-card'
 import { Select } from '@/components/ui/select'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
+import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
 import { Face } from '@/face'
 import { classifySystemInjectedMessage, formatCompactSessionLabel } from '@/lib/chat-chrome'
 import { splitInjectedPageContext } from '@/lib/page-context'
@@ -489,6 +490,7 @@ export function WorldChatDrawer({
   const [steerNotice, setSteerNotice] = useState('')
   const [creatingSession, setCreatingSession] = useState(false)
   const [voiceCallOpen, setVoiceCallOpen] = useState(false)
+  const voiceEnabled = useVoiceCapabilityEnabled()
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
   const [olderEntries, setOlderEntries] = useState<JournalEntry[]>([])
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -1441,7 +1443,7 @@ export function WorldChatDrawer({
             className="max-h-28 min-h-[36px] flex-1 resize-none rounded-xl border border-border bg-card/95 px-3 py-2 text-xs leading-5 text-foreground placeholder:text-muted-foreground/75 outline-none focus:border-brand/65"
           />
 
-          {mode === 'live' && (
+          {mode === 'live' && voiceEnabled && (
             <button
               type="button"
               aria-label="语音对话"

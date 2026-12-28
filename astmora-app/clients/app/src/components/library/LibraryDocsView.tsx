@@ -537,7 +537,7 @@ export function LibraryDocsView({
               未检索到匹配的文档章节
             </div>
           ) : (
-            <div className="mx-auto max-w-4xl space-y-2.5">
+            <div className="mx-auto max-w-[1360px] space-y-2.5">
               {semanticHits.map((hit) => (
                 <button
                   key={`${hit.doc_id}-${hit.section_id}`}

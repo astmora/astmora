@@ -1293,6 +1293,92 @@ textarea:not([wrap='off'])::-webkit-scrollbar:horizontal {
   animation: homePulseGlow 3.2s ease-in-out infinite;
 }
 
+/* Home Editorial Command Canvas (curated Porcelain Light / Obsidian Dark) */
+.home-launcher-canvas {
+  background:
+    radial-gradient(60% 42% at 50% 0%, color-mix(in srgb, var(--brand) 4%, transparent) 0%, transparent 100%),
+    var(--card);
+}
+
+.dark .home-launcher-canvas {
+  background:
+    radial-gradient(62% 45% at 50% 0%, rgba(255, 255, 255, 0.032) 0%, transparent 100%),
+    var(--background);
+}
+
+.home-launcher-aura {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--brand-bright) 18%, transparent) 0%,
+    transparent 68%
+  );
+  filter: blur(14px);
+}
+
+.dark .home-launcher-aura {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--brand-bright) 15%, transparent) 0%,
+    transparent 66%
+  );
+  filter: blur(14px);
+}
+
+.home-launcher-composer {
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--border) 88%, var(--foreground) 8%);
+  box-shadow:
+    0 2px 6px -2px rgba(15, 23, 42, 0.05),
+    0 12px 32px -12px rgba(15, 23, 42, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.home-launcher-composer:focus-within {
+  border-color: color-mix(in srgb, var(--foreground) 22%, var(--border-accent));
+  box-shadow:
+    0 2px 6px -2px rgba(15, 23, 42, 0.06),
+    0 16px 38px -14px rgba(15, 23, 42, 0.13),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.dark .home-launcher-composer {
+  background: color-mix(in srgb, var(--card) 92%, var(--foreground) 3.5%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    0 20px 44px -18px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.055);
+}
+
+.dark .home-launcher-composer:focus-within {
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 22px 48px -18px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.home-launcher-pill {
+  background: color-mix(in srgb, var(--secondary) 72%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease, color 150ms ease;
+}
+
+.home-launcher-pill:hover {
+  background: color-mix(in srgb, var(--accent) 82%, var(--card));
+  border-color: color-mix(in srgb, var(--brand) 28%, var(--border-accent));
+  transform: translateY(-1px);
+}
+
+.dark .home-launcher-pill {
+  background: color-mix(in srgb, var(--secondary) 85%, var(--card));
+  border: 1px solid var(--border);
+}
+
+.dark .home-launcher-pill:hover {
+  background: color-mix(in srgb, var(--accent) 90%, var(--foreground) 4%);
+  border-color: color-mix(in srgb, var(--brand-bright) 32%, var(--border-accent));
+}
+
 /* AI micro-interactions & living vector agent avatars */
 @keyframes astmora-shimmer-text {
   0% {
@@ -2046,11 +2132,20 @@ textarea:not([wrap='off'])::-webkit-scrollbar:horizontal {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
   .astmora-shimmer-text {
     animation: none;
     background-image: none;
     color: var(--muted-foreground);
   }
+  .home-pulse-glow,
   .astmora-pixel-dot,
   .astmora-pop-in,
   .astmora-fade-up,
@@ -2061,7 +2156,24 @@ textarea:not([wrap='off'])::-webkit-scrollbar:horizontal {
   .cyber-orbit-spin,
   .cyber-orbit-spin-rev,
   .cyber-eq-bar,
-  .cyber-sonar-ring {
+  .cyber-sonar-ring,
+  .animate-spin,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce {
     animation: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  *,
+  *::before,
+  *::after {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+  .home-launcher-aura {
+    filter: none !important;
+    display: none !important;
   }
 }

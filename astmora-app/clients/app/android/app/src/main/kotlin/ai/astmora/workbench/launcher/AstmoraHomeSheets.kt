@@ -2,6 +2,8 @@ package ai.astmora.workbench.launcher
 
 import android.app.Activity
 import android.appwidget.AppWidgetProviderInfo
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
@@ -19,9 +21,11 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -34,6 +38,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -48,6 +53,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -64,6 +71,7 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -80,10 +88,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,9 +102,14 @@ import ai.astmora.workbench.AstmoraAccessibilityService
 import ai.astmora.workbench.MainActivity
 import ai.astmora.workbench.R
 
-internal enum class AppDrawerTab(val label: String) {
+internal enum class AppDrawerTab(val label: String, val category: LauncherAppCategory? = null) {
     All("全部"),
     Recent("最近"),
+    Social("社交", LauncherAppCategory.Social),
+    Work("办公", LauncherAppCategory.Work),
+    Media("影音", LauncherAppCategory.Media),
+    Life("生活", LauncherAppCategory.Life),
+    Tools("工具", LauncherAppCategory.Tools),
     Pinned("已固定"),
 }
 
@@ -128,7 +144,7 @@ internal fun LauncherAppDrawerOverlay(
     onDragRelease: (Float) -> Unit = {},
     onDismiss: () -> Unit,
     onLaunchApp: (LauncherAppEntry, View, Rect?) -> Unit,
-    onLongPressApp: (LauncherAppEntry) -> Unit,
+    onLongPressApp: (LauncherAppEntry, Rect?) -> Unit,
     onStartDragAppToHome: ((LauncherAppEntry) -> Unit)? = null,
     onDragMoveAppToHome: (() -> Unit)? = null,
     onEndDragAppToHome: (() -> Unit)? = null,
@@ -139,6 +155,7 @@ internal fun LauncherAppDrawerOverlay(
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
+    val rootView = LocalView.current
     val searchFocusRequester = remember { FocusRequester() }
     var activeTab by remember { mutableStateOf(AppDrawerTab.All) }
     var scrubbingLetter by remember { mutableStateOf<String?>(null) }
@@ -173,6 +190,10 @@ internal fun LauncherAppDrawerOverlay(
             AppDrawerTab.Pinned -> {
                 val pinSet = pinnedDockPackages.toSet() + pinnedHomePackages.toSet()
                 filtered.filter { pinSet.contains(it.packageName) }
+            }
+            else -> {
+                val cat = activeTab.category
+                if (cat == null) filtered else filtered.filter { LauncherAppClassifier.classify(it) == cat }
             }
         }
     }
@@ -266,15 +287,17 @@ internal fun LauncherAppDrawerOverlay(
             )
         }
 
-        // Sleek iOS-style Segmented Capsule Track
+        // Horizontally Scrollable Smart Local Category Pill Bar + App Count
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState())
                     .clip(CircleShape)
                     .background(Color(0x14FFFFFF))
                     .padding(3.dp),
@@ -284,30 +307,30 @@ internal fun LauncherAppDrawerOverlay(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(if (selected) Color(0x2EFFFFFF) else Color.Transparent)
+                            .background(if (selected) Color(0x30FFFFFF) else Color.Transparent)
                             .clickable { activeTab = tab }
-                            .padding(horizontal = 13.dp, vertical = 5.dp),
+                            .padding(horizontal = 11.dp, vertical = 5.dp),
                     ) {
                         Text(
                             text = tab.label,
                             color = if (selected) Color.White else Color(0x99FFFFFF),
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
                         )
                     }
                 }
             }
-            Spacer(modifier = Modifier.weight(1f))
             Text(
-                text = "${visibleApps.size} 个应用",
+                text = "${visibleApps.size}",
                 color = Color(0x78FFFFFF),
-                fontSize = 11.5.sp,
+                fontSize = 11.sp,
             )
             if (hiddenPackages.isNotEmpty()) {
                 Text(
-                    text = "· 隐藏 ${hiddenPackages.size}",
+                    text = "· 隐${hiddenPackages.size}",
                     color = Color(0xB8FFFFFF),
-                    fontSize = 11.5.sp,
+                    fontSize = 11.sp,
                     modifier = Modifier.clickable {
                         onDismiss()
                         onOpenCustomize()
@@ -364,7 +387,8 @@ internal fun LauncherAppDrawerOverlay(
                                 .fillMaxWidth()
                                 .padding(vertical = 2.dp),
                             onLaunch = onLaunchApp,
-                            onLongPress = onLongPressApp,
+                            onLongPress = { entry -> onLongPressApp(entry, null) },
+                            onLongPressWithBounds = onLongPressApp,
                             onDragStart = onStartDragAppToHome,
                             onDragMove = onDragMoveAppToHome,
                             onDragEnd = onEndDragAppToHome,
@@ -542,8 +566,19 @@ internal fun LauncherAppDrawerOverlay(
             }
         }
 
-        // Bottom Frosted Spotlight Search Pill (instant one-handed thumb reach right above nav bar / keyboard!)
+        // Bottom Frosted Spotlight Search Pill (instant one-handed thumb reach + Enter-to-Launch #1 match!)
         val searchShape = CircleShape
+        fun submitBottomSearch() {
+            val q = query.trim()
+            if (q.isEmpty()) return
+            val firstMatch = visibleApps.firstOrNull()
+            if (firstMatch != null) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onLaunchApp(firstMatch, rootView, null)
+            } else {
+                onRunCommand(q)
+            }
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -581,10 +616,28 @@ internal fun LauncherAppDrawerOverlay(
                     singleLine = true,
                     textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
                     cursorBrush = SolidColor(Color.White),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = { submitBottomSearch() }),
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(searchFocusRequester),
                 )
+            }
+            if (query.isNotEmpty() && visibleApps.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color(0x3238BDF8))
+                        .clickable { submitBottomSearch() }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "直达",
+                        color = Color(0xFFE0F2FE),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
             if (query.isNotEmpty()) {
                 Text(
@@ -600,10 +653,16 @@ internal fun LauncherAppDrawerOverlay(
     }
 }
 
+/**
+ * Anchored Liquid-Glass Context Popover Menu (iOS 18 / ColorOS 15 style):
+ * Appears directly above or below the long-pressed icon with native app shortcuts right under
+ * the fingertip and compact icon-pill actions (Dock / Home / Folder / Info / Hide / Uninstall).
+ */
 @Composable
 internal fun LauncherAppActionSheet(
     context: Context,
     app: LauncherAppEntry,
+    anchorBounds: Rect? = null,
     isPinnedDock: Boolean,
     isPinnedHome: Boolean,
     isHidden: Boolean,
@@ -621,111 +680,150 @@ internal fun LauncherAppActionSheet(
         shortcuts = LauncherAppRepository.loadAppShortcuts(context, app.packageName, limit = 4)
     }
 
-    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-    Box(
-        contentAlignment = Alignment.BottomCenter,
+    val density = LocalDensity.current
+    val popoverWidthDp = 264.dp
+    val popoverWidthPx = with(density) { popoverWidthDp.roundToPx() }
+    val estHeightPx = with(density) {
+        val shortcutH = if (shortcuts.isEmpty()) 0 else (34 + shortcuts.size * 40)
+        val extraReorder = if (showReorderControls && isPinnedHome) 40 else 0
+        (178 + shortcutH + extraReorder).dp.roundToPx()
+    }
+    val marginPx = with(density) { 14.dp.roundToPx() }
+    val topSafePx = with(density) { 46.dp.roundToPx() }
+    val bottomSafePx = with(density) { 52.dp.roundToPx() }
+    val gapPx = with(density) { 10.dp.roundToPx() }
+    val cardShape = RoundedCornerShape(24.dp)
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0x66000000))
+            .background(Color(0x5203060D))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
             ) { onDismiss() },
     ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(sheetShape)
-                .background(glass.sheetSurface)
-                .border(0.85.dp, glass.rimBrush, sheetShape)
-                .clickable(enabled = false) {}
-                .navigationBarsPadding()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-        ) {
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Box(
-                    modifier = Modifier
-                        .width(36.dp)
-                        .height(4.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x4AFFFFFF)),
-                )
-            }
+        val screenW = constraints.maxWidth
+        val screenH = constraints.maxHeight
+        val placement = anchorBounds?.let { b ->
+            resolveContextPopoverPlacement(
+                anchorLeft = b.left,
+                anchorTop = b.top,
+                anchorRight = b.right,
+                anchorBottom = b.bottom,
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
+                popoverWidthPx = popoverWidthPx,
+                popoverHeightPx = estHeightPx,
+                marginPx = marginPx,
+                topSafePx = topSafePx,
+                bottomSafePx = bottomSafePx,
+                gapPx = gapPx,
+            )
+        }
 
+        val cardModifier = if (placement != null) {
+            Modifier
+                .offset { IntOffset(placement.xPx, placement.yPx) }
+                .width(popoverWidthDp)
+        } else {
+            Modifier
+                .align(Alignment.Center)
+                .width(292.dp)
+        }
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = cardModifier
+                .shadow(
+                    elevation = 24.dp,
+                    shape = cardShape,
+                    ambientColor = Color(0x99000000),
+                    spotColor = Color(0xCC000000),
+                    clip = false,
+                )
+                .clip(cardShape)
+                .background(glass.sheetSurface.copy(alpha = 0.95f))
+                .border(0.85.dp, glass.rimBrush, cardShape)
+                .clickable(enabled = false) {}
+                .padding(horizontal = 13.dp, vertical = 12.dp),
+        ) {
+            // Compact Clean Header (no noisy raw package name)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 HomeAppIconTile(
                     context = context,
                     entry = app,
                     showLabel = false,
-                    iconSize = 48.dp,
+                    iconSize = 32.dp,
+                    badgeStyle = LauncherBadgeStyle.Hidden,
                 )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = app.label,
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = app.packageName,
-                        color = Color(0x88CBD5E1),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Text(
+                    text = app.label,
+                    color = Color.White,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!app.isSelf && !app.isSystemApp) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0x28EF4444))
+                            .border(0.6.dp, Color(0x66EF4444), CircleShape)
+                            .clickable {
+                                onDismiss()
+                                LauncherAppRepository.uninstallApp(context, app.packageName)
+                            }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text("卸载", color = Color(0xFFFCA5A5), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
                 }
-                GlassActionPill(label = "关闭") { onDismiss() }
             }
 
+            // Native App Shortcuts right next to the icon
             if (shortcuts.isNotEmpty()) {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0x16FFFFFF))
-                        .border(0.75.dp, Color(0x22FFFFFF), RoundedCornerShape(16.dp))
-                        .padding(10.dp),
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(Color(0x14FFFFFF))
+                        .border(0.6.dp, Color(0x20FFFFFF), RoundedCornerShape(15.dp))
+                        .padding(7.dp),
                 ) {
-                    Text(
-                        text = "快捷方式",
-                        color = glass.accent,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
                     shortcuts.forEach { sc ->
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(Color(0x18FFFFFF))
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x16FFFFFF))
                                 .clickable {
                                     onDismiss()
                                     if (!LauncherAppRepository.launchShortcut(context, sc)) {
                                         Toast.makeText(context, "无法启动快捷方式", Toast.LENGTH_SHORT).show()
                                     }
                                 }
-                                .padding(horizontal = 11.dp, vertical = 9.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_lucide_zap),
                                 contentDescription = null,
                                 tint = glass.accent,
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(13.dp),
                             )
                             Text(
                                 text = sc.label,
                                 color = Color.White,
-                                fontSize = 13.sp,
+                                fontSize = 12.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -734,28 +832,28 @@ internal fun LauncherAppActionSheet(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                SheetActionButton(
-                    label = if (isPinnedDock) "取消底栏固定" else "固定到底栏",
+            // Row 1: Primary Desktop Actions
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                PopoverMiniAction(
+                    label = if (isPinnedDock) "移出底栏" else "固底栏",
+                    iconRes = R.drawable.ic_lucide_layout_grid,
                     accent = if (isPinnedDock) Color(0xFF06B6D4) else null,
                     modifier = Modifier.weight(1f),
                 ) {
                     onToggleDockPin()
                     onDismiss()
                 }
-                SheetActionButton(
-                    label = if (isPinnedHome) "移出桌面页" else "放到桌面页",
+                PopoverMiniAction(
+                    label = if (isPinnedHome) "移出桌面" else "放桌面",
+                    iconRes = R.drawable.ic_lucide_plus,
                     accent = if (isPinnedHome) Color(0xFF10B981) else null,
                     modifier = Modifier.weight(1f),
                 ) {
                     onToggleHomePin()
                     onDismiss()
                 }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                SheetActionButton(
-                    label = "放入桌面文件夹",
+                PopoverMiniAction(
+                    label = "文件夹",
                     iconRes = R.drawable.ic_lucide_folder,
                     accent = glass.accent,
                     modifier = Modifier.weight(1f),
@@ -765,43 +863,75 @@ internal fun LauncherAppActionSheet(
                 }
             }
 
-            if (showReorderControls && isPinnedHome) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    SheetActionButton(label = "向前移一位", modifier = Modifier.weight(1f)) {
-                        onMoveHomeApp(-1)
-                    }
-                    SheetActionButton(label = "向后移一位", modifier = Modifier.weight(1f)) {
-                        onMoveHomeApp(1)
-                    }
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                SheetActionButton(label = "应用信息", modifier = Modifier.weight(1f)) {
+            // Row 2: Secondary Info & Hide (+ Optional Fine Reorder)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                PopoverMiniAction(
+                    label = "应用信息",
+                    iconRes = R.drawable.ic_lucide_settings,
+                    modifier = Modifier.weight(1f),
+                ) {
                     onDismiss()
                     LauncherAppRepository.openAppInfo(context, app.packageName)
                 }
                 if (!app.isSelf) {
-                    SheetActionButton(
-                        label = if (isHidden) "取消隐藏" else "隐藏应用",
+                    PopoverMiniAction(
+                        label = if (isHidden) "恢复显示" else "隐藏应用",
+                        iconRes = R.drawable.ic_lucide_panel_right_close,
                         modifier = Modifier.weight(1f),
                     ) {
                         onToggleHidden()
                         onDismiss()
                     }
                 }
-                if (!app.isSelf && !app.isSystemApp) {
-                    SheetActionButton(
-                        label = "卸载",
-                        accent = Color(0xFFEF4444),
-                        modifier = Modifier.weight(0.85f),
-                    ) {
-                        onDismiss()
-                        LauncherAppRepository.uninstallApp(context, app.packageName)
+            }
+
+            if (showReorderControls && isPinnedHome) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    SheetActionButton(label = "← 前移", modifier = Modifier.weight(1f)) {
+                        onMoveHomeApp(-1)
+                    }
+                    SheetActionButton(label = "后移 →", modifier = Modifier.weight(1f)) {
+                        onMoveHomeApp(1)
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PopoverMiniAction(
+    label: String,
+    @DrawableRes iconRes: Int,
+    accent: Color? = null,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(13.dp)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier
+            .clip(shape)
+            .background(accent?.copy(alpha = 0.22f) ?: Color(0x18FFFFFF))
+            .border(0.65.dp, accent?.copy(alpha = 0.55f) ?: Color(0x22FFFFFF), shape)
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = label,
+            tint = if (accent != null) Color(0xFFE0F2FE) else Color(0xE8FFFFFF),
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -811,11 +941,14 @@ internal fun LauncherCustomizeSheet(
     context: Context,
     config: LauncherConfig,
     installedApps: List<LauncherAppEntry>,
+    pinnedDockPackages: List<String> = emptyList(),
     glass: LauncherGlassPalette,
     onDismiss: () -> Unit,
     onOpenWidgetPicker: () -> Unit,
     onOpenNewFolder: () -> Unit = {},
     onOpenStandBy: () -> Unit = {},
+    onOpenDockManager: () -> Unit = {},
+    onRestoreDockPackages: (List<String>) -> Unit = {},
     onConfigUpdated: (LauncherConfig) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -1066,9 +1199,17 @@ internal fun LauncherCustomizeSheet(
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        text = "左右滑底栏无限循环",
-                        color = Color(0x88CBD5E1),
-                        fontSize = 11.sp,
+                        text = "管理底栏应用 →",
+                        color = Color(0xFF7DD3FC),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                onDismiss()
+                                onOpenDockManager()
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1306,6 +1447,59 @@ internal fun LauncherCustomizeSheet(
             ) { next ->
                 AstmoraLauncherPreferences.setDoubleTapToLock(context, next)
                 onConfigUpdated(AstmoraLauncherPreferences.read(context))
+            }
+
+            SheetToggleRow(
+                title = "扩展页显示 Astmora 原生中控玻璃卡",
+                subtitle = "与壁纸同质感黑曜石玻璃，直连多端远控设备与快捷技能",
+                checked = config.showAstmoraMeshCard,
+                accentColor = glass.accent,
+            ) { next ->
+                AstmoraLauncherPreferences.setShowAstmoraMeshCard(context, next)
+                onConfigUpdated(AstmoraLauncherPreferences.read(context))
+            }
+
+            // Desktop Layout Backup & Restore (Local file + Clipboard JSON)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                SheetActionButton(
+                    label = "备份桌面布局",
+                    iconRes = R.drawable.ic_lucide_copy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    val json = AstmoraLauncherPreferences.exportLayoutBackupJson(context, pinnedDockPackages)
+                    runCatching {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Astmora Desktop Layout", json))
+                    }
+                    Toast.makeText(context, "已备份布局到本机并复制 JSON 到剪贴板", Toast.LENGTH_SHORT).show()
+                }
+                SheetActionButton(
+                    label = "恢复桌面布局",
+                    iconRes = R.drawable.ic_lucide_refresh_cw,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    val clipText = runCatching {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                    }.getOrNull()
+                    val candidate = clipText?.takeIf { AstmoraLauncherPreferences.parseLayoutBackup(it) != null }
+                        ?: AstmoraLauncherPreferences.readSavedLocalBackupJson(context)
+                    if (candidate == null) {
+                        Toast.makeText(context, "未找到可用的布局备份（请先备份或复制备份 JSON）", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val ok = AstmoraLauncherPreferences.applyLayoutBackup(
+                            context = context,
+                            rawJson = candidate,
+                            onDockPinnedRestored = onRestoreDockPackages,
+                        )
+                        if (ok) {
+                            onConfigUpdated(AstmoraLauncherPreferences.read(context))
+                            Toast.makeText(context, "已恢复桌面布局与底栏配置", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "布局备份格式无效", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
             }
 
             SheetToggleRow(

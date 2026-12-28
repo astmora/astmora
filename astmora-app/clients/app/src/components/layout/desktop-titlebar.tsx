@@ -18,6 +18,7 @@ import {
   MessageSquare,
   Minus,
   Monitor,
+  MonitorPlay,
   Moon,
   MoreHorizontal,
   PanelLeft,
@@ -39,7 +40,6 @@ import { listAgents, listGroups, makeGroupAgentParam, parseGroupChatId } from '@
 import { APPS_QUERY_KEY, fetchAppsState } from '@/components/apps/api'
 import { openCommandMenu } from '@/components/command-menu'
 import { AstmoraLogo } from '@/components/icons/astmora-icons'
-import { ensureMessagesRoster } from '@/components/layout/app-sidebar'
 import { fetchPlugins } from '@/components/plugins/api'
 import { buildSidebarNavItems } from '@/lib/sidebar-nav'
 import {
@@ -85,6 +85,7 @@ function routeIcon(pathname: string) {
   if (pathname === '/' || pathname === '') return MessageSquare
   if (pathname.startsWith('/home')) return Home
   if (pathname.startsWith('/apps')) return LayoutGrid
+  if (pathname.startsWith('/remote-control')) return MonitorPlay
   if (pathname.startsWith('/ext')) return AppWindow
   if (pathname.startsWith('/contacts')) return Users
   if (pathname.startsWith('/files')) return Folder
@@ -105,6 +106,7 @@ function routeDisplayInfo(
   search: Record<string, unknown>,
   agentNames: Map<string, string>,
   extTitles?: Map<string, string>,
+  sessionTitles?: Map<string, string>,
 ): { title: string; agentId?: string } {
   if (pathname === '/' || pathname === '') {
     const agentId = typeof search.agent === 'string' ? search.agent.trim() : ''
@@ -122,8 +124,26 @@ function routeDisplayInfo(
     }
     return { title: '消息工作台' }
   }
-  if (pathname.startsWith('/home')) return { title: '首页' }
+  if (pathname.startsWith('/home')) {
+    const groupId = typeof search.group === 'string' ? search.group.trim() : ''
+    if (groupId) {
+      return { title: agentNames.get(makeGroupAgentParam(groupId)) || `群聊 ${groupId.slice(0, 8)}` }
+    }
+    const agentId = typeof search.agent === 'string' ? search.agent.trim() : ''
+    const windowId = typeof search.window === 'string' ? search.window.trim() : ''
+    if (agentId) {
+      const agentLabel = agentNames.get(agentId) || agentId
+      const winKey = windowId && windowId !== 'main' ? `${agentId}::${windowId}` : ''
+      const sessionTitle = winKey ? sessionTitles?.get(winKey) : undefined
+      return {
+        title: sessionTitle && sessionTitle !== agentLabel ? `${agentLabel} · ${sessionTitle}` : agentLabel,
+        agentId,
+      }
+    }
+    return { title: '指挥台' }
+  }
   if (pathname.startsWith('/apps')) return { title: '应用' }
+  if (pathname.startsWith('/remote-control')) return { title: '远程控制' }
   if (pathname.startsWith('/ext')) {
     const id = typeof search.id === 'string' ? search.id.trim() : ''
     if (id && extTitles?.has(id)) {
@@ -176,6 +196,13 @@ export function DesktopTitlebar({
   const location = useRouterState({ select: (state) => state.location })
   const { theme, setTheme } = useTheme()
   const isDesktop = isTauriDesktop()
+  const isMacDesktop = useMemo(
+    () =>
+      isDesktop &&
+      typeof navigator !== 'undefined' &&
+      /Mac|Darwin/i.test(navigator.platform || navigator.userAgent || ''),
+    [isDesktop],
+  )
 
   const agentsQuery = useQuery({ queryKey: ['agents'], queryFn: listAgents, staleTime: 10_000 })
   const groupsQuery = useQuery({
@@ -224,6 +251,19 @@ export function DesktopTitlebar({
     return map
   }, [agentsQuery.data, groupsQuery.data])
 
+  const sessionTitleMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const a of agentsQuery.data ?? []) {
+      for (const w of a.windows ?? []) {
+        const title = (w.title || '').trim()
+        if (w.id && w.id !== 'main' && title && title !== '主会话') {
+          map.set(`${a.id}::${w.id}`, title)
+        }
+      }
+    }
+    return map
+  }, [agentsQuery.data])
+
   const runningAgentIds = useMemo(() => {
     const set = new Set<string>()
     for (const a of agentsQuery.data ?? []) {
@@ -235,7 +275,7 @@ export function DesktopTitlebar({
   const currentSearch = useMemo(() => normalizeWorkspaceSearch(location.search), [location.search])
 
   ensureWorkspaceTabsInitialized(location.pathname, currentSearch, (p, s) =>
-    routeDisplayInfo(p, s, agentNameMap, extTitleMap),
+    routeDisplayInfo(p, s, agentNameMap, extTitleMap, sessionTitleMap),
   )
   const tabsState = useWorkspaceTabsState()
   const [maximized, setMaximized] = useState(false)
@@ -276,8 +316,10 @@ export function DesktopTitlebar({
 
   // Refresh live agent / group / sidebar-plugin display names in tab titles without altering route state
   useEffect(() => {
-    refreshWorkspaceTabTitles((p, s) => routeDisplayInfo(p, s, agentNameMap, extTitleMap))
-  }, [agentNameMap, extTitleMap, tabsState.tabs])
+    refreshWorkspaceTabTitles((p, s) =>
+      routeDisplayInfo(p, s, agentNameMap, extTitleMap, sessionTitleMap),
+    )
+  }, [agentNameMap, extTitleMap, sessionTitleMap, tabsState.tabs])
 
   // Show a subtle indicator when a newer desktop release is detected in background
   useEffect(() => {
@@ -346,14 +388,15 @@ export function DesktopTitlebar({
   )
 
   const createNewTab = useCallback(() => {
-    const targetPath = location.pathname === '/home' ? '/' : '/home'
-    const res = createWorkspaceTab(targetPath, (p, s) => routeDisplayInfo(p, s, agentNameMap))
+    const res = createWorkspaceTab('/home', (p, s) =>
+      routeDisplayInfo(p, s, agentNameMap, extTitleMap, sessionTitleMap),
+    )
     void Promise.resolve(
       navigate({ to: res.tab.pathname as never, search: {} as never }),
     ).finally(() => {
       if (res.navToken) clearPendingWorkspaceNav(res.navToken)
     })
-  }, [agentNameMap, location.pathname, navigate])
+  }, [agentNameMap, extTitleMap, navigate, sessionTitleMap])
 
   const closeTab = useCallback(
     (tabId: string) => {
@@ -373,10 +416,13 @@ export function DesktopTitlebar({
     [navigate],
   )
 
-  // Keyboard shortcuts for desktop tabs (Ctrl+T new tab, Ctrl+W close tab when >1 tab)
+  // Keyboard shortcuts for desktop tabs (Ctrl+T/W on Win/Linux, Cmd+T/W on macOS)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.altKey || event.metaKey) return
+      const primaryMod = isMacDesktop
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey
+      if (!primaryMod || event.altKey) return
       const key = event.key.toLowerCase()
       if (key === 't' && !event.shiftKey) {
         if (!isDesktop) return
@@ -390,7 +436,7 @@ export function DesktopTitlebar({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isDesktop, createNewTab, closeTab, tabsState.activeId, tabsState.tabs.length])
+  }, [isDesktop, isMacDesktop, createNewTab, closeTab, tabsState.activeId, tabsState.tabs.length])
 
   const handleBack = () => {
     if (!historyState.canBack) return
@@ -420,7 +466,11 @@ export function DesktopTitlebar({
   })
 
   const handleToggleRightWorkbench = () => {
-    if (location.pathname !== '/' && location.pathname !== '') {
+    const isStandaloneHomeChat =
+      location.pathname.startsWith('/home') &&
+      typeof currentSearch.agent === 'string' &&
+      currentSearch.agent.trim().length > 0
+    if (location.pathname !== '/' && location.pathname !== '' && !isStandaloneHomeChat) {
       void navigate({ to: '/' as never, search: { agent: '', window: '' } as never })
       window.setTimeout(() => {
         window.dispatchEvent(new CustomEvent('astmora:toggle-right-workbench'))
@@ -435,18 +485,21 @@ export function DesktopTitlebar({
   return (
     <header
       {...titlebarDragHandlers}
-      className="relative z-30 hidden h-9 w-full shrink-0 select-none items-center border-b border-border bg-sidebar text-sidebar-foreground md:flex"
+      className="relative z-30 hidden h-9 w-full shrink-0 select-none items-center bg-sidebar text-sidebar-foreground md:flex"
       style={{ height: `${DESKTOP_TITLEBAR_HEIGHT_PX}px` }}
     >
       {/* Left: Brand logo + overflow menu + left sidebar toggle */}
-      <div className="flex h-full shrink-0 items-center gap-0.5 pl-2.5 pr-1">
+      <div
+        className={`flex h-full shrink-0 items-center gap-0.5 pr-1 ${
+          isMacDesktop ? 'pl-[78px]' : 'pl-2.5'
+        }`}
+      >
         <button
           type="button"
-          title="Astmora 工作台"
-          aria-label="Astmora 工作台"
+          title="Astmora 指挥台"
+          aria-label="Astmora 指挥台"
           onClick={() => {
-            ensureMessagesRoster()
-            void navigate({ to: '/' as never, search: { agent: '', window: '' } as never })
+            void navigate({ to: '/home' as never, search: {} as never })
           }}
           className="inline-flex size-7 items-center justify-center rounded-md text-foreground/90 transition-colors hover:bg-sidebar-accent hover:text-foreground"
         >
@@ -487,7 +540,7 @@ export function DesktopTitlebar({
               <TitlebarMenuItem
                 icon={Search}
                 label="命令面板"
-                shortcut="Ctrl K"
+                shortcut={isMacDesktop ? '⌘ K' : 'Ctrl K'}
                 onClick={() => {
                   setMenuOpen(false)
                   openCommandMenu()
@@ -496,7 +549,7 @@ export function DesktopTitlebar({
               <TitlebarMenuItem
                 icon={Plus}
                 label="新建标签页"
-                shortcut={isDesktop ? 'Ctrl T' : undefined}
+                shortcut={isDesktop ? (isMacDesktop ? '⌘ T' : 'Ctrl T') : undefined}
                 onClick={() => {
                   setMenuOpen(false)
                   createNewTab()
@@ -555,8 +608,24 @@ export function DesktopTitlebar({
 
         <button
           type="button"
-          title={sidebarOpen ? '收起左侧导航栏' : '展开左侧导航栏'}
-          aria-label={sidebarOpen ? '收起左侧导航栏' : '展开左侧导航栏'}
+          title={
+            location.pathname.startsWith('/home')
+              ? sidebarOpen
+                ? '收起智能体栏'
+                : '展开智能体栏'
+              : sidebarOpen
+                ? '收起侧栏'
+                : '展开侧栏'
+          }
+          aria-label={
+            location.pathname.startsWith('/home')
+              ? sidebarOpen
+                ? '收起智能体栏'
+                : '展开智能体栏'
+              : sidebarOpen
+                ? '收起侧栏'
+                : '展开侧栏'
+          }
           onClick={onToggleSidebar}
           className={`inline-flex size-7 items-center justify-center rounded-md transition-colors ${
             sidebarOpen
@@ -595,9 +664,9 @@ export function DesktopTitlebar({
         </button>
       </div>
 
-      {/* Center: Chrome/IDE-style seamless tab strip + flexible window drag region */}
-      <div className="flex h-full min-w-0 flex-1 items-end overflow-hidden">
-        <div className="flex h-full min-w-0 max-w-full items-end gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      {/* Center: Floating pill tab strip + flexible window drag region */}
+      <div className="flex h-full min-w-0 flex-1 items-center overflow-hidden">
+        <div className="flex h-full min-w-0 max-w-full items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {tabsState.tabs.map((tab) => {
             const active = tab.id === tabsState.activeId
             const Icon = routeIcon(tab.pathname)
@@ -614,10 +683,10 @@ export function DesktopTitlebar({
                     closeTab(tab.id)
                   }
                 }}
-                className={`group relative flex h-[32px] max-w-[228px] min-w-[108px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-[8px] pl-3 pr-1.5 text-[12px] transition-all duration-150 ${
+                className={`group relative flex h-[28px] max-w-[220px] min-w-[96px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] pl-2.5 pr-1.5 text-[12px] transition-all duration-150 ${
                   active
-                    ? 'z-10 -mb-px border-x border-t border-border/90 bg-background font-medium text-foreground shadow-[0_-1px_0_inset_rgba(255,255,255,0.03)] before:absolute before:inset-x-3 before:top-0 before:h-[2px] before:rounded-b-full before:bg-brand dark:before:bg-brand-bright'
-                    : 'text-muted-foreground hover:bg-sidebar-accent/55 hover:text-foreground'
+                    ? 'border border-border/75 bg-background font-medium text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:border-border/80 dark:shadow-none'
+                    : 'text-muted-foreground hover:bg-sidebar-accent/65 hover:text-foreground'
                 }`}
               >
                 {isRunning && (
@@ -627,9 +696,9 @@ export function DesktopTitlebar({
                   />
                 )}
                 <Icon
-                  size={13}
+                  size={12.5}
                   strokeWidth={active ? 1.8 : 1.6}
-                  className={`shrink-0 ${active ? 'text-foreground/85' : 'text-muted-foreground'}`}
+                  className={`shrink-0 ${active ? 'text-foreground/80' : 'text-muted-foreground/80'}`}
                 />
                 <span className="min-w-0 flex-1 truncate">{tab.title}</span>
                 <button
@@ -641,10 +710,10 @@ export function DesktopTitlebar({
                     closeTab(tab.id)
                   }}
                   className={`inline-flex size-4.5 shrink-0 items-center justify-center rounded transition-opacity hover:bg-muted hover:text-foreground ${
-                    active ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-75 hover:!opacity-100'
+                    active ? 'opacity-55 hover:opacity-100' : 'opacity-0 group-hover:opacity-75 hover:!opacity-100'
                   }`}
                 >
-                  <X size={12} strokeWidth={1.8} />
+                  <X size={11.5} strokeWidth={1.8} />
                 </button>
               </div>
             )
@@ -656,7 +725,7 @@ export function DesktopTitlebar({
           title="新建标签页"
           aria-label="新建标签页"
           onClick={createNewTab}
-          className="mb-1 ml-1 inline-flex size-6.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground"
+          className="ml-1 inline-flex size-6.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground"
         >
           <Plus size={14} strokeWidth={1.75} />
         </button>
@@ -666,7 +735,7 @@ export function DesktopTitlebar({
       </div>
 
       {/* Right: Right workbench toggle + native desktop window controls */}
-      <div className="flex h-full shrink-0 items-center">
+      <div className={`flex h-full shrink-0 items-center ${isMacDesktop ? 'pr-2' : ''}`}>
         <button
           type="button"
           title="展开/收起右侧工作台（过程 / 终端 / 浏览器 / 文件）"
@@ -677,7 +746,7 @@ export function DesktopTitlebar({
           <PanelRight size={15} strokeWidth={1.65} />
         </button>
 
-        {isDesktop && (
+        {isDesktop && !isMacDesktop && (
           <div className="flex h-full items-center">
             <button
               type="button"

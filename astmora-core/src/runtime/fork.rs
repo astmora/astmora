@@ -2962,6 +2962,1276 @@ impl Runtime {
     /// Execute one conversational turn on a multi-turn ACP session (`main` session for an
     /// ACP-configured agent, or a kept-open ACP `fork-*` session):
     /// - Resumed live sessions receive ONLY the lean incremental prompt (+ any flushed callbacks).
+    /// Ultra-low-latency direct API chat fast-lane for ACP interactive `Main` sessions when
+    /// SystemOne (`Clef-Flash`) confirms the utterance is pure conversational chat requiring no
+    /// tools, images, or active DAG/Plan orchestration.
+    ///
+    /// Keeps the pooled ACP subprocess warm and queues both `(user, assistant)` entries into
+    /// `acp_pending_sync_seqs` via `append_out_of_band_entries` so the next tool-bearing ACP turn
+    /// stays 100% context-continuous. Returns `Ok(Some(outcome))` when handled, or `Ok(None)` to
+    /// fall through transparently to the full ACP turn.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_run_acp_chat_fast_lane(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        user_message: &str,
+        user_images: &[ImageAttachment],
+        flushed_callbacks: Option<&str>,
+        model_override: Option<&str>,
+        events: &Option<mpsc::UnboundedSender<RuntimeEvent>>,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Option<TurnOutcome>, DomainError> {
+        let trimmed = user_message.trim();
+        if session.kind != SessionKind::Main
+            || crate::domain::is_internal_background_session_id(&session.id)
+            || model_override.is_some()
+            || !user_images.is_empty()
+            || flushed_callbacks.is_some()
+            || trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.chars().count() > 200
+        {
+            return Ok(None);
+        }
+
+        let router = self.decision_router();
+        let router_cfg = router.config().clone();
+        if !router_cfg.is_endpoint_configured() {
+            return Ok(None);
+        }
+        let Some(fast_model) = router_cfg
+            .chat_fast_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return Ok(None);
+        };
+
+        let has_active_dag = self
+            .board
+            .list_dags(Some(&agent.id), Some(crate::domain::DagStatus::Active), 4)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let plan_state = self
+            .board
+            .get_plan_state(&agent.id, &session.id)
+            .unwrap_or_else(|_| crate::domain::SessionPlanState::inactive(&agent.id, &session.id));
+        if has_active_dag || plan_state.phase.is_active() {
+            return Ok(None);
+        }
+
+        let recent_turns: Vec<crate::runtime::decision_router::RecentTurnDigest> = session
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                    && !e.content.trim().is_empty()
+            })
+            .take(3)
+            .map(|e| crate::runtime::decision_router::RecentTurnDigest {
+                role: match e.role {
+                    MessageRole::User => "user".to_owned(),
+                    MessageRole::Assistant => "assistant".to_owned(),
+                    _ => "other".to_owned(),
+                },
+                summary: e.content.chars().take(240).collect(),
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        let is_voice_turn = trimmed.starts_with("[语音]");
+        let input = crate::runtime::decision_router::DecisionRouteInput {
+            user_message: user_message.to_owned(),
+            recent_turns,
+            has_active_dag,
+            plan_phase: plan_state.phase,
+            is_voice: is_voice_turn,
+            has_workspace: self.workspace_root.is_dir(),
+            has_images: false,
+        };
+        let Some(decision) = router.classify(&input).await else {
+            return Ok(None);
+        };
+        if decision.high_risk_flagged {
+            return Ok(None);
+        }
+
+        // JEV Tier 2 (`fast_tool_api`): bounded single/light tool queries & controls
+        // (e.g. mijia-home smart home fan/lights, hub briefing, memory, schedule, weather)
+        // execute directly on a fast native API tool lane (~3-5s) without cold-starting ACP,
+        // while keeping the pooled ACP subprocess warm & context-synced via out-of-band entries.
+        if decision.engine_tier == crate::runtime::decision_router::EngineTier::FastToolApi {
+            return self
+                .try_run_acp_jev_fast_tool_lane(
+                    agent,
+                    session,
+                    user_message,
+                    is_voice_turn,
+                    &router_cfg,
+                    &decision,
+                    events,
+                    cancel_rx,
+                )
+                .await;
+        }
+
+        if decision.route != crate::runtime::decision_router::IntentRoute::Chat
+            || !decision.recommended_tool_groups.is_empty()
+        {
+            return Ok(None);
+        }
+        let p_chat = decision
+            .route_probabilities
+            .get("chat")
+            .copied()
+            .unwrap_or(decision.confidence);
+        if p_chat < router_cfg.chat_threshold {
+            return Ok(None);
+        }
+
+        // Guard: keep explicit session/window/workspace/tool requests off Tier-1 zero-tool chat
+        // even if a short utterance happens to score as chat.
+        let lower = trimmed.to_ascii_lowercase();
+        const ACP_TOOL_GUARD: &[&str] = &[
+            "会话", "窗口", "整理", "清理", "归档", "压缩", "项目", "代码", "源码", "文件",
+            "日志", "报错", "错误", "bug", "git", "编译", "部署", "发布", "测试", "重启",
+            "天气", "新闻", "搜索", "查一下", "帮我查", "巡检", "简报", "状态", "配额", "账单",
+            "任务", "队列", "日程", "提醒", "定时", "派给", "派单", "专家", "授权", "插件",
+            "记住", "记一下", "打开", "关闭", "点击", "截图", "屏幕", "设备", "手机", "电脑",
+            "风扇", "空调", "开灯", "关灯", "米家", "喂食", "喂猫",
+        ];
+        if ACP_TOOL_GUARD.iter().any(|kw| lower.contains(kw)) {
+            return Ok(None);
+        }
+
+        let turn_started_at = std::time::Instant::now();
+        let display_name = agent.display_name();
+        let now_local = chrono::Local::now();
+        let guide_excerpt =
+            crate::runtime::guide::load_agent_guide(&self.workspace_root, &agent.id, false)
+                .map(|g| g.content.chars().take(1200).collect::<String>())
+                .unwrap_or_default();
+        let mut system_prompt = format!(
+            "你是 {display_name}（Astmora 智能中枢）。当前本地时间：{}。\n\
+             当前为日常轻聊快通道，请自然、温暖、有温度地直接回复用户：\n\
+             1. 保持你一贯的人格与称呼习惯（不端官腔、不堆工程噪音）；\n\
+             2. 简洁自然，{}；\n\
+             3. 不要编造未核实的实时数据、代码状态或工具结果；如果对方问到需要查证或操作的问题，简短告知需要我切进工具去查。",
+            now_local.format("%Y-%m-%d %H:%M"),
+            if is_voice_turn {
+                "正在语音回复，控制在 1~3 句、70 字以内，严禁 Markdown 符号"
+            } else {
+                "1~4 句直击要点"
+            }
+        );
+        if !guide_excerpt.trim().is_empty() {
+            system_prompt.push_str("\n\n## 角色风格参考\n");
+            system_prompt.push_str(guide_excerpt.trim());
+        }
+
+        let mut messages = Vec::with_capacity(12);
+        messages.push(crate::llm::LlmMessage::system(system_prompt));
+        let mut history_tail: Vec<(MessageRole, String)> = session
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                    && !e.content.trim().is_empty()
+            })
+            .take(8)
+            .map(|e| (e.role, e.content.trim().chars().take(320).collect()))
+            .collect();
+        history_tail.reverse();
+        for (role, text) in history_tail {
+            match role {
+                MessageRole::User => messages.push(crate::llm::LlmMessage::user(text)),
+                MessageRole::Assistant => messages.push(crate::llm::LlmMessage::assistant(text)),
+                _ => {}
+            }
+        }
+        messages.push(crate::llm::LlmMessage::user(user_message.to_owned()));
+
+        let effort = if is_voice_turn {
+            let voice_effort = std::env::var("ASTMORA_VOICE_REASONING_EFFORT")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "low".to_owned());
+            if matches!(voice_effort.as_str(), "inherit" | "default" | "auto") {
+                router_cfg
+                    .chat_reasoning_effort
+                    .clone()
+                    .or_else(|| Some("low".to_owned()))
+            } else {
+                Some(voice_effort)
+            }
+        } else {
+            router_cfg
+                .chat_reasoning_effort
+                .clone()
+                .or_else(|| Some("low".to_owned()))
+        };
+        let req = crate::llm::CompletionRequest {
+            model: fast_model.clone(),
+            messages,
+            tools: Vec::new(),
+            tool_choice: None,
+            max_output_tokens: Some(if is_voice_turn { 360 } else { 420 }),
+            temperature: Some(0.65),
+            reasoning_effort: effort,
+            agent_id: Some(agent.id.clone()),
+            window_id: Some(format!("{}:acp-chat-fast", session.id)),
+        };
+
+        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<crate::llm::LlmStreamEvent>();
+        let mut emitted_start = false;
+        let mut user_seq_opt: Option<i64> = None;
+        let user_time = Utc::now();
+        let mut full_content = String::new();
+        let llm_fut = self
+            .llm_client
+            .complete(req, Some(stream_tx), Some(cancel_rx));
+        tokio::pin!(llm_fut);
+
+        let llm_result: Result<crate::llm::CompletionResponse, crate::llm::LlmError> = loop {
+            tokio::select! {
+                biased;
+                maybe_ev = stream_rx.recv() => {
+                    if let Some(crate::llm::LlmStreamEvent::ContentDelta(delta)) = maybe_ev {
+                        if delta.is_empty() {
+                            continue;
+                        }
+                        if !emitted_start {
+                            emitted_start = true;
+                            let user_seq = self.archive.append(&NewHistoryEntry {
+                                agent_id: &agent.id,
+                                session_id: &session.id,
+                                session_kind: session.kind,
+                                role: MessageRole::User,
+                                content: user_message,
+                                thinking: None,
+                                tool_calls: &[],
+                                tool_call_id: None,
+                                tool_name: None,
+                                tool_path: None,
+                                created_at: user_time,
+                            })?;
+                            user_seq_opt = Some(user_seq);
+                            self.publish_event(
+                                &agent.id,
+                                events,
+                                RuntimeEvent::TurnStart {
+                                    agent_id: agent.id.clone(),
+                                    session_id: session.id.clone(),
+                                    user_seq,
+                                },
+                            );
+                        }
+                        full_content.push_str(&delta);
+                        self.publish_event(
+                            &agent.id,
+                            events,
+                            RuntimeEvent::ContentDelta {
+                                session_id: session.id.clone(),
+                                delta,
+                            },
+                        );
+                    }
+                }
+                res = &mut llm_fut => {
+                    break res;
+                }
+            }
+        };
+        // Drain any trailing deltas sent right before `complete` resolved.
+        while let Ok(ev) = stream_rx.try_recv() {
+            if let crate::llm::LlmStreamEvent::ContentDelta(delta) = ev {
+                if !delta.is_empty() {
+                    if !emitted_start {
+                        emitted_start = true;
+                        let user_seq = self.archive.append(&NewHistoryEntry {
+                            agent_id: &agent.id,
+                            session_id: &session.id,
+                            session_kind: session.kind,
+                            role: MessageRole::User,
+                            content: user_message,
+                            thinking: None,
+                            tool_calls: &[],
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_path: None,
+                            created_at: user_time,
+                        })?;
+                        user_seq_opt = Some(user_seq);
+                        self.publish_event(
+                            &agent.id,
+                            events,
+                            RuntimeEvent::TurnStart {
+                                agent_id: agent.id.clone(),
+                                session_id: session.id.clone(),
+                                user_seq,
+                            },
+                        );
+                    }
+                    full_content.push_str(&delta);
+                    self.publish_event(
+                        &agent.id,
+                        events,
+                        RuntimeEvent::ContentDelta {
+                            session_id: session.id.clone(),
+                            delta,
+                        },
+                    );
+                }
+            }
+        }
+
+        let resp = match llm_result {
+            Ok(r) => r,
+            Err(err) => {
+                if !emitted_start {
+                    tracing::warn!(
+                        agent_id = %agent.id,
+                        session_id = %session.id,
+                        model = %fast_model,
+                        %err,
+                        "acp chat fast-lane failed before output; falling back to full ACP turn"
+                    );
+                    return Ok(None);
+                }
+                return Err(DomainError::Storage(format!(
+                    "acp chat fast-lane llm error: {err}"
+                )));
+            }
+        };
+
+        if full_content.trim().is_empty() && !resp.content.trim().is_empty() {
+            full_content = resp.content.clone();
+            if !emitted_start {
+                let user_seq = self.archive.append(&NewHistoryEntry {
+                    agent_id: &agent.id,
+                    session_id: &session.id,
+                    session_kind: session.kind,
+                    role: MessageRole::User,
+                    content: user_message,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: user_time,
+                })?;
+                user_seq_opt = Some(user_seq);
+                self.publish_event(
+                    &agent.id,
+                    events,
+                    RuntimeEvent::TurnStart {
+                        agent_id: agent.id.clone(),
+                        session_id: session.id.clone(),
+                        user_seq,
+                    },
+                );
+            }
+            self.publish_event(
+                &agent.id,
+                events,
+                RuntimeEvent::ContentDelta {
+                    session_id: session.id.clone(),
+                    delta: full_content.clone(),
+                },
+            );
+        }
+
+        if full_content.trim().is_empty() {
+            if !emitted_start {
+                return Ok(None);
+            }
+            full_content = "在呢，你说~".to_owned();
+        }
+
+        let user_seq = match user_seq_opt {
+            Some(s) => s,
+            None => self.archive.append(&NewHistoryEntry {
+                agent_id: &agent.id,
+                session_id: &session.id,
+                session_kind: session.kind,
+                role: MessageRole::User,
+                content: user_message,
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: user_time,
+            })?,
+        };
+        let assistant_time = Utc::now();
+        let assistant_seq = self.archive.append(&NewHistoryEntry {
+            agent_id: &agent.id,
+            session_id: &session.id,
+            session_kind: session.kind,
+            role: MessageRole::Assistant,
+            content: &full_content,
+            thinking: None,
+            tool_calls: &[],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            created_at: assistant_time,
+        })?;
+
+        let oob_entries = vec![
+            SessionEntry {
+                seq: user_seq,
+                role: MessageRole::User,
+                content: user_message.to_owned(),
+                thinking: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: user_time,
+            },
+            SessionEntry {
+                seq: assistant_seq,
+                role: MessageRole::Assistant,
+                content: full_content.clone(),
+                thinking: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: assistant_time,
+            },
+        ];
+        let _ = self
+            .sessions
+            .append_out_of_band_entries(&agent.id, &session.id, oob_entries)
+            .await;
+
+        let _ = self.archive.record_event(
+            &agent.id,
+            &session.id,
+            "intent_routed",
+            &json!({
+                "route": "chat",
+                "source": "acp_chat_fast_lane",
+                "confidence": decision.confidence,
+                "model": fast_model,
+                "latency_ms": turn_started_at.elapsed().as_millis() as u64,
+            }),
+        );
+        let _ = self.archive.record_kernel_metric(&NewKernelMetric {
+            agent_id: &agent.id,
+            session_id: &session.id,
+            session_kind: session.kind,
+            engine: "api:acp-chat-fast",
+            model: &fast_model,
+            prompt_tokens: resp.usage.as_ref().map(|u| u.prompt_tokens as u64).unwrap_or(0),
+            completion_tokens: resp
+                .usage
+                .as_ref()
+                .map(|u| u.completion_tokens as u64)
+                .unwrap_or(0),
+            cached_tokens: resp
+                .usage
+                .as_ref()
+                .and_then(|u| u.cached_tokens)
+                .unwrap_or(0) as u64,
+            total_ms: turn_started_at.elapsed().as_millis() as u64,
+            tool_calls: 0,
+            tool_errors: 0,
+            edit_mismatches: 0,
+            doom_loop_hits: 0,
+            retries: 0,
+            mind_recall_ms: 0,
+            mind_hits: 0,
+            outcome: "ok",
+            error_summary: "",
+        });
+
+        self.publish_event(
+            &agent.id,
+            events,
+            RuntimeEvent::Done {
+                agent_id: agent.id.clone(),
+                session_id: session.id.clone(),
+                assistant_seq: Some(assistant_seq),
+                content: full_content.clone(),
+            },
+        );
+
+        Ok(Some(TurnOutcome {
+            agent_id: agent.id.clone(),
+            session_id: session.id.clone(),
+            assistant_seq: Some(assistant_seq),
+            content: full_content,
+        }))
+    }
+
+    /// JEV Tier-2 lightweight native API tool lane for ACP interactive `Main` sessions when
+    /// System One (`Clef-Flash`) classifies the turn as `engine_tier = fast_tool_api` with high
+    /// confidence (e.g. smart home fan/lights via `app_call`, hub briefing, memory, schedule).
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_acp_jev_fast_tool_lane<'a>(
+        &'a self,
+        agent: &'a AgentConfig,
+        session: &'a HotSession,
+        user_message: &'a str,
+        is_voice_turn: bool,
+        router_cfg: &'a crate::runtime::decision_router::DecisionRouterConfig,
+        decision: &'a crate::runtime::decision_router::DecisionRouteResult,
+        events: &'a Option<mpsc::UnboundedSender<RuntimeEvent>>,
+        cancel_rx: &'a mut watch::Receiver<bool>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<TurnOutcome>, DomainError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+        let lower = user_message.trim().to_ascii_lowercase();
+        // Always route heavy engineering, repo/code edits, session cleanup, GUI desktop control,
+        // and multi-agent delegation to Tier-3 full ACP.
+        const HEAVY_ENGINEERING_GUARD: &[&str] = &[
+            "重构", "源码", "代码", "git", "分支", "提交", "编译", "构建", "部署", "发布",
+            "单测", "回归", "排查", "定位", "修复", "修bug", "改一下", "写一个", "删除",
+            "窗口", "会话", "整理", "清理", "归档", "压缩", "派单", "委派", "专家",
+            "截图", "点击", "屏幕", "隔离屏", "打开微信", "浏览器",
+        ];
+        if HEAVY_ENGINEERING_GUARD.iter().any(|kw| lower.contains(kw)) {
+            return Ok(None);
+        }
+
+        let Some(fast_tool_model) = router_cfg
+            .fast_tool_model
+            .as_deref()
+            .or(router_cfg.chat_fast_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return Ok(None);
+        };
+
+        // Collect only compact, safe fast-lane host tools authorized for this agent/session.
+        const FAST_TOOL_ALLOWLIST: &[&str] = &[
+            "app_call",
+            "hub_briefing",
+            "hub_companion",
+            "memory_recall",
+            "memory_write",
+            "schedule",
+            "web_search",
+        ];
+        let mut fast_tools: Vec<crate::llm::ToolDefinition> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        for def in crate::runtime::tool_defs::bridge_tool_definitions()
+            .into_iter()
+            .chain(self.bridge_parity_tool_definitions(agent, session))
+        {
+            if FAST_TOOL_ALLOWLIST.contains(&def.name.as_str())
+                && seen_names.insert(def.name.clone())
+            {
+                fast_tools.push(def);
+            }
+        }
+        if fast_tools.is_empty() {
+            return Ok(None);
+        }
+
+        let turn_started_at = std::time::Instant::now();
+        let base_cwd = session
+            .cwd
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.workspace_root.clone());
+
+        // Zero-round-trip in-process Workbench App catalog preload (~1-5ms) so Tier-2 can jump
+        // directly to `app_call(action="call", ...)` on Round 1 instead of spending extra LLM
+        // round-trips on discovery.
+        let mut preload_notes = String::new();
+        let smart_home_cue = [
+            "米家", "风扇", "电扇", "循环扇", "灯", "空调", "喂食", "喂猫", "喂狗", "设备",
+            "家居", "家电", "温度", "湿度", "插座", "窗帘", "开关", "在线", "音箱", "路由器",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+        if seen_names.contains("app_call") && (decision.need_workbench_app >= 0.30 || smart_home_cue)
+        {
+            let list_call = crate::llm::ToolCall {
+                id: "jev-preload-apps".to_owned(),
+                name: "app_call".to_owned(),
+                arguments: json!({ "action": "list" }),
+            };
+            let list_out = self
+                .dispatch_tool(
+                    agent,
+                    session,
+                    &list_call,
+                    &base_cwd,
+                    None,
+                    cancel_rx,
+                    0,
+                    &crate::runtime::engine::CollabTrace::default(),
+                )
+                .await;
+            if list_out.ok {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&list_out.content) {
+                    if let Some(apps) = parsed.get("apps").and_then(Value::as_array) {
+                        let mut lines = Vec::new();
+                        let mut has_mijia = false;
+                        for a in apps {
+                            let id = a.get("id").and_then(Value::as_str).unwrap_or("");
+                            let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+                            let has_rpc = a.get("has_rpc").and_then(Value::as_bool).unwrap_or(false);
+                            if id == "mijia-home" && has_rpc {
+                                has_mijia = true;
+                            }
+                            if !id.is_empty() && has_rpc {
+                                lines.push(format!("- `{id}` ({name})"));
+                            }
+                        }
+                        if !lines.is_empty() {
+                            preload_notes.push_str("\n\n## 已就绪的工作台应用（可直接用 `app_call` 调用）\n");
+                            preload_notes.push_str(&lines.join("\n"));
+                        }
+                        if has_mijia && smart_home_cue {
+                            let methods_call = crate::llm::ToolCall {
+                                id: "jev-preload-mijia-methods".to_owned(),
+                                name: "app_call".to_owned(),
+                                arguments: json!({ "action": "methods", "app_id": "mijia-home" }),
+                            };
+                            let m_out = self
+                                .dispatch_tool(
+                                    agent,
+                                    session,
+                                    &methods_call,
+                                    &base_cwd,
+                                    None,
+                                    cancel_rx,
+                                    0,
+                                    &crate::runtime::engine::CollabTrace::default(),
+                                )
+                                .await;
+                            if m_out.ok {
+                                if let Ok(mp) = serde_json::from_str::<Value>(&m_out.content) {
+                                    if let Some(methods) =
+                                        mp.get("methods").and_then(Value::as_array)
+                                    {
+                                        let compact_methods: Vec<String> = methods
+                                            .iter()
+                                            .filter_map(|m| {
+                                                let mn = m.get("name").and_then(Value::as_str)?;
+                                                let desc = m
+                                                    .get("description")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("");
+                                                let props = m
+                                                    .pointer("/inputSchema/properties")
+                                                    .and_then(Value::as_object)
+                                                    .map(|o| {
+                                                        o.keys()
+                                                            .cloned()
+                                                            .collect::<Vec<_>>()
+                                                            .join(",")
+                                                    })
+                                                    .unwrap_or_default();
+                                                Some(format!("- `{mn}`({props}): {desc}"))
+                                            })
+                                            .collect();
+                                        if !compact_methods.is_empty() {
+                                            preload_notes.push_str("\n\n## `mijia-home` 常用 RPC 方法（直接 `app_call(action='call', app_id='mijia-home', method=..., params={...})`）\n");
+                                            preload_notes.push_str(&compact_methods.join("\n"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let display_name = agent.display_name();
+        let now_local = chrono::Local::now();
+        let guide_excerpt =
+            crate::runtime::guide::load_agent_guide(&self.workspace_root, &agent.id, false)
+                .map(|g| g.content.chars().take(1200).collect::<String>())
+                .unwrap_or_default();
+        let mut system_prompt = format!(
+            "你是 {display_name}（Astmora 智能中枢）。当前本地时间：{}。\n\
+             当前处于 JEV 极速轻量工具通道，请直接调用最合适的工具拿真实数据并温暖、利落地回复用户：\n\
+             1. 保持你一贯的人格与称呼习惯（不端官腔、不堆内部单号或工程噪音）；\n\
+             2. 只查不改：除非用户明确要求开关/调节/写入，否则只执行只读查询方法；\n\
+             3. 查米家设备时，先用 `devices.list` 获取 `did`（若上文已有 `did` 可直接调 `devices.state_slim`），严禁凭记忆猜实时状态；\n\
+             4. 简洁清晰，{}。",
+            now_local.format("%Y-%m-%d %H:%M"),
+            if is_voice_turn {
+                "正在语音播报，控制在 1~3 句、75 字以内，严禁 Markdown 符号"
+            } else {
+                "先给直接结论，再补充关键细节"
+            }
+        );
+        if !preload_notes.is_empty() {
+            system_prompt.push_str(&preload_notes);
+        }
+        if !guide_excerpt.trim().is_empty() {
+            system_prompt.push_str("\n\n## 角色风格参考\n");
+            system_prompt.push_str(guide_excerpt.trim());
+        }
+
+        let mut messages = Vec::with_capacity(16);
+        messages.push(crate::llm::LlmMessage::system(system_prompt));
+        let mut history_tail: Vec<(MessageRole, String)> = session
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                    && !e.content.trim().is_empty()
+            })
+            .take(6)
+            .map(|e| (e.role, e.content.trim().chars().take(320).collect()))
+            .collect();
+        history_tail.reverse();
+        for (role, text) in history_tail {
+            match role {
+                MessageRole::User => messages.push(crate::llm::LlmMessage::user(text)),
+                MessageRole::Assistant => messages.push(crate::llm::LlmMessage::assistant(text)),
+                _ => {}
+            }
+        }
+        messages.push(crate::llm::LlmMessage::user(user_message.to_owned()));
+
+        let user_time = Utc::now();
+        let mut emitted_start = false;
+        let mut user_seq_opt: Option<i64> = None;
+        let mut oob_entries: Vec<SessionEntry> = Vec::new();
+        let mut total_prompt_tokens: u64 = 0;
+        let mut total_completion_tokens: u64 = 0;
+        let mut total_cached_tokens: u64 = 0;
+        let mut total_tool_calls: usize = 0;
+        let mut total_tool_errors: usize = 0;
+        let mut final_content = String::new();
+
+        const MAX_FAST_TOOL_ROUNDS: usize = 5;
+        for round in 0..MAX_FAST_TOOL_ROUNDS {
+            let req = crate::llm::CompletionRequest {
+                model: fast_tool_model.clone(),
+                messages: messages.clone(),
+                tools: fast_tools.clone(),
+                tool_choice: Some(crate::llm::ToolChoice::Auto),
+                max_output_tokens: Some(if is_voice_turn { 260 } else { 700 }),
+                temperature: Some(0.35),
+                reasoning_effort: Some("low".to_owned()),
+                agent_id: Some(agent.id.clone()),
+                window_id: Some(format!("{}:jev-fast-tool", session.id)),
+            };
+
+            let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<crate::llm::LlmStreamEvent>();
+            let mut round_content = String::new();
+            let llm_res: Result<crate::llm::CompletionResponse, crate::llm::LlmError> = {
+                let llm_fut = self
+                    .llm_client
+                    .complete(req, Some(stream_tx), Some(cancel_rx));
+                tokio::pin!(llm_fut);
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_ev = stream_rx.recv() => {
+                            if let Some(crate::llm::LlmStreamEvent::ContentDelta(delta)) = maybe_ev {
+                                if delta.is_empty() {
+                                    continue;
+                                }
+                                if !emitted_start {
+                                    emitted_start = true;
+                                    let user_seq = self.archive.append(&NewHistoryEntry {
+                                        agent_id: &agent.id,
+                                        session_id: &session.id,
+                                        session_kind: session.kind,
+                                        role: MessageRole::User,
+                                        content: user_message,
+                                        thinking: None,
+                                        tool_calls: &[],
+                                        tool_call_id: None,
+                                        tool_name: None,
+                                        tool_path: None,
+                                        created_at: user_time,
+                                    })?;
+                                    user_seq_opt = Some(user_seq);
+                                    oob_entries.push(SessionEntry {
+                                        seq: user_seq,
+                                        role: MessageRole::User,
+                                        content: user_message.to_owned(),
+                                        thinking: None,
+                                        images: Vec::new(),
+                                        tool_calls: Vec::new(),
+                                        tool_call_id: None,
+                                        tool_name: None,
+                                        tool_path: None,
+                                        tool_paths: Vec::new(),
+                                        responses_output: Vec::new(),
+                                        created_at: user_time,
+                                    });
+                                    self.publish_event(
+                                        &agent.id,
+                                        events,
+                                        RuntimeEvent::TurnStart {
+                                            agent_id: agent.id.clone(),
+                                            session_id: session.id.clone(),
+                                            user_seq,
+                                        },
+                                    );
+                                }
+                                round_content.push_str(&delta);
+                                self.publish_event(
+                                    &agent.id,
+                                    events,
+                                    RuntimeEvent::ContentDelta {
+                                        session_id: session.id.clone(),
+                                        delta,
+                                    },
+                                );
+                            }
+                        }
+                        res = &mut llm_fut => {
+                            break res;
+                        }
+                    }
+                }
+            };
+            while let Ok(ev) = stream_rx.try_recv() {
+                if let crate::llm::LlmStreamEvent::ContentDelta(delta) = ev {
+                    if !delta.is_empty() {
+                        if !emitted_start {
+                            emitted_start = true;
+                            let user_seq = self.archive.append(&NewHistoryEntry {
+                                agent_id: &agent.id,
+                                session_id: &session.id,
+                                session_kind: session.kind,
+                                role: MessageRole::User,
+                                content: user_message,
+                                thinking: None,
+                                tool_calls: &[],
+                                tool_call_id: None,
+                                tool_name: None,
+                                tool_path: None,
+                                created_at: user_time,
+                            })?;
+                            user_seq_opt = Some(user_seq);
+                            oob_entries.push(SessionEntry {
+                                seq: user_seq,
+                                role: MessageRole::User,
+                                content: user_message.to_owned(),
+                                thinking: None,
+                                images: Vec::new(),
+                                tool_calls: Vec::new(),
+                                tool_call_id: None,
+                                tool_name: None,
+                                tool_path: None,
+                                tool_paths: Vec::new(),
+                                responses_output: Vec::new(),
+                                created_at: user_time,
+                            });
+                            self.publish_event(
+                                &agent.id,
+                                events,
+                                RuntimeEvent::TurnStart {
+                                    agent_id: agent.id.clone(),
+                                    session_id: session.id.clone(),
+                                    user_seq,
+                                },
+                            );
+                        }
+                        round_content.push_str(&delta);
+                        self.publish_event(
+                            &agent.id,
+                            events,
+                            RuntimeEvent::ContentDelta {
+                                session_id: session.id.clone(),
+                                delta,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let resp = match llm_res {
+                Ok(r) => r,
+                Err(err) => {
+                    if !emitted_start && round == 0 {
+                        tracing::warn!(
+                            agent_id = %agent.id,
+                            session_id = %session.id,
+                            model = %fast_tool_model,
+                            %err,
+                            "jev fast_tool_api failed on round 0 before output; falling back to Tier-3 ACP"
+                        );
+                        return Ok(None);
+                    }
+                    return Err(DomainError::Storage(format!(
+                        "jev fast_tool_api llm error: {err}"
+                    )));
+                }
+            };
+
+            if let Some(ref u) = resp.usage {
+                total_prompt_tokens += u.prompt_tokens as u64;
+                total_completion_tokens += u.completion_tokens as u64;
+                total_cached_tokens += u.cached_tokens.unwrap_or(0) as u64;
+            }
+
+            if !resp.tool_calls.is_empty() {
+                if !emitted_start {
+                    emitted_start = true;
+                    let user_seq = self.archive.append(&NewHistoryEntry {
+                        agent_id: &agent.id,
+                        session_id: &session.id,
+                        session_kind: session.kind,
+                        role: MessageRole::User,
+                        content: user_message,
+                        thinking: None,
+                        tool_calls: &[],
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_path: None,
+                        created_at: user_time,
+                    })?;
+                    user_seq_opt = Some(user_seq);
+                    oob_entries.push(SessionEntry {
+                        seq: user_seq,
+                        role: MessageRole::User,
+                        content: user_message.to_owned(),
+                        thinking: None,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_path: None,
+                        tool_paths: Vec::new(),
+                        responses_output: Vec::new(),
+                        created_at: user_time,
+                    });
+                    self.publish_event(
+                        &agent.id,
+                        events,
+                        RuntimeEvent::TurnStart {
+                            agent_id: agent.id.clone(),
+                            session_id: session.id.clone(),
+                            user_seq,
+                        },
+                    );
+                }
+
+                let tc_time = Utc::now();
+                let tc_seq = self.archive.append(&NewHistoryEntry {
+                    agent_id: &agent.id,
+                    session_id: &session.id,
+                    session_kind: session.kind,
+                    role: MessageRole::Assistant,
+                    content: &round_content,
+                    thinking: None,
+                    tool_calls: &resp.tool_calls,
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: tc_time,
+                })?;
+                oob_entries.push(SessionEntry {
+                    seq: tc_seq,
+                    role: MessageRole::Assistant,
+                    content: round_content.clone(),
+                    thinking: None,
+                    images: Vec::new(),
+                    tool_calls: resp.tool_calls.clone(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    tool_paths: Vec::new(),
+                    responses_output: resp.responses_output.clone(),
+                    created_at: tc_time,
+                });
+
+                let mut asst_msg = crate::llm::LlmMessage::assistant(round_content);
+                asst_msg.tool_calls = resp.tool_calls.clone();
+                asst_msg.responses_output = resp.responses_output.clone();
+                messages.push(asst_msg);
+
+                for call in &resp.tool_calls {
+                    total_tool_calls += 1;
+                    self.publish_event(
+                        &agent.id,
+                        events,
+                        RuntimeEvent::ToolStart {
+                            session_id: session.id.clone(),
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        },
+                    );
+                    let out = if seen_names.contains(&call.name) {
+                        self.dispatch_tool(
+                            agent,
+                            session,
+                            call,
+                            &base_cwd,
+                            events.clone(),
+                            cancel_rx,
+                            0,
+                            &crate::runtime::engine::CollabTrace::default(),
+                        )
+                        .await
+                    } else {
+                        ToolExecutionOutput::err(format!(
+                            "工具 `{}` 不在轻量快通道允许范围内",
+                            call.name
+                        ))
+                    };
+                    if !out.ok {
+                        total_tool_errors += 1;
+                    }
+                    self.publish_event(
+                        &agent.id,
+                        events,
+                        RuntimeEvent::ToolResult {
+                            session_id: session.id.clone(),
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            ok: out.ok,
+                            output: out.content.clone(),
+                            tool_path: out.tool_path.clone(),
+                        },
+                    );
+                    let tr_time = Utc::now();
+                    let tr_seq = self.archive.append(&NewHistoryEntry {
+                        agent_id: &agent.id,
+                        session_id: &session.id,
+                        session_kind: session.kind,
+                        role: MessageRole::Tool,
+                        content: &out.content,
+                        thinking: None,
+                        tool_calls: &[],
+                        tool_call_id: Some(&call.id),
+                        tool_name: Some(&call.name),
+                        tool_path: out.tool_path.as_deref(),
+                        created_at: tr_time,
+                    })?;
+                    oob_entries.push(SessionEntry {
+                        seq: tr_seq,
+                        role: MessageRole::Tool,
+                        content: out.content.clone(),
+                        thinking: None,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(call.id.clone()),
+                        tool_name: Some(call.name.clone()),
+                        tool_path: out.tool_path.clone(),
+                        tool_paths: Vec::new(),
+                        responses_output: Vec::new(),
+                        created_at: tr_time,
+                    });
+                    messages.push(crate::llm::LlmMessage::tool_result(
+                        call.id.clone(),
+                        out.content,
+                    ));
+                }
+                continue;
+            }
+
+            if round_content.trim().is_empty() && !resp.content.trim().is_empty() {
+                round_content = resp.content.clone();
+                if !emitted_start {
+                    emitted_start = true;
+                    let user_seq = self.archive.append(&NewHistoryEntry {
+                        agent_id: &agent.id,
+                        session_id: &session.id,
+                        session_kind: session.kind,
+                        role: MessageRole::User,
+                        content: user_message,
+                        thinking: None,
+                        tool_calls: &[],
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_path: None,
+                        created_at: user_time,
+                    })?;
+                    user_seq_opt = Some(user_seq);
+                    oob_entries.push(SessionEntry {
+                        seq: user_seq,
+                        role: MessageRole::User,
+                        content: user_message.to_owned(),
+                        thinking: None,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_path: None,
+                        tool_paths: Vec::new(),
+                        responses_output: Vec::new(),
+                        created_at: user_time,
+                    });
+                    self.publish_event(
+                        &agent.id,
+                        events,
+                        RuntimeEvent::TurnStart {
+                            agent_id: agent.id.clone(),
+                            session_id: session.id.clone(),
+                            user_seq,
+                        },
+                    );
+                }
+                self.publish_event(
+                    &agent.id,
+                    events,
+                    RuntimeEvent::ContentDelta {
+                        session_id: session.id.clone(),
+                        delta: round_content.clone(),
+                    },
+                );
+            }
+            final_content = round_content;
+            break;
+        }
+
+        if final_content.trim().is_empty() {
+            if !emitted_start {
+                return Ok(None);
+            }
+            final_content = "已查询完毕，如需进一步操作随时说~".to_owned();
+        }
+
+        if user_seq_opt.is_none() {
+            let user_seq = self.archive.append(&NewHistoryEntry {
+                agent_id: &agent.id,
+                session_id: &session.id,
+                session_kind: session.kind,
+                role: MessageRole::User,
+                content: user_message,
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: user_time,
+            })?;
+            oob_entries.push(SessionEntry {
+                seq: user_seq,
+                role: MessageRole::User,
+                content: user_message.to_owned(),
+                thinking: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: user_time,
+            });
+        }
+
+        let assistant_time = Utc::now();
+        let assistant_seq = self.archive.append(&NewHistoryEntry {
+            agent_id: &agent.id,
+            session_id: &session.id,
+            session_kind: session.kind,
+            role: MessageRole::Assistant,
+            content: &final_content,
+            thinking: None,
+            tool_calls: &[],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            created_at: assistant_time,
+        })?;
+        oob_entries.push(SessionEntry {
+            seq: assistant_seq,
+            role: MessageRole::Assistant,
+            content: final_content.clone(),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: assistant_time,
+        });
+        let _ = self
+            .sessions
+            .append_out_of_band_entries(&agent.id, &session.id, oob_entries)
+            .await;
+
+        let _ = self.archive.record_event(
+            &agent.id,
+            &session.id,
+            "intent_routed",
+            &json!({
+                "route": decision.route.as_str(),
+                "engine_tier": decision.engine_tier.as_str(),
+                "source": "jev_fast_tool_api",
+                "confidence": decision.engine_tier_confidence,
+                "model": fast_tool_model,
+                "tool_calls": total_tool_calls,
+                "latency_ms": turn_started_at.elapsed().as_millis() as u64,
+            }),
+        );
+        let _ = self.archive.record_kernel_metric(&NewKernelMetric {
+            agent_id: &agent.id,
+            session_id: &session.id,
+            session_kind: session.kind,
+            engine: "api:jev-fast-tool",
+            model: &fast_tool_model,
+            prompt_tokens: total_prompt_tokens,
+            completion_tokens: total_completion_tokens,
+            cached_tokens: total_cached_tokens,
+            total_ms: turn_started_at.elapsed().as_millis() as u64,
+            tool_calls: total_tool_calls,
+            tool_errors: total_tool_errors,
+            edit_mismatches: 0,
+            doom_loop_hits: 0,
+            retries: 0,
+            mind_recall_ms: 0,
+            mind_hits: 0,
+            outcome: "ok",
+            error_summary: "",
+        });
+
+        self.publish_event(
+            &agent.id,
+            events,
+            RuntimeEvent::Done {
+                agent_id: agent.id.clone(),
+                session_id: session.id.clone(),
+                assistant_seq: Some(assistant_seq),
+                content: final_content.clone(),
+            },
+        );
+
+        Ok(Some(TurnOutcome {
+            agent_id: agent.id.clone(),
+            session_id: session.id.clone(),
+            assistant_seq: Some(assistant_seq),
+            content: final_content,
+        }))
+        })
+    }
+
     /// - Fresh / post-rollover / expired-fallback sessions automatically receive the full
     ///   rehydration `bootstrap_prompt` (`identity + capability + scoped skills + hot memory + summary + tail`).
     /// - Real `AcpUsage` reported by the external engine is persisted on `HotSession` and emitted as `RuntimeEvent::Usage`.
@@ -2978,6 +4248,21 @@ impl Runtime {
         events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<TurnOutcome, DomainError> {
+        if let Some(outcome) = self
+            .try_run_acp_chat_fast_lane(
+                agent,
+                &session,
+                user_message,
+                &user_images,
+                flushed_callbacks,
+                model_override,
+                &events,
+                cancel_rx,
+            )
+            .await?
+        {
+            return Ok(outcome);
+        }
         let turn_started_at = std::time::Instant::now();
         let user_time = Utc::now();
         let user_seq = self.archive.append(&NewHistoryEntry {
@@ -3021,6 +4306,56 @@ impl Runtime {
                 user_seq,
             },
         );
+
+        // Parity with API `run_session_loop`: auto-manage focus on lean / `chat-*` main windows
+        // so ACP turns calling `session_open` don't hit `[Attention Gate]` ceremony errors.
+        let is_lean_task = (crate::runtime::context::is_lean_surface_window(
+            agent,
+            &session,
+            self.tool_surface(),
+        ) || session.id.starts_with("chat-"))
+            && session.kind == SessionKind::Main;
+        let mut auto_focus_id: Option<String> = None;
+        if is_lean_task {
+            let needs_focus = self
+                .board
+                .get_attention(&agent.id, &session.id)
+                .map(|a| a.current_focus.is_none())
+                .unwrap_or(true);
+            if needs_focus {
+                let focus_src = session
+                    .goal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(user_message);
+                let focus_title = crate::runtime::board_ops::compact_one_line(focus_src, 80);
+                if let Ok(mutation) = self.set_window_focus(
+                    &agent.id,
+                    &session.id,
+                    if focus_title.is_empty() {
+                        "Task execution"
+                    } else {
+                        &focus_title
+                    },
+                    None,
+                    None,
+                    None,
+                    events.as_ref(),
+                ) {
+                    auto_focus_id = mutation.state.current_focus.map(|f| f.id);
+                }
+            }
+        }
+        let _lean_focus_guard = auto_focus_id.map(|focus_id| {
+            crate::runtime::engine::LeanAutoFocusGuard {
+                runtime: self,
+                agent_id: agent.id.clone(),
+                session_id: session.id.clone(),
+                auto_focus_id: focus_id,
+                events: events.clone(),
+            }
+        });
 
         let target_engine = SessionEngine::Acp {
             agent_id: acp_agent.to_owned(),
@@ -3181,8 +4516,10 @@ impl Runtime {
             incremental_prompt.push_str(
                 "\n\n<hub-main-guard>\n\
                  You are running in intelligence-hub main session (local workspace write/shell disabled). \
-                 Read-only inspection and Astmora MCP orchestration are allowed; launch quick work via `session_open` \
-                 or delegate specialist tasks via `mcp_call(action=\"call_host\", tool_name=\"hub_orchestrate\"|\"hub_queue\")`.\n\
+                 Read-only inspection and Astmora MCP orchestration are allowed. \
+                 For installed Workbench Apps (such as `mijia-home` smart home, `ops-studio`, `astmora-studio`), call them DIRECTLY via \
+                 `mcp_call(action=\"call_host\", tool_name=\"app_call\", arguments={\"action\":\"list\"|\"methods\"|\"call\", ...})` without spawning a fork or bash! \
+                 For code/shell/multi-step work, launch quick work via `session_open` or delegate specialist tasks via `mcp_call(action=\"call_host\", tool_name=\"hub_orchestrate\"|\"hub_queue\")`.\n\
                  </hub-main-guard>",
             );
         }
@@ -3246,24 +4583,35 @@ impl Runtime {
                 })
                 .unwrap_or_else(|| self.workspace_root.clone())
         };
+        let acp_env_default_model = std::env::var(format!(
+            "ASTMORA_ACP_{}_MODEL",
+            acp_agent.to_ascii_uppercase().replace('-', "_")
+        ))
+        .ok()
+        .or_else(|| std::env::var("ASTMORA_ACP_DEFAULT_MODEL").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
         let effective_model = model_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
             .or_else(|| {
                 (session.effective_engine(&agent.engine) == target_engine)
                     .then_some(session.acp_model.as_deref())
                     .flatten()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
             })
+            .or(acp_env_default_model)
             .or_else(|| {
                 (agent.engine == target_engine)
                     .then_some(agent.model.as_deref())
                     .flatten()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-            })
-            .map(ToOwned::to_owned);
+                    .map(ToOwned::to_owned)
+            });
         let effective_mode = (session.effective_engine(&agent.engine) == target_engine)
             .then_some(session.acp_mode.as_deref())
             .flatten()

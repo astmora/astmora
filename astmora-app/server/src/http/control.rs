@@ -117,6 +117,8 @@ fn default_desktop_actions() -> Vec<Value> {
         "desktop.control",
         "display.virtual.status",
         "display.virtual.apply",
+        "desktop.windows",
+        "desktop.window.shuttle",
         "virtual.ensure",
         "browser.cdp",
         "screen.capture",

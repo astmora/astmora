@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
-import { useTabRouteSearch } from '@/lib/tab-route-context'
+import { useIsTabActive, useTabRouteSearch } from '@/lib/tab-route-context'
+import { consumeLauncherPrompt } from '@/lib/launcher-handoff'
 import {
   Activity,
   AlarmClock,
@@ -91,6 +92,7 @@ import {
 import { ChatMarkdownBody, type ChatFileLinkHandler } from '@/components/chat-markdown-body'
 import { HubBrainsFloatingPill } from '@/components/home/hub-brains-pill'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
+import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
 import { copyTextToClipboard, SubtleFileIcon } from '@/components/markdown-code'
 import { groupModelsByPrefix } from '@/lib/model-groups'
 import { randomUuid } from '@/lib/random-id'
@@ -573,13 +575,32 @@ function queueId() {
   return `q-${Date.now().toString(36)}-${queueSerial.toString(36)}-${salt}`
 }
 
-export function Messages() {
-  const {
-    agent: requestedId,
-    window: windowId,
-    file: requestedFile,
-    line: requestedLine,
-  } = useTabRouteSearch('/')
+export function Messages({
+  standalone,
+}: {
+  standalone?: {
+    agent: string
+    window: string
+  }
+} = {}) {
+  const isStandalone = Boolean(standalone)
+  const isTabActive = useIsTabActive()
+  const isTabActiveRef = useRef(isTabActive)
+  isTabActiveRef.current = isTabActive
+  const routeSearch = useTabRouteSearch('/')
+  const [standaloneFile, setStandaloneFile] = useState<{ path: string; line?: number } | null>(null)
+  const requestedId = standalone ? standalone.agent : routeSearch.agent
+  const windowId = standalone
+    ? standalone.window === 'main'
+      ? ''
+      : standalone.window
+    : routeSearch.window
+  const requestedFile = standalone ? (standaloneFile?.path ?? '') : routeSearch.file
+  const requestedLine = standalone ? standaloneFile?.line : routeSearch.line
+
+  useEffect(() => {
+    setStandaloneFile(null)
+  }, [standalone?.agent, standalone?.window])
   const agentId =
     requestedId === 'governance' || isGovernanceAgentId(requestedId) ? '' : requestedId
   const isServiceNotices = agentId === SERVICE_NOTICES_ID
@@ -822,7 +843,23 @@ export function Messages() {
       return false
     }
   })
-  const [processOpen, setProcessOpen] = useState(readProcessOpen)
+  const [processOpen, setProcessOpen] = useState(() => (isStandalone ? false : readProcessOpen()))
+  const setProcessOpenSafe = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      if (isStandalone) {
+        setProcessOpen(next)
+      } else if (typeof next === 'function') {
+        setProcessOpen((prev) => {
+          const val = next(prev)
+          writeProcessOpen(val, setProcessOpen)
+          return val
+        })
+      } else {
+        writeProcessOpen(next, setProcessOpen)
+      }
+    },
+    [isStandalone],
+  )
   const [processSheet, setProcessSheet] = useState(false)
   const [workbenchTab, setWorkbenchTab] = useState<RightWorkbenchTab>(readWorkbenchTab)
   const [changesSection, setChangesSection] = useState<ChangesSection>('worktrees')
@@ -957,16 +994,17 @@ export function Messages() {
     (tab: RightWorkbenchTab) => {
       writeWorkbenchTab(tab, setWorkbenchTab)
       if (window.matchMedia('(min-width: 1280px)').matches) {
-        writeProcessOpen(true, setProcessOpen)
+        setProcessOpenSafe(true)
       } else {
         setProcessSheet(true)
       }
     },
-    [],
+    [setProcessOpenSafe],
   )
 
   useEffect(() => {
     const onOpenVirtualScreen = () => {
+      if (!isTabActiveRef.current) return
       openWorkbenchTab('screen')
     }
     window.addEventListener(OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT, onOpenVirtualScreen)
@@ -993,6 +1031,7 @@ export function Messages() {
     void listen<{ device_id?: string; display?: string }>(
       'desktop://open-virtual-screen',
       (ev) => {
+        if (!isTabActiveRef.current) return
         const devId = typeof ev?.payload?.device_id === 'string' ? ev.payload.device_id.trim() : ''
         const disp = typeof ev?.payload?.display === 'string' ? ev.payload.display.trim() : ''
         if (devId) {
@@ -1020,14 +1059,15 @@ export function Messages() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!isTabActiveRef.current) return
       if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === '`') {
         event.preventDefault()
         if (window.matchMedia('(min-width: 1280px)').matches) {
           if (processOpen && workbenchTab === 'terminal') {
-            writeProcessOpen(false, setProcessOpen)
+            setProcessOpenSafe(false)
           } else {
             writeWorkbenchTab('terminal', setWorkbenchTab)
-            writeProcessOpen(true, setProcessOpen)
+            setProcessOpenSafe(true)
           }
         } else if (processSheet && workbenchTab === 'terminal') {
           setProcessSheet(false)
@@ -1039,48 +1079,69 @@ export function Messages() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [processOpen, processSheet, workbenchTab])
+  }, [processOpen, processSheet, setProcessOpenSafe, workbenchTab])
 
   useEffect(() => {
-    const onEnsureRoster = () => writeRosterOpen(true, setRosterOpen)
+    if (!isStandalone) {
+      setRosterOpen(readRosterOpen())
+    }
+    const onEnsureRoster = () => {
+      if (isStandalone) return
+      writeRosterOpen(true, setRosterOpen)
+    }
+    const onCollapseRoster = () => {
+      if (isStandalone) return
+      writeRosterOpen(false, setRosterOpen)
+    }
+    const onToggleRoster = () => {
+      if (isStandalone || !isTabActiveRef.current) return
+      setRosterOpen((prev) => {
+        const next = !prev
+        writeRosterOpen(next, setRosterOpen)
+        return next
+      })
+    }
     const onToggleRightWorkbench = () => {
+      if (!isTabActiveRef.current) return
       if (window.matchMedia('(min-width: 1280px)').matches) {
-        setProcessOpen((prev) => {
-          const next = !prev
-          writeProcessOpen(next, setProcessOpen)
-          return next
-        })
+        setProcessOpenSafe((prev) => !prev)
       } else {
         setProcessSheet((prev) => !prev)
       }
     }
     const onOpenCreator = (event: Event) => {
+      if (!isTabActiveRef.current) return
       const detail = (event as CustomEvent<{ blueprintId?: string }>).detail
       setAgentCreatorBlueprint(detail?.blueprintId)
       setAgentCreatorOpen(true)
     }
     const onOpenPluginPanel = (event: Event) => {
+      if (!isTabActiveRef.current) return
       const detail = (event as CustomEvent<{ tabId?: string }>).detail
       const tabId = detail?.tabId
       if (!tabId || !isWorkbenchPluginTabId(tabId)) return
       writeWorkbenchTab(tabId, setWorkbenchTab)
       if (window.matchMedia('(min-width: 1280px)').matches) {
-        writeProcessOpen(true, setProcessOpen)
+        setProcessOpenSafe(true)
       } else {
         setProcessSheet(true)
       }
     }
     window.addEventListener('astmora:ensure-roster', onEnsureRoster)
+    window.addEventListener('astmora:collapse-roster', onCollapseRoster)
+    window.addEventListener('astmora:toggle-roster', onToggleRoster)
     window.addEventListener('astmora:toggle-right-workbench', onToggleRightWorkbench)
     window.addEventListener('astmora:open-agent-creator', onOpenCreator)
     window.addEventListener(PLUGIN_OPEN_PANEL_EVENT, onOpenPluginPanel)
     return () => {
       window.removeEventListener('astmora:ensure-roster', onEnsureRoster)
+      window.removeEventListener('astmora:collapse-roster', onCollapseRoster)
+      window.removeEventListener('astmora:toggle-roster', onToggleRoster)
       window.removeEventListener('astmora:toggle-right-workbench', onToggleRightWorkbench)
       window.removeEventListener('astmora:open-agent-creator', onOpenCreator)
       window.removeEventListener(PLUGIN_OPEN_PANEL_EVENT, onOpenPluginPanel)
     }
-  }, [])
+  }, [isStandalone, setProcessOpenSafe])
   const [loadingEarlier, setLoadingEarlier] = useState(false)
   const [awayFromBottom, setAwayFromBottom] = useState(false)
   const [fileTabsByAgent, setFileTabsByAgent] = useState<Record<string, WorkspaceFileTab[]>>(readFileTabs)
@@ -1089,6 +1150,7 @@ export function Messages() {
   const normalizedUrlRef = useRef('')
   const [outbox, setOutbox] = useState<Record<string, QueuedSend[]>>({})
   const [voiceCallOpen, setVoiceCallOpen] = useState(false)
+  const voiceEnabled = useVoiceCapabilityEnabled()
   const [pumpNonce, setPumpNonce] = useState(0)
   const [drainHeld, setDrainHeld] = useState<Record<string, 'ack' | 'running'>>({})
   const [probingAcpAgent, setProbingAcpAgent] = useState('')
@@ -2041,6 +2103,7 @@ export function Messages() {
           }
         },
         onBrowserOpen: (ev) => {
+          if (!isTabActiveRef.current) return
           const currentAgent = replayTarget.current?.agentId
           if (ev.agentId && currentAgent && ev.agentId !== currentAgent) {
             window.dispatchEvent(new CustomEvent('astmora:browser-open', { detail: ev }))
@@ -2048,7 +2111,7 @@ export function Messages() {
           }
           writeWorkbenchTab('browser', setWorkbenchTab)
           if (window.matchMedia('(min-width: 1280px)').matches) {
-            writeProcessOpen(true, setProcessOpen)
+            setProcessOpenSafe(true)
           } else {
             setProcessSheet(true)
           }
@@ -2263,18 +2326,25 @@ export function Messages() {
         writeFileTabs(nextMap)
         return nextMap
       })
-      void navigate({
-        to: '/',
-        search: {
-          agent: agentId,
-          window: windowId,
-          file: resolvedPath,
+      if (isStandalone) {
+        setStandaloneFile({
+          path: resolvedPath,
           ...(lineStart ? { line: lineStart } : {}),
-        },
-        replace: replaceNav,
-      })
+        })
+      } else {
+        void navigate({
+          to: '/',
+          search: {
+            agent: agentId,
+            window: windowId,
+            file: resolvedPath,
+            ...(lineStart ? { line: lineStart } : {}),
+          },
+          replace: replaceNav,
+        })
+      }
     },
-    [activeAgentDevice, agentId, navigate, windowId],
+    [activeAgentDevice, agentId, isStandalone, navigate, windowId],
   )
 
   const openResolvedFileTab = useCallback(
@@ -2328,16 +2398,23 @@ export function Messages() {
         const navKey = `${agentId}:${windowId}:${requestedFile}->${existing.path}:${requestedLine ?? ''}`
         if (normalizedUrlRef.current !== navKey) {
           normalizedUrlRef.current = navKey
-          void navigate({
-            to: '/',
-            search: {
-              agent: agentId,
-              window: windowId,
-              file: existing.path,
+          if (isStandalone) {
+            setStandaloneFile({
+              path: existing.path,
               ...(requestedLine ? { line: requestedLine } : {}),
-            },
-            replace: true,
-          })
+            })
+          } else {
+            void navigate({
+              to: '/',
+              search: {
+                agent: agentId,
+                window: windowId,
+                file: existing.path,
+                ...(requestedLine ? { line: requestedLine } : {}),
+              },
+              replace: true,
+            })
+          }
         }
         return
       }
@@ -2356,7 +2433,11 @@ export function Messages() {
       if (cancelled) return
       if (resolved.kind === 'missing') {
         setFileNotice(`工作区中暂未找到 ${requestedFile}`)
-        void navigate({ to: '/', search: { agent: agentId, window: windowId }, replace: true })
+        if (isStandalone) {
+          setStandaloneFile(null)
+        } else {
+          void navigate({ to: '/', search: { agent: agentId, window: windowId }, replace: true })
+        }
         return
       }
       openFileTab(resolved.path, resolved.kind, requestedLine, undefined, true)
@@ -2370,6 +2451,7 @@ export function Messages() {
     agentRelRoot,
     fileTabsByAgent,
     filesRoot.isSuccess,
+    isStandalone,
     navigate,
     openFileTab,
     requestedFile,
@@ -2393,7 +2475,16 @@ export function Messages() {
 
       if (activeFileTab?.id === tabId) {
         const nextTab = remaining[Math.min(closedIndex, remaining.length - 1)]
-        if (nextTab) {
+        if (isStandalone) {
+          setStandaloneFile(
+            nextTab
+              ? {
+                  path: nextTab.path,
+                  ...(nextTab.lineStart ? { line: nextTab.lineStart } : {}),
+                }
+              : null,
+          )
+        } else if (nextTab) {
           void navigate({
             to: '/',
             search: {
@@ -2408,7 +2499,7 @@ export function Messages() {
         }
       }
     },
-    [activeFileTab?.id, agentId, fileTabsByAgent, navigate, windowId],
+    [activeFileTab?.id, agentId, fileTabsByAgent, isStandalone, navigate, windowId],
   )
 
   const handleWorkbenchFileMutated = useCallback(
@@ -2647,8 +2738,16 @@ export function Messages() {
   const openAgent = useCallback((id: string, nextWindow = '') => {
     setError('')
     setClosing('')
+    if (isStandalone) {
+      setStandaloneFile(null)
+      void navigate({
+        to: '/home',
+        search: id ? { agent: id, window: nextWindow || 'main' } : {},
+      })
+      return
+    }
     void navigate({ to: '/', search: { agent: id, window: nextWindow } })
-  }, [navigate])
+  }, [isStandalone, navigate])
 
   const inspectBoardWindow = useCallback(
     (targetAgentId: string, targetSessionId: string, closeSheet = false) => {
@@ -2852,15 +2951,15 @@ export function Messages() {
   )
 
   useEffect(() => {
-    if (!isMobile && agentId) rememberedDesktopAgent = agentId
-  }, [agentId, isMobile])
+    if (!isStandalone && !isMobile && agentId) rememberedDesktopAgent = agentId
+  }, [agentId, isMobile, isStandalone])
 
   useEffect(() => {
-    if (isMobile || agentId) return
+    if (isStandalone || !isTabActive || isMobile || agentId) return
     const target = rememberedDesktopAgent || visible[0]?.id || defaultDesktopAgent
     if (!target) return
     void navigate({ to: '/', search: { agent: target, window: '' }, replace: true })
-  }, [agentId, defaultDesktopAgent, isMobile, navigate, visible])
+  }, [agentId, defaultDesktopAgent, isMobile, isStandalone, isTabActive, navigate, visible])
 
   async function submit(
     message: string,
@@ -3060,6 +3159,12 @@ export function Messages() {
 
   const actionSubmitRef = useRef(submit)
   actionSubmitRef.current = submit
+  useEffect(() => {
+    if (!isTabActive || !selected || !sessionId) return
+    const pending = consumeLauncherPrompt(selected.id, sessionId)
+    if (!pending) return
+    void actionSubmitRef.current?.(pending.message, { force: true })
+  }, [isTabActive, selected, sessionId])
   const sendActionReply = useCallback((reply: string) => {
     void actionSubmitRef.current(reply)
   }, [])
@@ -3540,6 +3645,7 @@ export function Messages() {
 
   return (
     <main ref={messagesMainRef} className="flex h-full bg-background text-foreground">
+      {!isStandalone && (
       <aside
         ref={rosterAsideRef}
         style={isMobile ? undefined : { width: rosterWidth }}
@@ -3787,8 +3893,9 @@ export function Messages() {
               const pinned = pinnedSet.has(g.id)
               const muted = mutedSet.has(g.id)
               const hasMention = mentionedGroupIds.has(g.id) && unread > 0 && !active
-              const targetLabel =
-                kind === 'local_chat'
+              const targetLabel = g.is_account_mesh_all
+                ? `同账号组网全员自动同步 · ${g.member_count} 设备`
+                : kind === 'local_chat'
                   ? `本地 · ${g.description || '离线可用'}`
                   : `${g.member_count} 成员${g.description ? ` · ${g.description}` : ''}`
 
@@ -3854,16 +3961,20 @@ export function Messages() {
                         </span>
                         <span
                           className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium leading-none ${
-                            kind === 'local_chat'
-                              ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                              : 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
+                            g.is_account_mesh_all
+                              ? 'bg-brand/12 text-brand dark:bg-brand/18 dark:text-brand-bright'
+                              : kind === 'local_chat'
+                                ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
                           }`}
                         >
-                          {kind === 'local_chat'
-                            ? '本地群'
-                            : g.is_default
-                              ? '官方群'
-                              : '端到端群'}
+                          {g.is_account_mesh_all
+                            ? '组网全员'
+                            : kind === 'local_chat'
+                              ? '本地群'
+                              : g.is_default
+                                ? '官方群'
+                                : '端到端群'}
                         </span>
                         {kind === 'mesh_e2ee' && encrypted && (
                           <Lock
@@ -4215,6 +4326,7 @@ export function Messages() {
           />
         )}
       </aside>
+      )}
 
       {isServiceNotices ? (
         <ServiceNoticesPane
@@ -4258,9 +4370,15 @@ export function Messages() {
               <button
                 type="button"
                 className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
-                aria-label={activeFileTab ? '返回聊天' : '返回名单'}
+                aria-label={activeFileTab ? '返回聊天' : isStandalone ? '返回指挥台' : '返回名单'}
                 onClick={() =>
-                  activeFileTab ? openAgent(agentId, windowId) : openAgent('')
+                  activeFileTab
+                    ? isStandalone
+                      ? setStandaloneFile(null)
+                      : openAgent(agentId, windowId)
+                    : isStandalone
+                      ? void navigate({ to: '/home', search: {} })
+                      : openAgent('')
                 }
               >
                 <ArrowLeft size={18} strokeWidth={1.5} />
@@ -4318,8 +4436,8 @@ export function Messages() {
               </span>
             }
           />
-          <header className="hidden h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3 md:flex">
-            {!rosterOpen && (
+          <header className="hidden h-11 shrink-0 items-center gap-2 border-b border-border/70 bg-background px-3 md:flex">
+            {!isStandalone && !rosterOpen && (
               <>
                 <button
                   type="button"
@@ -4517,6 +4635,15 @@ export function Messages() {
                         if (isSystem) {
                           return (
                             <Layers size={11.5} strokeWidth={1.6} className="shrink-0 opacity-75" />
+                          )
+                        }
+                        if (isMain && isStandalone) {
+                          return (
+                            <Face
+                              name={mainSessionLabel}
+                              seed={agentId}
+                              className="size-[16px] shrink-0 text-[8.5px]"
+                            />
                           )
                         }
                         if (!isMain) {
@@ -4733,17 +4860,24 @@ export function Messages() {
                                 data-file-tab={tab.id}
                                 title={tab.path}
                                 className="inline-flex h-full min-w-0 items-center gap-1.5 ps-2 pe-1"
-                                onClick={() =>
-                                  void navigate({
-                                    to: '/',
-                                    search: {
-                                      agent: agentId,
-                                      window: windowId,
-                                      file: tab.path,
+                                onClick={() => {
+                                  if (isStandalone) {
+                                    setStandaloneFile({
+                                      path: tab.path,
                                       ...(tab.lineStart ? { line: tab.lineStart } : {}),
-                                    },
-                                  })
-                                }
+                                    })
+                                  } else {
+                                    void navigate({
+                                      to: '/',
+                                      search: {
+                                        agent: agentId,
+                                        window: windowId,
+                                        file: tab.path,
+                                        ...(tab.lineStart ? { line: tab.lineStart } : {}),
+                                      },
+                                    })
+                                  }
+                                }}
                                 onAuxClick={(event) => {
                                   if (event.button === 1) {
                                     event.preventDefault()
@@ -5152,6 +5286,63 @@ export function Messages() {
                 </div>
               )
             })()}
+            {isStandalone ? (
+              !processOpen && (
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {selected && <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />}
+                  <button
+                    type="button"
+                    aria-label="打开变更面板"
+                    title="代码变更与 Git Worktree 审查"
+                    onClick={() => openWorkbenchTab('changes')}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <GitBranch size={13.5} strokeWidth={1.65} />
+                    <span className="hidden lg:inline">变更</span>
+                    {activeWorktreeCount > 0 ? (
+                      <span className="rounded bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:text-brand-bright">
+                        {activeWorktreeCount}
+                      </span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="打开终端"
+                    title="终端 (Ctrl + `)"
+                    onClick={() => openWorkbenchTab('terminal')}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <SquareTerminal size={13.5} strokeWidth={1.65} />
+                    <span className="hidden lg:inline">终端</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="展开工作台"
+                    title="展开右侧工作台（状态面板 · 变更 · 终端 · 浏览器 · 文件 · 虚拟屏）"
+                    onClick={() => openWorkbenchTab('process')}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    {runs.some((run) => run.live) ? (
+                      <Loader2 size={13.5} strokeWidth={1.6} className="animate-spin text-status-running" />
+                    ) : (
+                      <PanelRight size={13.5} strokeWidth={1.65} />
+                    )}
+                    <span className="hidden lg:inline">工作台</span>
+                    {!runs.some((run) => run.live) && processBadge?.label ? (
+                      <span
+                        className={`rounded px-1 text-[10px] font-medium tabular-nums ${
+                          processBadge.tone === 'hard'
+                            ? 'bg-destructive/15 text-destructive'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {processBadge.label}
+                      </span>
+                    ) : null}
+                  </button>
+                </div>
+              )
+            ) : (
             <div className={`flex shrink-0 items-center gap-0.5 ${processOpen ? 'xl:hidden' : ''}`}>
               {selected && <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />}
               {showAssistantTab && (
@@ -5242,6 +5433,7 @@ export function Messages() {
                 <span className="hidden lg:inline">文件</span>
               </button>
             </div>
+            )}
           </header>
           <SwitcherSheet
             open={switcherOpen}
@@ -5351,10 +5543,13 @@ export function Messages() {
             onTouchMove={markThreadUserGesture}
             onPointerDown={markThreadUserGesture}
             onKeyDown={onThreadKeyDown}
-            className="app-chat-stream flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-4 py-5 md:px-6"
+            className="app-chat-stream flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-5 py-5 md:px-8"
             style={{ overflowAnchor: 'none' }}
           >
-            <div ref={threadContentRef} className="mx-auto flex w-full max-w-[1440px] flex-col gap-4 pb-10">
+            <div
+              ref={threadContentRef}
+              className="mx-auto flex w-full max-w-[1440px] flex-col gap-4 pb-10"
+            >
             {llmReadiness === 'missing' && !isServiceNotices && <LlmSetupBanner compact />}
             {journal.isLoading && bubbles.length === 0 && (
               <p className="text-sm text-muted-foreground">正在读取消息…</p>
@@ -5690,7 +5885,7 @@ export function Messages() {
                   setError(caught instanceof Error ? caught.message : 'ACP 模型没有切换成功')
                 })
             }}
-            onOpenVoice={() => setVoiceCallOpen(true)}
+            onOpenVoice={voiceEnabled ? () => setVoiceCallOpen(true) : undefined}
             onError={setError}
           />
           <VoiceCallDialog
@@ -5704,7 +5899,7 @@ export function Messages() {
               void queryClient.invalidateQueries({ queryKey: ['timeline'] })
               void queryClient.invalidateQueries({ queryKey: ['agents'] })
             }}
-            onOpenSettings={() => void navigate({ to: '/settings', search: { tab: 'advanced' } })}
+            onOpenSettings={() => void navigate({ to: '/settings', search: { tab: 'models' } })}
           />
           </div>
           </ChatFileLinkContext.Provider>
@@ -5780,7 +5975,7 @@ export function Messages() {
                   },
                 })
               }
-              onClose={() => writeProcessOpen(false, setProcessOpen)}
+              onClose={() => setProcessOpenSafe(false)}
             />
           )}
           </div>
@@ -7547,6 +7742,7 @@ function writeRosterOpen(open: boolean, setOpen: (value: boolean) => void) {
   } catch {
     // The list still toggles for this view when storage is blocked.
   }
+  window.dispatchEvent(new CustomEvent('astmora:roster-changed', { detail: { open } }))
 }
 
 type ComposerHandle = {
@@ -8239,7 +8435,7 @@ const Composer = forwardRef<
 
   return (
     <form
-      className="shrink-0 px-4 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+      className="shrink-0 px-5 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-8"
       onSubmit={(event) => {
         event.preventDefault()
         send()
@@ -8568,15 +8764,17 @@ const Composer = forwardRef<
             })()}
             disabled={!ready || busy}
             onClick={openEnginePicker}
-            className={`inline-flex h-7 max-w-64 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors disabled:opacity-40 ${
+            className={`inline-flex h-7 max-w-64 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors disabled:opacity-40 ${
               acpAgent && !acpDisabled
-                ? 'border-brand/35 bg-brand/10 text-brand-bright hover:bg-brand/15'
+                ? 'border-border/75 bg-secondary/65 text-foreground/90 hover:bg-secondary'
                 : 'border-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
             }`}
           >
             {(acpAgent && !acpDisabled && (isRemoteAcpDevice(acpDevice) || Boolean(agentDevice))) ||
             (!(acpAgent && !acpDisabled) && model.startsWith('share~')) ? (
-              <Globe size={12.5} strokeWidth={1.6} className="shrink-0" />
+              <Globe size={12.5} strokeWidth={1.6} className="shrink-0 text-brand dark:text-brand-bright" />
+            ) : acpAgent && !acpDisabled ? (
+              <span className="size-1.5 shrink-0 rounded-full bg-brand dark:bg-brand-bright" aria-hidden />
             ) : (
               <Zap size={13} strokeWidth={1.5} className="shrink-0" />
             )}

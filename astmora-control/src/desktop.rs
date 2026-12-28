@@ -579,6 +579,12 @@ pub fn targets_isolated_display(params: &Value) -> bool {
         if (s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual"))
             && crate::isolated_x11::is_active()
         {
+            #[cfg(feature = "desktop-host")]
+            {
+                if !SharedDesktopHub::global().virtual_displays().is_empty() {
+                    return false;
+                }
+            }
             return true;
         }
     }
@@ -595,10 +601,16 @@ pub(crate) fn resolve_effective_desktop_display(requested: Option<&str>) -> Opti
     if crate::isolated_x11::is_isolated_display_alias(explicit) {
         return Some(crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned());
     }
-    if explicit.is_some_and(|s| s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual"))
-        && crate::isolated_x11::is_active()
-    {
-        return Some(crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned());
+    if explicit.is_some_and(|s| s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual")) {
+        #[cfg(feature = "desktop-host")]
+        {
+            if let Some(virt) = SharedDesktopHub::global().virtual_displays().into_iter().next() {
+                return Some(virt);
+            }
+        }
+        if crate::isolated_x11::is_active() {
+            return Some(crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned());
+        }
     }
     #[cfg(feature = "desktop-host")]
     {
@@ -884,25 +896,80 @@ mod linux_native_input {
         Some((code, need_shift))
     }
 
-    fn with_input<F, R>(f: F) -> Result<R, String>
+    static LAST_AI_SEAT_PROBE: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
+
+    fn with_input<F, R>(mut f: F) -> Result<R, String>
     where
-        F: FnOnce(&mut capture::RemoteInput) -> anyhow::Result<R>,
+        F: FnMut(&mut capture::RemoteInput) -> anyhow::Result<R>,
     {
         let mutex = REMOTE_INPUT.get_or_init(|| Mutex::new(None));
         let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
         let ri = guard.get_or_insert_with(|| capture::RemoteInput::for_display(display_slot()));
-        f(ri).map_err(|e| format!("{e:#}"))
+        match f(ri) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                // Compositor restart / logout invalidates the cached Wayland virtual-pointer
+                // connection; reconnect once against the live Wayland socket and retry.
+                *guard = None;
+                let fresh =
+                    guard.get_or_insert_with(|| capture::RemoteInput::for_display(display_slot()));
+                f(fresh).map_err(|e| format!("{e:#}"))
+            }
+        }
+    }
+
+    pub fn is_virtual_output_name(name: &str) -> bool {
+        if capture::is_virtual_head(name, "") {
+            return true;
+        }
+        super::SharedDesktopHub::global()
+            .virtual_displays()
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(name))
     }
 
     pub fn dispatch_sync(params: &Value) -> Result<Value, String> {
         let resolved_disp = super::resolve_effective_desktop_display(
             params.get("display").and_then(Value::as_str),
         );
+        let use_ai_seat = resolved_disp
+            .as_deref()
+            .is_some_and(is_virtual_output_name);
         if let Some(ref disp) = resolved_disp {
             if let Ok(mut g) = display_slot().lock() {
                 *g = Some(disp.clone());
             }
         }
+        // If astmora-server started before switching to niri-multiseat, periodically re-check
+        // whether `seat-ai` is now available and reconnect RemoteInput automatically.
+        if use_ai_seat {
+            let mutex = REMOTE_INPUT.get_or_init(|| Mutex::new(None));
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref ri) = *guard {
+                if !ri.supports_ai_seat() {
+                    let probe_lock = LAST_AI_SEAT_PROBE
+                        .get_or_init(|| Mutex::new(std::time::Instant::now() - Duration::from_secs(10)));
+                    let should_probe = probe_lock
+                        .lock()
+                        .map(|mut ts| {
+                            if ts.elapsed() >= Duration::from_secs(3) {
+                                *ts = std::time::Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if should_probe && capture::has_ai_seat() {
+                        *guard = None;
+                    }
+                }
+            }
+        }
+        let _ = with_input(|ri| {
+            ri.set_prefer_ai_seat(use_ai_seat);
+            Ok(())
+        });
         let kind = params
             .get("kind")
             .and_then(Value::as_str)
@@ -1057,7 +1124,7 @@ mod linux_native_input {
                     return Err("unicode_paste_needed".to_owned());
                 }
                 with_input(|ri| {
-                    for (sc, shift) in seq {
+                    for &(sc, shift) in &seq {
                         if shift {
                             ri.apply(InputEvent::Key { scan_code: 0x002A, pressed: true })?;
                         }
@@ -1205,6 +1272,8 @@ pub fn supported_actions_for(platform: &str) -> Vec<String> {
             "desktop.open_app".to_owned(),
             "display.virtual.status".to_owned(),
             "display.virtual.apply".to_owned(),
+            "desktop.windows".to_owned(),
+            "desktop.window.shuttle".to_owned(),
             "desktop.ui".to_owned(),
             "desktop.ui_action".to_owned(),
         ]);
@@ -1269,6 +1338,8 @@ pub async fn execute_local_action(
         "desktop.open_app" => desktop_open_app(platform, &effective_params).await,
         "display.virtual.status" => virtual_display_status().await,
         "display.virtual.apply" => virtual_display_apply(&effective_params).await,
+        "desktop.windows" => desktop_windows_list(platform).await,
+        "desktop.window.shuttle" => desktop_window_shuttle(platform, &effective_params).await,
         "screen.capture" => capture_screen(platform, &effective_params).await,
         "input.action" => dispatch_input(platform, &effective_params).await,
         "desktop.ui" => desktop_ui_snapshot(platform, &effective_params).await,
@@ -1277,6 +1348,9 @@ pub async fn execute_local_action(
         "clipboard.get" => {
             if platform == "linux" && targets_isolated_display(&effective_params) {
                 crate::isolated_x11::clipboard_get().await
+            } else if platform == "linux" {
+                let seat = linux_ai_seat_for_params(&effective_params).await;
+                linux_clip_get_for_seat(seat.as_deref()).await
             } else {
                 clipboard_get(platform).await
             }
@@ -1285,6 +1359,9 @@ pub async fn execute_local_action(
             let text = clipboard_text(&effective_params)?;
             if platform == "linux" && targets_isolated_display(&effective_params) {
                 crate::isolated_x11::clipboard_set(&text).await
+            } else if platform == "linux" {
+                let seat = linux_ai_seat_for_params(&effective_params).await;
+                linux_clip_set_for_seat(&text, seat.as_deref()).await
             } else {
                 clipboard_set(platform, &text).await
             }
@@ -2061,19 +2138,28 @@ async fn virtual_display_ensure(platform: &str, params: &Value) -> Result<Value,
             .and_then(Value::as_u64)
             .map(|v| v.clamp(100, 300) as u16);
 
-        // Prefer zero-mouse-hijack isolated X11 virtual desktop (`ISO-X11` / Xvfb + openbox) on Linux
-        // unless caller explicitly asked for DRM backend (`backend: "drm"`).
+        // Prefer native Wayland multi-seat DRM virtual display (`DP-2` + `seat-ai`) when the
+        // compositor advertises `seat-ai` (zero mouse/keyboard hijack + GPU acceleration +
+        // zero-restart window shuttling); otherwise fall back to `ISO-X11` unless `backend: "drm"`.
         #[cfg(target_os = "linux")]
         {
+            let explicit_iso = crate::isolated_x11::is_isolated_display_alias(
+                params.get("display").and_then(Value::as_str),
+            ) || params
+                .get("backend")
+                .and_then(Value::as_str)
+                .is_some_and(|b| b.eq_ignore_ascii_case("iso") || b.eq_ignore_ascii_case("x11"));
             let want_drm = params
                 .get("backend")
                 .and_then(Value::as_str)
                 .is_some_and(|b| b.eq_ignore_ascii_case("drm"));
-            let want_iso = !want_drm
-                && (crate::isolated_x11::is_background_isolated_preferred()
-                    || crate::isolated_x11::is_isolated_display_alias(
-                        params.get("display").and_then(Value::as_str),
-                    ));
+            let has_ai_seat = tokio::task::spawn_blocking(capture::has_ai_seat)
+                .await
+                .unwrap_or(false);
+            let want_iso = explicit_iso
+                || (!want_drm
+                    && !has_ai_seat
+                    && crate::isolated_x11::is_background_isolated_preferred());
             if want_iso {
                 let iso_w = width.or(Some(1280));
                 let iso_h = height.or(Some(720));
@@ -3634,7 +3720,14 @@ fn linux_session_gui_env_pairs() -> Vec<(String, String)> {
             ));
         }
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
+    let wayland_live = std::env::var_os("WAYLAND_DISPLAY")
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| {
+            let p = std::path::PathBuf::from(&v);
+            let sock = if p.is_absolute() { p } else { runtime_dir.join(p) };
+            std::os::unix::net::UnixStream::connect(&sock).is_ok()
+        });
+    if !wayland_live {
         for i in 0..8 {
             let candidate = format!("wayland-{i}");
             let sock = runtime_dir.join(&candidate);
@@ -3644,21 +3737,35 @@ fn linux_session_gui_env_pairs() -> Vec<(String, String)> {
             }
         }
     }
-    if std::env::var_os("NIRI_SOCKET").is_none_or(|v| v.is_empty()) {
+    let niri_live = std::env::var_os("NIRI_SOCKET")
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| std::os::unix::net::UnixStream::connect(std::path::Path::new(&v)).is_ok());
+    if !niri_live {
         if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
-            for ent in entries.flatten() {
-                let name = ent.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str.starts_with("niri.") && name_str.ends_with(".sock") {
-                    let sock_path = ent.path();
-                    if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-                        pairs.push((
-                            "NIRI_SOCKET".to_owned(),
-                            sock_path.to_string_lossy().into_owned(),
-                        ));
-                        break;
+            let mut live_socks: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+                .flatten()
+                .filter_map(|ent| {
+                    let name = ent.file_name();
+                    let name_str = name.to_string_lossy();
+                    if !(name_str.starts_with("niri.") && name_str.ends_with(".sock")) {
+                        return None;
                     }
-                }
+                    let sock_path = ent.path();
+                    std::os::unix::net::UnixStream::connect(&sock_path).ok()?;
+                    let mtime = ent
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((mtime, sock_path))
+                })
+                .collect();
+            live_socks.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, sock_path)) = live_socks.into_iter().next() {
+                pairs.push((
+                    "NIRI_SOCKET".to_owned(),
+                    sock_path.to_string_lossy().into_owned(),
+                ));
             }
         }
     }
@@ -4024,16 +4131,23 @@ async fn linux_input(params: &Value) -> Result<Value, String> {
             Ok(v) => return Ok(v),
             Err(err) if err == "unicode_paste_needed" => {
                 if let Some(text) = params.get("text").and_then(Value::as_str) {
-                    if linux_clip_set(text).await.is_ok() {
+                    let ai_seat = linux_ai_seat_for_params(params).await;
+                    if linux_clip_set_for_seat(text, ai_seat.as_deref()).await.is_ok() {
                         tokio::time::sleep(Duration::from_millis(40)).await;
-                        let paste = json!({ "kind": "hotkey", "key": "ctrl+v" });
+                        let mut paste = json!({ "kind": "hotkey", "key": "ctrl+v" });
+                        if let Some(disp) = params.get("display").cloned() {
+                            paste["display"] = disp;
+                        }
                         let _ = tokio::task::spawn_blocking(move || {
                             linux_native_input::dispatch_sync(&paste)
                         })
                         .await;
                         if params.get("submit").and_then(Value::as_bool).unwrap_or(false) {
                             tokio::time::sleep(Duration::from_millis(40)).await;
-                            let enter = json!({ "kind": "key", "key": "Return" });
+                            let mut enter = json!({ "kind": "key", "key": "Return" });
+                            if let Some(disp) = params.get("display").cloned() {
+                                enter["display"] = disp;
+                            }
                             let _ = tokio::task::spawn_blocking(move || {
                                 linux_native_input::dispatch_sync(&enter)
                             })
@@ -4210,16 +4324,46 @@ async fn ydotool_input(params: &Value) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
+async fn linux_ai_seat_for_params(params: &Value) -> Option<String> {
+    #[cfg(all(feature = "desktop-host", target_os = "linux"))]
+    {
+        let resolved_disp =
+            resolve_effective_desktop_display(params.get("display").and_then(Value::as_str));
+        let is_virtual = resolved_disp
+            .as_deref()
+            .is_some_and(linux_native_input::is_virtual_output_name);
+        if is_virtual {
+            let has_ai = tokio::task::spawn_blocking(capture::has_ai_seat)
+                .await
+                .unwrap_or(false);
+            if has_ai {
+                return Some(capture::AI_SEAT_NAME.to_owned());
+            }
+        }
+    }
+    let _ = params;
+    None
+}
+
 async fn linux_clip_get() -> Result<Value, String> {
+    linux_clip_get_for_seat(None).await
+}
+
+async fn linux_clip_get_for_seat(seat: Option<&str>) -> Result<Value, String> {
     let mut saw_tool = false;
-    for (program, args) in [
-        ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"][..]),
-        ("wl-paste", &["--no-newline", "--type", "text/plain"][..]),
-        ("xclip", &["-selection", "clipboard", "-o", "-t", "UTF8_STRING"][..]),
-        ("xclip", &["-selection", "clipboard", "-o"][..]),
-        ("xsel", &["--clipboard", "--output"][..]),
-    ] {
-        match command_bytes(program, args).await {
+    let mut attempts: Vec<(&str, Vec<&str>)> = Vec::new();
+    if let Some(s) = seat {
+        attempts.push(("wl-paste", vec!["--seat", s, "--no-newline", "--type", "text/plain;charset=utf-8"]));
+        attempts.push(("wl-paste", vec!["--seat", s, "--no-newline", "--type", "text/plain"]));
+    } else {
+        attempts.push(("wl-paste", vec!["--no-newline", "--type", "text/plain;charset=utf-8"]));
+        attempts.push(("wl-paste", vec!["--no-newline", "--type", "text/plain"]));
+        attempts.push(("xclip", vec!["-selection", "clipboard", "-o", "-t", "UTF8_STRING"]));
+        attempts.push(("xclip", vec!["-selection", "clipboard", "-o"]));
+        attempts.push(("xsel", vec!["--clipboard", "--output"]));
+    }
+    for (program, args) in attempts {
+        match command_bytes(program, &args).await {
             Ok(bytes) => {
                 return Ok(json!({ "text": String::from_utf8_lossy(&bytes).into_owned() }));
             }
@@ -4240,12 +4384,11 @@ async fn linux_clip_get() -> Result<Value, String> {
 }
 
 async fn linux_clip_set(text: &str) -> Result<Value, String> {
-    for program in ["wl-copy", "xclip", "xsel"] {
-        let args: &[&str] = match program {
-            "wl-copy" => &[],
-            "xclip" => &["-selection", "clipboard"],
-            _ => &["--clipboard", "--input"],
-        };
+    linux_clip_set_for_seat(text, None).await
+}
+
+async fn linux_clip_set_for_seat(text: &str, seat: Option<&str>) -> Result<Value, String> {
+    async fn run_clip_writer(program: &str, args: &[&str], text: &str) -> bool {
         let mut cmd = tokio::process::Command::new(program);
         apply_linux_session_env(&mut cmd);
         let mut child = match cmd
@@ -4256,17 +4399,319 @@ async fn linux_clip_set(text: &str) -> Result<Value, String> {
             .spawn()
         {
             Ok(child) => child,
-            Err(_) => continue,
+            Err(_) => return false,
         };
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
             let _ = stdin.write_all(text.as_bytes()).await;
         }
-        if child.wait().await.map(|s| s.success()).unwrap_or(false) {
+        child.wait().await.map(|s| s.success()).unwrap_or(false)
+    }
+
+    if let Some(s) = seat {
+        let wl_ok = run_clip_writer("wl-copy", &["--seat", s], text).await;
+        // XWayland (xwayland-satellite, e.g. WeChat) only reads X11 CLIPBOARD rather than
+        // secondary Wayland seat data devices; populate X11 CLIPBOARD as well so Ctrl+V works
+        // on both native Wayland and XWayland windows on `seat-ai` without touching Wayland seat0.
+        let x11_ok = run_clip_writer("xclip", &["-selection", "clipboard", "-in"], text).await;
+        if wl_ok || x11_ok {
+            return Ok(json!({ "ok": true }));
+        }
+    }
+
+    for (program, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--input"][..]),
+    ] {
+        if run_clip_writer(program, args, text).await {
             return Ok(json!({ "ok": true }));
         }
     }
     Err("需要 wl-copy、xclip 或 xsel 写入剪贴板".to_owned())
+}
+
+async fn desktop_windows_list(platform: &str) -> Result<Value, String> {
+    if platform != "linux" {
+        return Err(format!("desktop.windows 暂仅支持 Linux Wayland (niri)，当前平台: {platform}"));
+    }
+    #[cfg(all(feature = "desktop-host", target_os = "linux"))]
+    {
+        let wins_bytes = command_bytes("niri", &["msg", "-j", "windows"]).await?;
+        let ws_bytes = command_bytes("niri", &["msg", "-j", "workspaces"]).await.unwrap_or_default();
+        let ws_map: std::collections::HashMap<u64, String> = serde_json::from_slice::<Value>(&ws_bytes)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|ws| {
+                let id = ws.get("id")?.as_u64()?;
+                let out = ws.get("output")?.as_str()?.to_owned();
+                Some((id, out))
+            })
+            .collect();
+
+        let virtual_displays = SharedDesktopHub::global().virtual_displays();
+        let multi_seat_ai = tokio::task::spawn_blocking(capture::has_ai_seat)
+            .await
+            .unwrap_or(false);
+
+        let windows: Vec<Value> = serde_json::from_slice::<Value>(&wins_bytes)
+            .map_err(|e| format!("解析 niri windows JSON 失败: {e}"))?
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| {
+                let id = w.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let title = w.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+                let app_id = w.get("app_id").and_then(Value::as_str).unwrap_or("").to_owned();
+                let pid = w.get("pid").and_then(Value::as_u64);
+                let ws_id = w.get("workspace_id").and_then(Value::as_u64);
+                let output = ws_id.and_then(|wid| ws_map.get(&wid)).cloned();
+                let on_virtual = output.as_deref().is_some_and(|o| {
+                    capture::is_virtual_head(o, "")
+                        || virtual_displays.iter().any(|v| v.eq_ignore_ascii_case(o))
+                });
+                let is_focused = w.get("is_focused").and_then(Value::as_bool).unwrap_or(false);
+                json!({
+                    "id": id,
+                    "title": title,
+                    "appId": app_id,
+                    "pid": pid,
+                    "workspaceId": ws_id,
+                    "output": output,
+                    "onVirtual": on_virtual,
+                    "isFocused": is_focused,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "compositor": "niri",
+            "multiSeatAi": multi_seat_ai,
+            "virtualDisplays": virtual_displays,
+            "windows": windows,
+        }))
+    }
+    #[cfg(not(all(feature = "desktop-host", target_os = "linux")))]
+    {
+        Err("desktop.windows 仅在 Linux desktop-host 构建下可用".to_owned())
+    }
+}
+
+async fn desktop_window_shuttle(platform: &str, params: &Value) -> Result<Value, String> {
+    if platform != "linux" {
+        return Err(format!("desktop.window.shuttle 暂仅支持 Linux Wayland (niri)，当前平台: {platform}"));
+    }
+    #[cfg(all(feature = "desktop-host", target_os = "linux"))]
+    {
+        let snapshot = desktop_windows_list(platform).await?;
+        let windows = snapshot
+            .get("windows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        // Resolve target window by explicit `id` or fuzzy `app` / `title` query.
+        let explicit_id = params.get("id").and_then(Value::as_u64);
+        let query = params
+            .get("app")
+            .or_else(|| params.get("title"))
+            .or_else(|| params.get("query"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let matched = if let Some(id) = explicit_id {
+            windows
+                .iter()
+                .find(|w| w.get("id").and_then(Value::as_u64) == Some(id))
+                .cloned()
+        } else if let Some(q) = query {
+            let mut terms: Vec<String> = vec![q.to_ascii_lowercase()];
+            for alias in desktop_app_aliases(q) {
+                let al = alias.to_ascii_lowercase();
+                if !terms.contains(&al) {
+                    terms.push(al);
+                }
+            }
+            windows
+                .iter()
+                .find(|w| {
+                    let app_l = w
+                        .get("appId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let title_l = w
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    terms.iter().any(|t| {
+                        !t.is_empty() && (app_l.contains(t.as_str()) || title_l.contains(t.as_str()))
+                    })
+                })
+                .cloned()
+        } else {
+            windows
+                .iter()
+                .find(|w| w.get("isFocused").and_then(Value::as_bool) == Some(true))
+                .cloned()
+        };
+
+        let Some(win) = matched else {
+            return Err("未找到匹配的应用窗口（请提供 id 或 app/title）".to_owned());
+        };
+        let win_id = win
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "窗口缺少有效 id".to_owned())?;
+        let win_title = win.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+        let win_app = win.get("appId").and_then(Value::as_str).unwrap_or("").to_owned();
+
+        let raw_target = params
+            .get("target")
+            .or_else(|| params.get("output"))
+            .or_else(|| params.get("display"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("virtual");
+
+        let want_virtual = raw_target.eq_ignore_ascii_case("virtual")
+            || raw_target.eq_ignore_ascii_case("@virtual")
+            || raw_target == "虚拟屏";
+        let want_main = raw_target.eq_ignore_ascii_case("main")
+            || raw_target.eq_ignore_ascii_case("primary")
+            || raw_target == "主屏";
+
+        let target_output = if want_virtual {
+            let existing = SharedDesktopHub::global().virtual_displays();
+            if let Some(first) = existing.first() {
+                first.clone()
+            } else {
+                let res = tokio::task::spawn_blocking(|| {
+                    ensure_extend_virtual_display_sync(Some(1920), Some(1080), Some(100))
+                })
+                .await
+                .map_err(|e| format!("创建虚拟屏任务失败: {e}"))??;
+                res.get("virtualDisplays")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| SharedDesktopHub::global().virtual_displays().into_iter().next())
+                    .ok_or_else(|| "自动启用 Wayland/DRM 虚拟屏失败，未检测到虚拟输出".to_owned())?
+            }
+        } else if want_main {
+            let vset = SharedDesktopHub::global().virtual_displays();
+            let is_phys = |name: &str, desc: &str| {
+                !capture::is_virtual_head(name, desc)
+                    && !vset.iter().any(|v| v.eq_ignore_ascii_case(name))
+            };
+            // 1. Prefer the user's currently focused physical monitor in Niri.
+            let focused_phys = command_bytes("niri", &["msg", "-j", "focused-output"])
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+                .filter(|name| is_phys(name, ""));
+            if let Some(name) = focused_phys {
+                name
+            } else {
+                let caps = tokio::task::spawn_blocking(capture::capture_displays)
+                    .await
+                    .map_err(|e| format!("枚举显示器失败: {e}"))?
+                    .map_err(|e| format!("枚举显示器失败: {e:#}"))?;
+                // 2. Otherwise prefer the primary physical monitor, then first physical monitor.
+                caps.iter()
+                    .find(|d| d.primary && is_phys(&d.name, &d.description))
+                    .or_else(|| caps.iter().find(|d| is_phys(&d.name, &d.description)))
+                    .map(|d| d.name.clone())
+                    .ok_or_else(|| "未找到物理主屏幕".to_owned())?
+            }
+        } else {
+            raw_target.to_owned()
+        };
+
+        let no_focus = params
+            .get("noFocus")
+            .or_else(|| params.get("no_focus"))
+            .and_then(Value::as_bool)
+            .unwrap_or(want_virtual);
+
+        let id_str = win_id.to_string();
+        let moved_with_no_focus = if no_focus {
+            let args = [
+                "msg",
+                "action",
+                "move-window-to-monitor",
+                "--id",
+                &id_str,
+                "--no-focus",
+                &target_output,
+            ];
+            let local_ms = std::env::var("HOME")
+                .ok()
+                .map(|h| format!("{h}/.local/bin/niri-multiseat"));
+            let mut ok = false;
+            if let Some(ref bin) = local_ms {
+                if std::path::Path::new(bin).is_file() && command_bytes(bin, &args).await.is_ok() {
+                    ok = true;
+                }
+            }
+            if !ok && command_bytes("niri-multiseat", &args).await.is_ok() {
+                ok = true;
+            }
+            if !ok && command_bytes("niri", &args).await.is_ok() {
+                ok = true;
+            }
+            ok
+        } else {
+            false
+        };
+
+        if !moved_with_no_focus {
+            command_bytes(
+                "niri",
+                &[
+                    "msg",
+                    "action",
+                    "move-window-to-monitor",
+                    "--id",
+                    &id_str,
+                    &target_output,
+                ],
+            )
+            .await?;
+        }
+
+        if want_virtual {
+            SharedDesktopHub::global().set_agent_display(Some(target_output.clone()));
+        }
+
+        let multi_seat_ai = tokio::task::spawn_blocking(capture::has_ai_seat)
+            .await
+            .unwrap_or(false);
+
+        Ok(json!({
+            "ok": true,
+            "id": win_id,
+            "title": win_title,
+            "appId": win_app,
+            "targetOutput": target_output,
+            "noFocus": moved_with_no_focus,
+            "multiSeatAi": multi_seat_ai,
+        }))
+    }
+    #[cfg(not(all(feature = "desktop-host", target_os = "linux")))]
+    {
+        let _ = params;
+        Err("desktop.window.shuttle 仅在 Linux desktop-host 构建下可用".to_owned())
+    }
 }
 
 async fn macos_capture(params: &Value) -> Result<Value, String> {

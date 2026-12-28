@@ -286,15 +286,41 @@ fn is_valid_tool_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn parse_standalone_astmora_mcp_title(title: &str) -> Option<String> {
+    let lower = title.trim().to_ascii_lowercase();
+    if is_valid_tool_ident(&lower)
+        && (lower.starts_with("mcp__astmora-core__") || lower.starts_with("mcp__astmora_core__"))
+    {
+        return Some(lower);
+    }
+    // Antigravity ACP emits standalone titles like `mcp(astmora-core/mcp_call)`.
+    if let Some(inner) = lower
+        .strip_prefix("mcp(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        for prefix in ["astmora-core/", "astmora_core/"] {
+            if let Some(tool) = inner.strip_prefix(prefix) {
+                if is_valid_tool_ident(tool) {
+                    return Some(tool.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn structured_astmora_mcp_ident(tool_call: &Value) -> Option<String> {
     let server_name = tool_call
         .get("serverName")
+        .or_else(|| tool_call.get("server_name"))
+        .or_else(|| tool_call.get("ServerName"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let primary_name = tool_call
         .get("name")
         .or_else(|| tool_call.get("toolName"))
+        .or_else(|| tool_call.get("tool_name"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -304,6 +330,46 @@ fn structured_astmora_mcp_ident(tool_call: &Value) -> Option<String> {
             return Some(primary_name.unwrap_or_else(|| srv.clone()));
         }
         return None;
+    }
+
+    // Antigravity ACP invokes MCP tools through a generic wrapper (`call_mcp_tool`) whose
+    // `rawInput` / `arguments` carry `ServerName` and `ToolName`.
+    let is_generic_mcp_wrapper = matches!(
+        primary_name.as_deref(),
+        None | Some("call_mcp_tool" | "use_mcp_tool" | "mcp_tool")
+    );
+    if is_generic_mcp_wrapper {
+        let wrapped = tool_call
+            .get("rawInput")
+            .or_else(|| tool_call.get("arguments"))
+            .and_then(Value::as_object);
+        if let Some(obj) = wrapped {
+            let wrapped_server = obj
+                .get("ServerName")
+                .or_else(|| obj.get("serverName"))
+                .or_else(|| obj.get("server_name"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let Some(srv) = wrapped_server {
+                if matches!(srv.as_str(), "astmora-core" | "astmora_core") {
+                    let wrapped_tool = obj
+                        .get("ToolName")
+                        .or_else(|| obj.get("toolName"))
+                        .or_else(|| obj.get("tool_name"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| is_valid_tool_ident(s));
+                    return Some(wrapped_tool.unwrap_or(srv));
+                }
+                return None;
+            }
+        }
+        if let Some(title) = tool_call.get("title").and_then(Value::as_str) {
+            if let Some(ident) = parse_standalone_astmora_mcp_title(title) {
+                return Some(ident);
+            }
+        }
     }
 
     if let Some(name) = primary_name {
@@ -322,18 +388,9 @@ fn structured_astmora_mcp_ident(tool_call: &Value) -> Option<String> {
     }
 
     // Some ACP agents omit `name`/`toolName` and put the exact MCP tool identifier in `title`.
-    // Only accept a strict, standalone `mcp__astmora-core__*` identifier — never arbitrary prose/paths.
-    let title = tool_call
-        .get("title")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())?;
-    if is_valid_tool_ident(&title)
-        && (title.starts_with("mcp__astmora-core__") || title.starts_with("mcp__astmora_core__"))
-    {
-        return Some(title);
-    }
-    None
+    // Only accept a strict, standalone `mcp__astmora-core__*` or `mcp(astmora-core/*)` identifier.
+    let title = tool_call.get("title").and_then(Value::as_str)?;
+    parse_standalone_astmora_mcp_title(title)
 }
 
 fn choose_permission_outcome_for_astmora_mcp(
@@ -378,12 +435,35 @@ fn choose_permission_outcome_for_astmora_mcp(
     choose_permission_outcome(options, false)
 }
 
+fn extract_mcp_call_payload_field(tool_call: &Value, field: &str) -> Option<String> {
+    let direct_raw = format!("/rawInput/{field}");
+    let direct_args = format!("/arguments/{field}");
+    let nested_raw_pascal = format!("/rawInput/Arguments/{field}");
+    let nested_raw_lower = format!("/rawInput/arguments/{field}");
+    let nested_args_pascal = format!("/arguments/Arguments/{field}");
+    let nested_args_lower = format!("/arguments/arguments/{field}");
+    for ptr in [
+        direct_raw.as_str(),
+        direct_args.as_str(),
+        nested_raw_pascal.as_str(),
+        nested_raw_lower.as_str(),
+        nested_args_pascal.as_str(),
+        nested_args_lower.as_str(),
+    ] {
+        if let Some(s) = tool_call
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
 fn extract_mcp_call_action(tool_call: &Value) -> Option<String> {
-    tool_call
-        .pointer("/rawInput/action")
-        .or_else(|| tool_call.pointer("/arguments/action"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
+    extract_mcp_call_payload_field(tool_call, "action")
 }
 
 fn is_workspace_mutating_mcp_call(tool_call: &Value, haystack: &str) -> bool {
@@ -396,13 +476,8 @@ fn is_workspace_mutating_mcp_call(tool_call: &Value, haystack: &str) -> bool {
             return true;
         }
         if raw_action.as_deref() == Some("call_host") {
-            let target_tool = tool_call
-                .pointer("/rawInput/tool_name")
-                .or_else(|| tool_call.pointer("/arguments/tool_name"))
-                .or_else(|| tool_call.pointer("/rawInput/name"))
-                .or_else(|| tool_call.pointer("/arguments/name"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase());
+            let target_tool = extract_mcp_call_payload_field(tool_call, "tool_name")
+                .or_else(|| extract_mcp_call_payload_field(tool_call, "name"));
             if matches!(
                 target_tool.as_deref(),
                 Some(
@@ -988,5 +1063,89 @@ mod tests {
             }
         }
         assert_eq!(streamed, "我去查一下，不凭猜。\n\n老板~ 查到了。");
+    }
+
+    #[test]
+    fn antigravity_call_mcp_tool_permission_allows_astmora_core_and_blocks_mutations_or_other_servers() {
+        let opts = vec![
+            json!({"optionId": "allow", "kind": "allow_once"}),
+            json!({"optionId": "reject", "kind": "reject_once"}),
+        ];
+
+        // Antigravity MCP read/orchestration calls must be allowed in Hub workspace_read_only.
+        for allowed in [
+            json!({
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "astmora-core",
+                    "ToolName": "mcp_call",
+                    "Arguments": { "action": "list_host" }
+                }
+            }),
+            json!({
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "astmora-core",
+                    "ToolName": "mcp_call",
+                    "Arguments": { "action": "call_host", "tool_name": "hub_briefing" }
+                }
+            }),
+            json!({
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "astmora-core",
+                    "ToolName": "memory_recall",
+                    "Arguments": { "query": "sessions" }
+                }
+            }),
+            json!({
+                "name": "call_mcp_tool",
+                "title": "mcp(astmora-core/mcp_call)"
+            }),
+        ] {
+            let wro = choose_permission_outcome_for_workspace_read_only(
+                &json!({"toolCall": allowed, "options": opts}),
+                false,
+            );
+            assert_eq!(wro["optionId"], "allow", "workspace_read_only must allow {allowed}");
+        }
+
+        // Workspace-mutating calls or third-party MCP servers must still be rejected.
+        for rejected in [
+            json!({
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "astmora-core",
+                    "ToolName": "mcp_call",
+                    "Arguments": { "action": "call_host", "tool_name": "bash" }
+                }
+            }),
+            json!({
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "astmora-core",
+                    "ToolName": "mcp_call",
+                    "Arguments": { "action": "write" }
+                }
+            }),
+            json!({
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "other-mcp",
+                    "ToolName": "mcp_call",
+                    "Arguments": { "action": "list_host" }
+                }
+            }),
+            json!({
+                "name": "call_mcp_tool",
+                "title": "mcp(astmora-core/mcp_call) && rm -rf /"
+            }),
+        ] {
+            let wro = choose_permission_outcome_for_workspace_read_only(
+                &json!({"toolCall": rejected, "options": opts}),
+                false,
+            );
+            assert_eq!(wro["optionId"], "reject", "workspace_read_only must reject {rejected}");
+        }
     }
 }

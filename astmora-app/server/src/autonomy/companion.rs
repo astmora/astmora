@@ -28,7 +28,7 @@ use astmora_core::{
 
 use crate::{
     bus::{
-        AttentionBus, AttentionLevel, NewNotice, NewVoiceCall, ServiceNoticeLevel, VoiceCallKind,
+        AttentionBus, AttentionLevel, NewNotice, NewPetProactiveCue, ServiceNoticeLevel,
         VoiceCallUrgency,
     },
     hub_control::mind,
@@ -962,19 +962,13 @@ pub async fn run_companion_outreach(
 
     let spoken_opener = extract_spoken_opening_line(&msg, 56);
     if !spoken_opener.is_empty() {
-        let _ = bus.initiate_voice_call(NewVoiceCall {
-            kind: VoiceCallKind::Hub,
+        let _ = bus.emit_pet_proactive(NewPetProactiveCue {
             agent_id: HUB_AGENT_ID.to_owned(),
             agent_name: hub_display_name,
             session_id: MAIN_SESSION_ID.to_owned(),
             reason: format!("陪伴主动对话 ({})", moment.as_str()),
             opening_line: spoken_opener,
             urgency: VoiceCallUrgency::Normal,
-            timeout_secs: 35,
-            group_id: None,
-            group_name: None,
-            room_id: None,
-            participant_count: None,
         });
     }
 
@@ -1096,8 +1090,7 @@ pub async fn report_authorized_job_to_owner(
             job.title
         )
     };
-    let _ = bus.initiate_voice_call(NewVoiceCall {
-        kind: VoiceCallKind::Hub,
+    let _ = bus.emit_pet_proactive(NewPetProactiveCue {
         agent_id: HUB_AGENT_ID.to_owned(),
         agent_name: hub_display_name,
         session_id: MAIN_SESSION_ID.to_owned(),
@@ -1108,11 +1101,6 @@ pub async fn report_authorized_job_to_owner(
         } else {
             VoiceCallUrgency::Urgent
         },
-        timeout_secs: 35,
-        group_id: None,
-        group_name: None,
-        room_id: None,
-        participant_count: None,
     });
 
     Ok(seq)

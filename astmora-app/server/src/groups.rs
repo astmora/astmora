@@ -1331,6 +1331,11 @@ struct GroupInner {
     local_typing_active: HashMap<(String, String), LocalTypingEntry>,
     remote_typing_agents: HashMap<(String, String, String), RemoteTypingEntry>,
     typing_rx: Option<mpsc::UnboundedReceiver<HubTypingJob>>,
+    account_mesh_all_group_ids: HashSet<String>,
+    key_distributed_targets: HashMap<String, HashSet<String>>,
+    key_history_scanned: HashSet<String>,
+    last_mesh_all_reconcile: Option<std::time::Instant>,
+    mesh_all_reconcile_lock: Arc<AsyncMutex<()>>,
 }
 
 struct DirectTurnGuard {
@@ -1459,6 +1464,11 @@ impl GroupManager {
                 local_typing_active: HashMap::new(),
                 remote_typing_agents: HashMap::new(),
                 typing_rx: Some(typing_rx),
+                account_mesh_all_group_ids: HashSet::new(),
+                key_distributed_targets: HashMap::new(),
+                key_history_scanned: HashSet::new(),
+                last_mesh_all_reconcile: None,
+                mesh_all_reconcile_lock: Arc::new(AsyncMutex::new(())),
             })),
             runtime: Arc::new(Mutex::new(None)),
             local_store: Arc::new(Mutex::new(
@@ -4835,10 +4845,19 @@ impl GroupManager {
         let clean = key_b64.trim().to_owned();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = guard
+                .persisted
+                .group_keys
+                .get(group_id)
+                .map(|existing| existing != &clean)
+                .unwrap_or(true);
             guard
                 .persisted
                 .group_keys
                 .insert(group_id.to_owned(), clean);
+            if changed {
+                guard.key_distributed_targets.remove(group_id);
+            }
             self.save_persisted(&guard.persisted);
         }
         let _ = self.enhanced_store().clear_group_events_cache(group_id);
@@ -4884,11 +4903,22 @@ impl GroupManager {
         let self_node_id = hub.node_id().to_string();
         let my_seed = hub.secret_key_bytes();
 
-        // Pass 1: unwrap any key-share envelope addressed to this host.
+        // Pass 1: unwrap any key-share envelope addressed to this host, and record already-covered
+        // peer targets so account mesh-all groups never emit duplicate key-share events.
         let mut any_key_changed = false;
+        let mut observed_targets: Vec<String> = Vec::new();
         for ev in events.iter() {
             if ev.kind != EVENT_E2EE_KEY {
                 continue;
+            }
+            if let Some(target) = ev
+                .payload
+                .get("target_node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                observed_targets.push(target.to_owned());
             }
             if let Ok(unwrapped_key) = unwrap_group_key_from_peer(
                 &my_seed,
@@ -4905,17 +4935,42 @@ impl GroupManager {
                     .map(|existing| existing != &unwrapped_key)
                     .unwrap_or(true);
                 if changed {
-                    guard
-                        .persisted
-                        .group_keys
-                        .insert(group_id.to_owned(), unwrapped_key);
-                    self.save_persisted(&guard.persisted);
-                    any_key_changed = true;
+                    let is_auto_mesh_all_envelope = ev
+                        .payload
+                        .get("auto_mesh_all")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let already_has_key = guard.persisted.group_keys.contains_key(group_id);
+                    // Deterministic tie-breaker if two devices race to seed the initial auto-mesh
+                    // key simultaneously: lexicographically smaller sender_node_id wins so every
+                    // device converges to the exact same key without split-brain.
+                    let accept = !already_has_key
+                        || !is_auto_mesh_all_envelope
+                        || ev.sender_node_id < self_node_id;
+                    if accept {
+                        guard
+                            .persisted
+                            .group_keys
+                            .insert(group_id.to_owned(), unwrapped_key);
+                        self.save_persisted(&guard.persisted);
+                        any_key_changed = true;
+                    }
                 }
+            }
+        }
+        if !observed_targets.is_empty() {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .key_distributed_targets
+                .entry(group_id.to_owned())
+                .or_default();
+            for target in observed_targets {
+                entry.insert(target);
             }
         }
         if any_key_changed {
             let _ = self.enhanced_store().clear_group_events_cache(group_id);
+            self.emit_signal("updated", group_id, None);
         }
 
         // Pass 2: decrypt any E2EE message payloads using the local key.
@@ -4972,14 +5027,15 @@ impl GroupManager {
     }
 
     pub fn policy_for(&self, group_id: &str) -> LocalGroupPolicy {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .persisted
-            .policies
-            .get(group_id)
-            .cloned()
-            .unwrap_or_default()
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = guard.persisted.policies.get(group_id) {
+            return policy.clone();
+        }
+        let mut default_policy = LocalGroupPolicy::default();
+        if guard.account_mesh_all_group_ids.contains(group_id) {
+            default_policy.pinned = true;
+        }
+        default_policy
     }
 
     pub fn set_policy(&self, group_id: &str, mut policy: LocalGroupPolicy) -> LocalGroupPolicy {
@@ -5028,6 +5084,7 @@ impl GroupManager {
                 combined.extend(resp.groups);
             }
         }
+        combined.sort_by_key(|g| !g.is_account_mesh_all);
         Ok(combined)
     }
 
@@ -5060,8 +5117,10 @@ impl GroupManager {
             } else {
                 (LOCAL_NODE_ID.to_owned(), String::new())
             };
+            combined.sort_by_key(|g| !g.is_account_mesh_all);
             (combined, nid, url)
         };
+        let has_account_mesh_all = groups.iter().any(|g| g.is_account_mesh_all);
         let (read_seqs, e2ee_groups, pinned_groups, muted_groups) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for g in &mut groups {
@@ -5070,14 +5129,25 @@ impl GroupManager {
                         .group_names
                         .insert(g.id.clone(), g.name.trim().to_owned());
                 }
+                if g.is_account_mesh_all {
+                    guard.account_mesh_all_group_ids.insert(g.id.clone());
+                }
             }
-            let pinned: Vec<String> = guard
+            let mut pinned: Vec<String> = guard
                 .persisted
                 .policies
                 .iter()
                 .filter(|(_, p)| p.pinned)
                 .map(|(k, _)| k.clone())
                 .collect();
+            for g in &groups {
+                if g.is_account_mesh_all
+                    && !guard.persisted.policies.contains_key(&g.id)
+                    && !pinned.iter().any(|id| id == &g.id)
+                {
+                    pinned.push(g.id.clone());
+                }
+            }
             let muted: Vec<String> = guard
                 .persisted
                 .policies
@@ -5092,6 +5162,9 @@ impl GroupManager {
                 muted,
             )
         };
+        if has_account_mesh_all && scope != Some("public") {
+            self.spawn_account_mesh_all_reconcile(false);
+        }
         let group_avatars = self
             .build_group_avatars(&groups, &self_node_id, &mesh_status.device_name)
             .await;
@@ -5330,6 +5403,407 @@ impl GroupManager {
         }
         self.emit_signal("updated", &grp.id, Some(grp.latest_seq));
         Ok(grp)
+    }
+
+    /// Synchronously reconciles E2EE keys and local agent registrations for all built-in
+    /// same-account Mesh all-agents groups (`is_account_mesh_all = true`).
+    pub async fn reconcile_account_mesh_all_groups(&self) {
+        let lock_arc = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_mesh_all_reconcile = Some(std::time::Instant::now());
+            guard.mesh_all_reconcile_lock.clone()
+        };
+        let _guard = lock_arc.lock().await;
+        self.reconcile_account_mesh_all_groups_locked().await;
+    }
+
+    async fn reconcile_account_mesh_all_groups_locked(&self) {
+        let Ok(hub) = self.hub().await else {
+            return;
+        };
+        let Ok(resp) = hub.list_groups(None).await else {
+            return;
+        };
+        let mesh_all_groups: Vec<GroupView> = resp
+            .groups
+            .into_iter()
+            .filter(|g| g.is_account_mesh_all)
+            .collect();
+        if mesh_all_groups.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for g in &mesh_all_groups {
+                guard.account_mesh_all_group_ids.insert(g.id.clone());
+                if !g.name.trim().is_empty() {
+                    guard
+                        .group_names
+                        .insert(g.id.clone(), g.name.trim().to_owned());
+                }
+            }
+        }
+        for grp in &mesh_all_groups {
+            self.reconcile_account_mesh_all_key(&hub, grp).await;
+            self.sync_local_agents_for_account_mesh_all(&hub, grp).await;
+        }
+    }
+
+    async fn scan_account_mesh_all_key_events(&self, hub: &HubClient, group_id: &str) {
+        let need_full_scan = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            !guard.persisted.group_keys.contains_key(group_id)
+                || !guard.key_history_scanned.contains(group_id)
+        };
+        if !need_full_scan {
+            let _ = self.sync_group_incremental(group_id).await;
+            return;
+        }
+        let mut cursor = 0i64;
+        for _ in 0..20 {
+            let Ok(mut page) = hub.pull_group_events(group_id, cursor, 200).await else {
+                break;
+            };
+            let count = page.events.len();
+            let last_seq = page.events.last().map(|e| e.seq).unwrap_or(cursor);
+            self.process_e2ee_batch(hub, group_id, &mut page.events);
+            if count == 0 || last_seq <= cursor || !page.has_more {
+                break;
+            }
+            cursor = last_seq;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key_history_scanned
+            .insert(group_id.to_owned());
+    }
+
+    async fn fetch_account_mesh_all_key_from_same_account_peers(
+        &self,
+        hub: &HubClient,
+        group: &GroupView,
+        members: &[GroupMemberView],
+    ) -> Option<String> {
+        let self_node_id = hub.node_id().to_string();
+        let my_seed = hub.secret_key_bytes();
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+
+        for member in members {
+            if member.node_id == self_node_id
+                || member.account_id != group.owner_account_id
+                || !member.online
+            {
+                continue;
+            }
+            let Ok(Ok(tunnel)) = tokio::time::timeout(
+                Duration::from_millis(2500),
+                self.mesh.open_tunnel(&member.node_id),
+            )
+            .await
+            else {
+                continue;
+            };
+            let url = format!(
+                "{}/api/mesh/rpc/groups/{}/key",
+                tunnel.local_url.trim_end_matches('/'),
+                group.id
+            );
+            let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_millis(2500), http.get(&url).send()).await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(body) = resp.json::<Value>().await else {
+                continue;
+            };
+            let sender_node_id = body
+                .get("sender_node_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&member.node_id);
+            let Some(envelope) = body.get("envelope") else {
+                continue;
+            };
+            if let Ok(unwrapped) = unwrap_group_key_from_peer(
+                &my_seed,
+                &self_node_id,
+                sender_node_id,
+                &group.id,
+                envelope,
+            ) {
+                return Some(unwrapped);
+            }
+        }
+        None
+    }
+
+    async fn reconcile_account_mesh_all_key(&self, hub: &HubClient, group: &GroupView) {
+        let self_node_id = hub.node_id().to_string();
+        self.scan_account_mesh_all_key_events(hub, &group.id).await;
+
+        let members = hub
+            .list_group_members(&group.id)
+            .await
+            .map(|r| r.members)
+            .unwrap_or_default();
+
+        let mut key_opt = self.group_key_for(&group.id);
+        if key_opt.is_none() {
+            if let Some(fetched) = self
+                .fetch_account_mesh_all_key_from_same_account_peers(hub, group, &members)
+                .await
+            {
+                if self.set_group_key(&group.id, &fetched).is_ok() {
+                    key_opt = Some(fetched);
+                }
+            }
+        }
+
+        if key_opt.is_none() {
+            let is_owner = self_node_id == group.owner_node_id;
+            let still_no_events = match hub.pull_group_events(&group.id, 0, 5).await {
+                Ok(mut page) => {
+                    self.process_e2ee_batch(hub, &group.id, &mut page.events);
+                    key_opt = self.group_key_for(&group.id);
+                    page.latest_seq_l == 0 && page.events.is_empty()
+                }
+                Err(_) => false,
+            };
+            if key_opt.is_none() && (is_owner || still_no_events) {
+                let fresh_key = generate_group_key_b64();
+                if self.set_group_key(&group.id, &fresh_key).is_ok() {
+                    key_opt = Some(fresh_key);
+                }
+            }
+        }
+
+        let Some(key_b64) = key_opt else {
+            return;
+        };
+        let my_seed = hub.secret_key_bytes();
+        let already_covered: HashSet<String> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key_distributed_targets
+            .get(&group.id)
+            .cloned()
+            .unwrap_or_default();
+
+        for member in &members {
+            if member.node_id == self_node_id
+                || member.account_id != group.owner_account_id
+                || already_covered.contains(&member.node_id)
+            {
+                continue;
+            }
+            if let Ok(mut key_payload) =
+                wrap_group_key_for_peer(&my_seed, &member.node_id, &group.id, &key_b64)
+            {
+                if let Some(obj) = key_payload.as_object_mut() {
+                    obj.insert("auto_mesh_all".to_owned(), Value::Bool(true));
+                }
+                if hub
+                    .post_group_event(
+                        &group.id,
+                        &PostGroupEventRequest {
+                            kind: EVENT_E2EE_KEY.to_owned(),
+                            task_id: None,
+                            body: String::new(),
+                            payload: key_payload,
+                            mentions: Vec::new(),
+                            artifact: None,
+                        },
+                    )
+                    .await
+                    .is_ok()
+                {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .key_distributed_targets
+                        .entry(group.id.clone())
+                        .or_default()
+                        .insert(member.node_id.clone());
+                }
+            }
+        }
+    }
+
+    /// Wraps this device's E2EE key for a verified same-account Mesh peer requesting
+    /// `GET /api/mesh/rpc/groups/{group_id}/key`.
+    pub async fn wrap_account_mesh_all_key_for_same_account_peer(
+        &self,
+        group_id: &str,
+        peer_node_id: &str,
+    ) -> Result<Value, String> {
+        if is_local_group_id(group_id) {
+            return Err("本地群聊不支持跨机密钥分发".to_owned());
+        }
+        let hub = self.hub().await?;
+        let is_known_mesh_all = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .account_mesh_all_group_ids
+            .contains(group_id);
+        let group = if is_known_mesh_all {
+            None
+        } else {
+            let g = hub
+                .get_group(group_id)
+                .await
+                .map_err(|e| format!("查询目标群失败：{e}"))?;
+            if !g.is_account_mesh_all {
+                return Err("仅支持为同账号组网全员群自动分发密钥".to_owned());
+            }
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .account_mesh_all_group_ids
+                .insert(group_id.to_owned());
+            Some(g)
+        };
+        let _ = group;
+        let key_b64 = self
+            .group_key_for(group_id)
+            .ok_or_else(|| "当前主机尚未持有该群的 E2EE 密钥".to_owned())?;
+        let self_node_id = hub.node_id().to_string();
+        let my_seed = hub.secret_key_bytes();
+        let envelope = wrap_group_key_for_peer(&my_seed, peer_node_id, group_id, &key_b64)?;
+        Ok(json!({
+            "group_id": group_id,
+            "sender_node_id": self_node_id,
+            "envelope": envelope,
+        }))
+    }
+
+    async fn sync_local_agents_for_account_mesh_all(&self, hub: &HubClient, group: &GroupView) {
+        let Some(rt) = self.attached_runtime() else {
+            return;
+        };
+        let Ok(all_local) = rt.agents().list() else {
+            return;
+        };
+        let self_node_id = hub.node_id().to_string();
+        let eligible: HashMap<String, (String, String)> = all_local
+            .into_iter()
+            .filter(|a| {
+                !crate::mesh_agents::is_governance_agent_id(&a.id)
+                    && crate::mesh_agents::is_agent_mesh_shared(&self.config, &a.id)
+            })
+            .map(|a| {
+                let name: String = a.display_name().trim().chars().take(80).collect();
+                let resolved_name = if name.is_empty() { a.id.clone() } else { name };
+                let role: String = a.description.trim().chars().take(120).collect();
+                (a.id, (resolved_name, role))
+            })
+            .collect();
+
+        let Ok(resp) = hub.list_group_agents(&group.id).await else {
+            return;
+        };
+        let existing_self: HashMap<String, GroupAgentView> = resp
+            .agents
+            .iter()
+            .filter(|a| a.node_id == self_node_id)
+            .cloned()
+            .map(|a| (a.agent_id.clone(), a))
+            .collect();
+
+        let mut changed = false;
+        for (aid, (name, role)) in &eligible {
+            match existing_self.get(aid) {
+                None => {
+                    if hub
+                        .add_group_agent(
+                            &group.id,
+                            &AddGroupAgentRequest {
+                                agent_id: aid.clone(),
+                                agent_name: name.clone(),
+                                nickname: None,
+                                role: role.clone(),
+                            },
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        changed = true;
+                        self.invalidate_agent_prompt_caches(aid);
+                    }
+                }
+                Some(cur) => {
+                    if cur.agent_name != *name || cur.role != *role {
+                        if hub
+                            .update_group_agent(
+                                &group.id,
+                                &self_node_id,
+                                aid,
+                                &UpdateGroupAgentRequest {
+                                    nickname: None,
+                                    role: Some(role.clone()),
+                                    agent_name: Some(name.clone()),
+                                },
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for old_id in existing_self.keys() {
+            if !eligible.contains_key(old_id) {
+                if hub
+                    .remove_group_agent(&group.id, &self_node_id, old_id)
+                    .await
+                    .is_ok()
+                {
+                    changed = true;
+                    self.invalidate_agent_prompt_caches(old_id);
+                }
+            }
+        }
+
+        if changed {
+            let _ = self.list_agents(&group.id).await;
+            self.emit_signal("updated", &group.id, None);
+        }
+    }
+
+    pub fn spawn_account_mesh_all_reconcile(&self, force: bool) {
+        self.spawn_account_mesh_all_reconcile_inner(force);
+    }
+
+    fn spawn_account_mesh_all_reconcile_inner(&self, force: bool) {
+        let lock_arc = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !force {
+                if let Some(prev) = guard.last_mesh_all_reconcile {
+                    if prev.elapsed() < Duration::from_secs(15) {
+                        return;
+                    }
+                }
+            }
+            guard.last_mesh_all_reconcile = Some(std::time::Instant::now());
+            guard.mesh_all_reconcile_lock.clone()
+        };
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let _guard = lock_arc.lock().await;
+            mgr.reconcile_account_mesh_all_groups_locked().await;
+        });
     }
 
     pub async fn create_group(&self, req: &CreateGroupRequest) -> Result<GroupView, String> {
@@ -7243,6 +7717,7 @@ impl GroupManager {
                 };
 
                 let (_, mut ws_rx) = ws_stream.split();
+                mgr.spawn_account_mesh_all_reconcile(true);
                 loop {
                     tokio::select! {
                         changed = stop_rx.changed() => {
@@ -7251,6 +7726,7 @@ impl GroupManager {
                             }
                         }
                         _ = fallback.tick() => {
+                            mgr.spawn_account_mesh_all_reconcile(true);
                             if let Ok(groups) = mgr.list_groups(None).await {
                                 for g in groups {
                                     if !is_local_group_id(&g.id) {
@@ -7290,6 +7766,9 @@ impl GroupManager {
                                                 if kind == "join.request" {
                                                     mgr.emit_join_request_signal(&group_id, seq)
                                                         .await;
+                                                } else if kind == "member.joined" {
+                                                    mgr.spawn_account_mesh_all_reconcile(true);
+                                                    mgr.emit_signal("updated", &group_id, Some(seq));
                                                 } else if kind == "agent.added"
                                                     || kind == "agent.removed"
                                                     || kind == "agent.updated"

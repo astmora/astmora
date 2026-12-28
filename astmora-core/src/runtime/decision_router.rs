@@ -26,6 +26,7 @@ use crate::domain::SessionPlanPhase;
 
 pub const DEFAULT_DECISION_ROUTER_TIMEOUT_MS: u64 = 800;
 pub const DEFAULT_CHAT_CONFIDENCE_THRESHOLD: f64 = 0.85;
+pub const DEFAULT_FAST_TOOL_CONFIDENCE_THRESHOLD: f64 = 0.80;
 pub const DEFAULT_PLAN_CONFIDENCE_THRESHOLD: f64 = 0.80;
 pub const DEFAULT_HIGH_RISK_THRESHOLD: f64 = 0.75;
 pub const DEFAULT_TOOL_GROUP_THRESHOLD: f64 = 0.65;
@@ -64,6 +65,40 @@ impl IntentRoute {
     }
 }
 
+/// Cognitive execution tier selected by the System One (JEV / Clef-Flash) decision model in a
+/// single ~200ms zero-output-token forward pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineTier {
+    /// Tier 1: pure casual chat / simple Q&A -> zero-tool cloud Flash model (~1.2s).
+    FastChat,
+    /// Tier 2: bounded light tool query or control (smart home / Workbench Apps, hub briefing,
+    /// memory, schedule, weather) -> lightweight native API tool lane (~3–5s, zero ACP cold start).
+    FastToolApi,
+    /// Tier 3: heavy coding, debugging, refactoring, orchestration -> full ACP / main engine.
+    #[default]
+    HeavyAcp,
+}
+
+impl EngineTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FastChat => "fast_chat",
+            Self::FastToolApi => "fast_tool_api",
+            Self::HeavyAcp => "heavy_acp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast_chat" | "chat" => Some(Self::FastChat),
+            "fast_tool_api" | "fast_tool" | "light_tool" => Some(Self::FastToolApi),
+            "heavy_acp" | "heavy" | "acp" => Some(Self::HeavyAcp),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration controlling the System One pre-flight decision router and Plan Mode defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionRouterConfig {
@@ -82,6 +117,8 @@ pub struct DecisionRouterConfig {
     pub timeout_ms: u64,
     /// Minimum calibrated probability `P(chat)` required to take the zero-tool fast chat path.
     pub chat_threshold: f64,
+    /// Minimum calibrated probability `P(fast_tool_api)` required for Tier-2 lightweight API tool lane.
+    pub fast_tool_threshold: f64,
     /// Minimum calibrated probability `P(plan_mode)` required to enter Plan Mode automatically.
     pub plan_threshold: f64,
     /// Minimum `P(high_risk)` required to tighten Zero-Trust write approvals on this turn.
@@ -92,6 +129,10 @@ pub struct DecisionRouterConfig {
     /// when the session has no explicit per-turn/per-window model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_fast_model: Option<String>,
+    /// Optional fast API model used for JEV Tier-2 [`EngineTier::FastToolApi`] turns
+    /// (falls back to `chat_fast_model` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_tool_model: Option<String>,
     /// Reasoning effort applied to [`IntentRoute::Chat`] fast-path turns (default `"low"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_reasoning_effort: Option<String>,
@@ -121,10 +162,12 @@ impl Default for DecisionRouterConfig {
             model: None,
             timeout_ms: DEFAULT_DECISION_ROUTER_TIMEOUT_MS,
             chat_threshold: DEFAULT_CHAT_CONFIDENCE_THRESHOLD,
+            fast_tool_threshold: DEFAULT_FAST_TOOL_CONFIDENCE_THRESHOLD,
             plan_threshold: DEFAULT_PLAN_CONFIDENCE_THRESHOLD,
             high_risk_threshold: DEFAULT_HIGH_RISK_THRESHOLD,
             tool_group_threshold: DEFAULT_TOOL_GROUP_THRESHOLD,
             chat_fast_model: None,
+            fast_tool_model: None,
             chat_reasoning_effort: Some("low".to_owned()),
             plan_auto_execute: true,
             plan_max_parallel_windows: DEFAULT_PLAN_MAX_PARALLEL_WINDOWS,
@@ -143,10 +186,35 @@ impl DecisionRouterConfig {
 
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Ok(url) = std::env::var("ASTMORA_DECISION_ROUTER_URL") {
-            let trimmed = url.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off") && trimmed != "0" {
-                cfg.endpoint_url = Some(trimmed.to_owned());
+        let flag = std::env::var("ASTMORA_DECISION_ROUTER_ENABLED")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let explicit_disabled = flag
+            .as_deref()
+            .is_some_and(|v| matches!(v, "0" | "false" | "off" | "no" | "disabled"));
+        let explicit_enabled = flag
+            .as_deref()
+            .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "enabled"));
+        let cloud_only = std::env::var("ASTMORA_LOCAL_MODELS_MODE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "cloud_only" | "cloud" | "off" | "none" | "disabled"
+                )
+            });
+
+        if !explicit_disabled {
+            if let Ok(url) = std::env::var("ASTMORA_DECISION_ROUTER_URL") {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off") && trimmed != "0" {
+                    let blocked_by_cloud_only =
+                        cloud_only && !explicit_enabled && is_local_or_private_endpoint(trimmed);
+                    if !blocked_by_cloud_only {
+                        cfg.endpoint_url = Some(trimmed.to_owned());
+                    }
+                }
             }
         }
         if let Ok(key) = std::env::var("ASTMORA_DECISION_ROUTER_API_KEY") {
@@ -170,6 +238,17 @@ impl DecisionRouterConfig {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 cfg.chat_fast_model = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("ASTMORA_FAST_TOOL_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.fast_tool_model = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("ASTMORA_DECISION_FAST_TOOL_THRESHOLD") {
+            if let Ok(parsed) = v.trim().parse::<f64>() {
+                cfg.fast_tool_threshold = parsed.clamp(0.5, 0.99);
             }
         }
         if let Ok(v) = std::env::var("ASTMORA_CHAT_REASONING_EFFORT") {
@@ -280,6 +359,12 @@ pub struct DecisionRouteResult {
     pub high_risk_flagged: bool,
     #[serde(default)]
     pub recommended_tool_groups: Vec<String>,
+    #[serde(default)]
+    pub engine_tier: EngineTier,
+    #[serde(default)]
+    pub engine_tier_confidence: f64,
+    #[serde(default)]
+    pub need_workbench_app: f64,
     pub latency_ms: u64,
 }
 
@@ -393,6 +478,29 @@ fn is_loopback_endpoint(url: &str) -> bool {
         || lower.starts_with("https://localhost")
 }
 
+fn is_local_or_private_endpoint(url: &str) -> bool {
+    if is_loopback_endpoint(url) {
+        return true;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".lan") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    false
+}
+
 /// Lightweight HTTP client wrapping a `/v1/systemone` decision model endpoint.
 #[derive(Clone, Debug)]
 pub struct DecisionRouter {
@@ -447,6 +555,12 @@ impl DecisionRouter {
                 high_risk: 0.0,
                 high_risk_flagged: false,
                 recommended_tool_groups,
+                engine_tier: match explicit {
+                    IntentRoute::Chat => EngineTier::FastChat,
+                    IntentRoute::QuickAction | IntentRoute::PlanMode => EngineTier::HeavyAcp,
+                },
+                engine_tier_confidence: 1.0,
+                need_workbench_app: 0.0,
                 latency_ms: 0,
             });
         }
@@ -554,6 +668,19 @@ pub(crate) fn build_systemone_payload(
             "need_parallel_windows": {
                 "type": "noul",
                 "instructions": "该任务是否包含多个可独立并行调研或并行实现的子模块？"
+            },
+            "engine_tier": {
+                "type": "choice",
+                "instructions": "根据任务复杂度与工具需求，判断最合适的执行引擎层级",
+                "criteria": {
+                    "fast_chat": "无需任何工具的纯闲聊、问候或简单问答，走 1 秒极速对话模型",
+                    "fast_tool_api": "范围明确的单步或轻量工具查询/控制（如米家智能家居查风扇/开关灯/设备列表、查中枢简报与状态、查/写记忆、定时提醒、查天气），走 3 秒轻量 API 工具通道直达，无需启动重型工程代理",
+                    "heavy_acp": "涉及读改源码、架构重构、复杂排障、测试构建、会话窗口治理、跨项目委派或长时间多步执行的重任务，交给重型 ACP 工程代理"
+                }
+            },
+            "need_workbench_app": {
+                "type": "noul",
+                "instructions": "该请求是否涉及已安装的工作台应用（如米家智能家居风扇/灯/空调/喂食器、运维工作台、项目管理台）的查询或控制？"
             }
         }
     });
@@ -662,6 +789,53 @@ pub fn interpret_systemone_response(
         }
     }
 
+    let need_workbench_app = noul_prob("need_workbench_app");
+    let (engine_tier, engine_tier_confidence) = if route == IntentRoute::Chat {
+        (EngineTier::FastChat, confidence)
+    } else if route == IntentRoute::QuickAction
+        && !input.has_active_dag
+        && input.plan_phase == SessionPlanPhase::None
+        && !input.has_images
+        && !high_risk_flagged
+    {
+        if let Some(et_obj) = answers.get("engine_tier").and_then(Value::as_object) {
+            let mut p_fast_tool = 0.0f64;
+            let mut p_heavy = 0.0f64;
+            if let Some(pmap) = et_obj.get("probabilities").and_then(Value::as_object) {
+                p_fast_tool = pmap
+                    .get("fast_tool_api")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                p_heavy = pmap
+                    .get("heavy_acp")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+            } else if et_obj
+                .get("choice")
+                .and_then(Value::as_str)
+                .and_then(EngineTier::parse)
+                == Some(EngineTier::FastToolApi)
+            {
+                p_fast_tool = et_obj
+                    .get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+            }
+            if p_fast_tool >= config.fast_tool_threshold && p_fast_tool > p_heavy {
+                (EngineTier::FastToolApi, p_fast_tool)
+            } else {
+                (EngineTier::HeavyAcp, p_heavy.max(confidence))
+            }
+        } else {
+            (EngineTier::HeavyAcp, confidence)
+        }
+    } else {
+        (EngineTier::HeavyAcp, confidence)
+    };
+
     Some(DecisionRouteResult {
         route,
         source: "systemone".to_owned(),
@@ -671,6 +845,9 @@ pub fn interpret_systemone_response(
         high_risk,
         high_risk_flagged,
         recommended_tool_groups,
+        engine_tier,
+        engine_tier_confidence,
+        need_workbench_app,
         latency_ms,
     })
 }
@@ -859,5 +1036,75 @@ mod tests {
         assert!(slow_res.is_none(), "timeout must fail-open to None");
 
         server.abort();
+    }
+
+    #[test]
+    fn jev_three_tier_engine_routing_gates_fast_chat_fast_tool_and_heavy_acp() {
+        let cfg = DecisionRouterConfig::default();
+
+        // 1. High-confidence fast_tool_api (smart home fan query) -> EngineTier::FastToolApi
+        let fan_body = json!({
+            "answers": {
+                "route": {
+                    "choice": "quick_action",
+                    "probabilities": { "chat": 0.04, "quick_action": 0.92, "plan_mode": 0.04 },
+                    "confidence": 0.92
+                },
+                "engine_tier": {
+                    "choice": "fast_tool_api",
+                    "probabilities": { "fast_chat": 0.02, "fast_tool_api": 0.96, "heavy_acp": 0.02 },
+                    "confidence": 0.96
+                },
+                "need_workbench_app": { "noul": 0.72 },
+                "needs_clarification": { "noul": 0.05 },
+                "high_risk": { "noul": 0.02 }
+            }
+        });
+        let fan_res = interpret_systemone_response(&cfg, &sample_input("我风扇开着吗"), &fan_body, 180)
+            .expect("fan decision");
+        assert_eq!(fan_res.route, IntentRoute::QuickAction);
+        assert_eq!(fan_res.engine_tier, EngineTier::FastToolApi);
+        assert!(fan_res.need_workbench_app >= 0.70);
+
+        // 2. Low-confidence quick_action (e.g. "整理下窗口会话") -> fail-safe to EngineTier::HeavyAcp
+        let low_body = json!({
+            "answers": {
+                "route": {
+                    "choice": "quick_action",
+                    "probabilities": { "chat": 0.10, "quick_action": 0.55, "plan_mode": 0.35 },
+                    "confidence": 0.55
+                },
+                "engine_tier": {
+                    "choice": "fast_tool_api",
+                    "probabilities": { "fast_chat": 0.05, "fast_tool_api": 0.45, "heavy_acp": 0.50 },
+                    "confidence": 0.45
+                },
+                "high_risk": { "noul": 0.10 }
+            }
+        });
+        let low_res = interpret_systemone_response(&cfg, &sample_input("整理下窗口会话"), &low_body, 190)
+            .expect("low conf decision");
+        assert_eq!(low_res.engine_tier, EngineTier::HeavyAcp);
+
+        // 3. High-risk quick_action MUST NOT take FastToolApi -> escalates to HeavyAcp
+        let risky_body = json!({
+            "answers": {
+                "route": {
+                    "choice": "quick_action",
+                    "probabilities": { "chat": 0.01, "quick_action": 0.95, "plan_mode": 0.04 },
+                    "confidence": 0.95
+                },
+                "engine_tier": {
+                    "choice": "fast_tool_api",
+                    "probabilities": { "fast_chat": 0.01, "fast_tool_api": 0.95, "heavy_acp": 0.04 },
+                    "confidence": 0.95
+                },
+                "high_risk": { "noul": 0.90 }
+            }
+        });
+        let risky_res = interpret_systemone_response(&cfg, &sample_input("删掉生产库"), &risky_body, 150)
+            .expect("risky decision");
+        assert!(risky_res.high_risk_flagged);
+        assert_eq!(risky_res.engine_tier, EngineTier::HeavyAcp);
     }
 }
