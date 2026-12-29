@@ -705,15 +705,9 @@ impl Runtime {
                 updated_at: now,
             };
             self.sessions.create(&bg_session).await?;
-            let _ = self.set_window_focus(
-                &target_agent.id,
-                &sid,
-                &compact_one_line(prompt, 120),
-                None,
-                dag_id,
-                dag_node_id,
-                None,
-            );
+            if let (Some(did), Some(nid)) = (dag_id, dag_node_id) {
+                let _ = self.start_dag_node(did, nid, &target_agent.id, &sid, None);
+            }
             let (turn_id, mut target_cancel_rx) = self.register_cancel(&target_agent.id, &sid);
             let bridge = self.spawn_cancel_bridge(&target_agent.id, &sid, caller_cancel);
             let res = self
@@ -733,7 +727,6 @@ impl Runtime {
                 handle.abort();
             }
             self.clear_cancel(&target_agent.id, &sid, turn_id);
-            let _ = self.clear_window_attention(&target_agent.id, &sid, None);
             let _ = self.sessions.close_and_remove(&target_agent.id, &sid).await;
             self.cleanup_closed_session_state(&target_agent.id, &sid);
             let outcome = res?;
@@ -769,9 +762,26 @@ impl Runtime {
         let session_res = if target_session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(&target_agent.id).await
         } else {
-            self.sessions
+            let mut s = self
+                .sessions
                 .load_or_create_hub_mind(&target_agent.id, target_session_id)
-                .await
+                .await?;
+            // Preserve Brain/Hands split `acp_device` configured on `main` when delegating into
+            // `back_brain` for a remote-bound agent.
+            if s.acp_device.is_none() {
+                if let Ok(main_s) = self.sessions.get(&target_agent.id, MAIN_SESSION_ID).await {
+                    if main_s.acp_device.is_some() {
+                        s.acp_device = main_s.acp_device;
+                        if s.acp_mode.is_none() {
+                            s.acp_mode = main_s.acp_mode;
+                        }
+                        if s.acp_model.is_none() {
+                            s.acp_model = main_s.acp_model;
+                        }
+                    }
+                }
+            }
+            Ok(s)
         };
         let outcome = match session_res {
             Ok(session) => {

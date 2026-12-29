@@ -152,34 +152,6 @@ impl Runtime {
             }
         };
 
-        // Kernel Attention Hard Gate: require non-empty `current_focus` before running work/mutation tools.
-        // Lean task windows (`chat-*`) auto-manage focus silently unless unpopped LIFO items apply.
-        let is_lean_task =
-            crate::runtime::context::is_lean_surface_window(agent, session, self.tool_surface())
-                && session.kind == SessionKind::Main;
-        if self.strict_attention_gate()
-            && !self.is_attention_gate_exempt(agent, session)
-            && !is_lean_task
-            && !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
-            && tool_requires_window_focus(&call.name, &effective_args)
-        {
-            let has_focus = self
-                .board
-                .get_attention(&agent.id, &session.id)
-                .map(|a| a.current_focus.is_some())
-                .unwrap_or(false);
-            if !has_focus {
-                let denied = ToolExecutionOutput::err(format!(
-                    "[Attention Gate] 调用干活工具 `{}` 前必须先设置本窗口当前焦点（正在做什么）。请先调用 `window_attention(action=\"focus\", title=\"...\")` 声明当前任务后再执行。",
-                    call.name
-                ));
-                return self
-                    .extensions
-                    .run_after_tool_hooks(&tool_ctx, &call.name, &effective_args, denied)
-                    .await;
-            }
-        }
-
         let bash_sandbox = match self
             .enforce_security_policy(
                 agent,
@@ -558,9 +530,6 @@ impl Runtime {
                     }
                 }
             }
-            "window_attention" => {
-                self.exec_window_attention(agent, &session.id, args, events.as_ref())
-            }
             "workbench_browser" => {
                 self.exec_workbench_browser(agent, &session.id, base_cwd, args, events.as_ref())
             }
@@ -568,48 +537,9 @@ impl Runtime {
                 self.exec_plan_mode(agent, session, args, base_cwd, events, cancel_rx, collab_trace)
                     .await
             }
-            "dag_board" => {
-                if args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("dispatch_wave"))
-                {
-                    let mut mapped = args.clone();
-                    mapped["action"] = Value::String("dispatch".to_owned());
-                    self.exec_plan_mode(
-                        agent,
-                        session,
-                        &mapped,
-                        base_cwd,
-                        events,
-                        cancel_rx,
-                        collab_trace,
-                    )
-                    .await
-                } else {
-                    self.exec_dag_board(agent, session, args, events.as_ref())
-                }
-            }
             "schedule" => self.exec_schedule(agent, args, events.as_ref()),
             "mcp_call" => self.exec_mcp_call(agent, session, args, cancel_rx).await,
             "session_done" => {
-                if self.strict_attention_gate() && !self.is_attention_gate_exempt(agent, session) {
-                    if let Ok(att) = self.board.get_attention(&agent.id, &session.id) {
-                        if !att.deferred_stack.is_empty() {
-                            let stack: Vec<&str> = att
-                                .deferred_stack
-                                .iter()
-                                .rev()
-                                .map(|i| i.title.as_str())
-                                .collect();
-                            return ToolExecutionOutput::err(format!(
-                                "[Attention Gate] 结束子窗口前必须先排空挂起栈（LIFO 剩余 {} 项：{}）。请调用 `window_attention(action=\"complete\")` 取出并完成全部中断事项后再调用 `session_done`。",
-                                stack.len(),
-                                stack.join(" -> ")
-                            ));
-                        }
-                    }
-                }
                 let summary = args
                     .get("summary")
                     .and_then(Value::as_str)
@@ -617,12 +547,6 @@ impl Runtime {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("completed")
                     .to_owned();
-                let _ = self.complete_window_focus(
-                    &agent.id,
-                    &session.id,
-                    Some(&summary),
-                    events.as_ref(),
-                );
                 ToolExecutionOutput {
                     ok: true,
                     content: json!({ "ok": true, "summary": summary }).to_string(),

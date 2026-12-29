@@ -1882,9 +1882,6 @@ pub async fn trigger_proactive_dialogue(
             }
             let _ = state
                 .runtime
-                .clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
-            let _ = state
-                .runtime
                 .sessions()
                 .close_and_remove(HUB_AGENT_ID, &temp_sid)
                 .await;

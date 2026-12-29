@@ -134,11 +134,9 @@ fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> b
                 "agent_foundry",
                 "capability_registry",
                 "capability_forge",
-                // --- main-session exclusive memory / collaboration / attention plane ---
+                // --- main-session exclusive memory / collaboration plane ---
                 "memory_write",
                 "collab_send",
-                "dag_board",
-                "window_attention",
             ];
             !NON_PREFIXED_HUB_CONTROL_TOOLS.contains(&name)
         }
@@ -1256,8 +1254,6 @@ mod fork_role_tool_tests {
             "capability_forge",
             "memory_write",
             "collab_send",
-            "dag_board",
-            "window_attention",
         ] {
             assert!(
                 !hub_fork_role_tool_allowed(HubForkRole::General, name),

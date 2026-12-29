@@ -2659,7 +2659,171 @@ impl WorkTaskStore {
             }
         }
 
+        // Purge legacy `window_attention` orphan rows now that Window Attention is retired.
+        if has_table("window_attention") {
+            let _ = conn.execute("DELETE FROM window_attention", []);
+        }
+
         Ok(report)
+    }
+
+    /// Startup / maintenance recovery for orphaned `running` task steps and tasks whose backing
+    /// session, directive, or autonomy job is no longer active (e.g. after a server restart or
+    /// worker timeout) so finished/crashed items never linger indefinitely in `running`.
+    pub fn recover_stale_running_tasks(
+        &self,
+        stale_after_mins: i64,
+        ready_worktrees: &HashSet<String>,
+    ) -> Result<usize, String> {
+        let conn = self.db.lock().map_err(|_| "db mutex poisoned".to_owned())?;
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let cutoff = (now - chrono::Duration::minutes(stale_after_mins.max(1))).to_rfc3339();
+
+        let has_table = |name: &str| -> bool {
+            conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+                params![name],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok()
+        };
+        let has_directives = has_table("hub_directives");
+        let has_jobs = has_table("jobs");
+
+        let directive_is_live = |dir_id: &str| -> bool {
+            if !has_directives || dir_id.trim().is_empty() {
+                return false;
+            }
+            conn.query_row(
+                "SELECT status FROM hub_directives WHERE id = ?1",
+                params![dir_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .is_some_and(|st| matches!(st.as_str(), "queued" | "running"))
+        };
+        let job_is_live = |job_id: &str| -> bool {
+            if !has_jobs || job_id.trim().is_empty() {
+                return false;
+            }
+            conn.query_row(
+                "SELECT status FROM jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .is_some_and(|st| matches!(st.as_str(), "queued" | "running" | "verifying"))
+        };
+
+        let stale_steps: Vec<(String, String, Option<String>, Option<String>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, task_id, bound_directive_id, bound_job_id
+                     FROM work_task_steps
+                     WHERE status = 'running' AND updated_at < ?1",
+                )
+                .map_err(|e| format!("query stale running steps: {e}"))?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("map stale running steps: {e}"))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut touched_tasks: HashSet<String> = HashSet::new();
+        let mut recovered = 0usize;
+        for (step_id, task_id, dir_id, job_id) in stale_steps {
+            if dir_id.as_deref().is_some_and(&directive_is_live)
+                || job_id.as_deref().is_some_and(&job_is_live)
+            {
+                continue;
+            }
+            let _ = conn.execute(
+                "UPDATE work_task_steps
+                 SET status = 'blocked',
+                     error_message = CASE
+                         WHEN TRIM(error_message) = '' THEN '执行窗口已中断或失联，服务重启后自动回收，可重新派发或关闭'
+                         ELSE error_message
+                     END,
+                     updated_at = ?2
+                 WHERE id = ?1",
+                params![step_id, now_str],
+            );
+            let _ = Self::append_event_locked(
+                &conn,
+                &task_id,
+                Some(&step_id),
+                "step_stale_recovered",
+                "system",
+                "task-center",
+                "任务中心",
+                "检测到运行中步骤已失联/超时，已自动回收为阻塞态以便重新派发或收口",
+                json!({ "recovered_at": now_str }),
+            );
+            touched_tasks.insert(task_id);
+            recovered += 1;
+        }
+
+        for task_id in &touched_tasks {
+            let _ = Self::recompute_task_status_locked(&conn, task_id, ready_worktrees);
+        }
+
+        // Also recover top-level tasks stuck in `running` that have no live running steps.
+        let orphan_tasks: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id FROM work_tasks t
+                     WHERE t.status = 'running'
+                       AND t.updated_at < ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM work_task_steps s
+                           WHERE s.task_id = t.id AND s.status = 'running'
+                       )",
+                )
+                .map_err(|e| format!("query stale running tasks: {e}"))?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("map stale running tasks: {e}"))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        for task_id in orphan_tasks {
+            if touched_tasks.contains(&task_id) {
+                continue;
+            }
+            let _ = conn.execute(
+                "UPDATE work_tasks
+                 SET status = 'blocked',
+                     summary = CASE
+                         WHEN TRIM(summary) = '' THEN '原后台执行进程已结束或失联，已自动回收以便复核或重派'
+                         ELSE summary
+                     END,
+                     updated_at = ?2
+                 WHERE id = ?1",
+                params![task_id, now_str],
+            );
+            let _ = Self::append_event_locked(
+                &conn,
+                &task_id,
+                None,
+                "task_stale_recovered",
+                "system",
+                "task-center",
+                "任务中心",
+                "检测到任务长时间滞留进行中且无活跃执行步骤，已自动回收为待处理/阻塞态",
+                json!({ "recovered_at": now_str }),
+            );
+            recovered += 1;
+        }
+
+        Ok(recovered)
     }
 }
 
@@ -2789,5 +2953,67 @@ mod tests {
             .unwrap();
         assert_eq!(t_done.status, "done");
         assert!(t_done.completed_at.is_some());
+    }
+
+    #[test]
+    fn recover_stale_running_tasks_unblocks_orphans_and_keeps_fresh_ones() {
+        let db = open_shared_in_memory().unwrap();
+        let store = WorkTaskStore::open(db.clone()).unwrap();
+
+        let stale = store
+            .create_task(CreateWorkTaskInput {
+                title: "历史卡死任务".into(),
+                steps: vec![CreateWorkTaskStepInput {
+                    title: "后台步骤".into(),
+                    status: Some("running".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let fresh = store
+            .create_task(CreateWorkTaskInput {
+                title: "刚刚启动的新任务".into(),
+                steps: vec![CreateWorkTaskStepInput {
+                    title: "新步骤".into(),
+                    status: Some("running".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Backdate `stale` to 2 hours ago while keeping `fresh` at now.
+        let old_ts = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE work_task_steps SET updated_at = ?2 WHERE task_id = ?1",
+                params![stale.task.id, old_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE work_tasks SET status = 'running', updated_at = ?2 WHERE id = ?1",
+                params![stale.task.id, old_ts],
+            )
+            .unwrap();
+        }
+
+        let recovered = store
+            .recover_stale_running_tasks(15, &HashSet::new())
+            .unwrap();
+        assert_eq!(recovered, 1);
+
+        let stale_after = store.get_task_detail(&stale.task.id).unwrap().unwrap();
+        assert_eq!(stale_after.task.status, "blocked");
+        assert_eq!(stale_after.steps[0].status, "blocked");
+        assert!(stale_after
+            .events
+            .iter()
+            .any(|e| e.event_type == "step_stale_recovered"));
+
+        let fresh_after = store.get_task_detail(&fresh.task.id).unwrap().unwrap();
+        assert_eq!(fresh_after.task.status, "running");
+        assert_eq!(fresh_after.steps[0].status, "running");
     }
 }

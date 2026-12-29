@@ -25,7 +25,6 @@ pub(super) struct RoundLoopState<'a> {
     pub(super) unverified_code_edits: &'a mut Vec<String>,
     pub(super) unresolved_diag_files: &'a mut Vec<String>,
     pub(super) round_budget_warned: &'a mut bool,
-    pub(super) attention_nudges: &'a mut u8,
     pub(super) turn_retries: &'a mut usize,
     pub(super) turn_tool_calls: &'a mut usize,
     pub(super) turn_tool_errors: &'a mut usize,
@@ -414,125 +413,6 @@ impl Runtime {
                 )
                 .await?;
             return Ok(RoundBatchAction::Continue);
-        }
-        if state.is_lean_task {
-            if let Ok(att) = self.board.get_attention(&state.agent.id, &state.session.id) {
-                if att.current_focus.is_some() && att.deferred_stack.is_empty() {
-                    let _ = self.complete_window_focus(
-                        &state.agent.id,
-                        &state.session.id,
-                        None,
-                        state.events.as_ref(),
-                    );
-                }
-            }
-        }
-        if self.strict_attention_gate()
-            && !self.is_attention_gate_exempt(&state.agent, &state.session)
-            && state.session.kind != SessionKind::Compact
-            && *state.attention_nudges < 3
-        {
-            if let Ok(att) = self.board.get_attention(&state.agent.id, &state.session.id) {
-                if !att.is_idle() && (!state.is_lean_task || !att.deferred_stack.is_empty()) {
-                    *state.attention_nudges += 1;
-                    let mut effective_att = att;
-                    if effective_att.current_focus.is_none()
-                        && !effective_att.deferred_stack.is_empty()
-                    {
-                        if let Ok(resumed) = self
-                            .board
-                            .resume_next_deferred(&state.agent.id, &state.session.id)
-                        {
-                            effective_att = resumed.state.clone();
-                            if let Some(next_item) = &resumed.popped_next {
-                                if let (Some(did), Some(nid)) = (
-                                    next_item.dag_id.as_deref(),
-                                    next_item.dag_node_id.as_deref(),
-                                ) {
-                                    let _ = self.start_dag_node(
-                                        did,
-                                        nid,
-                                        &state.agent.id,
-                                        &state.session.id,
-                                        state.events.as_ref(),
-                                    );
-                                }
-                            }
-                            self.publish_event(
-                                &state.agent.id,
-                                state.events,
-                                RuntimeEvent::AttentionUpdated {
-                                    session_id: state.session.id.clone(),
-                                    action: "resumed".to_owned(),
-                                    current_focus: effective_att
-                                        .current_focus
-                                        .as_ref()
-                                        .map(|f| f.title.clone()),
-                                    deferred_count: effective_att.deferred_stack.len(),
-                                },
-                            );
-                        }
-                    }
-                    let focus_label = effective_att
-                        .current_focus
-                        .as_ref()
-                        .map(|f| f.title.as_str())
-                        .unwrap_or("(empty)");
-                    let stack_titles: Vec<&str> = effective_att
-                        .deferred_stack
-                        .iter()
-                        .rev()
-                        .map(|i| i.title.as_str())
-                        .collect();
-                    let nudge_msg = if stack_titles.is_empty() {
-                        format!(
-                            "[Attention Gate] 本窗口尚未清空注意力状态：当前焦点 `current_focus` 仍为「{focus_label}」。结束回合前必须确认该事项已完成并调用 `window_attention(action=\"complete\")` 清空当前焦点。"
-                        )
-                    } else {
-                        format!(
-                            "[Attention Gate] 本窗口仍有未清空的注意力事项！当前焦点：「{focus_label}」；挂起栈（LIFO 剩余 {} 项，先处理栈顶）：{}。请先完成当前焦点并调用 `window_attention(action=\"complete\")` 自动弹出下一项执行，直到当前焦点与挂起栈全部清空后再结束。",
-                            stack_titles.len(),
-                            stack_titles.join(" -> ")
-                        )
-                    };
-                    let nudge_time = Utc::now();
-                    let nudge_seq = self.archive.append(&NewHistoryEntry {
-                        agent_id: &state.agent.id,
-                        session_id: &state.session.id,
-                        session_kind: state.session.kind,
-                        role: MessageRole::User,
-                        content: &nudge_msg,
-                        thinking: None,
-                        tool_calls: &[],
-                        tool_call_id: None,
-                        tool_name: None,
-                        tool_path: None,
-                        created_at: nudge_time,
-                    })?;
-                    *state.session = self
-                        .sessions
-                        .append_entries(
-                            &state.agent.id,
-                            &state.session.id,
-                            vec![SessionEntry {
-                                seq: nudge_seq,
-                                role: MessageRole::User,
-                                content: nudge_msg,
-                                thinking: None,
-                                images: Vec::new(),
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_name: None,
-                                tool_path: None,
-                                tool_paths: Vec::new(),
-                                responses_output: Vec::new(),
-                                created_at: nudge_time,
-                            }],
-                        )
-                        .await?;
-                    return Ok(RoundBatchAction::Continue);
-                }
-            }
         }
         if verify_before_done_guard_enabled()
             && !*state.verify_before_done_nudged

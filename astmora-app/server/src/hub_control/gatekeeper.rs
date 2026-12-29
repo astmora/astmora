@@ -144,19 +144,6 @@ impl Drop for InFlightKeyGuard {
     }
 }
 
-struct EphemeralAttentionGuard {
-    runtime: Runtime,
-    session_id: String,
-}
-
-impl Drop for EphemeralAttentionGuard {
-    fn drop(&mut self) {
-        let _ = self
-            .runtime
-            .clear_window_attention(HUB_AGENT_ID, &self.session_id, None);
-    }
-}
-
 pub(crate) fn incident_dedupe_key(agent_id: &str, category: &str, title: &str) -> String {
     let bytes = title.as_bytes();
     for (idx, b) in bytes.iter().enumerate() {
@@ -3689,14 +3676,6 @@ impl HubControlService {
         if let Err(err) = self.0.runtime.sessions().create(&bg_session).await {
             return Err(format!("create gatekeeper session failed: {err}"));
         }
-        let _ =
-            self.0
-                .runtime
-                .set_window_focus(HUB_AGENT_ID, sid, goal, Some(goal), None, None, None);
-        let _att_guard = EphemeralAttentionGuard {
-            runtime: self.0.runtime.clone(),
-            session_id: sid.to_owned(),
-        };
 
         let req = TurnRequest {
             agent_id: HUB_AGENT_ID.to_owned(),
@@ -3710,10 +3689,6 @@ impl HubControlService {
             .await;
 
         let _ = self.0.runtime.close_session(HUB_AGENT_ID, sid).await;
-        let _ = self
-            .0
-            .runtime
-            .clear_window_attention(HUB_AGENT_ID, sid, None);
         let _ = self
             .0
             .runtime

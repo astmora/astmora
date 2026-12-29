@@ -74,12 +74,6 @@ pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
             ToolSafetyClass::ReadOnlySpeculative
         }
         "schedule" if action == "list" => ToolSafetyClass::ReadOnlySpeculative,
-        "window_attention" if matches!(action.as_str(), "" | "get" | "status") => {
-            ToolSafetyClass::ReadOnlySpeculative
-        }
-        "dag_board" if matches!(action.as_str(), "" | "list" | "snapshot") => {
-            ToolSafetyClass::ReadOnlySpeculative
-        }
         "capability_registry" if matches!(action.as_str(), "list" | "inspect" | "search") => {
             ToolSafetyClass::ReadOnlySpeculative
         }
@@ -133,43 +127,6 @@ pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
         "hub_orchestrate" if action == "delegate" => ToolSafetyClass::ParallelBatch,
         "collab_send" => ToolSafetyClass::ParallelBatch,
         _ => ToolSafetyClass::ExclusiveSerial,
-    }
-}
-
-/// Returns `true` when invoking `tool_name` represents real execution / orchestration work that
-/// MUST be preceded by `window_attention(action="focus")` under the Kernel Attention Gate.
-/// Pure read/inspection/meta tools and casual chat remain completely unblocked.
-pub(super) fn tool_requires_window_focus(tool_name: &str, arguments: &Value) -> bool {
-    let action = arguments
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match tool_name {
-        "write" | "edit" | "apply_patch" | "pty" | "session_open" => true,
-        "bash" => !arguments
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(super::security::is_strictly_readonly_shell_command),
-        "hub_orchestrate" => action == "delegate",
-        "agent_foundry" => !matches!(action.as_str(), "" | "list" | "inspect"),
-        "capability_forge" => !matches!(action.as_str(), "" | "list"),
-        "credential" => match action.as_str() {
-            "" | "list" | "inspect" | "get" | "audit" | "request_input" | "prompt" | "ask" => false,
-            "http_request" | "request" | "call" | "http" => {
-                let method = arguments
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("GET")
-                    .trim()
-                    .to_ascii_uppercase();
-                !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
-            }
-            _ => true,
-        },
-        "collab_send" => action == "send",
-        _ => false,
     }
 }
 
@@ -291,8 +248,35 @@ pub(crate) fn scrub_sensitive_host_env_tokio(cmd: &mut tokio::process::Command) 
     }
 }
 
+/// Convert Git Bash / MSYS2 drive-letter paths (`/c/Users/...`, `/D/work/...`, `/c`)
+/// into Windows drive paths (`C:/Users/...`, `D:/work/...`, `C:/`).
+/// Returns `None` for ordinary relative paths or standard POSIX paths (`/usr/bin`, `/tmp`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn normalize_windows_msys_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'/' || !bytes[1].is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes.len() == 2 {
+        return Some(format!("{}:/", (bytes[1] as char).to_ascii_uppercase()));
+    }
+    if bytes[2] == b'/' {
+        let drive = (bytes[1] as char).to_ascii_uppercase();
+        let rest = &raw[3..];
+        return Some(format!("{drive}:/{rest}"));
+    }
+    None
+}
+
 pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
     let trimmed = raw.trim();
+    #[cfg(windows)]
+    let normalized_cow = normalize_windows_msys_path(trimmed)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(trimmed));
+    #[cfg(not(windows))]
+    let normalized_cow = std::borrow::Cow::Borrowed(trimmed);
+    let trimmed = normalized_cow.as_ref();
     let p = Path::new(trimmed);
     if p.is_absolute() {
         return p.to_path_buf();
@@ -1571,7 +1555,7 @@ pub fn resolve_host_shell() -> Result<ResolvedShell, String> {
 fn prepare_shell_command_arg(shell: &ResolvedShell, command: &str) -> String {
     match shell.kind {
         HostShellKind::PowerShell => format!(
-            "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{command}"
+            "$ProgressPreference = 'SilentlyContinue'; [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{command}"
         ),
         HostShellKind::PosixBash | HostShellKind::GitBash => command.to_owned(),
     }
@@ -1601,6 +1585,18 @@ fn apply_resolved_shell_env(
 ) {
     if shell.kind == HostShellKind::GitBash {
         cmd.env("CHERE_INVOKING", "1");
+        let has_override = |key: &str| {
+            extra_env.is_some_and(|map| map.keys().any(|k| k.eq_ignore_ascii_case(key)))
+        };
+        if !has_override("PYTHONUTF8") {
+            cmd.env("PYTHONUTF8", "1");
+        }
+        if !has_override("PYTHONIOENCODING") {
+            cmd.env("PYTHONIOENCODING", "utf-8");
+        }
+        if !has_override("LANG") {
+            cmd.env("LANG", "C.UTF-8");
+        }
     }
     if !shell.extra_path_dirs.is_empty() {
         let sep = if cfg!(windows) { ';' } else { ':' };
@@ -4109,26 +4105,6 @@ mod tests {
     }
 
     #[test]
-    fn readonly_bash_exempt_from_attention_focus_gate() {
-        assert!(!tool_requires_window_focus(
-            "bash",
-            &json!({ "command": "find . -name '*.rs'" })
-        ));
-        assert!(!tool_requires_window_focus(
-            "bash",
-            &json!({ "command": "git status --short" })
-        ));
-        assert!(tool_requires_window_focus(
-            "bash",
-            &json!({ "command": "cargo test" })
-        ));
-        assert!(tool_requires_window_focus(
-            "write",
-            &json!({ "path": "a.rs", "content": "x" })
-        ));
-    }
-
-    #[test]
     fn unbounded_read_caps_large_files_while_explicit_range_allows_larger_slices() {
         let dir = tempdir().unwrap();
         let large_log = dir.path().join("trace.log");
@@ -4860,8 +4836,34 @@ mod tests {
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         );
         let prepared = prepare_shell_command_arg(&winps, "git status");
+        assert!(prepared.contains("ProgressPreference"));
         assert!(prepared.contains("UTF8Encoding"));
         assert!(prepared.ends_with("\ngit status"));
+    }
+
+    #[test]
+    fn normalize_windows_msys_path_converts_git_bash_drive_paths_only() {
+        assert_eq!(
+            normalize_windows_msys_path("/c/Users/maxen/workspace/demo"),
+            Some("C:/Users/maxen/workspace/demo".to_owned())
+        );
+        assert_eq!(
+            normalize_windows_msys_path("/D/work/file.js"),
+            Some("D:/work/file.js".to_owned())
+        );
+        assert_eq!(
+            normalize_windows_msys_path("/c"),
+            Some("C:/".to_owned())
+        );
+        assert_eq!(
+            normalize_windows_msys_path("/c/"),
+            Some("C:/".to_owned())
+        );
+        // Must NOT mangle regular POSIX multi-char root paths or relative paths.
+        assert_eq!(normalize_windows_msys_path("/usr/bin/bash"), None);
+        assert_eq!(normalize_windows_msys_path("/tmp/foo"), None);
+        assert_eq!(normalize_windows_msys_path("src/calc.js"), None);
+        assert_eq!(normalize_windows_msys_path("C:/Users/maxen"), None);
     }
 
     #[test]

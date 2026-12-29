@@ -43,7 +43,7 @@ use unicode_width::UnicodeWidthStr;
 use astmora_core::{
     domain::{
         BoardDag, DagNodeStatus, HistoryRow, HubTask, HubTaskKind, HubTaskStatus, Schedule,
-        SessionKind, WindowAttention, MAIN_SESSION_ID,
+        SessionKind, MAIN_SESSION_ID,
     },
     llm::{ImageAttachment, LlmHub},
     runtime::{
@@ -368,7 +368,6 @@ struct TelemetrySnapshot {
     plugins: Vec<String>,
     forks: Vec<ForkRunRecord>,
     hub_tasks: Vec<HubTask>,
-    window_attention: Option<WindowAttention>,
     active_dags: Vec<BoardDag>,
     archived_dag_count: usize,
     schedules: Vec<Schedule>,
@@ -515,7 +514,6 @@ impl Screen {
                 plugins: Vec::new(),
                 forks: Vec::new(),
                 hub_tasks: Vec::new(),
-                window_attention: None,
                 active_dags: Vec::new(),
                 archived_dag_count: 0,
                 schedules: Vec::new(),
@@ -1738,10 +1736,6 @@ async fn refresh_telemetry(runtime: &Runtime, screen: &mut Screen) {
         .tasks()
         .list(None, None, None, 6)
         .unwrap_or_default();
-    screen.telemetry.window_attention = runtime
-        .board()
-        .get_attention(&screen.agent_id, &screen.session_id)
-        .ok();
     let board_owner = if screen.telemetry.is_hub {
         None
     } else {
@@ -3536,120 +3530,25 @@ async fn execute_slash_command(
                     } else {
                         Some(screen.agent_id.as_str())
                     };
-                    let att = runtime
-                        .board()
-                        .get_attention(&screen.agent_id, &screen.session_id)
-                        .ok();
                     let mut out = Vec::new();
-                    if let Some(a) = att {
-                        let focus = a
-                            .current_focus
-                            .as_ref()
-                            .map(|f| f.title.as_str())
-                            .unwrap_or("（空闲）");
+                    if let Ok(snap) = runtime.board_snapshot(scope) {
+                        let running: Vec<_> = snap.windows.iter().filter(|w| w.running).collect();
                         out.push(format!(
-                            "🎯 当前窗口注意力 ({}/{}): 正在做「{}」 · 挂起栈 {}",
-                            screen.agent_id,
-                            screen.session_id,
-                            focus,
-                            a.deferred_stack.len()
+                            "📊 运行状态：活跃窗口 {} · 待触发定时 {}",
+                            running.len(),
+                            snap.counts.upcoming_schedules
                         ));
-                        for (idx, item) in a.deferred_stack.iter().rev().enumerate() {
-                            out.push(format!("  └ #{} {}", idx + 1, item.title));
-                        }
-                    }
-                    if screen.session_id == MAIN_SESSION_ID {
-                        if let Ok(snap) = runtime.board_snapshot(scope) {
-                            out.push(format!(
-                                "🕸 主会话 DAG：活跃 {} · 已归档 {} · 定时 {}",
-                                snap.counts.active_dags,
-                                snap.counts.archived_dags,
-                                snap.counts.upcoming_schedules
-                            ));
-                            for dag in snap.active_dags.iter().take(4) {
-                                let done = dag
-                                    .nodes
-                                    .iter()
-                                    .filter(|n| n.status == DagNodeStatus::Completed)
-                                    .count();
-                                out.push(format!(
-                                    "  ◈ {} ({}) [{done}/{}]",
-                                    dag.title,
-                                    dag.id,
-                                    dag.nodes.len()
-                                ));
-                                for n in &dag.nodes {
-                                    let win = if n.window_session_id.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" @{}", n.window_session_id)
-                                    };
-                                    out.push(format!(
-                                        "    - [{}] {}{}",
-                                        n.status.as_str(),
-                                        n.title,
-                                        win
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    out.push("用法：`/board focus <事项>` | `/board done` | `/board clear` | `/board archive <dag_id>`".to_owned());
-                    screen.push_system(out.join("\n"));
-                }
-                "focus" | "switch" | "set" => {
-                    if tail.is_empty() {
-                        screen.push_error("用法：/board focus <当前正在做什么>");
-                    } else {
-                        match runtime.set_window_focus(
-                            &screen.agent_id,
-                            &screen.session_id,
-                            tail,
-                            None,
-                            None,
-                            None,
-                            None,
-                        ) {
-                            Ok(m) => {
-                                refresh_telemetry(runtime, screen).await;
-                                let extra = m
-                                    .pushed_previous
-                                    .as_ref()
-                                    .map(|p| format!("（原「{}」已压入挂起栈）", p.title))
-                                    .unwrap_or_default();
-                                screen.show_toast(format!("当前焦点：{tail}{extra}"));
-                            }
-                            Err(e) => screen.push_error(e.to_string()),
-                        }
-                    }
-                }
-                "done" | "complete" => {
-                    match runtime.complete_window_focus(
-                        &screen.agent_id,
-                        &screen.session_id,
-                        (!tail.is_empty()).then_some(tail),
-                        None,
-                    ) {
-                        Ok((m, _)) => {
-                            refresh_telemetry(runtime, screen).await;
-                            if let Some(next) = m.popped_next {
-                                screen.show_toast(format!("已完成，自动恢复挂起项：{}", next.title));
+                        for w in running.iter().take(6) {
+                            let label = if w.goal.trim().is_empty() {
+                                "运行中".to_owned()
                             } else {
-                                screen.show_toast("当前焦点已清空，窗口已空闲".to_owned());
-                            }
+                                w.goal.clone()
+                            };
+                            out.push(format!("  ● {}/{}: {}", w.agent_id, w.session_id, label));
                         }
-                        Err(e) => screen.push_error(e.to_string()),
                     }
-                }
-                "clear" => {
-                    match runtime.clear_window_attention(&screen.agent_id, &screen.session_id, None)
-                    {
-                        Ok(_) => {
-                            refresh_telemetry(runtime, screen).await;
-                            screen.show_toast("已清空本窗口焦点与挂起栈".to_owned());
-                        }
-                        Err(e) => screen.push_error(e.to_string()),
-                    }
+                    out.push("用法：`/board` 查看当前活跃窗口与待触发定时".to_owned());
+                    screen.push_system(out.join("\n"));
                 }
                 "archive" => {
                     if tail.is_empty() {

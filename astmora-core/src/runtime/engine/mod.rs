@@ -71,8 +71,7 @@ use crate::runtime::{
     tools::{
         allowed_memory_scopes, attach_path_ambiguity_warning_public, classify_tool_safety,
         execute_bash_streaming, execute_edit, execute_glob, execute_grep, execute_read,
-        execute_write, parse_write_memory_args, resolve_path, tool_requires_window_focus,
-        ToolExecutionOutput, ToolSafetyClass,
+        execute_write, parse_write_memory_args, resolve_path, ToolExecutionOutput, ToolSafetyClass,
     },
     trace::TraceCollector,
 };
@@ -98,7 +97,6 @@ pub(in crate::runtime) use helpers::{
     is_truncated_tool_call_error, resolve_max_output_tokens_for_model, resolve_turn_engine,
     BackgroundJobGuard, CollabTrace, MAX_COLLAB_HOPS,
 };
-pub(in crate::runtime) use turn_loop::LeanAutoFocusGuard;
 
 /// Explicit orthogonal kernel execution policy governing front/back plane separation,
 /// fork defaults, and local capability forging without coupling `astmora-core` to any
@@ -269,7 +267,6 @@ pub struct Runtime {
     runtime_policy: Arc<RwLock<RuntimePolicy>>,
     capability_plugin_enabled: Arc<AtomicBool>,
     disabled_plugins: Arc<RwLock<HashSet<String>>>,
-    strict_attention_gate: Arc<AtomicBool>,
     max_turn_tokens_override: Arc<AtomicU64>,
     pub(in crate::runtime) memory_embedder: Arc<RwLock<MemoryEmbedder>>,
     pub(in crate::runtime) memory_reranker: Arc<RwLock<MemoryReranker>>,
@@ -352,15 +349,6 @@ impl Runtime {
             .unwrap_or_else(|_| {
                 SharedMemoryStore::open_in_memory().expect("in-memory shared_memory")
             });
-        let strict_attention_default = std::env::var("ASTMORA_STRICT_ATTENTION")
-            .ok()
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                )
-            })
-            .unwrap_or(true);
         let loaded_policy = load_layered_project_policy(&workspace_root, true, true);
         for warn in &loaded_policy.warnings {
             tracing::warn!(error = %warn, "project security policy warning");
@@ -423,7 +411,6 @@ impl Runtime {
             runtime_policy,
             capability_plugin_enabled,
             disabled_plugins,
-            strict_attention_gate: Arc::new(AtomicBool::new(strict_attention_default)),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::from_env())),
             memory_reranker: Arc::new(RwLock::new(MemoryReranker::from_env())),
@@ -547,7 +534,6 @@ impl Runtime {
             runtime_policy,
             capability_plugin_enabled,
             disabled_plugins,
-            strict_attention_gate: Arc::new(AtomicBool::new(false)),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::disabled())),
             memory_reranker: Arc::new(RwLock::new(MemoryReranker::disabled())),
@@ -947,30 +933,6 @@ impl Runtime {
 
     pub fn shared_memory(&self) -> &SharedMemoryStore {
         &self.shared_memory
-    }
-
-    pub fn strict_attention_gate(&self) -> bool {
-        self.strict_attention_gate.load(Ordering::Acquire)
-    }
-
-    pub(super) fn is_attention_gate_exempt(
-        &self,
-        agent: &AgentConfig,
-        session: &HotSession,
-    ) -> bool {
-        // Every agent's dynamic back brain (`brain-ops`) is driven asynchronously by the
-        // directive bus / direct work dispatch and must never be blocked by manual focus gates.
-        // When `split_front_back_planes` is enabled, every agent's front brain (`main`) is also
-        // a lightweight conversation/triage surface exempt from manual focus gating.
-        crate::domain::is_hub_mind_session_id(&session.id)
-            || (agent.is_hub && session.kind == SessionKind::Fork)
-            || (session.kind == SessionKind::Main
-                && session.id == crate::domain::MAIN_SESSION_ID
-                && self.runtime_policy().split_front_back_planes)
-    }
-
-    pub fn set_strict_attention_gate(&self, enabled: bool) {
-        self.strict_attention_gate.store(enabled, Ordering::Release);
     }
 
     pub fn schedules(&self) -> &ScheduleStore {

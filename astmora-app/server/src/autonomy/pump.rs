@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use astmora_core::{
     domain::{
-        hub_mind_role_goal, HotSession, SessionEngine, SessionKind, SessionStatus, SharedSqlite,
+        HotSession, SessionEngine, SessionKind, SessionStatus, SharedSqlite,
         BRAIN_OPS_SESSION_ID, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     runtime::{Runtime, TurnRequest},
@@ -1897,10 +1897,6 @@ impl AutonomyKernel {
         let _ = self
             .inner
             .runtime
-            .clear_window_attention(&job.agent_id, &session_id, None);
-        let _ = self
-            .inner
-            .runtime
             .sessions()
             .close_and_remove(&job.agent_id, &session_id)
             .await;
@@ -2377,16 +2373,7 @@ impl AutonomyKernel {
             .sessions()
             .trim_entries_on_user_boundary(HUB_AGENT_ID, brain_sid, 12)
             .await;
-        let default_goal = hub_mind_role_goal(brain_sid);
-        let _ = self.inner.runtime.set_window_focus(
-            HUB_AGENT_ID,
-            brain_sid,
-            focus_title,
-            Some(default_goal),
-            None,
-            None,
-            None,
-        );
+        let _ = focus_title;
         let req = TurnRequest {
             agent_id: HUB_AGENT_ID.to_owned(),
             session_id: brain_sid.to_owned(),
@@ -2404,10 +2391,6 @@ impl AutonomyKernel {
             .sessions()
             .trim_entries_on_user_boundary(HUB_AGENT_ID, brain_sid, 12)
             .await;
-        let _ = self
-            .inner
-            .runtime
-            .clear_window_attention(HUB_AGENT_ID, brain_sid, None);
         Ok(outcome.content)
     }
 

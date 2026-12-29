@@ -23,7 +23,6 @@ import {
   deleteSchedule,
   getBoardSnapshot,
   getSessionContext,
-  mutateWindowAttention,
   type BoardSnapshot,
   type WindowAttentionView,
 } from '@/api'
@@ -138,8 +137,6 @@ export function ProcessBoardSplit({
   const [splitRatio, setSplitRatio] = useState<number | null>(readSplitRatio)
   const [activeTab, setActiveTab] = useState<BoardTab>('all')
   const [manualRefreshing, setManualRefreshing] = useState(false)
-  const [mutatingGoal, setMutatingGoal] = useState(false)
-  const [goalError, setGoalError] = useState<string | null>(null)
   const [cancelingScheduleId, setCancelingScheduleId] = useState<string | null>(null)
 
   const splitRef = useRef<HTMLDivElement | null>(null)
@@ -147,10 +144,9 @@ export function ProcessBoardSplit({
 
   const normSid = normalizeBoardSession(agentId, sessionId)
 
-  // Reset per-window transient filter and error state when switching agent/window.
+  // Reset per-window transient filter state when switching agent/window.
   useEffect(() => {
     setActiveTab('all')
-    setGoalError(null)
   }, [agentId, normSid])
 
   const boardQuery = useQuery({
@@ -208,15 +204,11 @@ export function ProcessBoardSplit({
           !(
             w.agent_id === agentId &&
             normalizeBoardSession(w.agent_id, w.session_id) === normSid
-          ) &&
-          (w.current_focus || w.deferred_stack.length > 0 || w.running),
+          ) && w.running,
       )
     : []
 
-  const focus = currentWindow?.current_focus ?? null
-  const activeGoalText = focus?.title || currentWindow?.goal?.trim() || ''
-  const stack = currentWindow?.deferred_stack ?? []
-  const reversedStack = [...stack].reverse()
+  const activeGoalText = currentWindow?.goal?.trim() || ''
   const allAgentTasks: WorkTaskListItem[] = isMainSession ? (tasksQuery.data?.items ?? []) : []
   const activeTasks = allAgentTasks.filter(
     (t) => t.status !== 'done' && t.status !== 'cancelled',
@@ -226,7 +218,7 @@ export function ProcessBoardSplit({
 
   const inProgressCount =
     (activeGoalText ? 1 : 0) + activeTasks.length + otherBusyWindows.length
-  const pendingCount = stack.length + schedules.length
+  const pendingCount = schedules.length
 
   const budget = ctxQuery.data?.budget
   const ratio = budget ? Math.max(0, Math.min(1, budget.usageRatio)) : 0
@@ -248,62 +240,6 @@ export function ProcessBoardSplit({
     void queryClient.invalidateQueries({ queryKey: ['board-work-tasks', agentId] })
     void queryClient.invalidateQueries({ queryKey: ['schedules'] })
     void queryClient.invalidateQueries({ queryKey: ['triggers'] })
-  }
-
-  const handleSetGoal = async (rawTitle: string) => {
-    const title = rawTitle.trim()
-    if (!title || mutatingGoal) return
-    setMutatingGoal(true)
-    setGoalError(null)
-    try {
-      await mutateWindowAttention({
-        agent_id: agentId,
-        session_id: normSid,
-        action: 'focus',
-        title,
-      })
-      invalidateBoard()
-    } catch (err) {
-      setGoalError((err as Error).message)
-    } finally {
-      setMutatingGoal(false)
-    }
-  }
-
-  const handleCompleteGoal = async () => {
-    if (mutatingGoal) return
-    setMutatingGoal(true)
-    setGoalError(null)
-    try {
-      await mutateWindowAttention({
-        agent_id: agentId,
-        session_id: normSid,
-        action: 'complete',
-      })
-      invalidateBoard()
-    } catch (err) {
-      setGoalError((err as Error).message)
-    } finally {
-      setMutatingGoal(false)
-    }
-  }
-
-  const handleClearGoals = async () => {
-    if (mutatingGoal) return
-    setMutatingGoal(true)
-    setGoalError(null)
-    try {
-      await mutateWindowAttention({
-        agent_id: agentId,
-        session_id: normSid,
-        action: 'clear_all',
-      })
-      invalidateBoard()
-    } catch (err) {
-      setGoalError((err as Error).message)
-    } finally {
-      setMutatingGoal(false)
-    }
   }
 
   const handleCancelSchedule = async (id: string) => {
@@ -369,23 +305,19 @@ export function ProcessBoardSplit({
   const hasTaskListItems =
     activeTasks.length > 0 ||
     otherBusyWindows.length > 0 ||
-    reversedStack.length > 0 ||
     schedules.length > 0 ||
     completedTasks.length > 0
   const hasResizableTasks = hasTrajectoryPane && hasTaskListItems
 
-  const allTabCount =
-    activeTasks.length + stack.length + otherBusyWindows.length + schedules.length
+  const allTabCount = activeTasks.length + otherBusyWindows.length + schedules.length
   const plansTabCount = activeTasks.length + otherBusyWindows.length + completedTasks.length
 
   const showPlans = !isMainSession ? false : activeTab === 'all' || activeTab === 'plans'
-  const showStack = activeTab === 'all'
   const showSchedules = isMainSession && (activeTab === 'all' || activeTab === 'schedules')
 
   const hasVisibleActiveRows =
     (showPlans &&
       (activeTasks.length > 0 || otherBusyWindows.length > 0 || completedTasks.length > 0)) ||
-    (showStack && reversedStack.length > 0) ||
     (showSchedules && schedules.length > 0)
 
   const topPaneStyle = !hasResizableTasks
@@ -531,62 +463,24 @@ export function ProcessBoardSplit({
           </div>
         </div>
 
-            {/* Layer 2: Current Goal Spotlight (auto-displayed when present) */}
+            {/* Layer 2: Active Fork Goal Spotlight (read-only live window goal) */}
             {activeGoalText ? (
               <div className="shrink-0 px-2.5 pb-2.5">
                 <div className="rounded-xl border border-border/80 bg-card/85 p-2.5 shadow-2xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-1.5 py-px text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
-                        <Star
-                          size={10}
-                          className="fill-amber-500 text-amber-500 dark:fill-amber-400 dark:text-amber-400"
-                        />
-                        <span>当前目标</span>
-                      </span>
-                      {focus?.started_at ? (
-                        <span className="truncate font-mono text-[10px] text-muted-foreground">
-                          始于 {formatClock(focus.started_at)}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      {focus ? (
-                        <button
-                          type="button"
-                          disabled={mutatingGoal}
-                          onClick={() => void handleCompleteGoal()}
-                          title="手动标记当前目标为已完成"
-                          className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-background/80 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-status-online/50 hover:bg-status-online/12 hover:text-status-online disabled:opacity-45"
-                        >
-                          <Check size={10.5} strokeWidth={2.2} />
-                          <span>标记完成</span>
-                        </button>
-                      ) : null}
-                      {!hasTaskListItems && (focus || stack.length > 0) ? (
-                        <button
-                          type="button"
-                          disabled={mutatingGoal}
-                          onClick={() => void handleClearGoals()}
-                          className="rounded-md px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-45"
-                        >
-                          清空
-                        </button>
-                      ) : null}
-                    </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-1.5 py-px text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                      <Star
+                        size={10}
+                        className="fill-amber-500 text-amber-500 dark:fill-amber-400 dark:text-amber-400"
+                      />
+                      <span>窗口目标</span>
+                    </span>
                   </div>
-
                   <p className="mt-1.5 text-[12.5px] font-medium leading-snug text-foreground">
                     {activeGoalText}
                   </p>
-                  {goalError ? (
-                    <p className="mt-1 text-[10.5px] text-destructive">{goalError}</p>
-                  ) : null}
                 </div>
               </div>
-            ) : goalError ? (
-              <p className="shrink-0 px-2.5 pb-1.5 text-[10.5px] text-destructive">{goalError}</p>
             ) : null}
 
             {/* Layer 3: Dynamic Task Area (Only rendered when there are tasks/plans/schedules) */}
@@ -604,7 +498,7 @@ export function ProcessBoardSplit({
                       />
                       <FilterPillTab
                         active={activeTab === 'plans'}
-                        label="计划"
+                        label="任务"
                         count={plansTabCount}
                         tone="running"
                         onClick={() => setActiveTab('plans')}
@@ -617,17 +511,6 @@ export function ProcessBoardSplit({
                         onClick={() => setActiveTab('schedules')}
                       />
                     </div>
-
-                    {focus || stack.length > 0 ? (
-                      <button
-                        type="button"
-                        disabled={mutatingGoal}
-                        onClick={() => void handleClearGoals()}
-                        className="shrink-0 text-[10.5px] text-muted-foreground transition-colors hover:text-destructive disabled:opacity-45"
-                      >
-                        清空目标
-                      </button>
-                    ) : null}
                   </div>
                 ) : null}
 
@@ -702,68 +585,13 @@ export function ProcessBoardSplit({
                                   <ArrowRight size={9.5} />
                                 </span>
                                 <span className="truncate text-[12px] text-foreground/95">
-                                  {win.current_focus?.title || win.goal || win.agent_name}
+                                  {win.goal || win.agent_name}
                                 </span>
                               </span>
                               <span className="shrink-0 text-[11px] font-medium text-status-running">
                                 {win.running ? '运行中' : win.agent_name}
                               </span>
                             </button>
-                          ))}
-                        </div>
-                      ) : null}
-
-                      {/* Pending / Deferred Goals */}
-                      {showStack && reversedStack.length > 0 ? (
-                        <div className="space-y-1">
-                          <GroupDivider
-                            label="待续目标"
-                            action={
-                              !isMainSession && (focus || stack.length > 0) ? (
-                                <button
-                                  type="button"
-                                  disabled={mutatingGoal}
-                                  onClick={() => void handleClearGoals()}
-                                  className="shrink-0 text-[10.5px] text-muted-foreground transition-colors hover:text-destructive disabled:opacity-45"
-                                >
-                                  清空目标
-                                </button>
-                              ) : undefined
-                            }
-                          />
-                          {reversedStack.map((item, idx) => (
-                            <div
-                              key={item.id}
-                              className="group flex items-center justify-between gap-2 rounded-lg px-1.5 py-1 transition-colors hover:bg-menu-hover/65"
-                            >
-                              <span className="flex min-w-0 flex-1 items-center gap-2">
-                                <span className="size-1.5 shrink-0 rounded-full bg-orange-500 dark:bg-orange-400" />
-                                <span className="inline-flex size-4 shrink-0 items-center justify-center rounded-[5px] border border-orange-500/55 dark:border-orange-400/55" />
-                                <span className="truncate text-[12px] text-foreground/95">
-                                  {item.title}
-                                </span>
-                              </span>
-
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={mutatingGoal}
-                                  onClick={() => void handleSetGoal(item.title)}
-                                  className="inline-flex rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 opacity-0 transition-opacity hover:bg-amber-500/25 focus-visible:opacity-100 group-hover:opacity-100 dark:text-amber-300"
-                                >
-                                  切换
-                                </button>
-                                <span
-                                  className={`text-[11px] font-medium tabular-nums ${
-                                    idx === 0
-                                      ? 'text-orange-600 dark:text-orange-400'
-                                      : 'text-muted-foreground'
-                                  }`}
-                                >
-                                  {idx === 0 ? '下一个' : `#${idx + 1}`}
-                                </span>
-                              </div>
-                            </div>
                           ))}
                         </div>
                       ) : null}

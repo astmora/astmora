@@ -81,6 +81,19 @@ impl TaskCenterService {
                 tracing::warn!(%err, "task center legacy migration encountered error");
             }
         }
+        let ready_wt = svc.ready_worktree_ids();
+        match svc.0.store.recover_stale_running_tasks(15, &ready_wt) {
+            Ok(count) if count > 0 => {
+                tracing::info!(
+                    recovered = count,
+                    "task center recovered stale running tasks/steps on startup"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%err, "task center stale running task recovery failed");
+            }
+        }
         Ok(svc)
     }
 

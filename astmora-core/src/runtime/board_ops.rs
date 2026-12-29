@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::domain::{
     AgentConfig, AttentionItem, AttentionMutation, BoardDag, CreateDagNodeSpec, CreateDagRequest,
-    DagNodeMutation, DagNodeStatus, DagStatus, DomainError, HotSession, Schedule, SessionKind,
-    WindowAttention, MAIN_SESSION_ID,
+    DagNodeMutation, DagNodeStatus, DagStatus, DomainError, Schedule, WindowAttention,
+    MAIN_SESSION_ID,
 };
 
 use super::{
@@ -99,36 +99,14 @@ impl Runtime {
             .map(|a| (a.id.clone(), a.display_name().to_owned()))
             .collect();
 
-        let stored_attentions = self.board.list_attentions(agent_clean, false)?;
-        let mut att_map: HashMap<(String, String), WindowAttention> = stored_attentions
-            .into_iter()
-            .map(|w| ((w.agent_id.clone(), w.session_id.clone()), w))
-            .collect();
-
         let forks = self.list_forks(agent_clean);
         let mut windows_map: HashMap<(String, String), WindowAttentionView> = HashMap::new();
+        let now = Utc::now();
 
-        // Stale idle attention TTL: any non-running, non-DAG window whose attention has not been
-        // touched for over 2 hours (e.g. orphaned after a crash/restart or engine switch) is
-        // automatically pruned on snapshot read so finished goals never linger forever.
-        let stale_idle_cutoff = Utc::now() - chrono::Duration::hours(2);
-
-        // 1. Always include each agent's Main window.
+        // 1. Always include each agent's Main window with live in-memory running state.
         for cfg in &agents_list {
             let key = (cfg.id.clone(), MAIN_SESSION_ID.to_owned());
-            let mut att = att_map
-                .remove(&key)
-                .unwrap_or_else(|| WindowAttention::empty(&cfg.id, MAIN_SESSION_ID));
             let running = self.is_session_active(&cfg.id, MAIN_SESSION_ID);
-            let linked_to_dag = att
-                .current_focus
-                .as_ref()
-                .and_then(|f| f.dag_id.as_ref())
-                .is_some();
-            if !running && !att.is_idle() && !linked_to_dag && att.updated_at < stale_idle_cutoff {
-                let _ = self.board.clear_attention(&cfg.id, MAIN_SESSION_ID);
-                att = WindowAttention::empty(&cfg.id, MAIN_SESSION_ID);
-            }
             windows_map.insert(
                 key,
                 WindowAttentionView {
@@ -138,24 +116,19 @@ impl Runtime {
                     session_kind: "main".to_owned(),
                     running,
                     goal: String::new(),
-                    current_focus: att.current_focus,
-                    deferred_stack: att.deferred_stack,
-                    updated_at: att.updated_at,
+                    current_focus: None,
+                    deferred_stack: Vec::new(),
+                    updated_at: now,
                 },
             );
         }
 
-        // 2. Include live running forks (plus any recently finished fork that still holds attention).
+        // 2. Include live running forks with their real task goal.
         for fork in &forks {
-            let key = (fork.agent_id.clone(), fork.session_id.clone());
-            let att = att_map.remove(&key);
-            let is_running = fork.status == ForkRunStatus::Running;
-            let has_att = att.as_ref().is_some_and(|a| !a.is_idle());
-            if !is_running && !has_att {
+            if fork.status != ForkRunStatus::Running {
                 continue;
             }
-            let att =
-                att.unwrap_or_else(|| WindowAttention::empty(&fork.agent_id, &fork.session_id));
+            let key = (fork.agent_id.clone(), fork.session_id.clone());
             let agent_name = agent_names
                 .get(&fork.agent_id)
                 .cloned()
@@ -167,64 +140,16 @@ impl Runtime {
                     agent_name,
                     session_id: fork.session_id.clone(),
                     session_kind: "fork".to_owned(),
-                    running: is_running,
+                    running: true,
                     goal: fork.goal.clone(),
-                    current_focus: att.current_focus,
-                    deferred_stack: att.deferred_stack,
-                    updated_at: att.updated_at,
+                    current_focus: None,
+                    deferred_stack: Vec::new(),
+                    updated_at: fork.started_at,
                 },
             );
         }
 
-        // 3. Include any other non-idle window with stored attention (e.g. background or custom session).
-        // Prune dead ephemeral background sessions (`bg-*`, `compact-*`) so crashed/restarted
-        // gatekeeper/cron/compact workers do not linger as zombie parallel windows.
-        for (key, att) in att_map {
-            if att.is_idle() {
-                continue;
-            }
-            let running = self.is_session_active(&att.agent_id, &att.session_id);
-            let linked_to_dag = att
-                .current_focus
-                .as_ref()
-                .and_then(|f| f.dag_id.as_ref())
-                .is_some();
-            if !running
-                && (crate::domain::is_ephemeral_board_session_id(&att.session_id)
-                    || (!linked_to_dag && att.updated_at < stale_idle_cutoff))
-            {
-                let _ = self.board.clear_attention(&att.agent_id, &att.session_id);
-                continue;
-            }
-            let agent_name = agent_names
-                .get(&att.agent_id)
-                .cloned()
-                .unwrap_or_else(|| att.agent_id.clone());
-            let kind = if att.session_id == MAIN_SESSION_ID {
-                "main"
-            } else if att.session_id.starts_with("fork-") {
-                "fork"
-            } else {
-                "background"
-            };
-            windows_map.insert(
-                key,
-                WindowAttentionView {
-                    agent_id: att.agent_id,
-                    agent_name,
-                    session_id: att.session_id,
-                    session_kind: kind.to_owned(),
-                    running,
-                    goal: String::new(),
-                    current_focus: att.current_focus,
-                    deferred_stack: att.deferred_stack,
-                    updated_at: att.updated_at,
-                },
-            );
-        }
-
-        // 3b. Surface in-memory live turns that have no persisted (non-idle) `WindowAttention`
-        // yet, so real `chat-*` / background windows are never under-reported.
+        // 3. Surface any other live in-memory turns (`chat-*`, `bg-*`, etc.).
         for (agent_id, session_id) in self.active_session_keys(agent_clean) {
             let key = (agent_id.clone(), session_id.clone());
             if windows_map.contains_key(&key) {
@@ -252,19 +177,17 @@ impl Runtime {
                     goal: String::new(),
                     current_focus: None,
                     deferred_stack: Vec::new(),
-                    updated_at: Utc::now(),
+                    updated_at: now,
                 },
             );
         }
 
         let mut windows: Vec<WindowAttentionView> = windows_map.into_values().collect();
-        // Sort: main windows first (Hub first), then busy windows, then newest updated.
+        // Sort: Hub main first, then active running windows, then main windows, then newest.
         windows.sort_by(|a, b| {
-            let a_busy = a.current_focus.is_some() || a.running || !a.deferred_stack.is_empty();
-            let b_busy = b.current_focus.is_some() || b.running || !b.deferred_stack.is_empty();
             (b.agent_id == crate::domain::HUB_AGENT_ID && b.session_kind == "main")
                 .cmp(&(a.agent_id == crate::domain::HUB_AGENT_ID && a.session_kind == "main"))
-                .then_with(|| b_busy.cmp(&a_busy))
+                .then_with(|| b.running.cmp(&a.running))
                 .then_with(|| (b.session_kind == "main").cmp(&(a.session_kind == "main")))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
@@ -282,11 +205,8 @@ impl Runtime {
             .unwrap_or_default();
         schedules.sort_by_key(|s| s.next_fire_at);
 
-        let busy_windows = windows
-            .iter()
-            .filter(|w| w.current_focus.is_some() || w.running)
-            .count();
-        let suspended_total: usize = windows.iter().map(|w| w.deferred_stack.len()).sum();
+        let busy_windows = windows.iter().filter(|w| w.running).count();
+        let suspended_total = 0;
         let running_nodes: usize = active_dags
             .iter()
             .flat_map(|d| d.nodes.iter())
@@ -636,97 +556,6 @@ impl Runtime {
         Ok(deleted)
     }
 
-    // -------------------------------------------------------------------------
-    // Native Tool Executors (`window_attention` + Main-Session-Only `dag_board`)
-    // -------------------------------------------------------------------------
-
-    pub(in crate::runtime) fn exec_window_attention(
-        &self,
-        agent: &AgentConfig,
-        session_id: &str,
-        args: &Value,
-        events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
-    ) -> ToolExecutionOutput {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("get")
-            .trim()
-            .to_ascii_lowercase();
-
-        match action.as_str() {
-            "get" | "status" => match self.board.get_attention(&agent.id, session_id) {
-                Ok(state) => ToolExecutionOutput::ok_json(json!({
-                    "ok": true,
-                    "action": "get",
-                    "attention": state,
-                })),
-                Err(e) => ToolExecutionOutput::err(e.to_string()),
-            },
-            "focus" | "set" | "switch" => {
-                let Some(title) = args
-                    .get("title")
-                    .or_else(|| args.get("task"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err(
-                        "`window_attention(action=\"focus\")` requires `title`",
-                    );
-                };
-                let detail = args.get("detail").and_then(Value::as_str);
-                let dag_id = args.get("dag_id").and_then(Value::as_str);
-                let dag_node_id = args.get("dag_node_id").and_then(Value::as_str);
-                match self.set_window_focus(
-                    &agent.id,
-                    session_id,
-                    title,
-                    detail,
-                    dag_id,
-                    dag_node_id,
-                    events,
-                ) {
-                    Ok(mut_res) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": if mut_res.pushed_previous.is_some() { "switched" } else { "focused" },
-                        "attention": mut_res.state,
-                        "pushed_previous": mut_res.pushed_previous,
-                    })),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "complete" | "clear" | "done" => {
-                let summary = args
-                    .get("summary")
-                    .or_else(|| args.get("result_summary"))
-                    .and_then(Value::as_str);
-                match self.complete_window_focus(&agent.id, session_id, summary, events) {
-                    Ok((mut_res, dag_update)) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": "complete",
-                        "attention": mut_res.state,
-                        "completed": mut_res.completed,
-                        "resumed_next": mut_res.popped_next,
-                        "dag_update": dag_update,
-                    })),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "clear_all" => match self.clear_window_attention(&agent.id, session_id, events) {
-                Ok(state) => ToolExecutionOutput::ok_json(json!({
-                    "ok": true,
-                    "action": "clear_all",
-                    "attention": state,
-                })),
-                Err(e) => ToolExecutionOutput::err(e.to_string()),
-            },
-            other => ToolExecutionOutput::err(format!(
-                "unknown window_attention action `{other}` (expected get|focus|switch|complete|clear_all)"
-            )),
-        }
-    }
-
     /// Open a local HTML project, localhost dev server, or web URL inside the user's built-in
     /// Astmora Workbench Browser panel (streams `RuntimeEvent::BrowserOpen` to all connected clients).
     pub(in crate::runtime) fn exec_workbench_browser(
@@ -857,271 +686,14 @@ impl Runtime {
         }))
     }
 
-    pub(in crate::runtime) fn exec_dag_board(
-        &self,
-        agent: &AgentConfig,
-        session: &HotSession,
-        args: &Value,
-        events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
-    ) -> ToolExecutionOutput {
-        if session.kind != SessionKind::Main {
-            return ToolExecutionOutput::err(
-                "`dag_board` is only available on Main sessions; sub-windows only manage `window_attention`.",
-            );
-        }
-
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("list")
-            .trim()
-            .to_ascii_lowercase();
-
-        match action.as_str() {
-            "list" | "snapshot" => {
-                let scope_all = args
-                    .get("all_agents")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(agent.is_hub);
-                let owner = if scope_all {
-                    None
-                } else {
-                    Some(agent.id.as_str())
-                };
-                match self.board_snapshot(owner) {
-                    Ok(snap) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": "list",
-                        "board": snap,
-                    })),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "create" => {
-                let Some(title) = args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("`dag_board(action=\"create\")` requires `title`");
-                };
-                let raw_nodes: Vec<crate::runtime::wave_scheduler::PlanDagNodeInput> = args
-                    .get("nodes")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                if raw_nodes.is_empty() {
-                    return ToolExecutionOutput::err(
-                        "`dag_board(action=\"create\")` requires non-empty `nodes` array",
-                    );
-                }
-                let parsed =
-                    crate::runtime::wave_scheduler::parse_plan_node_specs(&raw_nodes, false);
-                let nodes: Vec<CreateDagNodeSpec> =
-                    parsed.iter().map(|(s, _)| s.clone()).collect();
-                match self.create_dag(
-                    CreateDagRequest {
-                        id: None,
-                        title: title.to_owned(),
-                        detail: args
-                            .get("detail")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        owner_agent_id: agent.id.clone(),
-                        session_id: session.id.clone(),
-                        nodes,
-                    },
-                    events,
-                ) {
-                    Ok(dag) => {
-                        for (node, (_, meta)) in dag.nodes.iter().zip(parsed.iter()) {
-                            let _ = self.board.set_dag_node_plan_meta(&dag.id, &node.id, meta);
-                        }
-                        let final_dag = self.board.get_dag(&dag.id).ok().flatten().unwrap_or(dag);
-                        ToolExecutionOutput::ok_json(json!({
-                            "ok": true,
-                            "action": "create",
-                            "dag": final_dag,
-                        }))
-                    }
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "add_node" => {
-                let Some(dag_id) = args
-                    .get("dag_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: dag_id");
-                };
-                let Some(title) = args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: title");
-                };
-                let depends_on = string_vec_arg(args, "depends_on").unwrap_or_default();
-                match self.add_dag_node(
-                    dag_id,
-                    CreateDagNodeSpec {
-                        id: args
-                            .get("node_id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        title: title.to_owned(),
-                        detail: args
-                            .get("detail")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        depends_on,
-                    },
-                    events,
-                ) {
-                    Ok(dag) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": "add_node",
-                        "dag": dag,
-                    })),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "start_node" => {
-                let Some(dag_id) = args
-                    .get("dag_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: dag_id");
-                };
-                let Some(node_id) = args
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: node_id");
-                };
-                let win_agent = args
-                    .get("window_agent_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&agent.id);
-                let win_session = args
-                    .get("window_session_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&session.id);
-                match self.start_dag_node(dag_id, node_id, win_agent, win_session, events) {
-                    Ok(Some(m)) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": "start_node",
-                        "mutation": m,
-                    })),
-                    Ok(None) => ToolExecutionOutput::err(format!(
-                        "DAG or node not found: {dag_id}/{node_id}"
-                    )),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "complete_node" | "fail_node" => {
-                let Some(dag_id) = args
-                    .get("dag_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: dag_id");
-                };
-                let Some(node_id) = args
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: node_id");
-                };
-                let status = if action == "fail_node" {
-                    DagNodeStatus::Failed
-                } else {
-                    DagNodeStatus::Completed
-                };
-                let summary = args
-                    .get("result_summary")
-                    .or_else(|| args.get("summary"))
-                    .and_then(Value::as_str);
-                match self.finish_dag_node(dag_id, node_id, status, summary, events) {
-                    Ok(Some(m)) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": action,
-                        "mutation": m,
-                    })),
-                    Ok(None) => ToolExecutionOutput::err(format!(
-                        "DAG or node not found: {dag_id}/{node_id}"
-                    )),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "archive" => {
-                let Some(dag_id) = args
-                    .get("dag_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: dag_id");
-                };
-                match self.archive_dag(dag_id, events) {
-                    Ok(Some(dag)) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": "archive",
-                        "dag": dag,
-                    })),
-                    Ok(None) => ToolExecutionOutput::err(format!("DAG not found: {dag_id}")),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            "delete" => {
-                let Some(dag_id) = args
-                    .get("dag_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return ToolExecutionOutput::err("missing required parameter: dag_id");
-                };
-                match self.delete_dag(dag_id, events) {
-                    Ok(true) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": "delete",
-                        "deleted": true,
-                        "dag_id": dag_id,
-                    })),
-                    Ok(false) => ToolExecutionOutput::err(format!("DAG not found: {dag_id}")),
-                    Err(e) => ToolExecutionOutput::err(e.to_string()),
-                }
-            }
-            other => ToolExecutionOutput::err(format!(
-                "unknown dag_board action `{other}` (expected list|create|add_node|start_node|complete_node|fail_node|archive|delete)"
-            )),
-        }
-    }
-
     /// Build a compact KV-cache-safe `<board-state>` tail digest (Main/Background sessions only):
     /// - Hub Roster (if Hub)
-    /// - Window Attention (`current_focus` + LIFO `deferred_stack`)
-    /// - Active DAGs (with executing window & start/end status)
+    /// - Running parallel windows (if any)
     /// - Next upcoming schedules
     pub(super) fn build_turn_board_and_roster_digest(
         &self,
         agent: &AgentConfig,
-        session_id: &str,
+        _session_id: &str,
     ) -> Option<String> {
         let mode = self.board_context_mode();
         match mode {
@@ -1176,67 +748,28 @@ impl Runtime {
             }
         }
 
-        if let Ok(att) = self.board.get_attention(&agent.id, session_id) {
-            if !att.is_idle() {
-                let mut lines = Vec::new();
-                if let Some(f) = &att.current_focus {
-                    lines.push(format!("- 当前焦点：{}", compact_one_line(&f.title, 80)));
-                }
-                if !att.deferred_stack.is_empty() {
-                    let queued: Vec<String> = att
-                        .deferred_stack
-                        .iter()
-                        .rev()
-                        .take(5)
-                        .map(|i| compact_one_line(&i.title, 48))
-                        .collect();
-                    lines.push(format!(
-                        "- 挂起待续（LIFO 栈顶优先，{} 项）：{}",
-                        att.deferred_stack.len(),
-                        queued.join(" -> ")
-                    ));
-                }
-                sections.push(format!("### Window Attention\n{}", lines.join("\n")));
-            }
-        }
-
         let agent_scope = if agent.is_hub {
             None
         } else {
             Some(agent.id.as_str())
         };
         if let Ok(snap) = self.board_snapshot(agent_scope) {
-            if !snap.active_dags.is_empty() {
-                let mut lines = Vec::new();
-                for dag in snap.active_dags.iter().take(3) {
-                    let done_n = dag
-                        .nodes
-                        .iter()
-                        .filter(|n| n.status.is_terminal_success())
-                        .count();
-                    lines.push(format!(
-                        "- DAG `{}` ({}): {}/{} 已结束",
-                        dag.id,
-                        compact_one_line(&dag.title, 60),
-                        done_n,
-                        dag.nodes.len()
-                    ));
-                    for n in dag.nodes.iter().take(8) {
-                        let win = if n.window_session_id.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            format!("{}:{}", n.window_agent_id, n.window_session_id)
-                        };
-                        lines.push(format!(
-                            "  - [{}] `{}` (win={}): {}",
-                            n.status.as_str(),
-                            n.id,
-                            win,
-                            compact_one_line(&n.title, 60)
-                        ));
-                    }
-                }
-                sections.push(format!("### Active DAGs\n{}", lines.join("\n")));
+            let live_forks: Vec<String> = snap
+                .windows
+                .iter()
+                .filter(|w| w.running && w.session_kind != "main")
+                .take(4)
+                .map(|w| {
+                    let g = if w.goal.trim().is_empty() {
+                        "后台运行中".to_owned()
+                    } else {
+                        compact_one_line(&w.goal, 60)
+                    };
+                    format!("- `{}:{}`: {}", w.agent_id, w.session_id, g)
+                })
+                .collect();
+            if !live_forks.is_empty() {
+                sections.push(format!("### Active Windows\n{}", live_forks.join("\n")));
             }
             if !snap.schedules.is_empty() {
                 let sched_lines: Vec<String> = snap
@@ -1265,17 +798,6 @@ impl Runtime {
             ))
         }
     }
-}
-
-fn string_vec_arg(args: &Value, key: &str) -> Option<Vec<String>> {
-    args.get(key).and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    })
 }
 
 pub(super) fn compact_one_line(raw: &str, max_chars: usize) -> String {

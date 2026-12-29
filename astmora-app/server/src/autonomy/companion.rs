@@ -921,7 +921,6 @@ pub async fn run_companion_outreach(
         tracing::warn!(budget_secs = bg_turn_budget_secs, "bg turn hit budget wall");
         let _ = runtime.stop(HUB_AGENT_ID, &temp_sid);
     }
-    let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
     let _ = runtime
         .sessions()
         .close_and_remove(HUB_AGENT_ID, &temp_sid)

@@ -252,7 +252,6 @@ async fn runtime_codemode_respects_readonly_policy_and_runs_parallel_batch() {
         mode: PermissionMode::ReadOnly,
         ..SecurityPolicy::default()
     });
-    rt.set_strict_attention_gate(false);
 
     let mut agent = AgentConfig::default_hub();
     agent.id = "coder".into();

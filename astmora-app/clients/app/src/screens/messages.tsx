@@ -1441,10 +1441,8 @@ export function Messages({
         w.agent_id === chatAgentId &&
         normalizeBoardSession(w.agent_id, w.session_id) === normBoardSid,
     )
-    const goalText = currentWindow?.current_focus?.title || currentWindow?.goal?.trim() || ''
-    const pendingCount =
-      (currentWindow?.deferred_stack.length ?? 0) +
-      (isMainSession ? (chatBoard.data?.schedules.length ?? 0) : 0)
+    const goalText = currentWindow?.goal?.trim() || ''
+    const pendingCount = isMainSession ? (chatBoard.data?.schedules.length ?? 0) : 0
     const budget = chatContext.data?.budget
     const pct = budget ? Math.round(Math.max(0, Math.min(1, budget.usageRatio)) * 100) : null
     const title = [

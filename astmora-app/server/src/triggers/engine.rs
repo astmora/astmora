@@ -766,7 +766,6 @@ impl TriggerEngine {
                 )
                 .await;
 
-                let _ = self.inner.runtime.clear_window_attention(&cfg.agent_id, &sid, None);
                 let _ = self
                     .inner
                     .runtime

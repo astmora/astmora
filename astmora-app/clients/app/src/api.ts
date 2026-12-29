@@ -3445,7 +3445,7 @@ export type BoardScheduleItem = {
 
 export type BoardCounts = {
   busy_windows: number
-  suspended_total: number
+  suspended_total?: number
   upcoming_schedules: number
 }
 
@@ -3463,28 +3463,6 @@ export async function getBoardSnapshot(params?: { agent?: string }): Promise<Boa
   const response = await fetch(apiUrl(`/api/board${suffix}`), { headers: jsonHeaders })
   if (!response.ok) throw new Error(await readError(response, '读取会话状态失败'))
   return (await response.json()) as BoardSnapshot
-}
-
-export async function mutateWindowAttention(payload: {
-  agent_id?: string
-  session_id?: string
-  action: 'focus' | 'switch' | 'complete' | 'clear_all'
-  title?: string
-  detail?: string
-  summary?: string
-}): Promise<{ ok: boolean; action: string; attention: unknown; resumed_next?: AttentionItem | null }> {
-  const response = await fetch(apiUrl('/api/board/attention'), {
-    method: 'POST',
-    headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  if (!response.ok) throw new Error(await readError(response, '更新窗口注意力失败'))
-  return (await response.json()) as {
-    ok: boolean
-    action: string
-    attention: unknown
-    resumed_next?: AttentionItem | null
-  }
 }
 
 export type BrowserOpenEvent = {
@@ -3575,7 +3553,7 @@ type WatchOptions = {
   onApproval?: () => void
   /** Fired when an agent requests the user to fill in a missing external credential. */
   onCredentialRequest?: () => void
-  /** Fired when the unified Window Attention / DAG / Schedule board changes. */
+  /** Fired when the live board (running windows / schedules) changes. */
   onBoard?: () => void
   /** Fired when an Agent opens a URL or local HTML preview in the built-in Workbench Browser. */
   onBrowserOpen?: (ev: BrowserOpenEvent) => void

@@ -2154,7 +2154,6 @@ fn files_schedules_and_ops_routes() -> Router<AppState> {
         .route("/api/hub/direct-links", get(hub_list_direct_links))
         // Window Attention + Schedule Timeline Board (DAG routes retired in favor of /api/tasks)
         .route("/api/board", get(board::get_board))
-        .route("/api/board/attention", post(board::mutate_attention))
         // Local Capabilities (Blueprints & MCP)
         .route(
             "/api/capabilities/blueprints",

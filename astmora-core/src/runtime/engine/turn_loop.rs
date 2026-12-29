@@ -1,42 +1,5 @@
 use super::*;
 
-/// RAII guard that releases the kernel-managed lean auto-focus on EVERY exit path of
-/// `run_session_loop` (normal return, `?` early return, upstream LLM error, cancellation, or the
-/// future being aborted/dropped). It only clears the focus when it is still exactly the
-/// auto-created item and no manual `deferred_stack` was pushed in the meantime.
-pub(in crate::runtime) struct LeanAutoFocusGuard<'a> {
-    pub(in crate::runtime) runtime: &'a Runtime,
-    pub(in crate::runtime) agent_id: String,
-    pub(in crate::runtime) session_id: String,
-    pub(in crate::runtime) auto_focus_id: String,
-    pub(in crate::runtime) events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
-}
-
-impl Drop for LeanAutoFocusGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(att) = self
-            .runtime
-            .board
-            .get_attention(&self.agent_id, &self.session_id)
-        {
-            if !att.deferred_stack.is_empty() {
-                return;
-            }
-            if att.current_focus.as_ref().map(|f| f.id.as_str())
-                != Some(self.auto_focus_id.as_str())
-            {
-                return;
-            }
-            let _ = self.runtime.complete_window_focus(
-                &self.agent_id,
-                &self.session_id,
-                None,
-                self.events.as_ref(),
-            );
-        }
-    }
-}
-
 /// RAII guard tracking System One `high_risk` flag for the duration of a single turn.
 struct HighRiskTurnGuard<'a> {
     runtime: &'a Runtime,
@@ -133,53 +96,12 @@ impl Runtime {
                 },
             );
 
-            // Lean task windows (`chat-*` / worktree) behave like `Fork` sub-windows with
-            // silent kernel-managed focus so coding/quick turns avoid manual `window_attention` ceremony.
             let is_lean_task = (crate::runtime::context::is_lean_surface_window(
                 agent,
                 &session,
                 self.tool_surface(),
             ) || session.id.starts_with("chat-"))
                 && session.kind == SessionKind::Main;
-            let mut auto_focus_id: Option<String> = None;
-            if is_lean_task {
-                let needs_focus = self
-                    .board
-                    .get_attention(&agent.id, &session.id)
-                    .map(|a| a.current_focus.is_none())
-                    .unwrap_or(true);
-                if needs_focus {
-                    let focus_src = session
-                        .goal
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(user_message);
-                    let focus_title = crate::runtime::board_ops::compact_one_line(focus_src, 80);
-                    if let Ok(mutation) = self.set_window_focus(
-                        &agent.id,
-                        &session.id,
-                        if focus_title.is_empty() {
-                            "Task execution"
-                        } else {
-                            &focus_title
-                        },
-                        None,
-                        None,
-                        None,
-                        events.as_ref(),
-                    ) {
-                        auto_focus_id = mutation.state.current_focus.map(|f| f.id);
-                    }
-                }
-            }
-            let _lean_focus_guard = auto_focus_id.map(|focus_id| LeanAutoFocusGuard {
-                runtime: self,
-                agent_id: agent.id.clone(),
-                session_id: session.id.clone(),
-                auto_focus_id: focus_id,
-                events: events.clone(),
-            });
 
             let has_explicit_model_override = model_override
                 .map(str::trim)
@@ -555,7 +477,6 @@ impl Runtime {
             let mut unverified_code_edits: Vec<String> = Vec::new();
             let mut unresolved_diag_files: Vec<String> = Vec::new();
             let mut round_budget_warned = false;
-            let mut attention_nudges: u8 = 0;
             let mut overflow_retries: u8 = 0;
             let mut force_trim_ratio: Option<f32> = None;
             let mut loop_guard = DoomLoopDetector::from_env();
@@ -1215,7 +1136,6 @@ impl Runtime {
                         unverified_code_edits: &mut unverified_code_edits,
                         unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
-                        attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,
                         turn_tool_errors: &mut turn_tool_errors,
@@ -1260,7 +1180,6 @@ impl Runtime {
                         unverified_code_edits: &mut unverified_code_edits,
                         unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
-                        attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,
                         turn_tool_errors: &mut turn_tool_errors,

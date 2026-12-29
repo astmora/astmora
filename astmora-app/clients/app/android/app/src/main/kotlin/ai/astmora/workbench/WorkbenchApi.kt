@@ -1141,7 +1141,7 @@ object WorkbenchApi {
         return when (rawErr) {
             "device_online" -> "这台还在线"
             "device_not_found" -> "没有这台设备"
-            "device_name_invalid" -> "名字空了，或超过 40 个字"
+            "device_name_invalid" -> "名字空了，或超过 64 个字"
             "file_revision_conflict" -> "文件已被其他改动更新，请刷新后再保存"
             "file_too_large" -> "文件超过 20 MB 上限"
             "" -> fallback
@@ -2727,82 +2727,6 @@ object WorkbenchApi {
             val (status, body) = request("/api/board$suffix", "GET", null)
             if (status !in 200..299) error(readError(body, "看板读取失败"))
             parseBoardSnapshotJson(body) ?: error("看板返回格式异常")
-        }
-    }
-
-    suspend fun mutateWindowAttention(
-        agentId: String,
-        sessionId: String,
-        action: String,
-        title: String = "",
-        summary: String = "",
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val payload = buildJsonObject {
-                put("agent_id", agentId)
-                put("session_id", sessionId)
-                put("action", action)
-                if (title.isNotBlank()) put("title", title.trim())
-                if (summary.isNotBlank()) put("summary", summary.trim())
-            }
-            val (status, body) = request("/api/board/attention", "POST", payload)
-            if (status !in 200..299) error(readError(body, "更新窗口注意力失败"))
-        }
-    }
-
-    suspend fun startDagNode(
-        dagId: String,
-        nodeId: String,
-        windowAgentId: String,
-        windowSessionId: String,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val payload = buildJsonObject {
-                put("window_agent_id", windowAgentId)
-                put("window_session_id", windowSessionId)
-            }
-            val (code, body) = request(
-                "/api/board/dags/${android.net.Uri.encode(dagId)}/nodes/${android.net.Uri.encode(nodeId)}/start",
-                "POST",
-                payload,
-            )
-            if (code !in 200..299) error(readError(body, "开始节点失败"))
-        }
-    }
-
-    suspend fun completeDagNode(
-        dagId: String,
-        nodeId: String,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (code, body) = request(
-                "/api/board/dags/${android.net.Uri.encode(dagId)}/nodes/${android.net.Uri.encode(nodeId)}/complete",
-                "POST",
-                buildJsonObject {},
-            )
-            if (code !in 200..299) error(readError(body, "完成节点失败"))
-        }
-    }
-
-    suspend fun archiveDag(dagId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (code, body) = request(
-                "/api/board/dags/${android.net.Uri.encode(dagId)}/archive",
-                "POST",
-                null,
-            )
-            if (code !in 200..299) error(readError(body, "归档 DAG 失败"))
-        }
-    }
-
-    suspend fun deleteDag(dagId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (code, body) = request(
-                "/api/board/dags/${android.net.Uri.encode(dagId)}",
-                "DELETE",
-                null,
-            )
-            if (code !in 200..299) error(readError(body, "删除 DAG 失败"))
         }
     }
 

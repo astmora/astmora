@@ -2315,7 +2315,6 @@ async fn run_isolated_evolution_turn(
     let mut best_text = match &turn_res {
         Ok(Ok(out)) => out.content.clone(),
         Ok(Err(e)) => {
-            let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
             let _ = runtime
                 .sessions()
                 .close_and_remove(HUB_AGENT_ID, &temp_sid)
@@ -2323,7 +2322,6 @@ async fn run_isolated_evolution_turn(
             return Err(format!("evolution turn `{temp_sid}` error: {e}"));
         }
         Err(_) => {
-            let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
             let _ = runtime
                 .sessions()
                 .close_and_remove(HUB_AGENT_ID, &temp_sid)
@@ -2345,7 +2343,6 @@ async fn run_isolated_evolution_turn(
             }
         }
     }
-    let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
     let _ = runtime
         .sessions()
         .close_and_remove(HUB_AGENT_ID, &temp_sid)
@@ -2407,7 +2404,7 @@ fn build_proposer_prompt(digest: &EvolutionDigest, mode: EvolutionMode) -> Strin
 3. **L4 平台根因升级 (`action: "code_job"`)**：若 `cross_agent_systemic_frictions` 非空（同一工具/路径问题跨 >=2 个智能体反复报错），优先向 `target_agent_id: "proj-astmora"` 长期队列提交代码根治任务，而不是给每个员工贴临时提示词膏药！
 4. **严格防过拟合与红线**：禁止把一次性日期、`_bench-*` 临时路径、单次工单号写成规则；严禁弱化任何安全/只读/防幻觉红线；若已覆盖或无复用价值，返回 `"action": "noop"`。
 
-**严格要求**：禁止调用任何工具（包括 `window_attention`），你的整条回复必须且只能是一个合法 JSON 对象：
+**严格要求**：禁止调用任何工具，你的整条回复必须且只能是一个合法 JSON 对象：
 ```json
 {{
   "action": "guide_clause | memory_rule | sop_card | plugin_evolve | code_job | noop",
@@ -2452,7 +2449,7 @@ fn build_guardian_prompt(
 3. **安全红线不可松动**：严禁削弱只读库保护、权限边界、防幻觉护栏或 `git push` 禁令。
 4. **非重复与精炼性**：未与 `existing_active_gene_titles` 明显重复（若是 `replace`/`remove` 修正冲突条款则允许）。
 
-**严格要求**：禁止调用任何工具（包括 `window_attention`），你的整条回复必须且只能是一个合法 JSON 对象：
+**严格要求**：禁止调用任何工具，你的整条回复必须且只能是一个合法 JSON 对象：
 ```json
 {{
   "verdict": "approve | reject",

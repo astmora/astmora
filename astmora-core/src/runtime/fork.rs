@@ -812,18 +812,10 @@ impl Runtime {
             finished_at: None,
         });
 
-        // Initialize the Fork window's attention focus with a concise 1-line title
-        // (and auto-bind/start linked DAG node if provided).
-        let focus_title = super::board_ops::compact_one_line(goal, 80);
-        let _ = self.set_window_focus(
-            &agent.id,
-            &sid,
-            &focus_title,
-            None,
-            dag_id.as_deref(),
-            dag_node_id.as_deref(),
-            events.as_ref(),
-        );
+        // Auto-bind/start linked Wave DAG node when spawned by `plan_mode`.
+        if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref()) {
+            let _ = self.start_dag_node(did, nid, &agent.id, &sid, events.as_ref());
+        }
 
         let _ = self.archive.record_event(
             &agent.id,
@@ -999,7 +991,6 @@ impl Runtime {
         }
         self.cleanup_closed_session_state(&agent.id, &sid);
 
-        let _ = self.clear_window_attention(&agent.id, &sid, events.as_ref());
         let wt_note = match self.worktrees.finalize_after_fork(&sid) {
             Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
                 "\n[Worktree `{}` (`{}`) 已保留供审阅：{} 个文件 +{} -{}；可用 `/diff` 切 Worktree 审阅或 `/worktree merge {}` 合并]",
@@ -1584,7 +1575,6 @@ impl Runtime {
         }
         self.cleanup_closed_session_state(&agent.id, &sid);
 
-        let _ = self.clear_window_attention(&agent.id, &sid, None);
         let mut gate_note: Option<String> = None;
         let outcome = if outcome.is_ok() && !was_cancelled {
             match self
@@ -2219,7 +2209,7 @@ impl Runtime {
         agent: &AgentConfig,
         session: &HotSession,
         args: &Value,
-        events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
+        _events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
     ) -> ToolExecutionOutput {
         let Some(summary) = args
             .get("summary")
@@ -2307,7 +2297,6 @@ impl Runtime {
                 promote_memory,
             },
         );
-        let _ = self.complete_window_focus(&agent.id, &session.id, Some(&summary), events);
 
         ToolExecutionOutput {
             ok: true,
@@ -2876,6 +2865,8 @@ impl Runtime {
         events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<String, String> {
+        let fork_started_at = std::time::Instant::now();
+        let fork_started_ms = crate::runtime::trace::TraceCollector::now_ms();
         let session_id = session.id.as_str();
         let user_time = Utc::now();
         let user_seq = self
@@ -2992,9 +2983,44 @@ impl Runtime {
                 .map_err(|e| e.to_string()),
         };
         let _ = fwd.await;
-        let outcome = outcome?;
-
         let fork_stats_snapshot = fork_acp_stats.lock().map(|g| g.clone()).unwrap_or_default();
+        let outcome = match outcome {
+            Ok(o) => {
+                self.record_acp_turn_traces(
+                    &agent.id,
+                    session_id,
+                    acp_agent,
+                    is_split_hands,
+                    target_device.as_deref(),
+                    hands_device.as_deref(),
+                    fork_started_ms,
+                    fork_started_at.elapsed().as_millis() as u64,
+                    &fork_stats_snapshot,
+                    o.usage.as_ref().and_then(|u| u.used_tokens).map(u64::from).unwrap_or(0),
+                    None,
+                    events.as_ref(),
+                );
+                o
+            }
+            Err(err) => {
+                self.record_acp_turn_traces(
+                    &agent.id,
+                    session_id,
+                    acp_agent,
+                    is_split_hands,
+                    target_device.as_deref(),
+                    hands_device.as_deref(),
+                    fork_started_ms,
+                    fork_started_at.elapsed().as_millis() as u64,
+                    &fork_stats_snapshot,
+                    0,
+                    Some(&err),
+                    events.as_ref(),
+                );
+                return Err(err);
+            }
+        };
+
         let assistant_time = Utc::now();
         let thinking = (!outcome.thinking.is_empty()).then_some(outcome.thinking.as_str());
         let persisted = self
@@ -4360,6 +4386,7 @@ impl Runtime {
             return Ok(outcome);
         }
         let turn_started_at = std::time::Instant::now();
+        let turn_started_ms = crate::runtime::trace::TraceCollector::now_ms();
         let user_time = Utc::now();
         let user_seq = self.archive.append(&NewHistoryEntry {
             agent_id: &agent.id,
@@ -4404,55 +4431,6 @@ impl Runtime {
         );
 
         // Parity with API `run_session_loop`: auto-manage focus on lean / `chat-*` main windows
-        // so ACP turns calling `session_open` don't hit `[Attention Gate]` ceremony errors.
-        let is_lean_task = (crate::runtime::context::is_lean_surface_window(
-            agent,
-            &session,
-            self.tool_surface(),
-        ) || session.id.starts_with("chat-"))
-            && session.kind == SessionKind::Main;
-        let mut auto_focus_id: Option<String> = None;
-        if is_lean_task {
-            let needs_focus = self
-                .board
-                .get_attention(&agent.id, &session.id)
-                .map(|a| a.current_focus.is_none())
-                .unwrap_or(true);
-            if needs_focus {
-                let focus_src = session
-                    .goal
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(user_message);
-                let focus_title = crate::runtime::board_ops::compact_one_line(focus_src, 80);
-                if let Ok(mutation) = self.set_window_focus(
-                    &agent.id,
-                    &session.id,
-                    if focus_title.is_empty() {
-                        "Task execution"
-                    } else {
-                        &focus_title
-                    },
-                    None,
-                    None,
-                    None,
-                    events.as_ref(),
-                ) {
-                    auto_focus_id = mutation.state.current_focus.map(|f| f.id);
-                }
-            }
-        }
-        let _lean_focus_guard = auto_focus_id.map(|focus_id| {
-            crate::runtime::engine::LeanAutoFocusGuard {
-                runtime: self,
-                agent_id: agent.id.clone(),
-                session_id: session.id.clone(),
-                auto_focus_id: focus_id,
-                events: events.clone(),
-            }
-        });
-
         let target_engine = SessionEngine::Acp {
             agent_id: acp_agent.to_owned(),
         };
@@ -4791,6 +4769,21 @@ impl Runtime {
             Err(err) => {
                 let stats_snapshot = acp_stats.lock().map(|g| g.clone()).unwrap_or_default();
                 let err_msg = err.to_string();
+                let total_ms = turn_started_at.elapsed().as_millis() as u64;
+                self.record_acp_turn_traces(
+                    &agent.id,
+                    &session.id,
+                    acp_agent,
+                    is_split_hands,
+                    target_device.as_deref(),
+                    hands_device.as_deref(),
+                    turn_started_ms,
+                    total_ms,
+                    &stats_snapshot,
+                    0,
+                    Some(&err_msg),
+                    events.as_ref(),
+                );
                 let _ = self.archive.record_kernel_metric(&NewKernelMetric {
                     agent_id: &agent.id,
                     session_id: &session.id,
@@ -4800,7 +4793,7 @@ impl Runtime {
                     prompt_tokens: 0,
                     completion_tokens: 0,
                     cached_tokens: 0,
-                    total_ms: turn_started_at.elapsed().as_millis() as u64,
+                    total_ms,
                     tool_calls: stats_snapshot.tool_calls,
                     tool_errors: stats_snapshot.tool_errors,
                     edit_mismatches: stats_snapshot.edit_mismatches,
@@ -4867,7 +4860,7 @@ impl Runtime {
             .await;
         let _ = self
             .sessions
-            .set_acp_host_device(&agent.id, &session.id, target_device)
+            .set_acp_host_device(&agent.id, &session.id, target_device.clone())
             .await;
         if !delivered_pending_seqs.is_empty() {
             let _ = self
@@ -4888,6 +4881,21 @@ impl Runtime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&acp_model_fallback);
+        let total_ms = turn_started_at.elapsed().as_millis() as u64;
+        self.record_acp_turn_traces(
+            &agent.id,
+            &session.id,
+            acp_agent,
+            is_split_hands,
+            target_device.as_deref(),
+            hands_device.as_deref(),
+            turn_started_ms,
+            total_ms,
+            &stats_snapshot,
+            used_prompt_tokens,
+            None,
+            events.as_ref(),
+        );
         let _ = self.archive.record_kernel_metric(&NewKernelMetric {
             agent_id: &agent.id,
             session_id: &session.id,
@@ -4897,7 +4905,7 @@ impl Runtime {
             prompt_tokens: used_prompt_tokens,
             completion_tokens: 0,
             cached_tokens: 0,
-            total_ms: turn_started_at.elapsed().as_millis() as u64,
+            total_ms,
             tool_calls: stats_snapshot.tool_calls,
             tool_errors: stats_snapshot.tool_errors,
             edit_mismatches: stats_snapshot.edit_mismatches,
@@ -5273,6 +5281,110 @@ impl Runtime {
     /// `capability_forge(connect_mcp)` that apply either globally (`plugin_id = None`) or
     /// specifically to the single mounted capability window, plus the built-in `astmora-core`
     /// loopback HTTP MCP bridge when configured.
+    /// Record `Turn` and per-tool `ToolExec` trace spans for ACP turns (both together and
+    /// Brain/Hands split modes) so `GET /api/runtime/session-traces` has full parity with API turns.
+    #[allow(clippy::too_many_arguments)]
+    fn record_acp_turn_traces(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        acp_agent: &str,
+        is_split_hands: bool,
+        acp_host_device: Option<&str>,
+        hands_device: Option<&str>,
+        turn_started_ms: i64,
+        turn_duration_ms: u64,
+        stats: &AcpTurnStats,
+        used_tokens: u64,
+        error: Option<&str>,
+        events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
+    ) {
+        use crate::domain::{TraceSpanKind, TraceSpanStatus};
+        use crate::runtime::trace::{
+            classify_raw_tool_error_code, summarize_tool_args_json, summarize_tool_output_json,
+            TraceCollector,
+        };
+
+        let trace_id = format!("tr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let tracer = TraceCollector::new(
+            self.archive.clone(),
+            self.events_bus(),
+            agent_id,
+            session_id,
+            trace_id,
+        );
+        let turn_span_id = TraceCollector::new_span_id();
+        for (idx, tool) in stats.recorded_tools.iter().enumerate() {
+            let started_ms = tool.started_at.timestamp_millis();
+            let dur_ms = (tool.finished_at - tool.started_at)
+                .num_milliseconds()
+                .max(0) as u64;
+            let span_name = format_acp_trace_tool_name(&tool.name, &tool.arguments);
+            let err_code = classify_raw_tool_error_code(&span_name, tool.ok, &tool.output);
+            let tool_path = extract_acp_tool_file_path(&tool.arguments);
+            let status = if tool.ok {
+                TraceSpanStatus::Ok
+            } else {
+                TraceSpanStatus::Error
+            };
+            tracer.record_span(
+                events,
+                None,
+                Some(&turn_span_id),
+                idx + 1,
+                TraceSpanKind::ToolExec,
+                &span_name,
+                status,
+                started_ms,
+                dur_ms,
+                err_code,
+                summarize_tool_args_json(&tool.arguments),
+                summarize_tool_output_json(tool.ok, &tool.output, tool_path.as_deref(), err_code),
+                json!({
+                    "engine": format!("acp:{acp_agent}"),
+                    "is_split_hands": is_split_hands,
+                    "acp_host": acp_host_device.unwrap_or("local"),
+                    "hands_device": hands_device.unwrap_or("local"),
+                }),
+            );
+        }
+        let turn_status = if error.is_some() {
+            TraceSpanStatus::Error
+        } else {
+            TraceSpanStatus::Ok
+        };
+        let err_code = error.map(classify_turn_error_outcome).unwrap_or("");
+        tracer.record_span(
+            events,
+            Some(&turn_span_id),
+            None,
+            0,
+            TraceSpanKind::Turn,
+            &format!("acp:{acp_agent}"),
+            turn_status,
+            turn_started_ms,
+            turn_duration_ms,
+            err_code,
+            json!({
+                "acp_agent": acp_agent,
+                "is_split_hands": is_split_hands,
+            }),
+            json!({
+                "ok": error.is_none(),
+                "error": error.map(|s| s.chars().take(240).collect::<String>()),
+            }),
+            json!({
+                "engine": format!("acp:{acp_agent}"),
+                "is_split_hands": is_split_hands,
+                "acp_host": acp_host_device.unwrap_or("local"),
+                "hands_device": hands_device.unwrap_or("local"),
+                "tool_calls": stats.tool_calls,
+                "tool_errors": stats.tool_errors,
+                "used_tokens": used_tokens,
+            }),
+        );
+    }
+
     fn acp_remote_scratch_dir(&self) -> std::path::PathBuf {
         let dir = self.agents.paths().data_dir().join("acp-remote-scratch");
         let _ = std::fs::create_dir_all(&dir);
@@ -5346,6 +5458,25 @@ fn format_acp_tool_content(raw_output: &str, ok: bool) -> String {
         }
     }
     json!({ "ok": false, "error": capped }).to_string()
+}
+
+fn format_acp_trace_tool_name(raw_name: &str, arguments: &Value) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return "acp_tool".to_owned();
+    }
+    if trimmed.ends_with("mcp_call") {
+        let action = arguments
+            .get("action")
+            .or_else(|| arguments.get("arguments").and_then(|a| a.get("action")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(act) = action {
+            return format!("mcp_call:{act}");
+        }
+    }
+    trimmed.to_owned()
 }
 
 fn extract_acp_tool_file_path(arguments: &Value) -> Option<String> {

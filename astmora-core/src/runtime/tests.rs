@@ -8378,9 +8378,7 @@ async fn symbols_tool_supports_outline_definition_references_and_diagnostics_in_
 }
 
 #[tokio::test]
-async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive() {
-    use crate::domain::{CreateDagNodeSpec, CreateDagRequest, DagNodeStatus, DagStatus};
-
+async fn window_attention_retired_and_work_tools_execute_directly_without_focus_gate() {
     let tmp = tempdir().unwrap();
     let workspace = tmp.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -8395,22 +8393,13 @@ async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive
     let tasks = HubTaskStore::open(paths.clone()).unwrap();
     let caps = dev_fixture_capabilities();
 
-    // Scripted specialist flow under STRICT Attention Hard Gate:
-    // Step 0: Try `write` without focus -> REJECTED by `[Attention Gate]`!
-    // Step 1: Set focus "Task A" -> succeeds.
-    // Step 2: Run `write` (allowed now!) + switch focus to urgent "Task B" (pushes "Task A" to LIFO stack).
-    // Step 3: Try to end turn with no tool calls while "Task B" active & "Task A" stacked -> Kernel injects `[Attention Gate]` nudge!
-    // Step 4: Call `window_attention(complete)` -> clears "Task B" and auto-pops "Task A" into `current_focus`!
-    // Step 5: Call `window_attention(complete)` -> clears "Task A", stack now empty -> Turn finishes cleanly!
-    struct StrictAttentionLlm {
+    struct DirectWriteLlm {
         step: std::sync::atomic::AtomicUsize,
-        saw_pre_work_rejection: Mutex<bool>,
-        saw_end_turn_nudge: Mutex<bool>,
-        saw_auto_pop_task_a: Mutex<bool>,
+        saw_attention_gate: Mutex<bool>,
     }
 
     #[async_trait]
-    impl LlmClient for StrictAttentionLlm {
+    impl LlmClient for DirectWriteLlm {
         async fn complete(
             &self,
             req: CompletionRequest,
@@ -8418,108 +8407,39 @@ async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive
             _cancel: Option<&mut watch::Receiver<bool>>,
         ) -> Result<CompletionResponse, LlmError> {
             let s = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let last_msg = req
+            if req
                 .messages
-                .last()
-                .map(|m| m.content.as_str())
-                .unwrap_or("");
-            if last_msg.contains("[Attention Gate]") && last_msg.contains("调用干活工具 `write`")
+                .iter()
+                .any(|m| m.content.contains("[Attention Gate]"))
             {
-                *self.saw_pre_work_rejection.lock().unwrap() = true;
+                *self.saw_attention_gate.lock().unwrap() = true;
             }
-            if last_msg.contains("[Attention Gate]") && last_msg.contains("挂起栈") {
-                *self.saw_end_turn_nudge.lock().unwrap() = true;
-            }
-            if last_msg.contains("resumed_next") && last_msg.contains("Task A") {
-                *self.saw_auto_pop_task_a.lock().unwrap() = true;
-            }
-
             match s {
                 0 => Ok(CompletionResponse {
-                    id: "att-0".into(),
+                    id: "direct-0".into(),
                     model: req.model,
                     provider_id: "mock".into(),
                     tool_calls: vec![ToolCall {
-                        id: "w-early".into(),
+                        id: "w-direct".into(),
                         name: "write".into(),
-                        arguments: json!({ "path": "note.txt", "content": "early" }),
-                    }],
-                    ..Default::default()
-                }),
-                1 => Ok(CompletionResponse {
-                    id: "att-1".into(),
-                    model: req.model,
-                    provider_id: "mock".into(),
-                    tool_calls: vec![ToolCall {
-                        id: "f-a".into(),
-                        name: "window_attention".into(),
-                        arguments: json!({ "action": "focus", "title": "Task A" }),
-                    }],
-                    ..Default::default()
-                }),
-                2 => Ok(CompletionResponse {
-                    id: "att-2".into(),
-                    model: req.model,
-                    provider_id: "mock".into(),
-                    tool_calls: vec![
-                        ToolCall {
-                            id: "w-ok".into(),
-                            name: "write".into(),
-                            arguments: json!({ "path": "note.txt", "content": "ok-after-focus" }),
-                        },
-                        ToolCall {
-                            id: "f-b".into(),
-                            name: "window_attention".into(),
-                            arguments: json!({ "action": "focus", "title": "Task B" }),
-                        },
-                    ],
-                    ..Default::default()
-                }),
-                3 => Ok(CompletionResponse {
-                    id: "att-3".into(),
-                    model: req.model,
-                    provider_id: "mock".into(),
-                    content: "Premature stop while Task B & Task A pending.".into(),
-                    ..Default::default()
-                }),
-                4 => Ok(CompletionResponse {
-                    id: "att-4".into(),
-                    model: req.model,
-                    provider_id: "mock".into(),
-                    tool_calls: vec![ToolCall {
-                        id: "c-b".into(),
-                        name: "window_attention".into(),
-                        arguments: json!({ "action": "complete", "summary": "Task B done" }),
-                    }],
-                    ..Default::default()
-                }),
-                5 => Ok(CompletionResponse {
-                    id: "att-5".into(),
-                    model: req.model,
-                    provider_id: "mock".into(),
-                    tool_calls: vec![ToolCall {
-                        id: "c-a".into(),
-                        name: "window_attention".into(),
-                        arguments: json!({ "action": "complete", "summary": "Task A done" }),
+                        arguments: json!({ "path": "note.txt", "content": "direct-ok" }),
                     }],
                     ..Default::default()
                 }),
                 _ => Ok(CompletionResponse {
-                    id: "att-6".into(),
+                    id: "direct-1".into(),
                     model: req.model,
                     provider_id: "mock".into(),
-                    content: "Both Task B and resumed Task A completed; attention drained.".into(),
+                    content: "Direct write completed without attention ceremony.".into(),
                     ..Default::default()
                 }),
             }
         }
     }
 
-    let llm = Arc::new(StrictAttentionLlm {
+    let llm = Arc::new(DirectWriteLlm {
         step: std::sync::atomic::AtomicUsize::new(0),
-        saw_pre_work_rejection: Mutex::new(false),
-        saw_end_turn_nudge: Mutex::new(false),
-        saw_auto_pop_task_a: Mutex::new(false),
+        saw_attention_gate: Mutex::new(false),
     });
     let runtime = Runtime::with_custom_client(
         llm.clone(),
@@ -8535,7 +8455,6 @@ async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive
         &workspace,
     );
     runtime.set_tool_surface(super::ToolSurfaceMode::Full);
-    runtime.set_strict_attention_gate(true);
 
     let lead = runtime
         .spawn_agent_from_blueprint("software-lead", None, None)
@@ -8547,7 +8466,7 @@ async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive
             TurnRequest {
                 agent_id: lead.id.clone(),
                 session_id: MAIN_SESSION_ID.into(),
-                message: "Write note with strict attention discipline".into(),
+                message: "Write note directly".into(),
                 images: vec![],
                 model_override: None,
             },
@@ -8558,108 +8477,22 @@ async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive
 
     assert_eq!(
         out.content,
-        "Both Task B and resumed Task A completed; attention drained."
+        "Direct write completed without attention ceremony."
     );
-    assert!(*llm.saw_pre_work_rejection.lock().unwrap());
-    assert!(*llm.saw_end_turn_nudge.lock().unwrap());
-    assert!(*llm.saw_auto_pop_task_a.lock().unwrap());
+    assert!(!*llm.saw_attention_gate.lock().unwrap());
     assert_eq!(
         std::fs::read_to_string(workspace.join("note.txt")).unwrap(),
-        "ok-after-focus"
+        "direct-ok"
     );
-    let final_att = runtime
-        .board()
-        .get_attention(&lead.id, MAIN_SESSION_ID)
-        .unwrap();
-    assert!(final_att.is_idle(), "attention must be idle after drain");
 
-    // Verify Main-Session DAG creation, window binding, downstream auto-unlock, and auto-archive!
-    let dag = runtime
-        .create_dag(
-            CreateDagRequest {
-                id: Some("dag-release".into()),
-                title: "Release Pipeline".into(),
-                detail: None,
-                owner_agent_id: HUB_AGENT_ID.into(),
-                session_id: MAIN_SESSION_ID.into(),
-                nodes: vec![
-                    CreateDagNodeSpec {
-                        id: Some("build".into()),
-                        title: "Build binary".into(),
-                        detail: None,
-                        depends_on: vec![],
-                    },
-                    CreateDagNodeSpec {
-                        id: Some("verify".into()),
-                        title: "Verify release".into(),
-                        detail: None,
-                        depends_on: vec!["build".into()],
-                    },
-                ],
-            },
-            None,
-        )
-        .unwrap();
-    assert_eq!(dag.status, DagStatus::Active);
-    assert_eq!(dag.nodes[0].status, DagNodeStatus::Ready);
-    assert_eq!(dag.nodes[1].status, DagNodeStatus::Pending);
-
-    // Bind & start node 1 on a Fork window via `set_window_focus`!
-    runtime
-        .set_window_focus(
-            &lead.id,
-            "fork-build1",
-            "Build binary",
-            None,
-            Some("dag-release"),
-            Some("build"),
-            None,
-        )
-        .unwrap();
-    let snap_mid = runtime.board_snapshot(None).unwrap();
-    let build_node = snap_mid.active_dags[0]
-        .nodes
-        .iter()
-        .find(|n| n.id == "build")
-        .unwrap();
-    assert_eq!(build_node.status, DagNodeStatus::Running);
-    assert_eq!(build_node.window_session_id, "fork-build1");
-    assert!(build_node.started_at.is_some());
-
-    // Completing focus auto-completes `build` and unlocks `verify` to Ready!
-    let (_, dag_mut1) = runtime
-        .complete_window_focus(&lead.id, "fork-build1", Some("built ok"), None)
-        .unwrap();
-    let dag_mut1 = dag_mut1.unwrap();
-    assert_eq!(dag_mut1.unlocked_node_ids, vec!["verify".to_owned()]);
-    assert!(!dag_mut1.dag_auto_archived);
-
-    // Completing final node auto-archives the entire DAG!
-    runtime
-        .set_window_focus(
-            &lead.id,
-            "fork-qa1",
-            "Verify release",
-            None,
-            Some("dag-release"),
-            Some("verify"),
-            None,
-        )
-        .unwrap();
-    let (_, dag_mut2) = runtime
-        .complete_window_focus(&lead.id, "fork-qa1", Some("qa green"), None)
-        .unwrap();
-    let dag_mut2 = dag_mut2.unwrap();
-    assert!(dag_mut2.dag_auto_archived);
-    assert_eq!(dag_mut2.dag.status, DagStatus::Archived);
-
-    let snap_end = runtime.board_snapshot(None).unwrap();
-    assert_eq!(snap_end.active_dags.len(), 0);
-    assert_eq!(snap_end.archived_dags.len(), 1);
-    assert_eq!(snap_end.archived_dags[0].id, "dag-release");
-    assert!(snap_end.archived_dags[0].archived_at.is_some());
-
-    // Confirm Fork session tool defs exclude `dag_board` and `schedule` (Main-Session-Only!).
+    // Confirm neither Main nor Fork exposes retired `window_attention` or `dag_board`.
+    let main_tools = super::tool_defs::tool_definitions_for_session(
+        SessionKind::Main,
+        true,
+        true,
+        true,
+        true,
+    );
     let fork_tools = super::tool_defs::tool_definitions_for_session(
         SessionKind::Fork,
         false,
@@ -8667,7 +8500,9 @@ async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive
         false,
         true,
     );
-    assert!(fork_tools.iter().any(|t| t.name == "window_attention"));
+    assert!(!main_tools.iter().any(|t| t.name == "window_attention"));
+    assert!(!main_tools.iter().any(|t| t.name == "dag_board"));
+    assert!(!fork_tools.iter().any(|t| t.name == "window_attention"));
     assert!(!fork_tools.iter().any(|t| t.name == "dag_board"));
     assert!(!fork_tools.iter().any(|t| t.name == "schedule"));
 }
@@ -10318,6 +10153,19 @@ for raw in sys.stdin:
         .unwrap();
     assert_eq!(res.content, "local-acp-split-ok");
 
+    // Verify ACP split-hands turn is captured in `trace_spans` (`GET /api/runtime/session-traces`).
+    let acp_spans = runtime
+        .archive()
+        .list_trace_spans("win-coder", MAIN_SESSION_ID, 20)
+        .unwrap();
+    let turn_span = acp_spans
+        .iter()
+        .find(|s| s.kind == "turn" && s.name == "acp:mock-acp")
+        .expect("ACP turn should record a Turn trace span");
+    assert_eq!(turn_span.status, "ok");
+    assert_eq!(turn_span.metrics["is_split_hands"], json!(true));
+    assert_eq!(turn_span.metrics["hands_device"], json!("dev-win-b"));
+
     let cap: Value =
         serde_json::from_str(&std::fs::read_to_string(&captured_json).unwrap()).unwrap();
     assert_eq!(
@@ -10494,6 +10342,57 @@ for raw in sys.stdin:
         .contains("CENTER_HOST_FILE_OK"));
 
     runtime.acp.close_all().await;
+}
+
+#[tokio::test]
+async fn create_chat_session_inherits_main_acp_device_and_options() {
+    let tmp = tempdir().unwrap();
+    let (runtime, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy::default(),
+    );
+    let mut cfg = crate::domain::AgentConfig::default_hub();
+    cfg.id = "win-split".into();
+    cfg.name = "Win Split".into();
+    cfg.is_hub = false;
+    cfg.device_id = Some("mesh:win-node-1".into());
+    cfg.engine = SessionEngine::Acp {
+        agent_id: "codex".into(),
+    };
+    runtime.agents().create(cfg).unwrap();
+    runtime.sessions().load_or_create_main("win-split").await.unwrap();
+    runtime
+        .set_session_acp_config(
+            "win-split",
+            MAIN_SESSION_ID,
+            SessionEngine::Acp {
+                agent_id: "codex".into(),
+            },
+            Some(Some("full-access".into())),
+            Some(Some("MiniMax-M3.1-Flash".into())),
+            Some(Some("local".into())),
+        )
+        .await
+        .unwrap();
+
+    let chat = runtime
+        .create_chat_session("win-split", Some("New split dev thread"))
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.engine,
+        SessionEngine::Acp {
+            agent_id: "codex".into(),
+        }
+    );
+    assert_eq!(
+        chat.acp_device.as_deref(),
+        Some("local"),
+        "new chat session on a Brain/Hands split agent must inherit main's acp_device"
+    );
+    assert_eq!(chat.acp_mode.as_deref(), Some("full-access"));
+    assert_eq!(chat.acp_model.as_deref(), Some("MiniMax-M3.1-Flash"));
 }
 
 fn build_custom_runtime_for_test(
@@ -11727,7 +11626,6 @@ async fn lean_task_window_skips_attention_friction_and_activate_tools_unlocks_ne
         CompactPolicy::default(),
         &workspace,
     );
-    runtime.set_strict_attention_gate(true);
 
     let chat_sess = runtime
         .create_chat_session(&coder.id, Some("write hello file"))
@@ -13922,7 +13820,6 @@ async fn lean_main_session_skips_attention_gate_and_uses_task_discipline() {
         &workspace,
     );
     runtime.set_tool_surface(super::ToolSurfaceMode::Lean);
-    runtime.set_strict_attention_gate(true);
 
     let out = runtime
         .run_turn(
@@ -18312,7 +18209,6 @@ async fn attention_gate_exempts_consumer_main_ops_brain_and_hub_forks_while_stan
         }),
         CompactPolicy::default(),
     );
-    rt.set_strict_attention_gate(true);
     rt.set_runtime_mode(RuntimeMode::ConsumerApp);
 
     // Pre-seed a deferred stack item on ConsumerApp Hub main to verify round_batch never nudges main.
@@ -18391,8 +18287,7 @@ async fn attention_gate_exempts_consumer_main_ops_brain_and_hub_forks_while_stan
     .await
     .unwrap();
 
-    // Switching back to Standalone must still enforce [Attention Gate] on Hub main.
-    rt.board().clear_attention(HUB_AGENT_ID, MAIN_SESSION_ID).unwrap();
+    // Both ConsumerApp and Standalone never trigger the retired [Attention Gate].
     rt.set_runtime_mode(RuntimeMode::Standalone);
     rt.run_turn(
         TurnRequest {
@@ -18414,7 +18309,7 @@ async fn attention_gate_exempts_consumer_main_ops_brain_and_hub_forks_while_stan
             (BRAIN_OPS_SESSION_ID.into(), false),
             ("fork-gate-act".into(), false),
             (BRAIN_OPS_SESSION_ID.into(), false),
-            (MAIN_SESSION_ID.into(), true),
+            (MAIN_SESSION_ID.into(), false),
         ]
     );
 }

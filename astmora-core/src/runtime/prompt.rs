@@ -769,7 +769,7 @@ pub fn compile_system_prompt_with_constitution(
                      {cap_line}\
                      {fork_tools_line}\n\
                      - **压缩往返轮次（并发读写 + 原子批量修改 + 一次实跑收工）**：摸底前结合 `## Workspace Files` 在**同一轮并发发出多个 {batch_read_tools}**（2~6 个关键文件）；改动优先用 1 次多文件 `apply_patch` 或同轮并发 `write`/`edit` 一次落盘；代码与单测保持精炼高信噪比，修复 Auto-LSP 诊断后用单条复合 `bash` 验证通过即可直接结束。\n\
-                     - 本子窗口启动时内核已自动托管焦点；完成后直接调用 `session_done` 提交结构化精炼结论（务必写明产出/改动的文件路径、实测命令与退出码）即可自动清空焦点并结束本子会话，无需调用 `window_attention` 或 `activate_tools(orchestration)`。",
+                     - 完成后直接调用 `session_done` 提交结构化精炼结论（务必写明产出/改动的文件路径、实测命令与退出码）即可结束本子会话并同步关联任务步骤。",
                     session.parent_session_id.as_deref().unwrap_or("main")
                 ));
             }
@@ -808,36 +808,24 @@ pub fn compile_system_prompt_with_constitution(
         && session.kind == SessionKind::Main
         && !is_lean_task
         && surface == super::tool_defs::ToolSurfaceMode::Lean;
-    let attention_discipline = match session.kind {
+    let execution_discipline = match session.kind {
         SessionKind::Main if is_lean_task => None,
         SessionKind::Main if is_lean_main_surface => Some(
             "## Lean Surface Execution Discipline（精简工具面执行规则）\n\
-             - **内核自动托管焦点（免仪式直执）**：当前运行在 Lean 精简工具面，内核已自动托管本窗口基础焦点，**无需调用 `window_attention`** 即可直接调用 `read` / `edit` / `apply_patch` / `bash`；仅当需要多任务挂起栈或 `collab_send` 跨专家协作时，再按需调用 `activate_tools(groups=[\"orchestration\"])`。\n\
+             - **直接执行、免额外仪式**：当前运行在 Lean 精简工具面，可直接调用 `read` / `edit` / `apply_patch` / `bash`；仅当需要 `collab_send` 跨专家协作或日程调度时，再按需调用 `activate_tools(groups=[\"orchestration\"])`。\n\
              - **控制推理长度，原子编辑后立刻验证收工**：保持内部推理简短聚焦，读完关键文件后尽量用单次多文件 `apply_patch`（或同轮并发 `edit`）一次落盘并通过 `bash` 运行聚焦测试（如 `cargo test <target>` / `pytest <file>`）；严禁未经要求执行 `git commit`/`git push`/`git stash` 或修改无关 `CHANGES.md`/文档；全部需求与聚焦测试通过后**立刻收工作答**，严禁通过额外润色、整仓全量回归、linter 或冗余命令空耗时间。"
         ),
-        SessionKind::Fork if is_lean_task => None,
         SessionKind::Main => Some(
-            "## Window Attention & Task Center Discipline（内核注意力与任务规则）\n\
-             - **干活前必设焦点**：在调用写文件、执行命令、开子窗口或委派等干活工具前，**必须先调用 `window_attention(action: \"focus\", title: \"正在做什么\")`**（纯闲聊/只读查询无需设置；可在同一轮先发 `window_attention(action: \"focus\", ...)` 再紧跟并发 `session_open` / 干活工具，内核会先激活焦点再立即并发执行后续工具，无需为此单独空跑一轮）。\n\
-             - **中途切换自动入栈（LIFO）**：处理中遇到紧急插队事项时，直接调用 `window_attention(action: \"focus\", title: \"新事项\")`，内核会自动把原焦点压入挂起栈。\n\
-             - **结束前必清空并排空挂起栈**：完成当前事项时调用 `window_attention(action: \"complete\")`；若挂起栈非空，内核会自动弹出上一条中断事项让你恢复执行，直到当前焦点与挂起栈全部清空才允许结束回合。\n\
+            "## Task Center & Tool Assembly Discipline（统一任务与按需工具规则）\n\
              - **多步任务与定时时间线**：多步骤复杂任务统一使用 `work_task` 创建任务卡、拆解步骤并派发（支持 `current_window` / `ephemeral_window` / `delegate_agent`），由统一任务中心自动同步进度、流转链路与代码 Diff 验收；定时提醒/巡检用 `schedule` 管理。\n\
              - **按需工具装配**：`browser`、`device`、`credential`、`pty` 等低频工具默认延迟加载；需要时调用 `activate_tools(groups=[...])` 即时挂载。"
         ),
-        SessionKind::Background => Some(
-            "## Window Attention Discipline（后台定时/巡检窗口注意力规则）\n\
-             - 本后台窗口启动时，内核已自动把你的初始焦点 `current_focus` 设为当前指派任务——**不要为同一任务再次调用 `window_attention(action: \"focus\")`**（否则会把初始任务压入挂起栈）。\n\
-             - 仅在中途需要插队处理计划外子事项时才调用 `window_attention(action: \"focus\", title: \"新事项\")`；全部完成后请调用 `window_attention(action: \"complete\")` 清空焦点，再输出精炼结论结束本轮（如需向用户工作台推送 L1/L2 播报，直接调用 `notify_user`）。"
-        ),
-        SessionKind::Review => None,
-        SessionKind::Fork | SessionKind::Compact => Some(
-            "## Window Attention Discipline（子窗口注意力规则）\n\
-             - 本窗口启动时，内核已自动把你的初始焦点 `current_focus` 设为当前指派目标——**不要为同一任务再次调用 `window_attention(action: \"focus\")`**（否则会把初始目标压入挂起栈）。\n\
-             - 仅在中途需要插队处理计划外子事项时才调用 `window_attention(action: \"focus\", title: \"新事项\")`，并在处理完后调用 `window_attention(action: \"complete\")` 弹回原焦点；全部完成后调用 `session_done`（会自动清空焦点并同步关联任务步骤）。"
-        ),
+        SessionKind::Background | SessionKind::Fork | SessionKind::Compact | SessionKind::Review => {
+            None
+        }
     };
-    if let Some(att_block) = attention_discipline {
-        static_parts.push(att_block.to_owned());
+    if let Some(disc_block) = execution_discipline {
+        static_parts.push(disc_block.to_owned());
     }
 
     let static_prefix = static_parts.join("\n\n");

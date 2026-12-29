@@ -304,17 +304,8 @@ fn apply_immediate_runtime_config(
     state: &AppState,
     library: Option<&LibraryServerState>,
     key: &str,
-    value: &str,
+    _value: &str,
 ) {
-    if key == "ASTMORA_STRICT_ATTENTION" {
-        let enabled = !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        );
-        state.runtime.set_strict_attention_gate(enabled);
-        return;
-    }
-
     let affects_all_local = key == "ASTMORA_LOCAL_MODELS_MODE";
     if affects_all_local
         || key.starts_with("ASTMORA_DECISION_ROUTER_")

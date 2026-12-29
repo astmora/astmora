@@ -365,7 +365,6 @@ pub fn append_optional_tool_group(
             }
         }
         "orchestration" if p.include_orchestration_tools => {
-            push_if_missing_name(defs, def_window_attention());
             match p.kind {
                 SessionKind::Main => {
                     push_if_missing_name(defs, def_plan_mode());
@@ -739,29 +738,6 @@ fn def_workbench_browser() -> ToolDefinition {
                     "description": "Optional friendly tab title shown in the Workbench Browser."
                 }
             }
-        }),
-    }
-}
-
-fn def_window_attention() -> ToolDefinition {
-    ToolDefinition {
-        name: "window_attention".into(),
-        description: "Manage this window's kernel-enforced Attention state (`current_focus` + LIFO `deferred_stack`). You MUST set `focus` before calling work/mutation tools; switching focus pushes the previous focus onto `deferred_stack`; calling `complete` clears `current_focus` and automatically pops & resumes the most recent suspended item from `deferred_stack` until the stack is empty.".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["get", "focus", "switch", "complete", "clear_all"],
-                    "description": "`get`: inspect current focus & deferred stack; `focus`/`switch`: set current focus (pushes existing focus onto LIFO stack); `complete`: finish current focus and auto-pop next suspended item; `clear_all`: reset window attention to idle."
-                },
-                "title": { "type": "string", "description": "Short description of what this window is currently doing (required for `focus`/`switch`)." },
-                "detail": { "type": "string", "description": "Optional context or notes for this focus item." },
-                "dag_id": { "type": "string", "description": "Optional Main-Session DAG ID linked to this focus item (auto-starts & auto-completes the DAG node)." },
-                "dag_node_id": { "type": "string", "description": "Optional DAG node ID linked to this focus item." },
-                "summary": { "type": "string", "description": "Optional completion summary (for `complete`)." }
-            },
-            "required": ["action"]
         }),
     }
 }

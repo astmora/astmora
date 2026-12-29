@@ -63,8 +63,7 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 private enum class BoardDialogTab(val label: String) {
-    Attention("注意力"),
-    Dag("DAG"),
+    Status("运行态"),
     Timeline("时间线"),
 }
 
@@ -76,35 +75,6 @@ private fun formatShortClock(iso: String): String =
 
 private fun formatBoardTokens(tokens: Long): String =
     if (tokens >= 1000L) String.format(Locale.US, "%.1fk", tokens / 1000.0) else tokens.toString()
-
-private fun groupDagLayers(nodes: List<DagNodeItem>): List<List<DagNodeItem>> {
-    val byId = nodes.associateBy { it.id }
-    val depths = mutableMapOf<String, Int>()
-    val visiting = mutableSetOf<String>()
-
-    fun depthOf(id: String): Int {
-        depths[id]?.let { return it }
-        if (!visiting.add(id)) return 0
-        var d = 0
-        val node = byId[id]
-        if (node != null) {
-            for (dep in node.dependsOn) {
-                if (byId.containsKey(dep)) {
-                    d = maxOf(d, depthOf(dep) + 1)
-                }
-            }
-        }
-        visiting.remove(id)
-        depths[id] = d
-        return d
-    }
-
-    var maxLayer = 0
-    for (n in nodes) maxLayer = maxOf(maxLayer, depthOf(n.id))
-    val layers = MutableList(maxLayer + 1) { mutableListOf<DagNodeItem>() }
-    for (n in nodes) layers[depthOf(n.id)].add(n)
-    return layers.filter { it.isNotEmpty() }
-}
 
 @Composable
 internal fun ChatBoardPillStrip(
@@ -119,13 +89,12 @@ internal fun ChatBoardPillStrip(
     val currentWin = board?.windows?.firstOrNull {
         it.agentId == agentId && normalizeBoardSession(it.agentId, it.sessionId) == normSid
     }
-    val focus = currentWin?.currentFocus
-    val stackLen = currentWin?.deferredStack?.size ?: 0
-    val activeDags = if (isMainSession) board?.counts?.activeDags ?: 0 else 0
+    val running = currentWin?.running == true
+    val goalText = currentWin?.goal?.trim().orEmpty()
     val schedules = if (isMainSession) board?.counts?.upcomingSchedules ?: 0 else 0
     val pct = telemetry?.watermarkPct ?: 0
     val showTelemetryBadge = telemetry != null && telemetry.estimatedTokens > 0L && (pct >= 50 || telemetry.softExceeded)
-    if (focus == null && stackLen == 0 && activeDags == 0 && schedules == 0 && !showTelemetryBadge) return
+    if (!running && goalText.isEmpty() && schedules == 0 && !showTelemetryBadge) return
 
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
@@ -150,22 +119,20 @@ internal fun ChatBoardPillStrip(
                 modifier = Modifier
                     .size(6.dp)
                     .clip(CircleShape)
-                    .background(if (focus != null) colors.statusRunning else colors.mutedForeground),
+                    .background(if (running) colors.statusRunning else colors.mutedForeground),
             )
             Text(
-                text = if (focus != null) "正在做：${focus.title}" else "当前空闲",
+                text = when {
+                    goalText.isNotEmpty() -> goalText
+                    running -> "运行中"
+                    else -> "当前空闲"
+                },
                 color = colors.foreground,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (stackLen > 0) {
-                BoardCountPill("暂挂 $stackLen", colors.destructive)
-            }
-            if (activeDags > 0) {
-                BoardCountPill("DAG $activeDags", colors.brandBright)
-            }
             if (schedules > 0) {
                 BoardCountPill("定时 $schedules", colors.statusOnline)
             }
@@ -322,12 +289,11 @@ internal fun ChatBoardDialog(
     val colors = LocalWorkbenchColors.current
     val normSid = normalizeBoardSession(agentId, sessionId)
     val availableTabs = if (isMainSession) {
-        listOf(BoardDialogTab.Attention, BoardDialogTab.Dag, BoardDialogTab.Timeline)
+        listOf(BoardDialogTab.Status, BoardDialogTab.Timeline)
     } else {
-        listOf(BoardDialogTab.Attention)
+        listOf(BoardDialogTab.Status)
     }
-    var activeTab by remember(isMainSession) { mutableStateOf(BoardDialogTab.Attention) }
-    var showArchived by remember { mutableStateOf(false) }
+    var activeTab by remember(isMainSession) { mutableStateOf(BoardDialogTab.Status) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(activeTab) {
@@ -345,7 +311,7 @@ internal fun ChatBoardDialog(
     val otherBusyWindows = board?.windows.orEmpty().filter {
         it.agentId == agentId &&
             normalizeBoardSession(it.agentId, it.sessionId) != normSid &&
-            (it.currentFocus != null || it.deferredStack.isNotEmpty() || it.running)
+            it.running
     }
 
     Dialog(
@@ -368,7 +334,7 @@ internal fun ChatBoardDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isMainSession) "窗口看板 · DAG · 时间线" else "窗口注意力",
+                        text = if (isMainSession) "运行状态" else "子窗口状态",
                         color = colors.foreground,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -392,13 +358,9 @@ internal fun ChatBoardDialog(
                 ) {
                     availableTabs.forEach { tab ->
                         val countSuffix = when (tab) {
-                            BoardDialogTab.Attention -> {
-                                val n = (if (currentWindow?.currentFocus != null) 1 else 0) +
-                                    (currentWindow?.deferredStack?.size ?: 0)
-                                if (n > 0) " $n" else ""
-                            }
-                            BoardDialogTab.Dag -> {
-                                val n = board?.counts?.activeDags ?: 0
+                            BoardDialogTab.Status -> {
+                                val n = (if (currentWindow?.running == true) 1 else 0) +
+                                    otherBusyWindows.size
                                 if (n > 0) " $n" else ""
                             }
                             BoardDialogTab.Timeline -> {
@@ -432,11 +394,11 @@ internal fun ChatBoardDialog(
                         .verticalScroll(rememberScrollState()),
                 ) {
                     when (currentTab) {
-                        BoardDialogTab.Attention -> {
+                        BoardDialogTab.Status -> {
                             BoardContextWatermarkCard(telemetry = telemetry)
 
-                            val focus = currentWindow?.currentFocus
-                            val stack = currentWindow?.deferredStack.orEmpty()
+                            val isRunning = currentWindow?.running == true
+                            val winGoal = currentWindow?.goal?.trim().orEmpty()
 
                             Column(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -446,163 +408,31 @@ internal fun ChatBoardDialog(
                                     .background(colors.card)
                                     .border(
                                         1.dp,
-                                        if (focus != null) colors.statusRunning.copy(alpha = 0.45f) else colors.border,
+                                        if (isRunning) colors.statusRunning.copy(alpha = 0.45f) else colors.border,
                                         RoundedCornerShape(12.dp),
                                     )
                                     .padding(10.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        text = if (focus != null) "正在做" else "当前空闲",
-                                        color = if (focus != null) colors.statusRunning else colors.mutedForeground,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    if (focus != null && focus.startedAt.isNotBlank()) {
-                                        Text(
-                                            text = "始于 ${formatShortClock(focus.startedAt)}",
-                                            color = colors.mutedForeground,
-                                            fontSize = 10.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                        )
-                                    }
-                                }
                                 Text(
-                                    text = focus?.title ?: "当前空闲（智能体执行任务前会自动设置焦点，结束后清空）",
-                                    color = if (focus != null) colors.foreground else colors.mutedForeground,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (focus != null) FontWeight.Medium else FontWeight.Normal,
+                                    text = if (isRunning) "运行中" else "当前空闲",
+                                    color = if (isRunning) colors.statusRunning else colors.mutedForeground,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
-                                if (focus != null && focus.detail.isNotBlank()) {
-                                    Text(
-                                        text = focus.detail,
-                                        color = colors.mutedForeground,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 16.sp,
-                                    )
-                                }
-
-                                if (stack.isNotEmpty()) {
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = "中断挂起栈（LIFO · ${stack.size}）",
-                                        color = colors.destructive,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    stack.asReversed().forEachIndexed { idx, item ->
-                                        Row(
-                                            verticalAlignment = Alignment.Top,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(colors.background)
-                                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                                        ) {
-                                            Text(
-                                                text = if (idx == 0) "栈顶" else "#${idx + 1}",
-                                                color = if (idx == 0) colors.destructive else colors.mutedForeground,
-                                                fontSize = 10.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                modifier = Modifier.padding(top = 2.dp),
-                                            )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = item.title,
-                                                    color = colors.foreground,
-                                                    fontSize = 12.sp,
-                                                )
-                                                if (item.switchedAt.isNotBlank()) {
-                                                    Text(
-                                                        text = "挂起于 ${formatShortClock(item.switchedAt)}",
-                                                        color = colors.extraMuted,
-                                                        fontSize = 10.sp,
-                                                        fontFamily = FontFamily.Monospace,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                Text(
+                                    text = winGoal.ifEmpty {
+                                        if (isRunning) "智能体正在执行当前回合" else "当前无活跃任务"
+                                    },
+                                    color = if (isRunning || winGoal.isNotEmpty()) colors.foreground else colors.mutedForeground,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isRunning || winGoal.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+                                )
                             }
 
                             if (isMainSession && otherBusyWindows.isNotEmpty()) {
-                                BoardSectionHeader("本助手其他活跃窗口", otherBusyWindows.size, colors.mutedForeground)
+                                BoardSectionHeader("本助手其他运行窗口", otherBusyWindows.size, colors.mutedForeground)
                                 otherBusyWindows.forEach { win ->
                                     BoardWindowSummaryRow(win = win, showAgentName = false, onOpenWindow = onOpenWindow)
-                                }
-                            }
-                        }
-
-                        BoardDialogTab.Dag -> {
-                            val activeDags = board?.activeDags.orEmpty()
-                            val archivedDags = board?.archivedDags.orEmpty()
-                            if (activeDags.isEmpty()) {
-                                Text(
-                                    text = "暂无进行中的 DAG（由主会话编排时自动生成，结束后自动归档）",
-                                    color = colors.mutedForeground,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.padding(vertical = 12.dp),
-                                )
-                            } else {
-                                activeDags.forEach { dag ->
-                                    DagMobileCard(
-                                        dag = dag,
-                                        archived = false,
-                                        showOwner = false,
-                                        onOpenWindow = onOpenWindow,
-                                    )
-                                }
-                            }
-                            if (archivedDags.isNotEmpty()) {
-                                val archivedChevron by animateFloatAsState(
-                                    targetValue = if (showArchived) 90f else 0f,
-                                    animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                                    label = "board-archived-chevron",
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .bouncyClickable(pressedScale = 0.96f) { showArchived = !showArchived }
-                                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_lucide_chevron_right),
-                                        contentDescription = null,
-                                        tint = colors.mutedForeground,
-                                        modifier = Modifier
-                                            .size(12.dp)
-                                            .graphicsLayer { rotationZ = archivedChevron },
-                                    )
-                                    Text(
-                                        text = "已归档 DAG (${archivedDags.size})",
-                                        color = colors.mutedForeground,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                                AnimatedVisibility(
-                                    visible = showArchived,
-                                    enter = expandVertically(tween(180)) + fadeIn(tween(150)),
-                                    exit = shrinkVertically(tween(140)) + fadeOut(tween(100)),
-                                ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        archivedDags.forEach { dag ->
-                                            DagMobileCard(
-                                                dag = dag,
-                                                archived = true,
-                                                showOwner = false,
-                                                onOpenWindow = onOpenWindow,
-                                            )
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -633,8 +463,7 @@ internal fun GlobalBoardDialog(
     var board by remember { mutableStateOf<BoardSnapshotData?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
-    var activeTab by remember { mutableStateOf(BoardDialogTab.Attention) }
-    var showArchived by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf(BoardDialogTab.Status) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     fun reload() {
@@ -663,9 +492,7 @@ internal fun GlobalBoardDialog(
     }
 
     val counts = board?.counts ?: BoardCountsData()
-    val busyWindows = board?.windows.orEmpty().filter {
-        it.currentFocus != null || it.deferredStack.isNotEmpty() || it.running
-    }
+    val busyWindows = board?.windows.orEmpty().filter { it.running }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -687,13 +514,13 @@ internal fun GlobalBoardDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "全局实时看板",
+                        text = "全局运行态",
                         color = colors.foreground,
                         fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "全工作台运行窗口 · 活跃 DAG · 待发定时",
+                        text = "全工作台运行窗口与待发定时",
                         color = colors.mutedForeground,
                         fontSize = 11.sp,
                     )
@@ -713,25 +540,9 @@ internal fun GlobalBoardDialog(
                     label = "活跃窗口",
                     value = counts.busyWindows,
                     accent = colors.statusRunning,
-                    selected = activeTab == BoardDialogTab.Attention,
+                    selected = activeTab == BoardDialogTab.Status,
                     modifier = Modifier.weight(1f),
-                    onClick = { activeTab = BoardDialogTab.Attention },
-                )
-                GlobalMetricTile(
-                    label = "暂挂",
-                    value = counts.suspendedTotal,
-                    accent = colors.destructive,
-                    selected = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = { activeTab = BoardDialogTab.Attention },
-                )
-                GlobalMetricTile(
-                    label = "DAG",
-                    value = counts.activeDags,
-                    accent = colors.brandBright,
-                    selected = activeTab == BoardDialogTab.Dag,
-                    modifier = Modifier.weight(1f),
-                    onClick = { activeTab = BoardDialogTab.Dag },
+                    onClick = { activeTab = BoardDialogTab.Status },
                 )
                 GlobalMetricTile(
                     label = "定时",
@@ -751,13 +562,8 @@ internal fun GlobalBoardDialog(
             ) {
                 BoardMiniToggle(
                     label = "窗口 ${busyWindows.size}",
-                    selected = activeTab == BoardDialogTab.Attention,
-                    onClick = { activeTab = BoardDialogTab.Attention },
-                )
-                BoardMiniToggle(
-                    label = "DAG ${counts.activeDags}",
-                    selected = activeTab == BoardDialogTab.Dag,
-                    onClick = { activeTab = BoardDialogTab.Dag },
+                    selected = activeTab == BoardDialogTab.Status,
+                    onClick = { activeTab = BoardDialogTab.Status },
                 )
                 BoardMiniToggle(
                     label = "时间线 ${counts.upcomingSchedules}",
@@ -789,7 +595,7 @@ internal fun GlobalBoardDialog(
                             Text(error, color = colors.destructive, fontSize = 12.sp)
                         }
                         when (currentTab) {
-                            BoardDialogTab.Attention -> {
+                            BoardDialogTab.Status -> {
                                 if (busyWindows.isEmpty()) {
                                     Text(
                                         text = "当前全部智能体均处于空闲待命状态。",
@@ -807,79 +613,6 @@ internal fun GlobalBoardDialog(
                                                 onOpenWindow(aId, sId)
                                             },
                                         )
-                                    }
-                                }
-                            }
-                            BoardDialogTab.Dag -> {
-                                val activeDags = board?.activeDags.orEmpty()
-                                val archivedDags = board?.archivedDags.orEmpty()
-                                if (activeDags.isEmpty()) {
-                                    Text(
-                                        text = "暂无进行中的全局 DAG。",
-                                        color = colors.mutedForeground,
-                                        fontSize = 12.5.sp,
-                                        modifier = Modifier.padding(vertical = 12.dp),
-                                    )
-                                } else {
-                                    activeDags.forEach { dag ->
-                                        DagMobileCard(
-                                            dag = dag,
-                                            archived = false,
-                                            showOwner = true,
-                                            onOpenWindow = { aId, sId ->
-                                                onDismiss()
-                                                onOpenWindow(aId, sId)
-                                            },
-                                        )
-                                    }
-                                }
-                                if (archivedDags.isNotEmpty()) {
-                                    val archivedChevron by animateFloatAsState(
-                                        targetValue = if (showArchived) 90f else 0f,
-                                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                                        label = "global-archived-chevron",
-                                    )
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .bouncyClickable(pressedScale = 0.96f) { showArchived = !showArchived }
-                                            .padding(horizontal = 4.dp, vertical = 4.dp),
-                                    ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_lucide_chevron_right),
-                                            contentDescription = null,
-                                            tint = colors.mutedForeground,
-                                            modifier = Modifier
-                                                .size(12.dp)
-                                                .graphicsLayer { rotationZ = archivedChevron },
-                                        )
-                                        Text(
-                                            text = "已归档 DAG (${archivedDags.size})",
-                                            color = colors.mutedForeground,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
-                                    AnimatedVisibility(
-                                        visible = showArchived,
-                                        enter = expandVertically(tween(180)) + fadeIn(tween(150)),
-                                        exit = shrinkVertically(tween(140)) + fadeOut(tween(100)),
-                                    ) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            archivedDags.forEach { dag ->
-                                                DagMobileCard(
-                                                    dag = dag,
-                                                    archived = true,
-                                                    showOwner = true,
-                                                    onOpenWindow = { aId, sId ->
-                                                        onDismiss()
-                                                        onOpenWindow(aId, sId)
-                                                    },
-                                                )
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -998,11 +731,11 @@ private fun BoardWindowSummaryRow(
             modifier = Modifier
                 .size(7.dp)
                 .clip(CircleShape)
-                .background(if (win.running || win.currentFocus != null) colors.statusRunning else colors.mutedForeground),
+                .background(if (win.running) colors.statusRunning else colors.mutedForeground),
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = win.currentFocus?.title ?: win.goal.ifBlank { "运行中" },
+                text = win.goal.ifBlank { "运行中" },
                 color = colors.foreground,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
@@ -1013,9 +746,6 @@ private fun BoardWindowSummaryRow(
                 fontSize = 10.5.sp,
                 fontFamily = FontFamily.Monospace,
             )
-        }
-        if (win.deferredStack.isNotEmpty()) {
-            BoardCountPill("栈 ${win.deferredStack.size}", colors.destructive)
         }
     }
 }
@@ -1149,263 +879,6 @@ private fun BoardSchedulesList(
                             }
                             .padding(horizontal = 7.dp, vertical = 3.dp),
                     )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DagMobileCard(
-    dag: BoardDagItem,
-    archived: Boolean,
-    showOwner: Boolean,
-    onOpenWindow: (String, String) -> Unit,
-) {
-    val colors = LocalWorkbenchColors.current
-    val layers = remember(dag.nodes) { groupDagLayers(dag.nodes) }
-    val doneCount = dag.nodes.count { it.status == "completed" }
-    val nodeTitleById = remember(dag.nodes) { dag.nodes.associate { it.id to it.title } }
-    var expandedNodeId by remember(dag.id) { mutableStateOf("") }
-
-    Column(
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.card)
-            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
-            .padding(10.dp),
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "${dag.title} ($doneCount/${dag.nodes.size})",
-                color = colors.foreground,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            val dagFraction by animateFloatAsState(
-                targetValue = if (dag.nodes.isEmpty()) 0f else (doneCount.toFloat() / dag.nodes.size.toFloat()).coerceIn(0f, 1f),
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                label = "dag-progress-bar",
-            )
-            if (dag.nodes.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 5.dp)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.muted),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(dagFraction.coerceAtLeast(if (doneCount > 0) 0.04f else 0f))
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (doneCount == dag.nodes.size) colors.statusOnline else colors.brandBright),
-                    )
-                }
-            }
-            val meta = buildList {
-                if (showOwner && dag.ownerAgentId.isNotBlank()) add(dag.ownerAgentId)
-                if (archived) {
-                    add("已归档 ${formatShortClock(dag.archivedAt)}")
-                } else {
-                    add(dag.id)
-                }
-            }.joinToString(" · ")
-            Text(
-                text = meta,
-                color = colors.mutedForeground,
-                fontSize = 10.5.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-            if (dag.detail.isNotBlank()) {
-                Text(
-                    text = dag.detail,
-                    color = colors.mutedForeground,
-                    fontSize = 11.5.sp,
-                    modifier = Modifier.padding(top = 3.dp),
-                )
-            }
-        }
-
-        layers.forEachIndexed { layerIdx, stage ->
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = if (layerIdx == 0) "Stage 1" else "↓ Stage ${layerIdx + 1}",
-                    color = colors.mutedForeground,
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                )
-                if (stage.size > 1) {
-                    BoardCountPill("${stage.size} 个并行", colors.brandBright)
-                }
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                stage.forEach { node ->
-                    val statusColor = when (node.status) {
-                        "running" -> colors.statusRunning
-                        "completed" -> colors.statusOnline
-                        "failed" -> colors.destructive
-                        "ready" -> colors.brandBright
-                        else -> colors.mutedForeground
-                    }
-                    val statusLabel = when (node.status) {
-                        "running" -> "进行中"
-                        "completed" -> "已完成"
-                        "failed" -> "失败"
-                        "ready" -> "就绪"
-                        "cancelled" -> "已取消"
-                        else -> "待上游"
-                    }
-                    val hasDetails = node.detail.isNotBlank() || node.resultSummary.isNotBlank()
-                    val isExpanded = expandedNodeId == node.id
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(colors.background)
-                            .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                            .clickable(enabled = hasDetails) {
-                                expandedNodeId = if (isExpanded) "" else node.id
-                            }
-                            .padding(8.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            if (node.status == "running") {
-                                CircularProgressIndicator(
-                                    color = statusColor,
-                                    strokeWidth = 1.5.dp,
-                                    modifier = Modifier.size(11.dp),
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(statusColor),
-                                )
-                            }
-                            Text(
-                                text = node.title,
-                                color = colors.foreground,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = statusLabel,
-                                color = statusColor,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                        if (node.dependsOn.isNotEmpty()) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                node.dependsOn.forEach { depId ->
-                                    val depName = nodeTitleById[depId]?.take(16) ?: depId
-                                    Text(
-                                        text = "← $depName",
-                                        color = colors.extraMuted,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(colors.muted)
-                                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                                    )
-                                }
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            if (node.windowSessionId.isNotBlank()) {
-                                val targetAgent = node.windowAgentId.ifBlank { dag.ownerAgentId }
-                                Text(
-                                    text = "窗口 ${node.windowSessionId}",
-                                    color = colors.brandBright,
-                                    fontSize = 10.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.clickable {
-                                        onOpenWindow(targetAgent, node.windowSessionId)
-                                    },
-                                )
-                            } else {
-                                Text(
-                                    text = "未分配窗口",
-                                    color = colors.mutedForeground,
-                                    fontSize = 10.sp,
-                                )
-                            }
-                            if (node.startedAt.isNotBlank()) {
-                                val endClock = formatShortClock(node.finishedAt)
-                                val span = formatDurationSpan(node.startedAt, node.finishedAt)
-                                Text(
-                                    text = buildString {
-                                        append(formatShortClock(node.startedAt))
-                                        if (endClock.isNotBlank()) append("→").append(endClock)
-                                        if (span.isNotBlank()) append(" (").append(span).append(')')
-                                    },
-                                    color = colors.mutedForeground,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                            Spacer(Modifier.weight(1f))
-                            if (hasDetails) {
-                                Text(
-                                    text = if (isExpanded) "收起" else "详情",
-                                    color = colors.brandBright,
-                                    fontSize = 10.sp,
-                                )
-                            }
-                        }
-                        AnimatedVisibility(visible = isExpanded) {
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.card)
-                                    .padding(8.dp),
-                            ) {
-                                if (node.detail.isNotBlank()) {
-                                    Text(
-                                        text = node.detail,
-                                        color = colors.mutedForeground,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 16.sp,
-                                    )
-                                }
-                                if (node.resultSummary.isNotBlank()) {
-                                    Text(
-                                        text = "结果：${node.resultSummary}",
-                                        color = colors.foreground,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 16.sp,
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }

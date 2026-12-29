@@ -184,8 +184,8 @@ pub fn is_retryable_http_status(code: u16) -> bool {
 }
 
 /// Detect deterministic billing / plan-quota exhaustion errors wrapped inside HTTP 400/429/500
-/// (e.g. proxy error `2056: 已达到 Token Plan 用量上限`) that will never recover within a
-/// few-second retry backoff and should fail fast / fail over immediately.
+/// (e.g. proxy error `2056: 已达到 Token Plan 用量上限` or router `upstream stopped after quota exhaustion`)
+/// that will never recover within a few-second retry backoff and should fail fast / fail over immediately.
 pub fn is_non_retryable_quota_exhausted(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("token plan")
@@ -193,6 +193,10 @@ pub fn is_non_retryable_quota_exhausted(body: &str) -> bool {
         || lower.contains("请升级")
         || lower.contains("购买积分")
         || lower.contains("insufficient_quota")
+        || lower.contains("quota exhaustion")
+        || lower.contains("quota_exhausted")
+        || lower.contains("quota exhausted")
+        || lower.contains("quota exceeded")
         || lower.contains("subscription_sharing_usage_limit_exceeded")
         || lower.contains("insufficient balance")
         || lower.contains("out of credits")
@@ -778,5 +782,17 @@ mod tests {
         // Mid-stream stalls are NOT connect-phase failures.
         assert!(!is_network_connect_text("model stream exceeded 600s"));
         assert!(!is_network_connect_text("stream stalled"));
+    }
+
+    #[test]
+    fn quota_exhausted_recognizes_router_quota_exhaustion_and_blocks_retry() {
+        let router_quota = r#"HTTP 429: {"error":{"message":"upstream stopped after quota exhaustion","type":"router_error"}}"#;
+        assert!(is_non_retryable_quota_exhausted(router_quota));
+        assert!(!is_retryable_http_body(429, router_quota));
+        assert!(is_non_retryable_quota_exhausted("quota_exhausted"));
+        assert!(is_non_retryable_quota_exhausted("Monthly quota exceeded"));
+        // Normal transient 429 rate-limit stays retryable.
+        assert!(!is_non_retryable_quota_exhausted("HTTP 429: rate limit exceeded, retry later"));
+        assert!(is_retryable_http_body(429, "HTTP 429: rate limit exceeded, retry later"));
     }
 }

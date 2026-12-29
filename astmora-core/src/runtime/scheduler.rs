@@ -668,27 +668,6 @@ impl Runtime {
         }
 
         let (turn_id, mut cancel_rx) = self.register_cancel(&agent.id, &sid);
-        let focus_title: String = sched
-            .content
-            .lines()
-            .next()
-            .unwrap_or(&sched.content)
-            .chars()
-            .take(64)
-            .collect();
-        let _ = self.set_window_focus(
-            &agent.id,
-            &sid,
-            if focus_title.trim().is_empty() {
-                "Background scheduled task"
-            } else {
-                focus_title.trim()
-            },
-            Some(&sched.content),
-            None,
-            None,
-            None,
-        );
         self.record_and_publish_schedule_fired(&sched, &sid, true);
 
         let outcome = self
@@ -706,7 +685,6 @@ impl Runtime {
             .await;
 
         self.clear_cancel(&agent.id, &sid, turn_id);
-        let _ = self.clear_window_attention(&agent.id, &sid, None);
         let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
         self.cleanup_closed_session_state(&agent.id, &sid);
 
@@ -770,15 +748,6 @@ impl Runtime {
         }
 
         let (turn_id, mut cancel_rx) = self.register_cancel(&agent.id, &sid);
-        let _ = self.set_window_focus(
-            &agent.id,
-            &sid,
-            "Proactive periodic pulse check",
-            None,
-            None,
-            None,
-            None,
-        );
         let reason = format!("periodic pulse at {}", format_local_time(fired_at));
         let _ = self.archive.record_event(
             &agent.id,
@@ -823,7 +792,6 @@ impl Runtime {
             .await;
 
         self.clear_cancel(&agent.id, &sid, turn_id);
-        let _ = self.clear_window_attention(&agent.id, &sid, None);
         let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
         self.cleanup_closed_session_state(&agent.id, &sid);
 

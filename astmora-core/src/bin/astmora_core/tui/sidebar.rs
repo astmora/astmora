@@ -496,36 +496,7 @@ pub(super) fn sidebar_lines_with_hits(
         }
     }
 
-    // 3b. Window Attention (every window: current_focus + LIFO deferred_stack)
-    if let Some(att) = &screen.telemetry.window_attention {
-        let stack_len = att.deferred_stack.len();
-        let badge = match (&att.current_focus, stack_len) {
-            (Some(_), 0) => Some(("专注中".to_owned(), GOLD)),
-            (Some(_), n) => Some((format!("暂挂 {n}"), GOLD)),
-            (None, n) if n > 0 => Some((format!("待续 {n}"), ROSE)),
-            _ => Some(("空闲".to_owned(), SUBTLE)),
-        };
-        push_section_header(&mut lines, "窗口注意力", badge, width, sbg);
-        if let Some(focus) = &att.current_focus {
-            let label = truncate_width(&focus.title, width.saturating_sub(2).max(4));
-            lines.push(Line::from(vec![
-                Span::styled("● ", sbg.fg(GOLD)),
-                Span::styled(label, sbg.fg(FG)),
-            ]));
-        } else {
-            lines.push(Line::styled("○ 当前空闲（无焦点）", sbg.fg(SUBTLE)));
-        }
-        for (i, item) in att.deferred_stack.iter().rev().take(4).enumerate() {
-            let prefix = if i == 0 { "└ " } else { "  " };
-            let label = truncate_width(&item.title, width.saturating_sub(2).max(4));
-            lines.push(Line::from(vec![
-                Span::styled(prefix, sbg.fg(if i == 0 { ROSE } else { SUBTLE })),
-                Span::styled(label, sbg.fg(MUTED)),
-            ]));
-        }
-    }
-
-    // 3c. Main-Session DAG Execution Graph (only shown on Main session!)
+    // 3b. Main-Session DAG Execution Graph (only shown on Main session when active!)
     let is_main_window = screen.session_id == MAIN_SESSION_ID;
     if is_main_window
         && (!screen.telemetry.active_dags.is_empty() || screen.telemetry.archived_dag_count > 0)

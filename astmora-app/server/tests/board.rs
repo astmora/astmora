@@ -23,7 +23,7 @@ use astmora_server::{
 };
 
 #[tokio::test]
-async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
+async fn board_http_returns_live_windows_and_retires_attention_and_dag_mutations() {
     let tmp = tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
@@ -72,8 +72,8 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
-    // 1. Set window focus A, then switch to B -> A is pushed onto LIFO deferred_stack!
-    let focus_a = app
+    // 1. Retired `/api/board/attention` and `/api/board/dags` routes both return 404.
+    let retired_att = app
         .clone()
         .oneshot(
             Request::builder()
@@ -85,7 +85,7 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
                         "agent_id": HUB_AGENT_ID,
                         "session_id": MAIN_SESSION_ID,
                         "action": "focus",
-                        "title": "重构 DAG 拓扑看板"
+                        "title": "retired attention"
                     })
                     .to_string(),
                 ))
@@ -93,87 +93,8 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
         )
         .await
         .unwrap();
-    assert_eq!(focus_a.status(), StatusCode::OK);
+    assert_eq!(retired_att.status(), StatusCode::NOT_FOUND);
 
-    let switch_b = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/board/attention")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "agent_id": HUB_AGENT_ID,
-                        "session_id": MAIN_SESSION_ID,
-                        "action": "focus",
-                        "title": "处理线上紧急告警"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(switch_b.status(), StatusCode::OK);
-    let switch_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(switch_b.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(switch_json["action"], "switched");
-    assert_eq!(
-        switch_json["attention"]["current_focus"]["title"],
-        "处理线上紧急告警"
-    );
-    assert_eq!(
-        switch_json["attention"]["deferred_stack"][0]["title"],
-        "重构 DAG 拓扑看板"
-    );
-
-    // 2. Complete B -> auto-pops A back into current_focus!
-    let complete_b = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/board/attention")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "agent_id": HUB_AGENT_ID,
-                        "session_id": MAIN_SESSION_ID,
-                        "action": "complete",
-                        "summary": "已止血"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(complete_b.status(), StatusCode::OK);
-    let complete_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(complete_b.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(complete_json["resumed_next"]["title"], "重构 DAG 拓扑看板");
-    assert_eq!(
-        complete_json["attention"]["current_focus"]["title"],
-        "重构 DAG 拓扑看板"
-    );
-    assert_eq!(
-        complete_json["attention"]["deferred_stack"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
-
-    // 3. Retired `/api/board/dags` route returns 404 (replaced by Unified Task Center `/api/tasks`).
     let retired_dag = app
         .clone()
         .oneshot(
@@ -195,7 +116,7 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
         .unwrap();
     assert_eq!(retired_dag.status(), StatusCode::NOT_FOUND);
 
-    // 4. GET /api/board returns clean Attention + Schedules snapshot.
+    // 2. GET /api/board returns read-only live running windows + schedules snapshot.
     let snap_resp = app
         .oneshot(
             Request::builder()
@@ -217,4 +138,5 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
     assert!(snap.get("active_dags").is_none());
     assert!(snap.get("archived_dags").is_none());
     assert!(snap.get("llm_telemetry").is_none());
+    assert!(snap["counts"].get("suspended_total").is_none());
 }
