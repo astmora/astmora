@@ -51,6 +51,27 @@ const CLOUD_METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.g
 
 static LOCAL_OMNI_UNARY_LOCK: OnceLock<TokioMutex<()>> = OnceLock::new();
 
+/// Resolve the caller's IP for access logs without needing a `ConnectInfo` extractor
+/// (the HTTP server is not wired with `into_make_service_with_connect_info`).
+/// Order: first `X-Forwarded-For` hop -> `X-Real-IP` -> `unknown`.
+fn client_ip_from_headers(headers: &axum::http::HeaderMap) -> String {
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = xff.split(',').map(str::trim).find(|s| !s.is_empty()) {
+            return first.to_owned();
+        }
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 pub(crate) fn resolve_local_omni_audio(state: &AppState) -> Option<(String, String, String)> {
     if is_voice_master_disabled(state) {
         return None;
@@ -2203,6 +2224,21 @@ pub async fn transcribe(
     Query(query): Query<TranscribeQuery>,
     req: Request<Body>,
 ) -> Result<Json<Value>, ApiError> {
+    let client_ip = client_ip_from_headers(req.headers());
+    let entry_content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    tracing::info!(
+        client_ip = %client_ip,
+        path = "/api/audio/transcriptions",
+        content_type = %entry_content_type,
+        has_filename = query.filename.is_some(),
+        has_language = query.language.is_some(),
+        "audio request"
+    );
     let asr_cfg_opt = resolve_asr_config(&state)?;
     let local_omni_opt = if asr_cfg_opt.is_none() {
         resolve_local_omni_audio(&state)
@@ -2323,11 +2359,42 @@ pub async fn transcribe(
         ));
     }
 
+    let is_multipart = content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data");
+    let upstream_label = match local_omni_opt.as_ref() {
+        Some((omni_ws_url, _, _)) => omni_ws_url.clone(),
+        None => asr_cfg_opt
+            .as_ref()
+            .map(|cfg| cfg.endpoint_host.clone())
+            .unwrap_or_else(|| "unknown".to_owned()),
+    };
+    tracing::info!(
+        client_ip = %client_ip,
+        path = "/api/audio/transcriptions",
+        bytes = audio_bytes.len(),
+        upstream = %upstream_label,
+        multipart = is_multipart,
+        "audio transcribe dispatch"
+    );
+
     if let Some((omni_ws_url, _, _)) = local_omni_opt {
         let t0 = Instant::now();
         let pcm16 = decode_audio_bytes_to_16k_pcm16(&audio_bytes).await?;
         let duration = (pcm16.len() as f64) / 32000.0;
-        let text = omni_transcribe_pcm16_16k(&omni_ws_url, &pcm16).await?;
+        let text = match omni_transcribe_pcm16_16k(&omni_ws_url, &pcm16).await {
+            Ok(text) => text,
+            Err(err) => {
+                let err_message = err.message.clone();
+                let upstream_for_log = omni_ws_url.clone();
+                tracing::warn!(
+                    upstream = %upstream_for_log,
+                    error = %err_message,
+                    "audio transcribe omni failed"
+                );
+                return Err(err);
+            }
+        };
         let elapsed_seconds = t0.elapsed().as_secs_f64();
         return Ok(Json(json!({
             "ok": true,
@@ -2382,6 +2449,13 @@ pub async fn transcribe(
     }
 
     let resp = upstream_req.send().await.map_err(|e| {
+        let err_text = e.to_string();
+        let upstream_for_log = cfg.endpoint_host.clone();
+        tracing::warn!(
+            upstream = %upstream_for_log,
+            error = %err_text,
+            "audio transcribe upstream unreachable"
+        );
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!("asr_upstream_unreachable: 语音识别服务连接失败 ({e})"),
@@ -2390,6 +2464,13 @@ pub async fn transcribe(
 
     let status = resp.status();
     let body_text = resp.text().await.map_err(|e| {
+        let err_text = e.to_string();
+        let upstream_for_log = cfg.endpoint_host.clone();
+        tracing::warn!(
+            upstream = %upstream_for_log,
+            error = %err_text,
+            "audio transcribe upstream read failed"
+        );
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!("asr_upstream_read_failed: {e}"),
@@ -2398,6 +2479,13 @@ pub async fn transcribe(
 
     if !status.is_success() {
         let preview: String = body_text.trim().chars().take(240).collect();
+        let upstream_for_log = cfg.endpoint_host.clone();
+        tracing::warn!(
+            upstream = %upstream_for_log,
+            status = status.as_u16(),
+            error = %preview,
+            "audio transcribe upstream error"
+        );
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!("asr_upstream_error (HTTP {}): {preview}", status.as_u16()),
@@ -2455,10 +2543,25 @@ pub async fn transcribe(
 pub async fn stream(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
+    headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
+    let client_ip = client_ip_from_headers(&headers);
+    let has_language = query.language.is_some();
+    let has_continuous = query.continuous.is_some();
+    let has_speaker_verify = query.speaker_verify.is_some();
     let Some(cfg) = resolve_asr_config(&state)? else {
         if let Some((omni_ws_url, _, _)) = resolve_local_omni_audio(&state) {
+            let upstream_for_log = omni_ws_url.clone();
+            tracing::info!(
+                client_ip = %client_ip,
+                path = "/api/audio/stream",
+                upstream = %upstream_for_log,
+                has_language = has_language,
+                has_continuous = has_continuous,
+                has_speaker_verify = has_speaker_verify,
+                "audio stream request"
+            );
             return Ok(ws.on_upgrade(move |client_socket| async move {
                 omni_audio_stream_ws(client_socket, omni_ws_url).await;
             }));
@@ -2516,6 +2619,16 @@ pub async fn stream(
     }
     let upstream_url_str = upstream_url.to_string();
     let api_key = cfg.api_key.clone();
+    let upstream_for_log = cfg.stream_ws_url.clone();
+    tracing::info!(
+        client_ip = %client_ip,
+        path = "/api/audio/stream",
+        upstream = %upstream_for_log,
+        has_language = has_language,
+        has_continuous = has_continuous,
+        has_speaker_verify = has_speaker_verify,
+        "audio stream request"
+    );
 
     Ok(ws.on_upgrade(move |client_socket| async move {
         proxy_audio_stream_ws(client_socket, upstream_url_str, api_key).await;
@@ -2549,10 +2662,23 @@ async fn omni_audio_stream_ws(mut client_socket: WebSocket, omni_ws_url: String)
                 };
                 match v.get("type").and_then(Value::as_str).unwrap_or("") {
                     "cancel" => {
+                        let upstream_for_log = omni_ws_url.clone();
+                        tracing::info!(
+                            frame = "cancel",
+                            upstream = %upstream_for_log,
+                            "audio stream control frame"
+                        );
                         pcm16_buf.clear();
                     }
                     "finish" => {
                         let audio = std::mem::take(&mut pcm16_buf);
+                        let upstream_for_log = omni_ws_url.clone();
+                        tracing::info!(
+                            frame = "finish",
+                            upstream = %upstream_for_log,
+                            bytes = audio.len(),
+                            "audio stream control frame"
+                        );
                         match omni_transcribe_pcm16_16k(&omni_ws_url, &audio).await {
                             Ok(text) => {
                                 let _ = client_socket
@@ -2568,6 +2694,13 @@ async fn omni_audio_stream_ws(mut client_socket: WebSocket, omni_ws_url: String)
                                     .await;
                             }
                             Err(err) => {
+                                let err_message = err.message.clone();
+                                let upstream_for_log = omni_ws_url.clone();
+                                tracing::warn!(
+                                    upstream = %upstream_for_log,
+                                    error = %err_message,
+                                    "audio stream omni failed"
+                                );
                                 let _ = client_socket
                                     .send(AxumWsMsg::Text(
                                         json!({
@@ -2626,6 +2759,13 @@ async fn proxy_audio_stream_ws(
     {
         Ok(Ok((ws, _))) => ws,
         Ok(Err(err)) => {
+            let err_text = err.to_string();
+            let upstream_for_log = upstream_url.clone();
+            tracing::warn!(
+                upstream = %upstream_for_log,
+                error = %err_text,
+                "audio stream upstream unreachable"
+            );
             let _ = client_socket
                 .send(AxumWsMsg::Text(
                     json!({"type": "error", "message": format!("asr_upstream_unreachable: {err}")})
@@ -2637,6 +2777,12 @@ async fn proxy_audio_stream_ws(
             return;
         }
         Err(_) => {
+            let upstream_for_log = upstream_url.clone();
+            tracing::warn!(
+                upstream = %upstream_for_log,
+                error = "connect timeout after 10s",
+                "audio stream upstream timeout"
+            );
             let _ = client_socket
                 .send(AxumWsMsg::Text(
                     json!({"type": "error", "message": "asr_upstream_timeout: 流式语音服务连接超时"})
@@ -2662,6 +2808,18 @@ async fn proxy_audio_stream_ws(
                         }
                     }
                     Some(Ok(AxumWsMsg::Text(text))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                            let frame = v.get("type").and_then(Value::as_str).unwrap_or("");
+                            if frame == "finish" || frame == "cancel" {
+                                let frame_for_log = frame.to_owned();
+                                let upstream_for_log = upstream_url.clone();
+                                tracing::info!(
+                                    frame = %frame_for_log,
+                                    upstream = %upstream_for_log,
+                                    "audio stream control frame"
+                                );
+                            }
+                        }
                         if upstream_tx.send(UpstreamWsMsg::Text(text.as_str().to_owned().into())).await.is_err() {
                             break;
                         }
@@ -2698,11 +2856,26 @@ async fn proxy_audio_stream_ws(
                         let _ = client_tx.send(AxumWsMsg::Pong(data)).await;
                     }
                     Some(Ok(UpstreamWsMsg::Close(_))) | None => {
+                        let upstream_for_log = upstream_url.clone();
+                        tracing::warn!(
+                            upstream = %upstream_for_log,
+                            error = "upstream closed",
+                            "audio stream upstream closed"
+                        );
                         let _ = client_tx.send(AxumWsMsg::Close(None)).await;
                         break;
                     }
                     Some(Ok(UpstreamWsMsg::Frame(_))) => {}
-                    Some(Err(_)) => break,
+                    Some(Err(err)) => {
+                        let err_text = err.to_string();
+                        let upstream_for_log = upstream_url.clone();
+                        tracing::warn!(
+                            upstream = %upstream_for_log,
+                            error = %err_text,
+                            "audio stream upstream error"
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -3513,5 +3686,21 @@ mod tests {
             clean_omni_asr_transcript("Answer: <|SOA|>10_aidatatang_200zh<|EOA|>"),
             ""
         );
+    }
+
+    #[test]
+    fn client_ip_from_headers_prefers_forwarded_for_then_real_ip() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert_eq!(client_ip_from_headers(&headers), "unknown");
+        headers.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("10.0.0.9"),
+        );
+        assert_eq!(client_ip_from_headers(&headers), "10.0.0.9");
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.7, 10.0.0.1"),
+        );
+        assert_eq!(client_ip_from_headers(&headers), "203.0.113.7");
     }
 }
