@@ -1151,6 +1151,7 @@ pub fn run() {
             desktop_read_clipboard_image,
             tray::desktop_quit_app,
             updater::get_desktop_app_version,
+            updater::set_desktop_update_channel,
             capture_and_upload_screenshot,
             screenshot::start_screenshot_capture,
             screenshot::get_screenshot_capture,

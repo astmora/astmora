@@ -15,7 +15,56 @@ use tokio::io::AsyncWriteExt;
 
 const DEFAULT_RELEASES_URL: &str = "https://dl.astmora.ai";
 const DEFAULT_APP_SLUG: &str = "astmora";
+const DEV_APP_SLUG: &str = "astmora-dev";
 const DEFAULT_CHANNEL: &str = "stable";
+
+fn normalize_channel(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev" | "develop" | "development" | "nightly" | "canary" => "dev",
+        _ => "stable",
+    }
+}
+
+fn default_app_slug_for_channel(channel: &str) -> &'static str {
+    if normalize_channel(channel) == "dev" {
+        DEV_APP_SLUG
+    } else {
+        DEFAULT_APP_SLUG
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DesktopUpdateChannelPref {
+    channel: String,
+}
+
+fn update_channel_pref_path() -> PathBuf {
+    crate::hosts_store::resolve_astmora_home().join("desktop-update-channel.json")
+}
+
+fn load_persisted_channel() -> Option<String> {
+    let raw = std::fs::read_to_string(update_channel_pref_path()).ok()?;
+    let pref: DesktopUpdateChannelPref = serde_json::from_str(&raw).ok()?;
+    let trimmed = pref.channel.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(normalize_channel(trimmed).to_string())
+    }
+}
+
+fn save_persisted_channel(channel: &str) -> Result<(), String> {
+    let path = update_channel_pref_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建桌面配置目录失败：{e}"))?;
+    }
+    let payload = serde_json::to_string_pretty(&DesktopUpdateChannelPref {
+        channel: normalize_channel(channel).to_string(),
+    })
+    .map_err(|e| format!("序列化更新通道配置失败：{e}"))?;
+    std::fs::write(&path, payload).map_err(|e| format!("写入更新通道配置失败：{e}"))
+}
 
 fn detect_platform() -> &'static str {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -60,6 +109,7 @@ struct UpdateConfig {
     releases_url: String,
     app_slug: String,
     channel: String,
+    build_channel: String,
     platform: String,
     current_version_name: String,
     current_version_code: u64,
@@ -81,16 +131,33 @@ impl UpdateConfig {
                     DEFAULT_RELEASES_URL.to_string()
                 }
             });
-        let app_slug = std::env::var("ASTMORA_RELEASES_APP_SLUG")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_APP_SLUG.to_string());
+        let build_channel = normalize_channel(env!("ASTMORA_BUILD_RELEASES_CHANNEL")).to_string();
         let channel = std::env::var("ASTMORA_RELEASES_CHANNEL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
+            .map(|s| normalize_channel(&s).to_string())
+            .or_else(load_persisted_channel)
+            .unwrap_or_else(|| {
+                if !build_channel.is_empty() {
+                    build_channel.clone()
+                } else {
+                    DEFAULT_CHANNEL.to_string()
+                }
+            });
+        let app_slug = std::env::var("ASTMORA_RELEASES_APP_SLUG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if channel == build_channel {
+                    let compiled = env!("ASTMORA_BUILD_RELEASES_APP_SLUG").trim();
+                    if !compiled.is_empty() {
+                        return compiled.to_string();
+                    }
+                }
+                default_app_slug_for_channel(&channel).to_string()
+            });
         let platform = std::env::var("ASTMORA_RELEASES_PLATFORM")
             .ok()
             .map(|s| s.trim().to_string())
@@ -114,11 +181,16 @@ impl UpdateConfig {
             releases_url,
             app_slug,
             channel,
+            build_channel,
             platform,
             current_version_name,
             current_version_code,
             download_token,
         }
+    }
+
+    fn is_channel_switch(&self) -> bool {
+        !self.channel.eq_ignore_ascii_case(&self.build_channel)
     }
 
     fn release_page_url(&self) -> String {
@@ -195,6 +267,8 @@ pub struct DesktopAppVersion {
     pub version_code: u64,
     pub platform: String,
     pub channel: String,
+    pub build_channel: String,
+    pub app_slug: String,
     pub releases_url: String,
     pub release_page_url: String,
     pub tray_installed: bool,
@@ -208,12 +282,14 @@ pub struct UpdateCheck {
     pub latest_version_code: u64,
     pub available: bool,
     pub force_update: bool,
+    pub channel_switch: bool,
     pub notes: String,
     pub filename: String,
     pub size_bytes: u64,
     pub download_url: String,
     pub platform: String,
     pub channel: String,
+    pub build_channel: String,
     pub release_page_url: String,
     pub published_at: Option<i64>,
 }
@@ -359,17 +435,19 @@ fn select_release_update(
     manifest: ReleaseCenterManifest,
     current_version_name: &str,
     current_version_code: u64,
+    channel_switch: bool,
 ) -> Result<Option<AvailableUpdate>, String> {
     let remote_name = manifest.version_name.trim();
     if remote_name.is_empty() {
         return Err("发布清单缺少版本号".into());
     }
-    let available = is_newer_version(
-        current_version_name,
-        current_version_code,
-        remote_name,
-        manifest.version_code,
-    );
+    let available = channel_switch
+        || is_newer_version(
+            current_version_name,
+            current_version_code,
+            remote_name,
+            manifest.version_code,
+        );
     if !available {
         return Ok(None);
     }
@@ -442,10 +520,30 @@ pub fn get_desktop_app_version(app: AppHandle) -> DesktopAppVersion {
         version_code: cfg.current_version_code,
         platform: cfg.platform.clone(),
         channel: cfg.channel.clone(),
+        build_channel: cfg.build_channel.clone(),
+        app_slug: cfg.app_slug.clone(),
         releases_url: cfg.releases_url.clone(),
         release_page_url: cfg.release_page_url(),
         tray_installed: crate::tray::is_installed(&app),
     }
+}
+
+#[tauri::command]
+pub fn set_desktop_update_channel(
+    app: AppHandle,
+    channel: String,
+) -> Result<DesktopAppVersion, String> {
+    let normalized = match channel.trim().to_ascii_lowercase().as_str() {
+        "stable" => "stable",
+        "dev" => "dev",
+        other => {
+            return Err(format!(
+                "不支持的更新通道 '{other}'，仅支持 stable（正式版）或 dev（开发版）"
+            ));
+        }
+    };
+    save_persisted_channel(normalized)?;
+    Ok(get_desktop_app_version(app))
 }
 
 #[tauri::command]
@@ -461,12 +559,14 @@ pub async fn check_for_update() -> Result<UpdateCheck, String> {
     let fallback_notes = manifest.notes.clone();
     let fallback_published_at = manifest.published_at;
     let release_page_url = cfg.release_page_url();
+    let channel_switch = cfg.is_channel_switch();
 
     match select_release_update(
         &manifest_url,
         manifest,
         &cfg.current_version_name,
         cfg.current_version_code,
+        channel_switch,
     )? {
         Some(update) => Ok(UpdateCheck {
             current_version: cfg.current_version_name,
@@ -475,12 +575,14 @@ pub async fn check_for_update() -> Result<UpdateCheck, String> {
             latest_version_code: update.version_code,
             available: true,
             force_update: update.force_update,
+            channel_switch,
             notes: update.notes,
             filename: update.filename,
             size_bytes: update.size_bytes,
             download_url: update.url.to_string(),
             platform: cfg.platform,
             channel: cfg.channel,
+            build_channel: cfg.build_channel,
             release_page_url,
             published_at: update.published_at,
         }),
@@ -491,12 +593,14 @@ pub async fn check_for_update() -> Result<UpdateCheck, String> {
             latest_version_code,
             available: false,
             force_update: false,
+            channel_switch: false,
             notes: fallback_notes,
             filename: String::new(),
             size_bytes: 0,
             download_url: String::new(),
             platform: cfg.platform,
             channel: cfg.channel,
+            build_channel: cfg.build_channel,
             release_page_url,
             published_at: fallback_published_at,
         }),
@@ -973,6 +1077,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         manifest,
         &cfg.current_version_name,
         cfg.current_version_code,
+        cfg.is_channel_switch(),
     ) {
         Ok(Some(u)) => u,
         Ok(None) => return Err("当前已是最新版本".into()),
@@ -1050,16 +1155,30 @@ mod tests {
                 sample_manifest("1.0.20261204.5", 2026120405),
                 "1.0.20261204.5",
                 2026120405,
+                false,
             )
             .unwrap()
             .is_none()
         );
+
+        // Switching channel (e.g. dev -> stable) must allow installing target channel even when version_code <= current.
+        let switched = select_release_update(
+            &manifest_url,
+            sample_manifest("1.0.20261204.5", 2026120405),
+            "1.0.20261204.9-dev",
+            2026120409,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched.version_name, "1.0.20261204.5");
 
         let update = select_release_update(
             &manifest_url,
             sample_manifest("1.0.20261204.6", 2026120406),
             "1.0.20261204.5",
             2026120405,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -1089,13 +1208,16 @@ mod tests {
 
         let mut bad = sample_manifest("1.0.20261204.6", 2026120406);
         bad.sha256 = "not-a-sha".into();
-        assert!(select_release_update(&manifest_url, bad, "1.0.20261204.5", 2026120405).is_err());
+        assert!(
+            select_release_update(&manifest_url, bad, "1.0.20261204.5", 2026120405, false).is_err()
+        );
 
         let mut forced = sample_manifest("1.0.20261204.6", 2026120406);
         forced.min_required_code = 2026120406;
-        let update = select_release_update(&manifest_url, forced, "1.0.20261204.5", 2026120405)
-            .unwrap()
-            .unwrap();
+        let update =
+            select_release_update(&manifest_url, forced, "1.0.20261204.5", 2026120405, false)
+                .unwrap()
+                .unwrap();
         assert!(update.force_update);
     }
 
@@ -1108,9 +1230,10 @@ mod tests {
             "/dl/astmora/stable/2026120406/linux-x64/astmora-1.0.20261204.6-linux-x86_64.tar.gz"
                 .into();
         manifest.filename = "astmora-1.0.20261204.6-linux-x86_64.tar.gz".into();
-        let update = select_release_update(&manifest_url, manifest, "1.0.20261204.5", 2026120405)
-            .unwrap()
-            .unwrap();
+        let update =
+            select_release_update(&manifest_url, manifest, "1.0.20261204.5", 2026120405, false)
+                .unwrap()
+                .unwrap();
         assert_eq!(
             update.url.as_str(),
             "https://releases.example.com/dl/astmora/stable/2026120406/linux-x64/astmora-1.0.20261204.6-linux-x86_64.tar.gz"

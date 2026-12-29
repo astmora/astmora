@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-desktop-update-channel"
+description = "Enables the set_desktop_update_channel command without any pre-configured scope."
+commands.allow = ["set_desktop_update_channel"]
+
+[[permission]]
+identifier = "deny-set-desktop-update-channel"
+description = "Denies the set_desktop_update_channel command without any pre-configured scope."
+commands.deny = ["set_desktop_update_channel"]

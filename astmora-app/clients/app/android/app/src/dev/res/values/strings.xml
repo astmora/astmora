@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Astmora Dev</string>
+    <string name="title_activity_main">Astmora Dev</string>
+    <string name="accessibility_label">Astmora Dev 手机操作（微信兼容）</string>
+    <string name="accessibility_compat_label">Astmora Dev 无障碍兼容通道</string>
+    <string name="notification_listener_label">Astmora Dev 灵动通知胶囊</string>
+    <string name="home_launcher_label">Astmora Dev AI 桌面</string>
+</resources>

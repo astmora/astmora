@@ -2192,6 +2192,11 @@ fn files_schedules_and_ops_routes() -> Router<AppState> {
             get(system_updates::check_system_updates),
         )
         .route(
+            "/api/system/updates/channel",
+            get(system_updates::get_system_update_channel)
+                .post(system_updates::set_system_update_channel),
+        )
+        .route(
             "/api/system/updates/apply",
             post(system_updates::apply_system_update),
         )

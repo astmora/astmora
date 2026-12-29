@@ -3775,7 +3775,7 @@ async fn evolve_dev_hub_guardian_review_and_human_main_gate_e2e() {
                             "action": "merge_to_dev",
                             "task_id": tid,
                             "worktree_id": wid,
-                            "summary": "Diff 干净、紧扣任务目标，批准合入 astmora/evolve-dev"
+                            "summary": "Diff 干净、紧扣任务目标，批准合入 dev"
                         }),
                     }];
                     if !dir_id.is_empty() {
@@ -3785,7 +3785,7 @@ async fn evolve_dev_hub_guardian_review_and_human_main_gate_e2e() {
                             arguments: json!({
                                 "directive_id": dir_id,
                                 "status": "done",
-                                "summary": "已完成代码审查并合入本地开发分支 astmora/evolve-dev"
+                                "summary": "已完成代码审查并合入本地开发分支 dev"
                             }),
                         });
                     }

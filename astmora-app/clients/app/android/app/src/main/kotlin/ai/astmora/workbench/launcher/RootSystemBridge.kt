@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import ai.astmora.control.AndroidControlExecutor
 import ai.astmora.control.ControlShellBootstrapper
 import ai.astmora.workbench.AstmoraAccessibilityService
+import ai.astmora.workbench.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -130,7 +131,8 @@ internal object RootSystemBridge {
     )
 
     private val SAFE_PACKAGE_REGEX = Regex("""^[a-zA-Z0-9._]+$""")
-    const val ACCESSIBILITY_COMPONENT = "ai.astmora/ai.astmora.workbench.AstmoraAccessibilityService"
+    val ACCESSIBILITY_COMPONENT: String =
+        "${BuildConfig.APPLICATION_ID}/ai.astmora.workbench.AstmoraAccessibilityService"
 
     /**
      * Exact single-Activity components of OEM stock Home screens (NEVER the whole package!),
@@ -306,7 +308,10 @@ internal object RootSystemBridge {
     internal fun buildSystemToggleCommand(toggle: RootSystemToggle, enabled: Boolean): String =
         if (enabled) toggle.onCmd else toggle.offCmd
 
-    internal fun buildForceStopCommand(packageName: String, selfPackage: String = "ai.astmora"): String? {
+    internal fun buildForceStopCommand(
+        packageName: String,
+        selfPackage: String = BuildConfig.APPLICATION_ID,
+    ): String? {
         val clean = packageName.trim()
         if (clean.isEmpty() || clean == selfPackage || !SAFE_PACKAGE_REGEX.matches(clean)) {
             return null

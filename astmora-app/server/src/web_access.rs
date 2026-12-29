@@ -1207,6 +1207,7 @@ fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
         || norm.starts_with("/api/system/updates/apply/")
         || norm == "/api/system/updates/rollback"
         || norm.starts_with("/api/system/updates/rollback/")
+        || (norm == "/api/system/updates/channel" && method == &Method::POST)
     {
         return true;
     }
@@ -2802,6 +2803,7 @@ mod tests {
             ("/api/config/export", Method::GET),
             ("/api/security/policy", Method::POST),
             ("/api/system/updates/apply", Method::POST),
+            ("/api/system/updates/channel", Method::POST),
             ("/api/system/updates/rollback", Method::POST),
             ("/api/control/devices/node-1/rdp-tunnel", Method::POST),
             ("/api/control/devices/node-1/invoke", Method::POST),

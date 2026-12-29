@@ -23,18 +23,28 @@ if (versionSequence !in 1..99) {
     throw GradleException("当日 Android 构建序号必须在 1..99：$versionSequence")
 }
 
+val explicitVersionCode: Int? = providers.gradleProperty("versionCode").orNull
+    ?.trim()?.toIntOrNull()
+    ?: System.getenv("ASTMORA_ANDROID_VERSION_CODE")?.trim()?.toIntOrNull()
+val explicitVersionName: String? = providers.gradleProperty("versionName").orNull
+    ?.trim()?.takeIf { it.isNotEmpty() }
+    ?: System.getenv("ASTMORA_ANDROID_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+
+val resolvedVersionCode: Int = explicitVersionCode
+    ?: "$releaseDay${versionSequence.toString().padStart(2, '0')}".toInt()
+val resolvedVersionName: String = explicitVersionName
+    ?: "1.0.$releaseDay.$versionSequence"
+
 val defaultApiBase: String = (System.getenv("ASTMORA_API_BASE_URL") ?: "http://127.0.0.1:8000")
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 val defaultReleasesBase: String = (System.getenv("ASTMORA_RELEASES_BASE_URL") ?: "https://dl.astmora.ai")
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
-val defaultReleasesAppSlug: String = (System.getenv("ASTMORA_RELEASES_APP_SLUG") ?: "astmora")
-    .replace("\\", "\\\\")
-    .replace("\"", "\\\"")
-val defaultReleasesChannel: String = (System.getenv("ASTMORA_RELEASES_CHANNEL") ?: "stable")
-    .replace("\\", "\\\\")
-    .replace("\"", "\\\"")
+val overrideReleasesAppSlug: String? = System.getenv("ASTMORA_RELEASES_APP_SLUG")
+    ?.trim()?.takeIf { it.isNotEmpty() }
+    ?.replace("\\", "\\\\")
+    ?.replace("\"", "\\\"")
 
 val keystoreProps = Properties().apply {
     val propFile = rootProject.file("keystore.properties")
@@ -72,16 +82,37 @@ android {
         applicationId = "ai.astmora"
         minSdk = 26
         targetSdk = 36
-        versionCode = "$releaseDay${versionSequence.toString().padStart(2, '0')}".toInt()
-        versionName = "1.0.$releaseDay.$versionSequence"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "ASTMORA_API_BASE", "\"$defaultApiBase\"")
         buildConfigField("String", "RELEASES_BASE_URL", "\"$defaultReleasesBase\"")
-        buildConfigField("String", "RELEASES_APP_SLUG", "\"$defaultReleasesAppSlug\"")
         buildConfigField("String", "RELEASES_PLATFORM", "\"android-arm64\"")
-        buildConfigField("String", "RELEASES_CHANNEL", "\"$defaultReleasesChannel\"")
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    flavorDimensions += "channel"
+    productFlavors {
+        create("stable") {
+            dimension = "channel"
+            isDefault = true
+            val slug = overrideReleasesAppSlug ?: "astmora"
+            buildConfigField("String", "RELEASES_APP_SLUG", "\"$slug\"")
+            buildConfigField("String", "RELEASES_CHANNEL", "\"stable\"")
+            buildConfigField("String", "RELEASE_TRACK_LABEL", "\"正式版\"")
+        }
+        create("dev") {
+            dimension = "channel"
+            applicationIdSuffix = ".dev"
+            if (!resolvedVersionName.endsWith("-dev")) {
+                versionNameSuffix = "-dev"
+            }
+            val slug = overrideReleasesAppSlug ?: "astmora-dev"
+            buildConfigField("String", "RELEASES_APP_SLUG", "\"$slug\"")
+            buildConfigField("String", "RELEASES_CHANNEL", "\"dev\"")
+            buildConfigField("String", "RELEASE_TRACK_LABEL", "\"开发版\"")
         }
     }
 

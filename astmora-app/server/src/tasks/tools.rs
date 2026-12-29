@@ -478,7 +478,7 @@ impl ToolProvider for TaskToolProvider {
 fn def_work_task() -> ToolDefinition {
     ToolDefinition {
         name: "work_task".into(),
-        description: "统一任务与工单中心工具：将多步业务交付、故障修复或系统改进封装为结构化任务卡（含任务标题、拆解步骤、每步执行对象 current_window/ephemeral_window/delegate_agent、关联子任务、流转链路与问题总结复盘）。单轮简单问答不要建卡；凡需多步推进、开临时窗口/隔离 worktree、委派其他智能体或产出可验收交付物时，先 create 建卡再 dispatch_step 推进。在研发机模式下，智能中枢审阅隔离 worktree 后可调用 merge_to_dev 拍板合入本地开发分支 astmora/evolve-dev 完成本地闭环（严禁触碰 main 与 git push，main 合并与发版由主人拍板）。".into(),
+        description: "统一任务与工单中心工具：将多步业务交付、故障修复或系统改进封装为结构化任务卡（含任务标题、拆解步骤、每步执行对象 current_window/ephemeral_window/delegate_agent、关联子任务、流转链路与问题总结复盘）。单轮简单问答不要建卡；凡需多步推进、开临时窗口/隔离 worktree、委派其他智能体或产出可验收交付物时，先 create 建卡再 dispatch_step 推进。在研发机模式下，智能中枢审阅隔离 worktree 后可调用 merge_to_dev 拍板合入本地开发分支 dev 完成本地闭环（严禁触碰 main 与 git push，main 合并与正式发版由主人拍板）。".into(),
         parameters: json!({
             "type": "object",
             "properties": {

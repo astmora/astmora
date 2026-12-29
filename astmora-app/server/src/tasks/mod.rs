@@ -598,9 +598,9 @@ impl TaskCenterService {
         }))
     }
 
-    /// Hub-approved (or manual) merge of a task's isolated worktree into the local evolution
-    /// development branch (`astmora/evolve-dev`), closing the local self-evolution loop WITHOUT
-    /// touching `main` and WITHOUT running `git push`.
+    /// Hub-approved (or manual) merge of a task's isolated worktree into the local development
+    /// branch (`dev`), closing the local self-evolution loop WITHOUT touching `main` and WITHOUT
+    /// running `git push`.
     pub fn merge_task_worktree_to_dev(
         &self,
         task_id: &str,
@@ -612,7 +612,7 @@ impl TaskCenterService {
     ) -> Result<Value, String> {
         if !self.is_maintainer_mode() {
             return Err(
-                "仅官方研发机（maintainer 模式）允许合入本地演进开发分支 `astmora/evolve-dev`"
+                "仅官方研发机（maintainer 模式）允许合入本地开发分支 `dev`"
                     .to_owned(),
             );
         }

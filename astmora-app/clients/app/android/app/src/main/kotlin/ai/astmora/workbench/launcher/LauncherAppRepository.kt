@@ -98,6 +98,7 @@ internal object LauncherAppRepository {
         "com.MobileTicket" to listOf("12306", "火车票", "铁路"),
         "cn.wps.moffice_eng" to listOf("wps", "文档", "office"),
         "ai.astmora" to listOf("astmora", "智能中枢", "中枢", "工作台", "ai", "hub", "core"),
+        "ai.astmora.dev" to listOf("astmora", "astmora dev", "dev", "开发版", "智能中枢", "中枢", "工作台", "ai", "hub"),
     )
 
     private val SMART_DOCK_HINTS: List<List<String>> = listOf(

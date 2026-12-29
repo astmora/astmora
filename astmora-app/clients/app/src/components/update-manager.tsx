@@ -18,7 +18,24 @@ import { apiUrl, isTauriDesktop } from '@/server-base'
 export const OPEN_UPDATE_DIALOG_EVENT = 'astmora:check-for-updates'
 export const UPDATE_AVAILABLE_EVENT = 'astmora:update-available'
 const UPDATE_CHECKED_EVENT = 'astmora:update-checked'
+const UPDATE_CHANNEL_CHANGED_EVENT = 'astmora:update-channel-changed'
 const DEFAULT_RELEASE_PAGE_URL = 'https://dl.astmora.ai/apps/astmora'
+const DEFAULT_DEV_RELEASE_PAGE_URL = 'https://dl.astmora.ai/apps/astmora-dev'
+
+export type ReleaseChannel = 'stable' | 'dev'
+
+function normalizeChannel(raw?: string | null): ReleaseChannel {
+  const v = (raw || '').trim().toLowerCase()
+  return v === 'dev' || v === 'develop' || v === 'development' || v === 'nightly' ? 'dev' : 'stable'
+}
+
+function channelDisplayLabel(channel?: string | null): string {
+  return normalizeChannel(channel) === 'dev' ? '开发版 (dev)' : '正式版 (stable)'
+}
+
+function defaultReleasePageForChannel(channel?: string | null): string {
+  return normalizeChannel(channel) === 'dev' ? DEFAULT_DEV_RELEASE_PAGE_URL : DEFAULT_RELEASE_PAGE_URL
+}
 
 let cachedUpdateCheck: DesktopUpdateCheck | null = null
 
@@ -64,6 +81,8 @@ export type DesktopAppVersion = {
   version_code: number
   platform: string
   channel: string
+  build_channel?: string
+  app_slug?: string
   releases_url: string
   release_page_url: string
   tray_installed: boolean
@@ -76,14 +95,27 @@ export type DesktopUpdateCheck = {
   latest_version_code: number
   available: boolean
   force_update: boolean
+  channel_switch?: boolean
   notes: string
   filename: string
   size_bytes: number
   download_url: string
   platform: string
   channel: string
+  build_channel?: string
   release_page_url: string
   published_at?: number | null
+}
+
+type ServerChannelConfig = {
+  channel: ReleaseChannel
+  current_channel: ReleaseChannel
+  app_slug: string
+  platform: string
+  releases_url: string
+  release_page_url: string
+  stable_page_url: string
+  dev_page_url: string
 }
 
 type UpdateProgressPayload = {
@@ -193,12 +225,14 @@ async function checkUpdatesUnified(): Promise<DesktopUpdateCheck> {
       version_code?: number
       has_update?: boolean
       force_update?: boolean
+      channel_switch?: boolean
       notes?: string
       filename?: string
       size_bytes?: number
       download_url?: string
       platform?: string
       channel?: string
+      current_channel?: string
       published_at?: number
     }
   }
@@ -206,6 +240,9 @@ async function checkUpdatesUnified(): Promise<DesktopUpdateCheck> {
     throw new Error(data.error || `检查更新失败（HTTP ${resp.status}）`)
   }
   const u = data.update
+  const channel = normalizeChannel(u.channel)
+  const buildChannel = normalizeChannel(u.current_channel || u.channel)
+  const slug = u.app_slug || (channel === 'dev' ? 'astmora-dev' : 'astmora')
   return {
     current_version: u.current_version_name || '当前服务端',
     current_version_code: u.current_version_code ?? 0,
@@ -213,16 +250,88 @@ async function checkUpdatesUnified(): Promise<DesktopUpdateCheck> {
     latest_version_code: u.version_code ?? 0,
     available: Boolean(u.has_update),
     force_update: Boolean(u.force_update),
+    channel_switch: Boolean(u.channel_switch),
     notes: u.notes || '',
     filename: u.filename || '',
     size_bytes: u.size_bytes ?? 0,
     download_url: u.download_url || '',
     platform: u.platform || 'web',
-    channel: u.channel || 'stable',
+    channel,
+    build_channel: buildChannel,
     release_page_url: u.releases_url
-      ? `${u.releases_url.replace(/\/+$/, '')}/apps/${u.app_slug || 'astmora'}`
-      : DEFAULT_RELEASE_PAGE_URL,
+      ? `${u.releases_url.replace(/\/+$/, '')}/apps/${slug}`
+      : defaultReleasePageForChannel(channel),
     published_at: u.published_at ?? null,
+  }
+}
+
+async function fetchServerChannelConfig(): Promise<ServerChannelConfig | null> {
+  try {
+    const resp = await fetch(apiUrl('/api/system/updates/channel'))
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean
+      channel_config?: ServerChannelConfig
+    }
+    if (!resp.ok || !data.ok || !data.channel_config) return null
+    return {
+      ...data.channel_config,
+      channel: normalizeChannel(data.channel_config.channel),
+      current_channel: normalizeChannel(data.channel_config.current_channel),
+    }
+  } catch {
+    return null
+  }
+}
+
+async function setUpdateChannelUnified(channel: ReleaseChannel): Promise<{
+  channel: ReleaseChannel
+  buildChannel: ReleaseChannel
+  releasePageUrl: string
+  desktopVersion?: DesktopAppVersion
+}> {
+  if (isTauriDesktop()) {
+    const updated = await tauriInvoke<DesktopAppVersion>('set_desktop_update_channel', {
+      channel,
+    })
+    const normalized = normalizeChannel(updated.channel)
+    const buildChannel = normalizeChannel(updated.build_channel || updated.channel)
+    window.dispatchEvent(
+      new CustomEvent(UPDATE_CHANNEL_CHANGED_EVENT, {
+        detail: { channel: normalized, buildChannel, desktopVersion: updated },
+      }),
+    )
+    return {
+      channel: normalized,
+      buildChannel,
+      releasePageUrl: updated.release_page_url || defaultReleasePageForChannel(normalized),
+      desktopVersion: updated,
+    }
+  }
+  const resp = await fetch(apiUrl('/api/system/updates/channel'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel }),
+  })
+  const data = (await resp.json().catch(() => ({}))) as {
+    ok?: boolean
+    error?: string
+    channel_config?: ServerChannelConfig
+  }
+  if (!resp.ok || !data.ok || !data.channel_config) {
+    throw new Error(data.error || `切换更新通道失败（HTTP ${resp.status}）`)
+  }
+  const cfg = data.channel_config
+  const normalized = normalizeChannel(cfg.channel)
+  const buildChannel = normalizeChannel(cfg.current_channel)
+  window.dispatchEvent(
+    new CustomEvent(UPDATE_CHANNEL_CHANGED_EVENT, {
+      detail: { channel: normalized, buildChannel, serverChannel: cfg },
+    }),
+  )
+  return {
+    channel: normalized,
+    buildChannel,
+    releasePageUrl: cfg.release_page_url || defaultReleasePageForChannel(normalized),
   }
 }
 
@@ -458,9 +567,22 @@ export function DesktopUpdateController() {
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5">
                 <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-foreground">
-                      发现新版本 v{result.latest_version}
+                      {result.channel_switch
+                        ? normalizeChannel(result.channel) === 'dev'
+                          ? `切换至开发版 v${result.latest_version}`
+                          : `切换回正式版 v${result.latest_version}`
+                        : `发现新版本 v${result.latest_version}`}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        normalizeChannel(result.channel) === 'dev'
+                          ? 'bg-amber-500/15 text-amber-500'
+                          : 'bg-emerald-500/15 text-emerald-500'
+                      }`}
+                    >
+                      {channelDisplayLabel(result.channel)}
                     </span>
                     {result.force_update && (
                       <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
@@ -470,6 +592,7 @@ export function DesktopUpdateController() {
                   </div>
                   <p className="text-[11px] text-muted-foreground">
                     当前 v{result.current_version}
+                    {result.build_channel ? ` (${normalizeChannel(result.build_channel)})` : ''}
                     {result.size_bytes > 0 ? ` · ${formatBytes(result.size_bytes)}` : ''}
                     {result.platform ? ` · ${result.platform}` : ''}
                   </p>
@@ -544,7 +667,19 @@ export function DesktopUpdateController() {
                 ) : (
                   <Download size={12.5} />
                 )}
-                <span>{isDesktop ? '立即下载并更新' : '一键升级服务端'}</span>
+                <span>
+                  {result.channel_switch
+                    ? isDesktop
+                      ? normalizeChannel(result.channel) === 'dev'
+                        ? '下载并切至开发版'
+                        : '下载并切回正式版'
+                      : normalizeChannel(result.channel) === 'dev'
+                        ? '切换服务端至开发版'
+                        : '切换服务端至正式版'
+                    : isDesktop
+                      ? '立即下载并更新'
+                      : '一键升级服务端'}
+                </span>
               </button>
             )}
           </div>
@@ -563,9 +698,43 @@ function useDesktopAppVersion(): DesktopAppVersion | null {
     void tauriInvoke<DesktopAppVersion>('get_desktop_app_version')
       .then((info) => setAppVersion(info))
       .catch(() => {})
+    const onChannelChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ desktopVersion?: DesktopAppVersion }>).detail
+      if (detail?.desktopVersion) {
+        setAppVersion(detail.desktopVersion)
+      }
+    }
+    window.addEventListener(UPDATE_CHANNEL_CHANGED_EVENT, onChannelChanged)
+    return () => window.removeEventListener(UPDATE_CHANNEL_CHANGED_EVENT, onChannelChanged)
   }, [isDesktop])
 
   return appVersion
+}
+
+function useServerChannelConfig(): ServerChannelConfig | null {
+  const isDesktop = isTauriDesktop()
+  const [serverChannel, setServerChannel] = useState<ServerChannelConfig | null>(null)
+
+  useEffect(() => {
+    if (isDesktop) return
+    let cancelled = false
+    void fetchServerChannelConfig().then((cfg) => {
+      if (!cancelled && cfg) setServerChannel(cfg)
+    })
+    const onChannelChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ serverChannel?: ServerChannelConfig }>).detail
+      if (detail?.serverChannel) {
+        setServerChannel(detail.serverChannel)
+      }
+    }
+    window.addEventListener(UPDATE_CHANNEL_CHANGED_EVENT, onChannelChanged)
+    return () => {
+      cancelled = true
+      window.removeEventListener(UPDATE_CHANNEL_CHANGED_EVENT, onChannelChanged)
+    }
+  }, [isDesktop])
+
+  return serverChannel
 }
 
 export function DesktopTrayCard() {
@@ -614,7 +783,9 @@ function formatVersionLabel(raw: string): string {
 export function AppUpdateCard() {
   const isDesktop = isTauriDesktop()
   const appVersion = useDesktopAppVersion()
+  const serverChannel = useServerChannelConfig()
   const [checking, setChecking] = useState(false)
+  const [switchingChannel, setSwitchingChannel] = useState(false)
   const [checkResult, setCheckResult] = useState<DesktopUpdateCheck | null>(
     () => cachedUpdateCheck,
   )
@@ -628,6 +799,16 @@ export function AppUpdateCard() {
     window.addEventListener(UPDATE_CHECKED_EVENT, onChecked)
     return () => window.removeEventListener(UPDATE_CHECKED_EVENT, onChecked)
   }, [])
+
+  const activeChannel: ReleaseChannel = normalizeChannel(
+    checkResult?.channel || appVersion?.channel || serverChannel?.channel || 'stable',
+  )
+  const runningBuildChannel: ReleaseChannel = normalizeChannel(
+    appVersion?.build_channel ||
+      checkResult?.build_channel ||
+      serverChannel?.current_channel ||
+      activeChannel,
+  )
 
   const handleQuickCheck = async () => {
     setChecking(true)
@@ -643,17 +824,66 @@ export function AppUpdateCard() {
     }
   }
 
+  const handleSwitchChannel = async (next: ReleaseChannel) => {
+    if (next === activeChannel || switchingChannel) return
+    setSwitchingChannel(true)
+    setError(null)
+    try {
+      await setUpdateChannelUnified(next)
+      const res = await checkUpdatesUnified()
+      setCheckResult(res)
+      publishUpdateCheck(res)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSwitchingChannel(false)
+    }
+  }
+
   const releasePage =
     checkResult?.release_page_url ||
     appVersion?.release_page_url ||
-    DEFAULT_RELEASE_PAGE_URL
+    serverChannel?.release_page_url ||
+    defaultReleasePageForChannel(activeChannel)
 
   return (
     <SettingsGroup
       title="软件更新"
-      description="直连 Astmora 发布中心检查最新版本，桌面端与服务端均支持一键升级。"
+      description="支持正式版（main / stable）与开发版（dev）双通道发版，桌面端与服务端均可一键切换与升级。"
       label="软件更新"
     >
+      <SettingsRow
+        title="更新通道"
+        description={
+          activeChannel === 'dev'
+            ? '当前订阅开发版（dl.astmora.ai/apps/astmora-dev），优先获取 dev 分支与自进化新版本。'
+            : '当前订阅正式版（dl.astmora.ai/apps/astmora），仅推送经主人验收的 main 稳定版本。'
+        }
+        control={
+          <div className="inline-flex shrink-0 items-center rounded-lg border border-border bg-muted/40 p-0.5 text-xs">
+            {(['stable', 'dev'] as const).map((ch) => {
+              const selected = activeChannel === ch
+              return (
+                <button
+                  key={ch}
+                  type="button"
+                  disabled={switchingChannel || checking}
+                  onClick={() => void handleSwitchChannel(ch)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+                    selected
+                      ? ch === 'dev'
+                        ? 'bg-amber-500/20 text-amber-600 shadow-xs dark:text-amber-400'
+                        : 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {ch === 'dev' ? '开发版' : '正式版'}
+                </button>
+              )
+            })}
+          </div>
+        }
+      />
       <SettingsRow
         title={
           <div className="flex flex-wrap items-center gap-2">
@@ -664,6 +894,11 @@ export function AppUpdateCard() {
                   ? `Astmora 服务端 ${formatVersionLabel(checkResult.current_version)}`
                   : 'Astmora Web 工作台'}
             </span>
+            {runningBuildChannel === 'dev' && (
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                开发版
+              </span>
+            )}
             {checkResult && !checkResult.available && (
               <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-500">
                 已是最新
@@ -671,15 +906,27 @@ export function AppUpdateCard() {
             )}
             {checkResult?.available && (
               <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-500">
-                可更新至 v{checkResult.latest_version}
+                {checkResult.channel_switch
+                  ? activeChannel === 'dev'
+                    ? `可切至开发版 v${checkResult.latest_version}`
+                    : `可切回正式版 v${checkResult.latest_version}`
+                  : `可更新至 v${checkResult.latest_version}`}
               </span>
             )}
           </div>
         }
         description={
           isDesktop
-            ? `平台 ${appVersion?.platform || checkResult?.platform || 'desktop'} · 通道 ${appVersion?.channel || checkResult?.channel || 'stable'}`
-            : '可检查服务端发行版本，或前往发布中心下载桌面端与 Android 客户端。'
+            ? `平台 ${appVersion?.platform || checkResult?.platform || 'desktop'} · 订阅 ${channelDisplayLabel(activeChannel)}${
+                runningBuildChannel !== activeChannel
+                  ? `（当前安装：${channelDisplayLabel(runningBuildChannel)}）`
+                  : ''
+              }`
+            : `平台 ${checkResult?.platform || serverChannel?.platform || 'server'} · 订阅 ${channelDisplayLabel(activeChannel)}${
+                runningBuildChannel !== activeChannel
+                  ? `（当前运行：${channelDisplayLabel(runningBuildChannel)}）`
+                  : ''
+              }`
         }
         control={
           <div className="flex shrink-0 items-center gap-2">
@@ -689,11 +936,11 @@ export function AppUpdateCard() {
               className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
               <ExternalLink size={12.5} />
-              <span>发布中心</span>
+              <span>{activeChannel === 'dev' ? '开发版发布页' : '正式版发布页'}</span>
             </button>
             <button
               type="button"
-              disabled={checking}
+              disabled={checking || switchingChannel}
               onClick={() => {
                 if (checkResult?.available) {
                   triggerUpdateCheckDialog()
@@ -703,14 +950,20 @@ export function AppUpdateCard() {
               }}
               className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
             >
-              {checking ? (
+              {checking || switchingChannel ? (
                 <Loader2 size={12.5} className="animate-spin" />
               ) : checkResult?.available ? (
                 <Download size={12.5} />
               ) : (
                 <RefreshCw size={12.5} />
               )}
-              <span>{checkResult?.available ? '查看并更新' : '检查更新'}</span>
+              <span>
+                {checkResult?.available
+                  ? checkResult.channel_switch
+                    ? '查看并切换'
+                    : '查看并更新'
+                  : '检查更新'}
+              </span>
             </button>
           </div>
         }
@@ -733,6 +986,7 @@ export function AppUpdateCard() {
 export function AboutAstmoraSection() {
   const isDesktop = isTauriDesktop()
   const appVersion = useDesktopAppVersion()
+  const serverChannel = useServerChannelConfig()
   const [checkResult, setCheckResult] = useState<DesktopUpdateCheck | null>(
     () => cachedUpdateCheck,
   )
@@ -750,12 +1004,22 @@ export function AboutAstmoraSection() {
     ? appVersion?.version_name || checkResult?.current_version || '—'
     : checkResult?.current_version || 'Web 工作台'
   const versionCode = appVersion?.version_code || checkResult?.current_version_code || 0
-  const platformLabel = appVersion?.platform || checkResult?.platform || (isDesktop ? 'desktop' : 'web')
-  const channelLabel = appVersion?.channel || checkResult?.channel || 'stable'
-  const releasePage =
-    checkResult?.release_page_url ||
-    appVersion?.release_page_url ||
-    DEFAULT_RELEASE_PAGE_URL
+  const platformLabel =
+    appVersion?.platform ||
+    checkResult?.platform ||
+    serverChannel?.platform ||
+    (isDesktop ? 'desktop' : 'web')
+  const channelLabel = normalizeChannel(
+    checkResult?.channel || appVersion?.channel || serverChannel?.channel || 'stable',
+  )
+  const buildChannelLabel = normalizeChannel(
+    appVersion?.build_channel ||
+      checkResult?.build_channel ||
+      serverChannel?.current_channel ||
+      channelLabel,
+  )
+  const stableReleasePage = serverChannel?.stable_page_url || DEFAULT_RELEASE_PAGE_URL
+  const devReleasePage = serverChannel?.dev_page_url || DEFAULT_DEV_RELEASE_PAGE_URL
 
   return (
     <div className="space-y-6">
@@ -771,6 +1035,15 @@ export function AboutAstmoraSection() {
                 <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-[11px] font-medium text-muted-foreground">
                   {formatVersionLabel(versionLabel)}
                 </span>
+                <span
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                    buildChannelLabel === 'dev'
+                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {buildChannelLabel === 'dev' ? '开发版' : '正式版'}
+                </span>
               </div>
               <p className="text-xs text-muted-foreground">
                 跨端 AI 智能体工作台 · 多设备协同、安全执行与自托管中枢
@@ -778,14 +1051,24 @@ export function AboutAstmoraSection() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => openReleasePage(releasePage)}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 self-start rounded-md border border-border bg-background px-3 text-xs text-foreground transition-colors hover:bg-muted sm:self-center"
-          >
-            <ExternalLink size={12.5} />
-            <span>访问发布页</span>
-          </button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
+            <button
+              type="button"
+              onClick={() => openReleasePage(stableReleasePage)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs text-foreground transition-colors hover:bg-muted"
+            >
+              <ExternalLink size={12.5} />
+              <span>正式版发布页</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openReleasePage(devReleasePage)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 text-xs text-amber-600 transition-colors hover:bg-amber-500/15 dark:text-amber-400"
+            >
+              <ExternalLink size={12.5} />
+              <span>开发版发布页</span>
+            </button>
+          </div>
         </div>
       </SettingsCard>
 

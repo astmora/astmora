@@ -61,7 +61,7 @@
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
-            android:taskAffinity="ai.astmora.remote"
+            android:taskAffinity="${applicationId}.remote"
             android:theme="@style/AppTheme.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
 
@@ -73,7 +73,7 @@
             android:label="语音来电"
             android:launchMode="singleTop"
             android:showWhenLocked="true"
-            android:taskAffinity="ai.astmora.call"
+            android:taskAffinity="${applicationId}.call"
             android:theme="@style/AppTheme.NoActionBar"
             android:turnScreenOn="true" />
 
@@ -180,7 +180,7 @@
             android:label="@string/home_launcher_label"
             android:launchMode="singleTask"
             android:stateNotNeeded="true"
-            android:taskAffinity="ai.astmora.home"
+            android:taskAffinity="${applicationId}.home"
             android:theme="@style/Theme.AstmoraHome"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -197,7 +197,7 @@
             android:exported="false"
             android:label="@string/home_launcher_label"
             android:launchMode="singleTask"
-            android:taskAffinity="ai.astmora.home.preview"
+            android:taskAffinity="${applicationId}.home.preview"
             android:theme="@style/Theme.AstmoraHome"
             android:windowSoftInputMode="adjustResize" />
 
@@ -208,7 +208,7 @@
             android:exported="false"
             android:label="Astmora 智能中枢"
             android:launchMode="singleTop"
-            android:taskAffinity="ai.astmora.hub.overlay"
+            android:taskAffinity="${applicationId}.hub.overlay"
             android:theme="@style/Theme.Astmora.TranslucentOverlay"
             android:windowSoftInputMode="adjustResize" />
     </application>

@@ -4,8 +4,16 @@
   !define APP_VERSION "0.3.24"
 !endif
 
-Name "Astmora ${APP_VERSION}"
-OutFile "..\..\..\..\dist\Astmora-${APP_VERSION}-x64-setup.exe"
+!ifndef APP_TITLE
+  !define APP_TITLE "Astmora"
+!endif
+
+!ifndef OUT_FILE
+  !define OUT_FILE "..\..\..\..\dist\Astmora-${APP_VERSION}-x64-setup.exe"
+!endif
+
+Name "${APP_TITLE} ${APP_VERSION}"
+OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Astmora"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -49,7 +57,7 @@ Section "Astmora Desktop + Local Server + CLI" SecMain
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "DisplayName" "Astmora"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "DisplayName" "${APP_TITLE}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "Publisher" "Astmora"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "UninstallString" '"$INSTDIR\Uninstall.exe"'

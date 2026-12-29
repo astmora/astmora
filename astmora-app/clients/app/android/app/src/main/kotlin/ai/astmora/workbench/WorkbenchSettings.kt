@@ -2975,7 +2975,20 @@ private fun AboutAppInfoCard(context: Context) {
     val colors = LocalWorkbenchColors.current
     val releaseBase = BuildConfig.RELEASES_BASE_URL.trim().trimEnd('/').ifEmpty { "https://dl.astmora.ai" }
     val releaseSlug = BuildConfig.RELEASES_APP_SLUG.trim().ifEmpty { "astmora" }
+    val isDevTrack = BuildConfig.RELEASES_CHANNEL.equals("dev", ignoreCase = true)
     val releasePageUrl = "$releaseBase/apps/$releaseSlug"
+    val siblingSlug = if (isDevTrack) "astmora" else "astmora-dev"
+    val siblingPageUrl = "$releaseBase/apps/$siblingSlug"
+    val openUrl: (String) -> Unit = { target ->
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "无法打开发布中心：$target", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     CardShell {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -3009,7 +3022,7 @@ private fun AboutAppInfoCard(context: Context) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "Astmora",
+                            text = if (isDevTrack) "Astmora Dev" else "Astmora",
                             color = colors.foreground,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -3025,6 +3038,21 @@ private fun AboutAppInfoCard(context: Context) {
                                 color = colors.mutedForeground,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (isDevTrack) Color(0x26F59E0B) else Color(0x2610B981),
+                                )
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = BuildConfig.RELEASE_TRACK_LABEL,
+                                color = if (isDevTrack) Color(0xFFF59E0B) else Color(0xFF10B981),
+                                fontSize = 10.5f.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                         }
@@ -3047,8 +3075,8 @@ private fun AboutAppInfoCard(context: Context) {
             )
             CopilotDivider(colors)
             AboutInfoRow(
-                label = "发布平台与通道",
-                value = "${BuildConfig.RELEASES_PLATFORM} · ${BuildConfig.RELEASES_CHANNEL}",
+                label = "包名与更新通道",
+                value = "${BuildConfig.APPLICATION_ID} · ${BuildConfig.RELEASES_CHANNEL}",
                 colors = colors,
             )
             CopilotDivider(colors)
@@ -3057,16 +3085,7 @@ private fun AboutAppInfoCard(context: Context) {
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        runCatching {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releasePageUrl)).apply {
-                                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(intent)
-                        }.onFailure {
-                            Toast.makeText(context, "无法打开发布中心：$releasePageUrl", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    .clickable { openUrl(releasePageUrl) }
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
                 Column(
@@ -3074,13 +3093,47 @@ private fun AboutAppInfoCard(context: Context) {
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = "发布中心",
+                        text = if (isDevTrack) "开发版发布中心" else "正式版发布中心",
                         color = colors.foreground,
                         fontSize = 13.5f.sp,
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
                         text = releasePageUrl,
+                        color = colors.mutedForeground,
+                        fontSize = 11.5f.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_lucide_chevron_right),
+                    contentDescription = null,
+                    tint = colors.extraMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            CopilotDivider(colors)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { openUrl(siblingPageUrl) }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = if (isDevTrack) "获取正式版（可共存安装）" else "获取开发版（可共存安装）",
+                        color = colors.foreground,
+                        fontSize = 13.5f.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = siblingPageUrl,
                         color = colors.mutedForeground,
                         fontSize = 11.5f.sp,
                         maxLines = 1,

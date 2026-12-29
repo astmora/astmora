@@ -29,6 +29,30 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EMBED_WEB");
+    println!("cargo:rerun-if-env-changed=ASTMORA_RELEASES_CHANNEL");
+    println!("cargo:rerun-if-env-changed=ASTMORA_APP_VERSION_NAME");
+    println!("cargo:rerun-if-env-changed=ASTMORA_APP_VERSION_CODE");
+    let build_channel = match env::var("ASTMORA_RELEASES_CHANNEL")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "dev" | "develop" | "development" | "nightly" | "canary" => "dev",
+        _ => "stable",
+    };
+    let build_ver_name = env::var("ASTMORA_APP_VERSION_NAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let build_ver_code = env::var("ASTMORA_APP_VERSION_CODE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_default();
+    println!("cargo:rustc-env=ASTMORA_BUILD_RELEASES_CHANNEL={build_channel}");
+    println!("cargo:rustc-env=ASTMORA_BUILD_APP_VERSION_NAME={build_ver_name}");
+    println!("cargo:rustc-env=ASTMORA_BUILD_APP_VERSION_CODE={build_ver_code}");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     if env::var_os("CARGO_FEATURE_EMBED_WEB").is_none() {
         fs::write(

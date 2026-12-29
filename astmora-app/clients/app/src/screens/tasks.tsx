@@ -833,7 +833,7 @@ export function TasksScreen() {
         </div>
       </header>
 
-      {/* Maintainer Dev-Branch Evolution Strip (`astmora/evolve-dev`) */}
+      {/* Maintainer Dev-Branch Evolution Strip (`dev`) */}
       {isMaintainerMode && devBranchStatus ? (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-emerald-500/25 bg-emerald-500/[0.06] px-4 py-2 text-xs md:px-5">
           <div className="flex flex-wrap items-center gap-2">
@@ -1959,14 +1959,14 @@ export function TasksScreen() {
         </DialogContent>
       </Dialog>
 
-      {/* Human Gate Modal: Review `main...astmora/evolve-dev` and Promote to `main` */}
+      {/* Human Gate Modal: Review `main...dev` and Promote to `main` */}
       <Dialog open={devBranchModalOpen} onOpenChange={setDevBranchModalOpen}>
         <DialogContent className="flex max-h-[85vh] max-w-3xl flex-col gap-0 overflow-hidden p-0">
           <DialogHeader className="border-b border-border px-5 py-4">
             <DialogTitle className="flex items-center gap-2 text-base">
               <GitMerge size={16} className="text-emerald-600 dark:text-emerald-400" />
               <span>
-                主人拍板 · 审阅 {devBranchStatus?.dev_branch || 'astmora/evolve-dev'} 并合入{' '}
+                主人拍板 · 审阅 {devBranchStatus?.dev_branch || 'dev'} 并合入{' '}
                 {devBranchStatus?.base_branch || 'main'}
               </span>
             </DialogTitle>

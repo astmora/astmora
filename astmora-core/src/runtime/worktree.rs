@@ -29,7 +29,7 @@ use super::git::{
 
 const WORKTREE_SUBDIR: &str = ".astmora/worktrees";
 const EVOLVE_DEV_WORKTREE_DIR: &str = "evolve-dev";
-pub const EVOLVE_DEV_BRANCH: &str = "astmora/evolve-dev";
+pub const EVOLVE_DEV_BRANCH: &str = "dev";
 const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 const MAX_INCLUDE_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -596,6 +596,11 @@ impl WorktreeManager {
         dev_branch: &str,
     ) -> Result<PathBuf, String> {
         ensure_worktree_local_excludes(repo_root);
+        if current_branch(repo_root).as_deref() == Some(dev_branch) {
+            return Err(format!(
+                "主工作区当前正处于开发分支 `{dev_branch}`，请先将主工作区切回 `main` 后再执行自动合入"
+            ));
+        }
         let wt_root = repo_root.join(WORKTREE_SUBDIR);
         fs::create_dir_all(&wt_root).map_err(|e| format!("创建 worktree 目录失败：{e}"))?;
         let dev_wt = wt_root.join(EVOLVE_DEV_WORKTREE_DIR);
@@ -703,8 +708,8 @@ impl WorktreeManager {
 
         let headline = rec.goal.lines().next().unwrap_or(&rec.id).trim();
         let merge_msg = match review_note.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(note) => format!("astmora(evolve-dev): {headline}\n\nHub review: {note}"),
-            None => format!("astmora(evolve-dev): {headline}"),
+            Some(note) => format!("astmora(dev): {headline}\n\nHub review: {note}"),
+            None => format!("astmora(dev): {headline}"),
         };
         let merge_out = Command::new("git")
             .args(["merge", "--no-ff", &rec.branch, "-m", &merge_msg])
@@ -762,8 +767,15 @@ impl WorktreeManager {
         let repo_root = detect_repo_root(repo_dir).ok_or_else(|| {
             format!("目录 `{}` 不在 Git 仓库内", repo_dir.display())
         })?;
-        let base_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
-        let base_commit = rev_parse_head(&repo_root).ok();
+        let active_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
+        let base_branch = if active_branch == dev_branch && git_branch_exists(&repo_root, "main") {
+            "main".to_owned()
+        } else {
+            active_branch
+        };
+        let base_commit = rev_parse_ref(&repo_root, &base_branch)
+            .ok()
+            .or_else(|| rev_parse_head(&repo_root).ok());
         let main_dirty_files = count_dirty_files(&repo_root);
         let dev_wt = repo_root.join(WORKTREE_SUBDIR).join(EVOLVE_DEV_WORKTREE_DIR);
 
@@ -831,11 +843,16 @@ impl WorktreeManager {
         if !git_branch_exists(&repo_root, dev_branch) {
             return Ok(Vec::new());
         }
-        let base_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
+        let active_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
+        let base_branch = if active_branch == dev_branch && git_branch_exists(&repo_root, "main") {
+            "main".to_owned()
+        } else {
+            active_branch
+        };
         diff_three_dot(&repo_root, &base_branch, dev_branch)
     }
 
-    /// Human-approved merge of `astmora/evolve-dev` into the repository's active `main` branch.
+    /// Human-approved merge of `dev` into the repository's active `main` branch.
     /// Never runs `git push`, and aborts cleanly on conflict.
     pub fn merge_dev_branch_to_main(
         &self,
@@ -855,6 +872,11 @@ impl WorktreeManager {
             return Err(format!("开发分支 `{dev_branch}` 尚未创建，无可合入改动"));
         }
         let base_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
+        if base_branch == dev_branch {
+            return Err(format!(
+                "主工作区当前正处于 `{dev_branch}` 分支，请先切回 `main` 分支后再合入正式线"
+            ));
+        }
         let ahead_count = count_commits_between(&repo_root, &base_branch, dev_branch);
         if ahead_count == 0 {
             return Err(format!("开发分支 `{dev_branch}` 相对 `{base_branch}` 暂无新增提交"));
@@ -864,7 +886,7 @@ impl WorktreeManager {
         let diffs = diff_three_dot(&repo_root, &base_branch, dev_branch)?;
         let changed_files: Vec<String> = diffs.iter().map(|d| d.path.clone()).collect();
         let merge_msg = format!(
-            "astmora(promote-evolve-dev): merge {ahead_count} commit(s) from {dev_branch} into {base_branch}"
+            "astmora(promote-dev): merge {ahead_count} commit(s) from {dev_branch} into {base_branch}"
         );
         let merge_args: Vec<&str> = if squash {
             vec!["merge", "--squash", dev_branch]

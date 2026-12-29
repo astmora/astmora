@@ -63,11 +63,36 @@ fn config_u64(config: &ConfigStore, key: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
+pub const DEFAULT_RELEASES_CHANNEL: &str = "stable";
+pub const STABLE_APP_SLUG: &str = "astmora";
+pub const DEV_APP_SLUG: &str = "astmora-dev";
+
+pub fn normalize_release_channel(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev" | "develop" | "development" | "nightly" | "canary" => "dev",
+        _ => "stable",
+    }
+}
+
+pub fn default_app_slug_for_channel(channel: &str) -> &'static str {
+    if normalize_release_channel(channel) == "dev" {
+        DEV_APP_SLUG
+    } else {
+        STABLE_APP_SLUG
+    }
+}
+
+fn default_stable_channel() -> String {
+    DEFAULT_RELEASES_CHANNEL.to_owned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelfUpdateConfig {
     pub releases_url: String,
     pub app_slug: String,
     pub channel: String,
+    #[serde(default = "default_stable_channel")]
+    pub current_channel: String,
     pub platform: String,
     pub current_version_code: i64,
     pub current_version_name: String,
@@ -97,7 +122,7 @@ fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn read_current_slot_release_meta(slots_dir: &Path) -> Option<(i64, Option<String>)> {
+fn read_current_slot_release_meta(slots_dir: &Path) -> Option<(i64, Option<String>, Option<String>)> {
     let meta_path = slots_dir.join("current").join("release_meta.json");
     let raw = fs::read_to_string(meta_path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
@@ -108,7 +133,13 @@ fn read_current_slot_release_meta(slots_dir: &Path) -> Option<(i64, Option<Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    Some((code, name))
+    let channel = val
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_release_channel(s).to_owned());
+    Some((code, name, channel))
 }
 
 pub const DEFAULT_RELEASES_URL: &str = "https://dl.astmora.ai";
@@ -119,13 +150,6 @@ impl SelfUpdateConfig {
             .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_owned())
             .trim_end_matches('/')
             .to_owned();
-        let app_slug = non_empty_config_or_env(config, "ASTMORA_RELEASES_APP_SLUG")
-            .unwrap_or_else(|| "astmora".to_owned());
-        let channel = non_empty_config_or_env(config, "ASTMORA_RELEASES_CHANNEL")
-            .unwrap_or_else(|| "stable".to_owned());
-        let platform = non_empty_config_or_env(config, "ASTMORA_RELEASES_PLATFORM")
-            .unwrap_or_else(detect_platform);
-        let download_token = non_empty_config_or_env(config, "ASTMORA_RELEASES_DOWNLOAD_TOKEN");
         let slots_dir = non_empty_config_or_env(config, "ASTMORA_APP_SLOTS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -136,13 +160,37 @@ impl SelfUpdateConfig {
                     .join("app")
             });
         let slot_meta = read_current_slot_release_meta(&slots_dir);
+        let compiled_channel = normalize_release_channel(
+            option_env!("ASTMORA_BUILD_RELEASES_CHANNEL").unwrap_or(DEFAULT_RELEASES_CHANNEL),
+        );
+        let current_channel = slot_meta
+            .as_ref()
+            .and_then(|(_, _, ch)| ch.clone())
+            .unwrap_or_else(|| compiled_channel.to_owned());
+        let channel = non_empty_config_or_env(config, "ASTMORA_RELEASES_CHANNEL")
+            .map(|c| normalize_release_channel(&c).to_owned())
+            .unwrap_or_else(|| current_channel.clone());
+        let app_slug = non_empty_config_or_env(config, "ASTMORA_RELEASES_APP_SLUG")
+            .unwrap_or_else(|| default_app_slug_for_channel(&channel).to_owned());
+        let platform = non_empty_config_or_env(config, "ASTMORA_RELEASES_PLATFORM")
+            .unwrap_or_else(detect_platform);
+        let download_token = non_empty_config_or_env(config, "ASTMORA_RELEASES_DOWNLOAD_TOKEN");
+        let compiled_version_code = option_env!("ASTMORA_BUILD_APP_VERSION_CODE")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&v| v > 0);
+        let compiled_version_name = option_env!("ASTMORA_BUILD_APP_VERSION_NAME")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let current_version_code = non_empty_config_or_env(config, "ASTMORA_APP_VERSION_CODE")
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|&v| v > 0)
-            .or_else(|| slot_meta.as_ref().map(|(c, _)| *c).filter(|&c| c > 0))
+            .or_else(|| slot_meta.as_ref().map(|(c, _, _)| *c).filter(|&c| c > 0))
+            .or(compiled_version_code)
             .unwrap_or(0);
         let current_version_name = non_empty_config_or_env(config, "ASTMORA_APP_VERSION_NAME")
-            .or_else(|| slot_meta.and_then(|(_, n)| n))
+            .or_else(|| slot_meta.and_then(|(_, n, _)| n))
+            .or(compiled_version_name)
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
         let bin_name = non_empty_config_or_env(config, "ASTMORA_APP_BIN_NAME")
             .unwrap_or_else(|| "astmora".to_owned());
@@ -152,6 +200,7 @@ impl SelfUpdateConfig {
             releases_url,
             app_slug,
             channel,
+            current_channel,
             platform,
             current_version_code,
             current_version_name,
@@ -170,6 +219,8 @@ pub struct UpdateCheckReport {
     pub app_slug: String,
     pub platform: String,
     pub channel: String,
+    pub current_channel: String,
+    pub channel_switch: bool,
     pub current_version_code: i64,
     pub current_version_name: String,
     pub has_update: bool,
@@ -902,6 +953,8 @@ pub async fn check_for_update(cfg: &SelfUpdateConfig) -> Result<UpdateCheckRepor
             app_slug: cfg.app_slug.clone(),
             platform: cfg.platform.clone(),
             channel: cfg.channel.clone(),
+            current_channel: cfg.current_channel.clone(),
+            channel_switch: false,
             current_version_code: cfg.current_version_code,
             current_version_name: cfg.current_version_name.clone(),
             has_update: false,
@@ -930,7 +983,10 @@ pub async fn check_for_update(cfg: &SelfUpdateConfig) -> Result<UpdateCheckRepor
         .get("has_update")
         .and_then(Value::as_bool)
         .unwrap_or(version_code > cfg.current_version_code);
-    let has_update = if cfg.current_version_code > 0 && version_code > 0 {
+    let channel_switch = !cfg.current_channel.eq_ignore_ascii_case(&cfg.channel) && version_code > 0;
+    let has_update = if channel_switch {
+        true
+    } else if cfg.current_version_code > 0 && version_code > 0 {
         version_code > cfg.current_version_code
     } else {
         remote_has_update
@@ -993,6 +1049,8 @@ pub async fn check_for_update(cfg: &SelfUpdateConfig) -> Result<UpdateCheckRepor
         app_slug: cfg.app_slug.clone(),
         platform: cfg.platform.clone(),
         channel: cfg.channel.clone(),
+        current_channel: cfg.current_channel.clone(),
+        channel_switch,
         current_version_code: cfg.current_version_code,
         current_version_name: cfg.current_version_name.clone(),
         has_update,
@@ -1626,6 +1684,7 @@ mod tests {
             releases_url: base_url.to_owned(),
             app_slug: "astmora".to_owned(),
             channel: "stable".to_owned(),
+            current_channel: "stable".to_owned(),
             platform: "linux-x64".to_owned(),
             current_version_code: 1,
             current_version_name: "0.1.0".to_owned(),
@@ -1910,6 +1969,7 @@ mod tests {
             releases_url: server.base_url.clone(),
             app_slug: "astmora".to_owned(),
             channel: "stable".to_owned(),
+            current_channel: "stable".to_owned(),
             platform: "linux-x64".to_owned(),
             current_version_code: 0,
             current_version_name: "0.1.0".to_owned(),
@@ -2040,5 +2100,66 @@ mod tests {
             Some(&sig),
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn dev_channel_maps_to_astmora_dev_slug_and_allows_cross_channel_switch() {
+        let config = ConfigStore::in_memory().expect("config");
+        config
+            .upsert_item(UpsertConfigItem {
+                key: "ASTMORA_RELEASES_CHANNEL".to_owned(),
+                value: "dev".to_owned(),
+                category: Some("system".to_owned()),
+                description: None,
+                is_secret: Some(false),
+                inject_env: Some(false),
+                enabled: Some(true),
+                preserve_secret_if_empty: false,
+            })
+            .expect("set channel");
+
+        let resolved = SelfUpdateConfig::resolve(&config);
+        assert_eq!(resolved.channel, "dev");
+        assert_eq!(resolved.app_slug, "astmora-dev");
+
+        let manifest = serde_json::to_vec(&json!({
+            "has_update": false,
+            "force_update": false,
+            "version_code": 2026122901,
+            "version_name": "1.0.20261229.1-dev",
+            "min_required_code": 0,
+            "notes": "dev track",
+            "filename": "astmora-1.0.20261229.1-dev-linux-x86_64.tar.gz",
+            "size_bytes": 100,
+            "sha256": "ab".repeat(32),
+            "download_url": "/dl/astmora-dev/dev/2026122901/linux-x64/astmora-dev.tar.gz",
+        }))
+        .expect("manifest");
+        let server = MockHttp::start(vec![(
+            "/api/v1/apps/astmora-dev/latest",
+            MockResp::json(manifest),
+        )])
+        .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SelfUpdateConfig {
+            releases_url: server.base_url.clone(),
+            app_slug: "astmora-dev".to_owned(),
+            channel: "dev".to_owned(),
+            current_channel: "stable".to_owned(),
+            platform: "linux-x64".to_owned(),
+            current_version_code: 2026122909,
+            current_version_name: "1.0.20261229.9".to_owned(),
+            download_token: None,
+            slots_dir: tmp.path().join("slots"),
+            bin_name: "astmora".to_owned(),
+            restart_cmd: None,
+        };
+        let report = check_for_update(&cfg).await.expect("check");
+        assert!(report.has_update, "switching stable->dev must offer install even with lower code");
+        assert!(report.channel_switch);
+        assert_eq!(report.channel, "dev");
+        assert_eq!(report.current_channel, "stable");
+        assert_eq!(report.app_slug, "astmora-dev");
     }
 }
