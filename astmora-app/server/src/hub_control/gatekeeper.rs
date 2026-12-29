@@ -4915,6 +4915,29 @@ mod tests {
             .expect("recurrence after recovery must dispatch fresh");
         assert_ne!(second.id, first.id);
     }
+
+    #[test]
+    fn incident_timeout_fingerprint_normalizes_volatile_counts() {
+        use super::{collect_sensor_anomalies, compute_sensor_anomaly_fingerprint};
+        use crate::hub_control::HubSensorReport;
+
+        let a4 = collect_sensor_anomalies(&HubSensorReport {
+            recent_incident_timeouts: 4,
+            ..Default::default()
+        });
+        let a11 = collect_sensor_anomalies(&HubSensorReport {
+            recent_incident_timeouts: 11,
+            ..Default::default()
+        });
+        assert_eq!(
+            compute_sensor_anomaly_fingerprint(&a4),
+            "incident_timeouts"
+        );
+        assert_eq!(
+            compute_sensor_anomaly_fingerprint(&a4),
+            compute_sensor_anomaly_fingerprint(&a11)
+        );
+    }
 }
 
 fn collect_sensor_anomalies(sensor: &super::sensor::HubSensorReport) -> Vec<String> {

@@ -356,6 +356,49 @@ fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str
     }
 }
 
+fn is_benign_bash_nomatch_span(
+    tool_name: &str,
+    err_code: &str,
+    input_summary: &str,
+    output_summary: &str,
+) -> bool {
+    if tool_name != "bash" || !err_code.eq_ignore_ascii_case("exec_nonzero") {
+        return false;
+    }
+    if output_summary.contains("exit 1 = no match") {
+        return true;
+    }
+    let cmd = serde_json::from_str::<Value>(input_summary)
+        .ok()
+        .and_then(|v| {
+            v.get("command")
+                .or_else(|| v.get("cmd"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let parsed_out = serde_json::from_str::<Value>(output_summary).ok();
+    let exit_code = parsed_out
+        .as_ref()
+        .and_then(|v| v.get("exit_code").and_then(Value::as_i64))
+        .or_else(|| {
+            if output_summary.contains("exit_code=1") || output_summary.contains("exit_code: 1") {
+                Some(1)
+            } else {
+                None
+            }
+        });
+    let stderr = parsed_out
+        .as_ref()
+        .and_then(|v| v.get("stderr").and_then(Value::as_str))
+        .map(str::to_owned);
+    astmora_core::runtime::tool_pipeline::is_benign_nomatch_exit_one(
+        tool_name,
+        cmd.as_deref(),
+        exit_code,
+        stderr.as_deref(),
+    )
+}
+
 /// Fast 0-Token check for `pump.rs` to decide whether unharvested chat frictions / user corrections
 /// warrant waking the Hub 2-Step Evolution cycle.
 ///
@@ -372,7 +415,7 @@ pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
     // 1 & 2. Check normalized error signatures across >=2 distinct sessions (same agent)
     //        or >=2 distinct agents (L4 systemic friction), matching `harvest_evolution_digest`.
     let err_spans_sql = format!(
-        "SELECT agent_id, session_id, name, error_code, output_summary_json
+        "SELECT agent_id, session_id, name, error_code, input_summary_json, output_summary_json
          FROM trace_spans
          WHERE id > ?1 AND kind = 'tool_exec' AND status != 'ok'
            AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
@@ -389,14 +432,18 @@ pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })
             .ok()
             .into_iter()
             .flatten()
             .filter_map(|r| r.ok());
-        for (agent_id, session_id, tool_name, err_code, outp) in rows {
+        for (agent_id, session_id, tool_name, err_code, inp, outp) in rows {
             if is_system_session_id(&session_id) {
+                continue;
+            }
+            if is_benign_bash_nomatch_span(&tool_name, &err_code, &inp, &outp) {
                 continue;
             }
             let sig = normalize_tool_error_sig(&tool_name, &err_code, &outp);
@@ -639,6 +686,9 @@ pub fn harvest_evolution_digest(
                 continue;
             }
             if status != "ok" {
+                if is_benign_bash_nomatch_span(&tool_name, &err_code, &inp, &outp) {
+                    continue;
+                }
                 let sig = normalize_tool_error_sig(&tool_name, &err_code, &outp);
                 let agg = by_agent_sig
                     .entry((agent_id.clone(), sig.clone()))
@@ -2910,5 +2960,66 @@ mod tests {
         );
         assert!(second.slow_or_bloated_turns.is_empty());
         assert!(second.high_value_completed_sessions.is_empty());
+    }
+
+    #[test]
+    fn benign_pgrep_and_grep_exit_one_excluded_from_frictions_while_exit_two_counts() {
+        let db = setup_test_db();
+        let jobs = JobStore::from_shared(db.clone()).unwrap();
+        let fitness = GeneStore::open(db.clone()).unwrap();
+        let now_ts = Utc::now().to_rfc3339();
+        {
+            let conn = db.lock().unwrap();
+            for (i, (agent, cmd)) in [
+                ("agent-a", r#"{"command":"pgrep -f ghost_proc"}"#),
+                ("agent-b", r#"{"command":"grep -rn needle src/"}"#),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, input_summary_json, output_summary_json, created_at)
+                     VALUES (?1, ?2, ?3, 'main', 'tool_exec', 'bash', 'error', 'exec_nonzero', ?4, ?5, ?6)",
+                    params![
+                        format!("sp_benign_{i}"),
+                        format!("t_benign_{i}"),
+                        agent,
+                        cmd,
+                        r#"{"ok":false,"exit_code":1,"stderr":""}"#,
+                        now_ts
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            !has_pending_chat_signals(&db),
+            "benign pgrep/grep exit 1 must not trigger chat friction signals"
+        );
+        let d1 = harvest_evolution_digest(&db, &jobs, &fitness).unwrap();
+        assert!(d1.chat_tool_frictions.is_empty());
+        assert!(d1.cross_agent_systemic_frictions.is_empty());
+
+        {
+            let conn = db.lock().unwrap();
+            for (i, agent) in ["agent-a", "agent-b"].into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, input_summary_json, output_summary_json, created_at)
+                     VALUES (?1, ?2, ?3, 'main', 'tool_exec', 'bash', 'error', 'exec_nonzero', ?4, ?5, ?6)",
+                    params![
+                        format!("sp_real_{i}"),
+                        format!("t_real_{i}"),
+                        agent,
+                        r#"{"command":"pgrep --bad-flag"}"#,
+                        r#"{"ok":false,"exit_code":2,"stderr":"pgrep: unrecognized option"}"#,
+                        now_ts
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        assert!(has_pending_chat_signals(&db));
+        let d2 = harvest_evolution_digest(&db, &jobs, &fitness).unwrap();
+        assert_eq!(d2.cross_agent_systemic_frictions.len(), 1);
     }
 }

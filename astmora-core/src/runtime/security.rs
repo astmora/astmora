@@ -2944,10 +2944,14 @@ fn is_strictly_readonly_command(bin: &str, args: &[String]) -> bool {
         // Forensics / inspection verbs (fb_37e727121dcc): pure read-only system introspection.
         // NOTE `env` as a *wrapper* is still pierced by `split_command_head` (the real binary
         // gets classified instead), so this arm only covers the bare `env` snapshot usage.
-        | "ss" | "netstat" | "lsof" | "env" | "printenv" | "groups" | "hostname" | "vmstat"
-        | "iostat" => {
+        | "ss" | "netstat" | "lsof" | "pgrep" | "env" | "printenv" | "groups" | "hostname"
+        | "vmstat" | "iostat" => {
             true
         }
+        "journalctl" => !args.iter().any(|a| {
+            a.starts_with("--vacuum")
+                || matches!(a.as_str(), "--rotate" | "--flush" | "--relinquish-var" | "--sync")
+        }),
         "find" => !args.iter().any(|a| {
             matches!(
                 a.as_str(),
@@ -3962,5 +3966,24 @@ mod tests {
             }
             other => panic!("expected Deny, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn readonly_compound_forensics_and_pgrep_commands_are_allowed() {
+        assert!(is_strictly_readonly_shell_command(
+            "date -u; echo ok; grep -n foo a.rs; wc -l a.rs; sed -n '1,20p' a.rs; ls -la; ps -eo pid,cmd; ss -ltn; pgrep -f astmora"
+        ));
+        assert!(is_strictly_readonly_shell_command(
+            "grep -nE 'foo|bar' src/lib.rs | head -40"
+        ));
+        assert!(is_strictly_readonly_shell_command(
+            "journalctl --user -u astmora-server.service -n 20 --no-pager"
+        ));
+        assert!(!is_strictly_readonly_shell_command(
+            "journalctl --vacuum-time=1d"
+        ));
+        assert!(!is_strictly_readonly_shell_command(
+            "sed -i 's/a/b/' src/lib.rs"
+        ));
     }
 }

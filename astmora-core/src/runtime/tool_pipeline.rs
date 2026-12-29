@@ -528,6 +528,46 @@ fn oneline_compact_tail(text: &str, max_len: usize) -> String {
     format!("…{kept}")
 }
 
+/// Return `true` when a `bash` invocation exited with `1` strictly because a read-only
+/// pattern-search / process-probe command (`pgrep`/`grep`/`egrep`/`fgrep`/`rg`) found zero
+/// matches (with empty stderr). Exit codes >= 2 (syntax error, missing file, permission error)
+/// or any non-empty stderr remain real failures.
+pub fn is_benign_nomatch_exit_one(
+    tool_name: &str,
+    command: Option<&str>,
+    exit_code: Option<i64>,
+    stderr: Option<&str>,
+) -> bool {
+    if tool_name != "bash" || exit_code != Some(1) {
+        return false;
+    }
+    if stderr.is_some_and(|s| !s.trim().is_empty()) {
+        return false;
+    }
+    let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    // Inspect the final pipeline/statement segment (which determines the shell exit status).
+    let last_seg = cmd
+        .rsplit(|c| matches!(c, '|' | ';' | '\n'))
+        .next()
+        .unwrap_or(cmd)
+        .trim();
+    let last_seg = last_seg.rsplit("&&").next().unwrap_or(last_seg).trim();
+    let mut bin: Option<&str> = None;
+    for tok in last_seg.split_whitespace() {
+        if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
+            continue;
+        }
+        if matches!(tok, "env" | "command" | "nice" | "nohup" | "time") {
+            continue;
+        }
+        bin = Some(tok.rsplit('/').next().unwrap_or(tok));
+        break;
+    }
+    matches!(bin, Some("pgrep" | "grep" | "egrep" | "fgrep" | "rg"))
+}
+
 /// Build the `exec_nonzero` recovery hint with real root-cause context: failed command
 /// summary, exit code, and the tail of stderr/stdout (configurable via
 /// `ASTMORA_EXEC_HINT_TAIL_BYTES`). Falls back to a generic pointer-style hint when no
@@ -538,6 +578,19 @@ fn exec_nonzero_recovery_hint(tool_name: &str, raw_body: &str, args: &Value) -> 
         return "Inspect stderr/stdout above (or read `full_output_path` if spilled), fix the root cause, and re-run only failing targets first."
             .to_owned();
     };
+    let raw_cmd = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            serde_json::from_str::<Value>(raw_body).ok().and_then(|v| {
+                v.get("command")
+                    .or_else(|| v.get("cmd"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
     let mut parts: Vec<String> = Vec::with_capacity(3);
     if let Some(cmd) = exec_hint_command_summary(args, raw_body) {
         parts.push(cmd);
@@ -545,13 +598,24 @@ fn exec_nonzero_recovery_hint(tool_name: &str, raw_body: &str, args: &Value) -> 
     if let Some(code) = exit_code {
         parts.push(format!("exit_code={code}"));
     }
+    let ctx = parts.join("; ");
+    if is_benign_nomatch_exit_one(tool_name, raw_cmd.as_deref(), exit_code, stderr.as_deref()) {
+        let label = if ctx.is_empty() {
+            "exit_code=1".to_owned()
+        } else {
+            ctx
+        };
+        return clamp_chars(
+            &format!("Benign probe ({label}): exit 1 = no match (not a fault; do not retry blindly)."),
+            EXEC_HINT_MAX_CHARS,
+        );
+    }
     // Prefer stderr (root cause lives there); fall back to stdout only when stderr is empty.
     let stderr_nonempty = stderr.as_deref().is_some_and(|s| !s.trim().is_empty());
     let stream = stderr
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .or(stdout.as_deref().filter(|s| !s.trim().is_empty()));
-    let ctx = parts.join("; ");
     let stream_name = if stderr_nonempty { "stderr" } else { "stdout" };
     if let Some(text) = stream {
         // Tail-anchored budget: keep the last lines of the stream, bounded both by the
@@ -1225,5 +1289,71 @@ mod tests {
             let sliced = tail_utf8(&text, 512);
             assert!(sliced.len() <= 512 + 32);
         }
+    }
+
+    #[test]
+    fn benign_nomatch_exit_one_detected_for_grep_and_pgrep_only() {
+        assert!(is_benign_nomatch_exit_one(
+            "bash",
+            Some("pgrep -f nonexistent_worker"),
+            Some(1),
+            Some("")
+        ));
+        assert!(is_benign_nomatch_exit_one(
+            "bash",
+            Some("ps aux | grep -i foo"),
+            Some(1),
+            None
+        ));
+        // Real errors: exit code 2, non-empty stderr, or non-search commands must NOT be benign.
+        assert!(!is_benign_nomatch_exit_one(
+            "bash",
+            Some("pgrep --invalid-flag"),
+            Some(2),
+            Some("")
+        ));
+        assert!(!is_benign_nomatch_exit_one(
+            "bash",
+            Some("grep foo missing.txt"),
+            Some(1),
+            Some("grep: missing.txt: No such file or directory")
+        ));
+        assert!(!is_benign_nomatch_exit_one(
+            "bash",
+            Some("cargo test"),
+            Some(1),
+            Some("")
+        ));
+
+        let mut out = ToolExecutionOutput {
+            ok: false,
+            content: json!({
+                "ok": false,
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": ""
+            })
+            .to_string(),
+            images: Vec::new(),
+            tool_path: None,
+            tool_paths: Vec::new(),
+            fork_done_summary: None,
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        };
+        enrich_tool_error_output(
+            "bash",
+            &json!({ "command": "pgrep -f astmora_worker" }),
+            None,
+            &mut out,
+        );
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        let hint = parsed["recovery_hint"].as_str().unwrap_or("");
+        assert!(
+            hint.contains("exit 1 = no match"),
+            "expected benign no-match recovery hint, got: {hint}"
+        );
+        assert!(hint.len() <= EXEC_HINT_MAX_CHARS);
     }
 }
