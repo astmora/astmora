@@ -53,6 +53,10 @@ const SPECIALIST_REFLECT_GLOBAL_SPACING: Duration = Duration::from_secs(120);
 const MAX_OPS_HEAL_ATTEMPTS_PER_JOB: u32 = 2;
 const COMPANION_FAIL_BACKOFF_BASE_SECS: u64 = 300;
 const COMPANION_FAIL_BACKOFF_MAX_SECS: u64 = 3600;
+/// Suppress identical `(event_type, slug, studio_project_id)` Studio webhooks arriving within
+/// 30s (e.g., automatic `studio_create_snapshot` hook immediately followed by an explicit PM
+/// `studio_trigger_workflow_event` call).
+const STUDIO_EVENT_DEDUP_WINDOW: Duration = Duration::from_secs(30);
 
 fn companion_failure_backoff_secs(consecutive_failures: u32) -> u64 {
     if consecutive_failures == 0 {
@@ -132,6 +136,8 @@ struct AutonomyInner {
     ops_heal_state: Mutex<HashMap<String, (u32, Instant)>>,
     /// Suspended jobs already escalated to human via L2 AttentionBus notice (deduped).
     escalated_suspended_jobs: Mutex<HashSet<String>>,
+    /// Recent Studio workflow event timestamps keyed by `(event_type, slug, studio_project_id)`.
+    studio_event_dedup: Mutex<HashMap<(String, String, String), Instant>>,
     evolve_consecutive_failures: AtomicU32,
     directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
     queued_directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
@@ -220,6 +226,7 @@ impl AutonomyKernel {
                 started_at: Instant::now(),
                 ops_heal_state: Mutex::new(HashMap::new()),
                 escalated_suspended_jobs: Mutex::new(HashSet::new()),
+                studio_event_dedup: Mutex::new(HashMap::new()),
                 evolve_consecutive_failures: AtomicU32::new(0),
                 directive_dispatcher: std::sync::RwLock::new(None),
                 queued_directive_dispatcher: std::sync::RwLock::new(None),
@@ -2476,6 +2483,23 @@ impl AutonomyKernel {
             .or_else(|| payload.get("project_id"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        if let Ok(mut dedup) = self.inner.studio_event_dedup.lock() {
+            let now = Instant::now();
+            dedup.retain(|_, ts| now.saturating_duration_since(*ts) < STUDIO_EVENT_DEDUP_WINDOW);
+            let key = (
+                event_type.to_owned(),
+                slug.clone(),
+                studio_pid.to_owned(),
+            );
+            if dedup.contains_key(&key) {
+                return Ok(format!(
+                    "deduplicated studio event `{event_type}` for `{}` within {}s window",
+                    if slug.is_empty() { studio_pid } else { &slug },
+                    STUDIO_EVENT_DEDUP_WINDOW.as_secs()
+                ));
+            }
+            dedup.insert(key, now);
+        }
         let bounce_count = payload
             .get("bounce_count")
             .and_then(Value::as_u64)
