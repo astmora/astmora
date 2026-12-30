@@ -687,7 +687,13 @@ impl Runtime {
             .and_then(|s| crate::domain::agent::normalize_workspace_dir(Some(s)))
         {
             Some(p) => PathBuf::from(p),
-            None => self.workspace_root.join("workspace").join("projects").join(&slug),
+            None => {
+                if self.workspace_root.file_name().and_then(|n| n.to_str()) == Some("workspace") {
+                    self.workspace_root.join("projects").join(&slug)
+                } else {
+                    self.workspace_root.join("workspace").join("projects").join(&slug)
+                }
+            }
         };
         let repo_initialized = ensure_project_git_repo(&repo_path, &project_name, &slug)?;
         let repo_str = repo_path.display().to_string();

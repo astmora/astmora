@@ -2549,15 +2549,9 @@ impl AutonomyKernel {
             serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_owned())
         );
 
-        let target_brain = if target_agent == HUB_AGENT_ID {
-            BRAIN_OPS_SESSION_ID.to_owned()
-        } else {
-            MAIN_SESSION_ID.to_owned()
-        };
-
         if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
             agent_id: Some(target_agent.clone()),
-            target_brain,
+            target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
             title: title.clone(),
             goal: full_goal.clone(),
             context: Some(json!({
