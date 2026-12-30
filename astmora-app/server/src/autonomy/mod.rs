@@ -16,6 +16,7 @@ pub mod http;
 pub mod jobs;
 pub mod proposals;
 pub mod pump;
+pub mod qa_sandbox;
 pub mod schema;
 pub mod sensor;
 pub mod tools;

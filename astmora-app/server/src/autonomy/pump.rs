@@ -2541,8 +2541,8 @@ impl AutonomyKernel {
                     format!("提测独立黑盒验收：{slug}"),
                     format!(
                         "项目负责人已自测通过并提测（Studio 项目 `{studio_pid}`）。\n\
-                         1. 严守 `read_only` 红线（禁止改业务代码），且**严禁先用 `bash` 或 `pty` 试跑测试命令**（会被只读白名单拦截白耗轮次）；\n\
-                         2. 第一步直接调用 `dispatch_work(role=\"action\", background=false, cwd=<项目代码仓路径>, prompt=\"仅执行全量测试/接口/浏览器验证命令并回传完整退出码、通过数、关键输出与 git status --porcelain，严禁修改源码\")` 同步拿到可复查实跑铁证；\n\
+                         1. 严守 `read_only` 红线（禁止改业务源码），**禁止用 `bash`/`pty` 试跑测试命令**（会被只读策略拒）；\n\
+                         2. 第一步直接调用 `sandbox_verify(command=\"...\", repo_dir=...)` 在零污染一次性隔离副本中独立运行全量测试、自定义边界探针或浏览器 E2E，拿到可复查退出码、`repo_head`、`source_repo_untouched=true` 与实跑输出（无需委派开发代跑）；\n\
                          3. 调用 `studio_create_test_run` 创建独立验收轮次，对照 `studio_list_test_cases` 写入带实跑证据的 `studio_record_test_result`；\n\
                          4. 发现缺陷调用 `studio_upsert_bug` 建 Bug 单打回 `{}`；全部通过则触发 `qa.passed` 请需求方终验。",
                         lead_id.as_deref().unwrap_or("项目负责人")
