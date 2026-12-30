@@ -134,6 +134,7 @@ struct AutonomyInner {
     escalated_suspended_jobs: Mutex<HashSet<String>>,
     evolve_consecutive_failures: AtomicU32,
     directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
+    queued_directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
     router_quota_probe: std::sync::RwLock<Option<RouterQuotaProbe>>,
     feedback_escalator: std::sync::RwLock<Option<FeedbackEscalator>>,
     proposal_notifier: std::sync::RwLock<Option<ProposalNotifier>>,
@@ -221,6 +222,7 @@ impl AutonomyKernel {
                 escalated_suspended_jobs: Mutex::new(HashSet::new()),
                 evolve_consecutive_failures: AtomicU32::new(0),
                 directive_dispatcher: std::sync::RwLock::new(None),
+                queued_directive_dispatcher: std::sync::RwLock::new(None),
                 router_quota_probe: std::sync::RwLock::new(None),
                 feedback_escalator: std::sync::RwLock::new(None),
                 proposal_notifier: std::sync::RwLock::new(None),
@@ -675,6 +677,15 @@ impl AutonomyKernel {
         }
     }
 
+    /// Attaches a non-dropping queued dispatcher used for explicit software-delivery stage
+    /// handoffs (`astmora-studio` events) so handoffs are queued cleanly even when the target
+    /// agent (`intelligence-hub` / QA / Lead) is momentarily busy with another turn.
+    pub fn attach_queued_directive_dispatcher(&self, dispatcher: DirectiveDispatcher) {
+        if let Ok(mut guard) = self.inner.queued_directive_dispatcher.write() {
+            *guard = Some(dispatcher);
+        }
+    }
+
     pub fn attach_router_quota_probe(&self, probe: RouterQuotaProbe) {
         if let Ok(mut guard) = self.inner.router_quota_probe.write() {
             *guard = Some(probe);
@@ -751,6 +762,26 @@ impl AutonomyKernel {
             .read()
             .ok()
             .and_then(|g| g.clone())?;
+        Some(cb(input))
+    }
+
+    fn dispatch_via_queued_bus(
+        &self,
+        input: crate::hub_control::CreateDirectiveInput,
+    ) -> Option<Result<Option<crate::hub_control::HubDirectiveRecord>, String>> {
+        let cb = self
+            .inner
+            .queued_directive_dispatcher
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                self.inner
+                    .directive_dispatcher
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+            })?;
         Some(cb(input))
     }
 
@@ -2638,7 +2669,7 @@ impl AutonomyKernel {
             );
         }
 
-        if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
+        if let Some(bus_res) = self.dispatch_via_queued_bus(crate::hub_control::CreateDirectiveInput {
             agent_id: Some(target_agent.clone()),
             target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
             title: title.clone(),

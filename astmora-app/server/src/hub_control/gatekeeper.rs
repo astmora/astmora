@@ -928,6 +928,7 @@ impl HubControlService {
         );
         kernel.set_evolution_mode(self.evolution_mode());
         kernel.attach_directive_dispatcher(self.directive_dispatcher());
+        kernel.attach_queued_directive_dispatcher(self.queued_directive_dispatcher());
         kernel.attach_router_quota_probe(self.router_quota_probe());
         kernel.attach_feedback_escalator(self.feedback_escalator());
         kernel.attach_proposal_notifier(self.proposal_notifier());

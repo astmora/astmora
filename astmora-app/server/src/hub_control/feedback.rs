@@ -855,6 +855,7 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
+          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'
         GROUP BY name, err_code
         HAVING COUNT(DISTINCT agent_id) >= 2 AND COUNT(*) >= 3
         ORDER BY err_cnt DESC
@@ -898,7 +899,8 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
                                AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%security policy denied%'
                                AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
                                AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
-                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'",
+                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
+                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'",
                             params![tool_name, err_code, resolved_at],
                             |r| {
                                 Ok((
