@@ -772,9 +772,9 @@ impl TaskCenterService {
              总目标：{}\n\n\
              ### 改动文件清单（共 {} 个，+{}/-{}）\n{}\n\n\
              ### Diff 摘要\n```diff\n{}\n```\n\n\
-             ### 审查与拍板规程（严格禁止修改 main / 禁止 git push / 禁止打包发布）\n\
+             ### 审查与拍板规程（严格禁止修改/推送 `main`、禁止打包发布正式版）\n\
              1. 审查改动是否紧扣任务目标、未触碰无关 WIP、无密钥泄露、无安全红线松动、且已有验证依据；\n\
-             2. **审查通过**：调用 `work_task(action=\"merge_to_dev\", task_id=\"{}\", worktree_id=\"{}\", summary=\"<简洁审查结论>\")` —— 将自动合入本地开发分支 `{}`（绝不碰 `main`，`main` 合并与发版由主人统一拍板）；\n\
+             2. **审查通过**：调用 `work_task(action=\"merge_to_dev\", task_id=\"{}\", worktree_id=\"{}\", summary=\"<简洁审查结论>\")` —— 将自动合入本地开发分支 `{}` 并同步推送 `origin/{}`（绝不碰 `main`，`main` 合并与发版由主人统一拍板）；\n\
              3. **审查不通过**：调用 `work_task(action=\"discard_worktree\", task_id=\"{}\", worktree_id=\"{}\", rework_note=\"<具体问题与修改要求>\")` 打回重修；\n\
              4. 完成后调用 `directive_report(status=\"done\", summary=...)` 收口。",
             EVOLVE_DEV_BRANCH,
@@ -797,6 +797,7 @@ impl TaskCenterService {
             diff_excerpt,
             detail.task.id,
             wt.id,
+            EVOLVE_DEV_BRANCH,
             EVOLVE_DEV_BRANCH,
             detail.task.id,
             wt.id,
@@ -1000,27 +1001,47 @@ impl TaskCenterService {
             return;
         };
         let ready_wt = self.ready_worktree_ids();
-        // Check if this directive spawned a ReadyForReview worktree in its agent's recent forks
+        // Check if this directive spawned a ReadyForReview or still-Active worktree in its agent's
+        // recent forks (or explicitly referenced a `fork-...` worktree id in its report summary).
         let mut discovered_wt = step.bound_worktree_id.clone();
+        let mut active_fork_session: Option<String> = None;
+        let all_wts = self.0.runtime.worktrees().list();
         if discovered_wt.is_none() {
             let target_agent = step.target_agent_id.clone();
-            if let Some(wt) = self
-                .0
-                .runtime
-                .worktrees()
-                .list()
-                .into_iter()
-                .filter(|w| {
-                    w.status == WorktreeStatus::ReadyForReview
-                        && w.agent_id == target_agent
-                        && step
-                            .started_at
-                            .as_deref()
-                            .is_none_or(|st| w.created_at.to_rfc3339().as_str() >= st)
-                })
-                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-            {
+            // 1) Prefer an explicit worktree/session id mentioned in summary (e.g. `fork-a1639fda`).
+            let matched_from_summary = all_wts.iter().find(|w| {
+                matches!(
+                    w.status,
+                    WorktreeStatus::ReadyForReview | WorktreeStatus::Active
+                ) && (summary.contains(&w.id) || summary.contains(&w.session_id))
+            });
+            let matched = matched_from_summary.cloned().or_else(|| {
+                all_wts
+                    .iter()
+                    .filter(|w| {
+                        matches!(
+                            w.status,
+                            WorktreeStatus::ReadyForReview | WorktreeStatus::Active
+                        ) && w.agent_id == target_agent
+                            && step
+                                .started_at
+                                .as_deref()
+                                .is_none_or(|st| w.created_at.to_rfc3339().as_str() >= st)
+                    })
+                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                    .cloned()
+            });
+            if let Some(wt) = matched {
+                if wt.status == WorktreeStatus::Active {
+                    active_fork_session = Some(wt.session_id.clone());
+                }
                 discovered_wt = Some(wt.id);
+            }
+        } else if let Some(ref wid) = discovered_wt {
+            if let Some(wt) = all_wts.iter().find(|w| &w.id == wid) {
+                if wt.status == WorktreeStatus::Active {
+                    active_fork_session = Some(wt.session_id.clone());
+                }
             }
         }
         let next_status = if !succeeded {
@@ -1030,6 +1051,10 @@ impl TaskCenterService {
             .is_some_and(|wid| ready_wt.contains(wid))
         {
             "review"
+        } else if active_fork_session.is_some() {
+            // Background fork worktree is still running; keep step running and bind its session/worktree
+            // so `TaskRuntimeHook::on_turn_complete` automatically hands it to Hub review -> `dev`.
+            "running"
         } else {
             "done"
         };
@@ -1038,6 +1063,7 @@ impl TaskCenterService {
             &step.id,
             UpdateWorkTaskStepInput {
                 status: Some(next_status.to_owned()),
+                bound_session_id: active_fork_session.clone(),
                 bound_worktree_id: discovered_wt,
                 output_summary: succeeded.then(|| summary.trim().to_owned()),
                 error_message: (!succeeded).then(|| summary.trim().to_owned()),
@@ -1047,11 +1073,19 @@ impl TaskCenterService {
             "system",
             &step.target_agent_id,
             &step.target_agent_id,
-            Some(&format!(
-                "委派执行{}：{}",
-                if succeeded { "完成" } else { "失败" },
-                summary.trim().chars().take(180).collect::<String>()
-            )),
+            Some(&if next_status == "running" {
+                format!(
+                    "检测到专家已拉起隔离分支 `{}` 后台施工，等待分支完成后自动进入中枢审查：{}",
+                    active_fork_session.as_deref().unwrap_or_default(),
+                    summary.trim().chars().take(160).collect::<String>()
+                )
+            } else {
+                format!(
+                    "委派执行{}：{}",
+                    if succeeded { "完成" } else { "失败" },
+                    summary.trim().chars().take(180).collect::<String>()
+                )
+            }),
         );
         if next_status == "review" {
             if let (Ok((_, task)), Some(wt_id)) = (updated, discovered_wt_for_review) {

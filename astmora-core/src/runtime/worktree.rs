@@ -608,7 +608,18 @@ impl WorktreeManager {
 
         if dev_wt.is_dir() {
             if current_branch(&dev_wt).as_deref() == Some(dev_branch) {
-                return Ok(fs::canonicalize(&dev_wt).unwrap_or(dev_wt));
+                let canon = fs::canonicalize(&dev_wt).unwrap_or(dev_wt);
+                if !is_worktree_dirty(&canon) && git_branch_exists(repo_root, "main") {
+                    let ahead = count_commits_between(&canon, "main", dev_branch);
+                    let behind = count_commits_between(&canon, dev_branch, "main");
+                    if ahead == 0 && behind > 0 {
+                        let _ = Command::new("git")
+                            .args(["merge", "--ff-only", "main"])
+                            .current_dir(&canon)
+                            .output();
+                    }
+                }
+                return Ok(canon);
             }
             // Stale directory or wrong branch: remove worktree cleanly before re-attaching.
             let _ = Command::new("git")
@@ -741,12 +752,51 @@ impl WorktreeManager {
         let _ = remove_git_worktree_and_branch(&rec.repo_root, &rec.path, &rec.branch, true);
         self.update_status(&rec.id, WorktreeStatus::MergedToDev);
 
+        // Best-effort sync of the dedicated evolution dev branch (`dev`, NEVER `main`) to
+        // `origin` when a remote is configured. Offline/auth failures stay non-fatal so local
+        // dev-branch closure still succeeds.
+        let push_note = if dev_branch == EVOLVE_DEV_BRANCH
+            && dev_branch != "main"
+            && Command::new("git")
+                .args(["remote", "get-url", "origin"])
+                .current_dir(&dev_wt)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        {
+            match Command::new("git")
+                .args(["push", "origin", dev_branch])
+                .current_dir(&dev_wt)
+                .output()
+            {
+                Ok(out) if out.status.success() => format!("，已自动推送 `origin/{dev_branch}`"),
+                Ok(out) => {
+                    let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    tracing::warn!(
+                        dev_branch,
+                        error = %err_txt,
+                        "best-effort push of evolution dev branch failed"
+                    );
+                    format!("（本地已提交，自动推送 `origin/{dev_branch}` 跳过：{err_txt}）")
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        dev_branch,
+                        %err,
+                        "best-effort push of evolution dev branch failed to spawn"
+                    );
+                    String::new()
+                }
+            }
+        } else {
+            String::new()
+        };
+
         Ok(WorktreeMergeResult {
             worktree_id: rec.id,
             branch: dev_branch.to_owned(),
             changed_files: changed_files.clone(),
             summary: format!(
-                "已合入本地开发分支 `{dev_branch}`（commit `{short_head}`，{} 个文件，未改动 main），并清理临时 worktree。",
+                "已合入本地开发分支 `{dev_branch}`（commit `{short_head}`，{} 个文件，未改动 main）{push_note}，并清理临时 worktree。",
                 changed_files.len()
             ),
         })

@@ -2090,6 +2090,45 @@ impl WorkTaskStore {
             .map_err(|e| format!("find step by worktree: {e}"))
     }
 
+    /// Fallback lookup when a `delegate_agent` step (e.g. `proj-astmora` fixing an evolution/bugfix
+    /// ticket) spawned a background fork worktree and reported `directive_report(done)` before the
+    /// fork finished: finds the most recent unbound `delegate_agent` step for that agent within
+    /// the last 2 hours so the completed `ReadyForReview` worktree still enters Hub review -> `dev`.
+    pub fn find_recent_unbound_delegate_step_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<WorkTaskStepRecord>, String> {
+        let aid = agent_id.trim();
+        if aid.is_empty() {
+            return Ok(None);
+        }
+        let cutoff = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "work_tasks sqlite mutex poisoned")?;
+        let sql = format!(
+            "SELECT {SELECT_STEP_COLS}
+             FROM work_task_steps s
+             WHERE s.executor_kind = 'delegate_agent'
+               AND s.target_agent_id = ?1
+               AND (s.bound_worktree_id IS NULL OR s.bound_worktree_id = '')
+               AND s.status IN ('running', 'pending', 'done')
+               AND s.updated_at >= ?2
+               AND EXISTS (
+                   SELECT 1 FROM work_tasks t
+                   WHERE t.id = s.task_id
+                     AND t.kind IN ('evolution', 'bugfix')
+                     AND t.status != 'cancelled'
+               )
+             ORDER BY s.updated_at DESC
+             LIMIT 1"
+        );
+        conn.query_row(&sql, params![aid, cutoff], row_to_step)
+            .optional()
+            .map_err(|e| format!("find recent unbound delegate step: {e}"))
+    }
+
     /// Finds the most recent active task originated from or bound to `session_id` (used to auto-link
     /// bug reports or newly opened background forks back to their parent task).
     pub fn find_active_task_for_session(

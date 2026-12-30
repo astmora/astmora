@@ -132,21 +132,51 @@ impl RuntimeHook for TaskRuntimeHook {
     }
 
     async fn on_turn_complete(&self, agent: &AgentConfig, outcome: &TurnOutcome) {
-        let Ok(Some(step)) = self.service.store().find_step_by_session(&outcome.session_id) else {
-            return;
-        };
-        if !matches!(step.status.as_str(), "running" | "pending") {
-            return;
-        }
-        // Only auto-settle ephemeral/fork windows here; `current_window` and `delegate_agent`
-        // settle via explicit `update_step` or `on_directive_settled` (or ReadyForReview worktree).
         let wt = self.service.runtime().worktrees().get(&outcome.session_id);
         let ready_wt = self.service.ready_worktree_ids();
         let has_ready_wt = wt
             .as_ref()
             .is_some_and(|w| w.status == WorktreeStatus::ReadyForReview);
 
+        let step = self
+            .service
+            .store()
+            .find_step_by_session(&outcome.session_id)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                wt.as_ref().and_then(|w| {
+                    self.service
+                        .store()
+                        .find_step_by_worktree(&w.id)
+                        .ok()
+                        .flatten()
+                })
+            })
+            .or_else(|| {
+                if has_ready_wt {
+                    self.service
+                        .store()
+                        .find_recent_unbound_delegate_step_for_agent(&agent.id)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            });
+        let Some(step) = step else {
+            return;
+        };
+        // If a ReadyForReview worktree just landed for an unbound delegate step (even if the
+        // agent prematurely sent `directive_report(done)` right after spawning the background
+        // fork), still re-open it into `review` and dispatch Hub review -> `dev`.
         if has_ready_wt {
+            if matches!(step.status.as_str(), "review" | "skipped") {
+                return;
+            }
+            if step.status == "done" && step.bound_worktree_id.is_some() {
+                return;
+            }
             let wt_id = wt.map(|w| w.id);
             let wt_id_for_review = wt_id.clone();
             let preview: String = outcome.content.trim().chars().take(280).collect();
@@ -154,6 +184,7 @@ impl RuntimeHook for TaskRuntimeHook {
                 &step.id,
                 UpdateWorkTaskStepInput {
                     status: Some("review".to_owned()),
+                    bound_session_id: Some(outcome.session_id.clone()),
                     bound_worktree_id: wt_id,
                     output_summary: (!preview.is_empty()).then_some(preview),
                     ..Default::default()
@@ -162,13 +193,16 @@ impl RuntimeHook for TaskRuntimeHook {
                 "system",
                 &agent.id,
                 agent.display_name(),
-                Some("隔离分支改动已就绪，自动流转至待验收"),
+                Some("隔离分支改动已就绪，自动流转至待验收并触发中枢审查"),
             ) {
                 self.service.emit_updated("worktree_ready", Some(&task.id));
                 if let Some(wid) = wt_id_for_review {
                     self.service.maybe_trigger_hub_dev_review(&task, &step.id, &wid);
                 }
             }
+            return;
+        }
+        if !matches!(step.status.as_str(), "running" | "pending") {
             return;
         }
 

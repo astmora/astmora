@@ -515,6 +515,13 @@ impl AutonomyKernel {
             &self.inner.proposals,
         )?;
         if !force && !opportunities.has_any_opportunity {
+            // Advance scanned chat/span watermarks even when no high-leverage opportunity was
+            // found so the background pump never spin-loops every cooldown tick on the same rows.
+            self.settle_patrol_watermarks(&json!({
+                "max_harvested_span_id": opportunities.base_digest.max_harvested_span_id,
+                "max_harvested_chat_seq": opportunities.base_digest.max_harvested_chat_seq,
+                "golden_job_ids": opportunities.base_digest.golden_job_ids,
+            }));
             return Ok(json!({
                 "ok": true,
                 "dispatched": false,
@@ -1216,17 +1223,37 @@ impl AutonomyKernel {
                             tokio::spawn(async move {
                                 match k.trigger_backbrain_patrol(trigger, false).await {
                                     Ok(res) => {
-                                        k.inner
-                                            .evolve_consecutive_failures
-                                            .store(0, Ordering::Relaxed);
-                                        tracing::info!(
-                                            trigger,
-                                            dispatched = res
-                                                .get("dispatched")
-                                                .and_then(serde_json::Value::as_bool)
-                                                .unwrap_or(false),
-                                            "autonomy v3 dispatched dynamic evolution to back-brain"
-                                        );
+                                        let dispatched = res
+                                            .get("dispatched")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false);
+                                        let reason = res
+                                            .get("reason")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("");
+                                        if dispatched {
+                                            k.inner
+                                                .evolve_consecutive_failures
+                                                .store(0, Ordering::Relaxed);
+                                            tracing::info!(
+                                                trigger,
+                                                dispatched = true,
+                                                "autonomy v3 dispatched dynamic evolution to back-brain"
+                                            );
+                                        } else {
+                                            let streak = k
+                                                .inner
+                                                .evolve_consecutive_failures
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                + 1;
+                                            tracing::debug!(
+                                                trigger,
+                                                dispatched = false,
+                                                reason,
+                                                backoff_streak = streak,
+                                                "autonomy v3 dynamic evolution patrol skipped (backing off)"
+                                            );
+                                        }
                                     }
                                     Err(err) => {
                                         let streak = k
