@@ -606,4 +606,90 @@ mod tests {
         assert_eq!(legacy.nickname, None);
         assert_eq!(legacy.display_name(), "智能中枢");
     }
+
+    /// A parent session holds the agent snapshot taken when it was created. Fork execution
+    /// re-reads agent.json (`Runtime::fresh_agent`), so a plugin appended afterwards must be
+    /// visible to the child while plugins never listed stay unauthorized.
+    #[test]
+    fn fork_child_rereads_agent_json_plugins_added_after_parent_snapshot() {
+        use std::collections::BTreeMap;
+
+        use crate::domain::{
+            CredentialFilter, CredentialKind, CredentialScope, CredentialStore,
+            UpsertCredentialRequest,
+        };
+
+        let dir = tempdir().unwrap();
+        let store = AgentStore::new(DataPaths::from_data_dir(dir.path()));
+
+        let mut cfg = AgentConfig::default_hub();
+        cfg.id = "proj-myo".into();
+        cfg.name = "Myo 项目负责人".into();
+        cfg.is_hub = false;
+        cfg.plugins = Vec::new();
+        store.save(&cfg).unwrap();
+
+        // Snapshot captured when the parent session opened: no plugins mounted yet.
+        let parent_snapshot = store.get("proj-myo").unwrap();
+        assert!(!parent_snapshot.has_plugin("zentao"));
+
+        let vault = CredentialStore::open_in_memory().unwrap();
+        for (id, system) in [
+            ("plugin-zentao", "plugin:zentao"),
+            ("plugin-other", "plugin:other"),
+        ] {
+            vault
+                .upsert(UpsertCredentialRequest {
+                    id: id.into(),
+                    kind: Some(CredentialKind::Custom),
+                    system: Some(system.into()),
+                    scope: Some(CredentialScope::Global),
+                    secrets: Some(BTreeMap::from([("token".into(), "secret".into())])),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let denied = vault
+            .resolve_for_agent("plugin-zentao", &parent_snapshot, true)
+            .unwrap_err();
+        assert!(
+            denied.to_string().contains("not authorized"),
+            "snapshot taken before the plugin was mounted must be rejected, got: {denied}"
+        );
+
+        // agent.json gains the plugin while the parent session is still alive.
+        let mut updated = parent_snapshot.clone();
+        updated.plugins = vec!["zentao".into()];
+        store.save(&updated).unwrap();
+
+        // What the child fork reads at execution time (`Runtime::fresh_agent`).
+        let child_view = store
+            .get(&parent_snapshot.id)
+            .unwrap_or_else(|_| parent_snapshot.clone());
+        assert!(child_view.has_plugin("zentao"));
+        assert!(
+            !child_view.has_plugin("other"),
+            "plugins never listed in agent.json must stay unauthorized"
+        );
+
+        let granted = vault
+            .resolve_for_agent("plugin-zentao", &child_view, true)
+            .unwrap();
+        assert_eq!(granted.field("token"), Some("secret"));
+
+        let still_denied = vault
+            .resolve_for_agent("plugin-other", &child_view, true)
+            .unwrap_err();
+        assert!(still_denied.to_string().contains("not authorized"));
+
+        let visible: Vec<String> = vault
+            .list_for_agent(&child_view, &CredentialFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(visible.iter().any(|id| id == "plugin-zentao"));
+        assert!(!visible.iter().any(|id| id == "plugin-other"));
+    }
 }

@@ -1027,12 +1027,15 @@ impl Runtime {
 
         // Synchronous inline fork execution (blocks current main turn until finished).
         let pre_run_max_seq = child.entries.last().map(|e| e.seq).unwrap_or(0);
+        // Re-read agent.json so a plugin mounted after the parent session was created
+        // authorizes the child; a disk read failure keeps the parent snapshot.
+        let agent = self.fresh_agent(agent);
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
         let sync_exec = async {
             match engine {
                 SessionEngine::Api => self
                     .run_session_loop(
-                        agent,
+                        &agent,
                         child,
                         &effective_goal,
                         Vec::new(),
@@ -1047,7 +1050,7 @@ impl Runtime {
                     .map_err(|e| e.to_string()),
                 SessionEngine::Acp { agent_id: acp_id } => {
                     self.run_acp_fork(
-                        agent,
+                        &agent,
                         &child,
                         &acp_id,
                         capability.as_deref(),
@@ -1098,7 +1101,7 @@ impl Runtime {
             && std::env::var("ASTMORA_DIFF_CRITIC_ENABLED").ok().as_deref() != Some("0");
         if critic_enabled {
             self.maybe_run_independent_diff_critic(
-                agent,
+                &agent,
                 &sid,
                 goal,
                 &cwd,
@@ -1170,7 +1173,7 @@ impl Runtime {
                 );
                 let _ = self
                     .finalize_fork_merge(
-                        agent,
+                        &agent,
                         &parent.id,
                         &sid,
                         resolved_role.unwrap_or(HubForkRole::General),
@@ -1248,7 +1251,7 @@ impl Runtime {
                 );
                 let _ = self
                     .finalize_fork_merge(
-                        agent,
+                        &agent,
                         &parent.id,
                         &sid,
                         resolved_role.unwrap_or(HubForkRole::General),
@@ -1638,6 +1641,10 @@ impl Runtime {
         default_merge_mode: BranchMergeMode,
         timeout_secs: Option<u64>,
     ) {
+        // Re-read agent.json at execution time: the snapshot was taken when the parent
+        // session opened, so a plugin appended afterwards would otherwise stay unauthorized
+        // for the whole child session. A failed disk read falls back to that snapshot.
+        let agent = self.fresh_agent(&agent);
         let sid = child.id.clone();
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
         let bg_exec = async {
@@ -5532,6 +5539,14 @@ impl Runtime {
                 "used_tokens": used_tokens,
             }),
         );
+    }
+
+    /// Latest on-disk `AgentConfig` for `snapshot.id`, falling back to the session snapshot
+        /// when the file is missing or unreadable. Fork execution must not run against the
+        /// config captured when the parent session was created: `has_plugin` (and therefore
+        /// plugin credential authorization) reads only the in-memory `plugins` list.
+    fn fresh_agent(&self, snapshot: &AgentConfig) -> AgentConfig {
+        self.agents.get(&snapshot.id).unwrap_or_else(|_| snapshot.clone())
     }
 
     fn acp_remote_scratch_dir(&self) -> std::path::PathBuf {
