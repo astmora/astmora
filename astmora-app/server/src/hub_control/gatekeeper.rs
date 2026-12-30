@@ -3503,7 +3503,7 @@ impl HubControlService {
         } else {
             let origin_note = if dir.source == "hub_direct" {
                 if is_feedback_fix {
-                    "本任务由智能中枢从「问题与优化反馈群」分诊后直派到你的后脑行动台。请高效率收敛：前 8~10 轮并行批量读完关键代码即进入修改，需要隔离改源码时**必须通过托管 worktree `session_open(role=\"forge\", worktree=true)`**（自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 commit 并进入 `/api/worktrees` 审查/合入/清理闭环），**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 另建独立 `target/` 编译目录；只跑聚焦 crate/模块单测验证（避免全仓库反复重编），**严禁未经主人确认直接重启生产服务或执行 `git push`**；完成后通过 `directive_report` 提交精确改文件列表、托管 `worktree_id`/分支与 commit SHA、实测命令与结果摘要，系统将自动回群结案并通知主人验收合入上线。"
+                    FEEDBACK_FIX_ISOLATED_SOURCE_NOTE
                 } else {
                     "本任务由智能中枢直接指派到你的后脑行动台，跳过前脑对话窗；完成后调用 `directive_report` 汇报，结果将自动回流中枢汇总。"
                 }
@@ -5171,6 +5171,20 @@ mod tests {
     }
 
     #[test]
+    fn feedback_fix_origin_note_routes_source_edits_to_writable_action_worktree() {
+        let note = super::FEEDBACK_FIX_ISOLATED_SOURCE_NOTE;
+        assert!(
+            note.contains("session_open(role=\"action\", worktree=true)"),
+            "反馈修复派单必须指向可写的 action worktree"
+        );
+        assert!(note.contains("禁止工作区写盘"));
+        assert!(
+            !note.contains("session_open(role=\"forge\", worktree=true)"),
+            "不得再指示用只读 forge + worktree 改源码"
+        );
+    }
+
+    #[test]
     fn resolve_directive_timeout_secs_grants_adequate_budgets() {
         // Default policy cycle_timeout_secs = 300s
         assert_eq!(super::resolve_directive_timeout_secs(300, true, "main", false), 300);
@@ -5610,6 +5624,10 @@ fn directive_anomaly_fingerprint(rec: &HubDirectiveRecord) -> Option<String> {
     }
     Some(compute_sensor_anomaly_fingerprint(&items))
 }
+
+/// Feedback-fix origin note: isolated source edits must use a writable `action` worktree.
+/// `forge` denies workspace writes by design and must not be instructed to edit source.
+const FEEDBACK_FIX_ISOLATED_SOURCE_NOTE: &str = "本任务由智能中枢从「问题与优化反馈群」分诊后直派到你的后脑行动台。请高效率收敛：前 8~10 轮并行批量读完关键代码即进入修改，需要隔离改源码时**必须通过托管 worktree `session_open(role=\"action\", worktree=true)`**（`role=\"forge\"` 仅用于能力包/专家锻造，按设计禁止工作区写盘，不可用于改源码；托管 worktree 自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 commit 并进入 `/api/worktrees` 审查/合入/清理闭环），**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 另建独立 `target/` 编译目录；只跑聚焦 crate/模块单测验证（避免全仓库反复重编），**严禁未经主人确认直接重启生产服务或执行 `git push`**；完成后通过 `directive_report` 提交精确改文件列表、托管 `worktree_id`/分支与 commit SHA、实测命令与结果摘要，系统将自动回群结案并通知主人验收合入上线。";
 
 /// Computes the execution timeout budget for a claimed back-brain directive:
 /// - Hub general ops/patrol: `policy_timeout_secs` clamped to `[60, 900]`
