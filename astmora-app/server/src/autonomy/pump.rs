@@ -2458,6 +2458,18 @@ impl AutonomyKernel {
                 .is_some_and(|a| !a.is_archived())
         };
 
+        let pm_hint = payload
+            .get("pm_agent_id")
+            .or_else(|| payload.get("pmAgentId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let pm_arg = if pm_hint.is_empty() {
+            "pm_agent_id=\"pm-software|pm-ecommerce|pm-business-ops（按所属领域匹配，可自动拉入项目群）\"".to_owned()
+        } else {
+            format!("pm_agent_id=\"{pm_hint}\"")
+        };
+
         let (target_agent, title, instruction) = match event_type {
             "project.initiated" | "prd.snapshot_frozen" => {
                 if agent_exists(&qa_id) {
@@ -2477,7 +2489,8 @@ impl AutonomyKernel {
                         format!("立项建项目组：{}", if slug.is_empty() { studio_pid } else { &slug }),
                         format!(
                             "项目管理 Studio（`{studio_pid}`）已冻结立项 PRD，但尚未发现对应活跃项目组。\n\
-                             请调用 `agent_foundry(action=\"provision_project_team\", project_slug=..., project_name=..., studio_project_id=\"{studio_pid}\", has_ui=...)` 创建专属项目组，随后派发 QA 拆解测试用例（有 UI 时同步派发项目 UI 画活原型）。"
+                             请调用 `agent_foundry(action=\"provision_project_team\", project_slug=..., project_name=..., studio_project_id=\"{studio_pid}\", has_ui=..., {pm_arg})` 创建专属项目组与项目协同群；\n\
+                             建组后并行派发：① QA 按 AC 拆解完整测试用例；② 有 UI 时先调用 `studio_list_stale_items` 并将**全部**标脏画布（`staleScreens` 全量清单，不可遗漏）一并交由项目 UI 刷新消脏。"
                         ),
                     )
                 }
@@ -2528,9 +2541,10 @@ impl AutonomyKernel {
                     format!("提测独立黑盒验收：{slug}"),
                     format!(
                         "项目负责人已自测通过并提测（Studio 项目 `{studio_pid}`）。\n\
-                         1. 严守 `read_only` 红线（禁止改业务代码）；\n\
-                         2. 调用 `studio_create_test_run` 创建测试轮次，对照 `studio_list_test_cases` 逐条实跑验证（单测/API/浏览器实测），带真实证据写入 `studio_record_test_result`；\n\
-                         3. 发现缺陷调用 `studio_upsert_bug` 建 Bug 单打回 `{}`；全部通过则触发 `qa.passed` 请需求方终验。",
+                         1. 严守 `read_only` 红线（禁止改业务代码），且**严禁先用 `bash` 或 `pty` 试跑测试命令**（会被只读白名单拦截白耗轮次）；\n\
+                         2. 第一步直接调用 `dispatch_work(role=\"action\", background=false, cwd=<项目代码仓路径>, prompt=\"仅执行全量测试/接口/浏览器验证命令并回传完整退出码、通过数、关键输出与 git status --porcelain，严禁修改源码\")` 同步拿到可复查实跑铁证；\n\
+                         3. 调用 `studio_create_test_run` 创建独立验收轮次，对照 `studio_list_test_cases` 写入带实跑证据的 `studio_record_test_result`；\n\
+                         4. 发现缺陷调用 `studio_upsert_bug` 建 Bug 单打回 `{}`；全部通过则触发 `qa.passed` 请需求方终验。",
                         lead_id.as_deref().unwrap_or("项目负责人")
                     ),
                 )

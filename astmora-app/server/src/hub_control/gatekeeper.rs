@@ -3712,6 +3712,11 @@ impl HubControlService {
                 .0
                 .runtime
                 .is_session_active(agent_id, MAIN_SESSION_ID)
+            || (agent_id != HUB_AGENT_ID
+                && self
+                    .0
+                    .runtime
+                    .is_session_active(agent_id, BRAIN_OPS_SESSION_ID))
         {
             return;
         }
