@@ -2092,7 +2092,9 @@ impl HubControlService {
     }
 
     /// Returns a cycle-safe (`Weak`) callback that ALWAYS enqueues explicit task/review directives
-    /// onto the target brain's directive queue (never silently dropping when the brain is busy).
+    /// onto the target brain's directive queue (never silently dropping when the brain is busy),
+    /// while coalescing identical already-`queued` `studio_delivery_workflow` directives for the
+    /// same `(agent_id, title)` so burst PRD edits never pile up redundant queued passes.
     pub fn queued_directive_dispatcher(
         &self,
     ) -> Arc<dyn Fn(CreateDirectiveInput) -> Result<Option<HubDirectiveRecord>, String> + Send + Sync>
@@ -2102,7 +2104,30 @@ impl HubControlService {
             let Some(inner) = weak.upgrade() else {
                 return Err("hub control service dropped".to_owned());
             };
-            HubControlService(inner).dispatch_directive(input).map(Some)
+            let svc = HubControlService(inner);
+            if input.source.as_deref() == Some("studio_delivery_workflow") {
+                let aid = input
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(HUB_AGENT_ID);
+                let title = input.title.trim();
+                if let Ok(queued) = svc.0.directives.list_directives_for_agent(
+                    Some(aid),
+                    Some(input.target_brain.as_str()),
+                    Some("queued"),
+                    50,
+                ) {
+                    if let Some(existing) = queued
+                        .into_iter()
+                        .find(|d| d.source == "studio_delivery_workflow" && d.title.trim() == title)
+                    {
+                        return Ok(Some(existing));
+                    }
+                }
+            }
+            svc.dispatch_directive(input).map(Some)
         })
     }
 
