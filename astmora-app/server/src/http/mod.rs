@@ -5620,7 +5620,7 @@ async fn discard_worktree(
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
     if let Ok(Some(step)) = task_center.store().find_step_by_worktree(&id) {
         let discarded = task_center
-            .discard_task_worktree(&step.task_id, &id, force, None)
+            .discard_task_worktree(&step.task_id, &id, force, None, None)
             .map_err(map_git_op_error)?;
         return Ok(Json(json!({
             "ok": true,
