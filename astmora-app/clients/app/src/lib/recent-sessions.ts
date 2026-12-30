@@ -12,6 +12,7 @@ export type RecentSessionAgentLike = {
   nickname?: string
   roleName?: string
   status?: string
+  archived?: boolean
   updatedAt?: string
   workspace?: string
   windows?: Array<WindowLike & { id: string; title?: string | null; status?: string | null }>
@@ -324,12 +325,14 @@ export function buildAgentDirectoryEntries(
   agents: ReadonlyArray<RecentSessionAgentLike>,
   options: {
     includeSystem?: boolean
+    includeArchived?: boolean
     runningOnly?: boolean
     query?: string
     pendingSessionKeys?: ReadonlySet<string>
   } = {},
 ): AgentDirectorySnapshot {
   const includeSystem = options.includeSystem ?? false
+  const includeArchived = options.includeArchived ?? false
   const runningOnly = options.runningOnly ?? false
   const needle = (options.query ?? '').trim().toLowerCase()
   const pendingKeys = options.pendingSessionKeys
@@ -342,6 +345,7 @@ export function buildAgentDirectoryEntries(
 
   for (const agent of agents) {
     const isHub = agent.id === hubId
+    if (!isHub && agent.archived && !includeArchived) continue
     const label = resolveAgentDisplayLabel(agent)
     const roleName = (agent.roleName || '').trim()
     const rawWindows = agent.windows ?? []

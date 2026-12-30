@@ -2341,13 +2341,17 @@ impl AutonomyKernel {
         }
     }
 
-    /// Dispatch: wakes `brain-ops` for external plugin events requiring multi-step queuing.
+    /// Dispatch: wakes `brain-ops` (or the bound project-team agent for `astmora-studio`
+    /// software-delivery lifecycle events) for external plugin events.
     pub async fn dispatch_tactical_event(
         &self,
         plugin_id: &str,
         event_type: &str,
         payload: &Value,
     ) -> Result<String, String> {
+        if plugin_id.eq_ignore_ascii_case("astmora-studio") {
+            return self.dispatch_studio_delivery_event(event_type, payload).await;
+        }
         let prompt = format!(
             r#"你是 Astmora 智能中枢的后台 (`brain-ops`)。
 外部插件 `{plugin_id}` 推送了事件 `{event_type}`，负载如下：
@@ -2376,6 +2380,212 @@ impl AutonomyKernel {
             BRAIN_OPS_SESSION_ID,
             &format!("Plugin Event: {plugin_id}/{event_type}"),
             prompt,
+            Duration::from_secs(120),
+        )
+        .await
+    }
+
+    /// Deterministic software-delivery event router for `astmora-studio`:
+    /// routes PRD snapshots, stale change notifications, QA reviews, dev handoffs, bugs (with
+    /// >=3 bounce escalation), and QA pass notices directly to the physically isolated project
+    /// team (`proj-<slug>`, `proj-<slug>-qa`, `proj-<slug>-ui`) or Hub.
+    async fn dispatch_studio_delivery_event(
+        &self,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<String, String> {
+        let raw_slug = payload
+            .get("project_slug")
+            .or_else(|| payload.get("astmora_project_id"))
+            .or_else(|| payload.get("astmoraProjectId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let slug = raw_slug
+            .strip_prefix("projects/")
+            .unwrap_or(raw_slug)
+            .strip_prefix("proj-")
+            .unwrap_or(raw_slug.strip_prefix("projects/").unwrap_or(raw_slug))
+            .to_ascii_lowercase();
+        let studio_pid = payload
+            .get("studio_project_id")
+            .or_else(|| payload.get("projectId"))
+            .or_else(|| payload.get("project_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let bounce_count = payload
+            .get("bounce_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let lead_id = (!slug.is_empty()).then(|| format!("proj-{slug}"));
+        let qa_id = (!slug.is_empty()).then(|| format!("proj-{slug}-qa"));
+        let ui_id = (!slug.is_empty()).then(|| format!("proj-{slug}-ui"));
+        let agent_exists = |id: &Option<String>| {
+            id.as_deref()
+                .and_then(|aid| self.inner.runtime.agents().get(aid).ok())
+                .is_some_and(|a| !a.is_archived())
+        };
+
+        let (target_agent, title, instruction) = match event_type {
+            "project.initiated" | "prd.snapshot_frozen" => {
+                if agent_exists(&qa_id) {
+                    (
+                        qa_id.clone().unwrap(),
+                        format!("立项用例拆解：{slug}"),
+                        format!(
+                            "项目管理 Studio（`{studio_pid}`）已冻结 PRD 基线快照，请立即执行测试左移：\n\
+                             1. 调用 `studio_list_prd_blocks` / `studio_get_project` 精读需求；\n\
+                             2. 列出模糊点或边界疑问与需求方/产品对齐；\n\
+                             3. 使用 `studio_generate_test_cases_from_prd` 与 `studio_upsert_test_case` 完善覆盖正常流/异常流/边界条件的测试用例，提交需求方评审。"
+                        ),
+                    )
+                } else {
+                    (
+                        HUB_AGENT_ID.to_owned(),
+                        format!("立项建项目组：{}", if slug.is_empty() { studio_pid } else { &slug }),
+                        format!(
+                            "项目管理 Studio（`{studio_pid}`）已冻结立项 PRD，但尚未发现对应活跃项目组。\n\
+                             请调用 `agent_foundry(action=\"provision_project_team\", project_slug=..., project_name=..., studio_project_id=\"{studio_pid}\", has_ui=...)` 创建专属项目组，随后派发 QA 拆解测试用例（有 UI 时同步派发项目 UI 画活原型）。"
+                        ),
+                    )
+                }
+            }
+            "prd.changed_stale" => {
+                let target = if agent_exists(&qa_id) {
+                    qa_id.clone().unwrap()
+                } else {
+                    HUB_AGENT_ID.to_owned()
+                };
+                (
+                    target,
+                    format!("需求变更同步更新用例：{slug}"),
+                    format!(
+                        "Studio 项目 `{studio_pid}` 上游 PRD 发生变更并已将下游标为 `stale`。\n\
+                         1. 调用 `studio_list_stale_items` 与 `studio_list_prd_blocks` 核对变更点；\n\
+                         2. 增量更新受影响的测试用例（如有 UI 屏幕标脏，同时提醒 `{}` 刷新活原型），并提交需求方确认变更用例。",
+                        ui_id.as_deref().unwrap_or("项目 UI")
+                    ),
+                )
+            }
+            "review.approved" => {
+                let target = if agent_exists(&lead_id) {
+                    lead_id.clone().unwrap()
+                } else {
+                    HUB_AGENT_ID.to_owned()
+                };
+                (
+                    target,
+                    format!("评审通过开始研发：{slug}"),
+                    format!(
+                        "Studio 项目 `{studio_pid}` 的测试用例与原型已通过需求方评审！\n\
+                         1. 调用 `studio_export_handoff_markdown` 与 `studio_list_test_cases` 拉取完整研发契约；\n\
+                         2. 按需拆分子窗口（`fork_session` + `git worktree`）并行编码并跑通全部自测；\n\
+                         3. 自测全绿后更新 Studio WorkItem 状态，并触发 `dev.ready_for_qa` 交由 `{}` 独立黑盒验证。",
+                        qa_id.as_deref().unwrap_or("项目 QA")
+                    ),
+                )
+            }
+            "dev.ready_for_qa" => {
+                let target = if agent_exists(&qa_id) {
+                    qa_id.clone().unwrap()
+                } else {
+                    HUB_AGENT_ID.to_owned()
+                };
+                (
+                    target,
+                    format!("提测独立黑盒验收：{slug}"),
+                    format!(
+                        "项目负责人已自测通过并提测（Studio 项目 `{studio_pid}`）。\n\
+                         1. 严守 `read_only` 红线（禁止改业务代码）；\n\
+                         2. 调用 `studio_create_test_run` 创建测试轮次，对照 `studio_list_test_cases` 逐条实跑验证（单测/API/浏览器实测），带真实证据写入 `studio_record_test_result`；\n\
+                         3. 发现缺陷调用 `studio_upsert_bug` 建 Bug 单打回 `{}`；全部通过则触发 `qa.passed` 请需求方终验。",
+                        lead_id.as_deref().unwrap_or("项目负责人")
+                    ),
+                )
+            }
+            "bug.created" | "bug.reopened" => {
+                if bounce_count >= 3 {
+                    (
+                        HUB_AGENT_ID.to_owned(),
+                        format!("Bug 连续打回 ≥3 次升级人工介入：{slug}"),
+                        format!(
+                            "Studio 项目 `{studio_pid}` 有 Bug 连续打回 {bounce_count} 次未收口，触发熔断机制。请汇总复现路径与历史修法，提请主人拍板决策，避免开发与 QA 死循环空耗。"
+                        ),
+                    )
+                } else {
+                    let target = if agent_exists(&lead_id) {
+                        lead_id.clone().unwrap()
+                    } else {
+                        HUB_AGENT_ID.to_owned()
+                    };
+                    (
+                        target,
+                        format!("修复缺陷单：{slug}"),
+                        format!(
+                            "Studio 项目 `{studio_pid}` 收到新/重开缺陷单，请立即调用 `studio_list_bugs` 读取复现步骤，在隔离分支修复并补充回归单测，自测通过后更新 Bug 状态为 `resolved` 并触发 `dev.ready_for_qa` 请 `{}` 复测。",
+                            qa_id.as_deref().unwrap_or("项目 QA")
+                        ),
+                    )
+                }
+            }
+            "qa.passed" => (
+                HUB_AGENT_ID.to_owned(),
+                format!("QA 验证通过，请需求方终验：{slug}"),
+                format!(
+                    "Studio 项目 `{studio_pid}` 已通过专职 QA 独立实测验收！请调用 `studio_get_project` 与 `studio_list_test_cases` 汇总通过率、实测证据与预览入口，向主人发出正式业务验收请求。"
+                ),
+            ),
+            _ => (
+                HUB_AGENT_ID.to_owned(),
+                format!("Studio 协作事件：astmora-studio/{event_type}"),
+                format!(
+                    "项目管理 Studio 推送了事件 `{event_type}`，请结合项目 `{studio_pid}` 当前状态路由给对应角色推进。"
+                ),
+            ),
+        };
+
+        let full_goal = format!(
+            "{instruction}\n\n### 事件上下文（Studio SSOT）\n```json\n{}\n```\n完成后请调用 `directive_report(status=\"done\", summary=...)` 回传结果。",
+            serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_owned())
+        );
+
+        let target_brain = if target_agent == HUB_AGENT_ID {
+            BRAIN_OPS_SESSION_ID.to_owned()
+        } else {
+            MAIN_SESSION_ID.to_owned()
+        };
+
+        if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
+            agent_id: Some(target_agent.clone()),
+            target_brain,
+            title: title.clone(),
+            goal: full_goal.clone(),
+            context: Some(json!({
+                "plugin_id": "astmora-studio",
+                "event_type": event_type,
+                "project_slug": slug,
+                "studio_project_id": studio_pid,
+            })),
+            priority: Some(72),
+            source: Some("studio_delivery_workflow".to_owned()),
+        }) {
+            return match bus_res {
+                Ok(Some(rec)) => Ok(format!(
+                    "routed studio event `{event_type}` -> `{target_agent}` (directive `{}`)",
+                    rec.id
+                )),
+                Ok(None) => Ok(format!(
+                    "queued/busy: `{target_agent}` already active for `{event_type}`"
+                )),
+                Err(err) => Err(err),
+            };
+        }
+
+        // Fallback when no DirectiveBus is attached
+        self.run_hub_mind_turn(
+            BRAIN_OPS_SESSION_ID,
+            &title,
+            full_goal,
             Duration::from_secs(120),
         )
         .await

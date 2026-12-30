@@ -137,6 +137,7 @@ pub use policy_file::{
 pub use pty::PtyManager;
 pub use related_tests::find_related_tests_hint;
 pub use sandbox::{probe_sandbox_status, SandboxConfig, SandboxLevel, SandboxStatus};
+pub use meta_tools::ProvisionProjectTeamSpec;
 pub use scheduler::SchedulerConfig;
 pub use security::{
     detect_mutating_git_command, is_read_only_git_guard_env_enabled, ApprovalBroker,

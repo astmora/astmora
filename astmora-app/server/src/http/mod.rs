@@ -1950,6 +1950,15 @@ fn llm_and_agent_routes() -> Router<AppState> {
         .route("/api/agent", get(list_agents).post(create_agent))
         .route("/api/agent/models", get(list_agent_models))
         .route("/api/agent/{id}", get(get_agent).delete(retire_agent))
+        .route("/api/agent/{id}/archive", post(archive_agent))
+        .route("/api/agent/{id}/unarchive", post(unarchive_agent))
+        .route("/api/projects/teams", get(list_project_teams))
+        .route("/api/projects/provision-team", post(provision_project_team))
+        .route("/api/projects/{slug}/archive", post(archive_project_team))
+        .route(
+            "/api/projects/{slug}/unarchive",
+            post(unarchive_project_team),
+        )
         .route(
             "/api/agent/{id}/avatar",
             get(get_agent_avatar)
@@ -2974,6 +2983,7 @@ async fn create_agent(
             .system_prompt
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
+        archived: false,
         created_at: now,
         updated_at: now,
     };
@@ -3514,6 +3524,78 @@ async fn retire_agent(
     if let Some(Extension(groups)) = groups {
         groups.spawn_account_mesh_all_reconcile(true);
     }
+    Ok(Json(summary))
+}
+
+async fn archive_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_agent_archived(&id, true, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(summary))
+}
+
+async fn unarchive_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_agent_archived(&id, false, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(summary))
+}
+
+async fn list_project_teams(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .list_project_teams()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(summary))
+}
+
+async fn provision_project_team(
+    State(state): State<AppState>,
+    groups: Option<Extension<GroupManager>>,
+    Json(spec): Json<astmora_core::runtime::ProvisionProjectTeamSpec>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .provision_project_team(spec, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    if let Some(Extension(groups)) = groups {
+        groups.spawn_account_mesh_all_reconcile(true);
+    }
+    Ok(Json(summary))
+}
+
+async fn archive_project_team(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_project_team_archived(&slug, true, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(summary))
+}
+
+async fn unarchive_project_team(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_project_team_archived(&slug, false, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(summary))
 }
 

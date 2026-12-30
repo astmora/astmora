@@ -266,11 +266,20 @@ pub struct AgentConfig {
     /// Optional custom instructions appended to the compiled system prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// True when this agent (or its project team) is archived/hibernated: hidden from active
+    /// sidebar lists and skipped by background schedulers/proactive pulses, while preserving all
+    /// memories, sessions, and domain assets for instant one-click wakeup.
+    #[serde(default)]
+    pub archived: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl AgentConfig {
+    /// Whether this agent is archived/hibernated (the primordial Hub can never be archived).
+    pub fn is_archived(&self) -> bool {
+        self.archived && !self.is_hub
+    }
     /// Effective human-facing display name: `nickname` (if non-empty) -> `name` (if non-empty) -> `id`.
     pub fn display_name(&self) -> &str {
         if let Some(nick) = self
@@ -336,6 +345,7 @@ impl AgentConfig {
             owned_projects: Vec::new(),
             collab_peers: Vec::new(),
             system_prompt: None,
+            archived: false,
             created_at: now,
             updated_at: now,
         }

@@ -633,6 +633,7 @@ impl Runtime {
             owned_projects: bp.default_owned_projects.clone(),
             collab_peers: Vec::new(),
             system_prompt: bp.system_prompt.clone(),
+            archived: false,
             created_at: now,
             updated_at: now,
         };

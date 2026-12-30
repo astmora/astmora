@@ -30,6 +30,7 @@ import {
   listServiceNotices,
   makeGroupAgentParam,
   openWindow,
+  unarchiveAgent,
   type GroupKind,
   type GroupView,
 } from '@/api'
@@ -74,6 +75,8 @@ export function HomeConversationRail() {
   const [groupQuery, setGroupQuery] = useState('')
   const [includeSystem, setIncludeSystem] = useState(false)
   const [runningOnly, setRunningOnly] = useState(false)
+  const [archivedSectionOpen, setArchivedSectionOpen] = useState(false)
+  const [wakingAgentId, setWakingAgentId] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
   const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({})
   const [closingKey, setClosingKey] = useState('')
@@ -184,6 +187,14 @@ export function HomeConversationRail() {
         pendingSessionKeys,
       }),
     [agentQuery, agentsQuery.data, includeSystem, pendingSessionKeys, runningOnly],
+  )
+
+  const archivedAgents = useMemo(
+    () =>
+      (agentsQuery.data ?? []).filter(
+        (a) => a.archived === true && a.id !== 'intelligence-hub',
+      ),
+    [agentsQuery.data],
   )
 
   const groupUnreadSummary = computeGroupUnreadSummary(groupsQuery.data)
@@ -675,6 +686,51 @@ export function HomeConversationRail() {
                   </p>
                 )}
               </div>
+              {archivedAgents.length > 0 && (
+                <div className="mt-2 border-t border-border/50 pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setArchivedSectionOpen((v) => !v)}
+                    className="flex w-full items-center justify-between rounded-md px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      {archivedSectionOpen ? (
+                        <ChevronDown size={11.5} />
+                      ) : (
+                        <ChevronRight size={11.5} />
+                      )}
+                      <span>已归档项目成员（{archivedAgents.length}）</span>
+                    </span>
+                  </button>
+                  {archivedSectionOpen && (
+                    <div className="mt-1 space-y-1 px-0.5">
+                      {archivedAgents.map((a) => (
+                        <div
+                          key={a.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-border/50 bg-muted/25 px-2 py-1 text-[11px]"
+                        >
+                          <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                            {a.nickname || a.name || a.id}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={wakingAgentId === a.id}
+                            onClick={() => {
+                              setWakingAgentId(a.id)
+                              void unarchiveAgent(a.id)
+                                .then(() => queryClient.invalidateQueries({ queryKey: ['agents'] }))
+                                .finally(() => setWakingAgentId(''))
+                            }}
+                            className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 text-[10.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-45"
+                          >
+                            {wakingAgentId === a.id ? '唤醒中…' : '唤醒'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </section>
           </div>
         </>

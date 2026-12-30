@@ -294,6 +294,7 @@ export type Agent = {
   coordinatorEnabled: boolean
   coordinatorWakeAt: string
   roleName: string
+  archived?: boolean
   updatedAt: string
   windows: AgentWindow[]
 }
@@ -692,9 +693,46 @@ function asAgent(value: unknown): Agent | null {
     coordinatorWakeAt:
       typeof row.coordinator_wake_at === 'string' ? row.coordinator_wake_at : '',
     roleName,
+    archived: row.archived === true,
     updatedAt: typeof row.updated_at === 'string' ? row.updated_at : '',
     windows,
   }
+}
+
+export async function archiveAgent(agentId: string): Promise<{ ok: boolean; archived: boolean }> {
+  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agentId)}/archive`), {
+    method: 'POST',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) throw new Error(`归档智能体失败 (${response.status})`)
+  return (await response.json()) as { ok: boolean; archived: boolean }
+}
+
+export async function unarchiveAgent(agentId: string): Promise<{ ok: boolean; archived: boolean }> {
+  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agentId)}/unarchive`), {
+    method: 'POST',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) throw new Error(`唤醒智能体失败 (${response.status})`)
+  return (await response.json()) as { ok: boolean; archived: boolean }
+}
+
+export async function archiveProjectTeam(slug: string): Promise<{ ok: boolean; archived: boolean }> {
+  const response = await fetch(apiUrl(`/api/projects/${encodeURIComponent(slug)}/archive`), {
+    method: 'POST',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) throw new Error(`归档项目组失败 (${response.status})`)
+  return (await response.json()) as { ok: boolean; archived: boolean }
+}
+
+export async function unarchiveProjectTeam(slug: string): Promise<{ ok: boolean; archived: boolean }> {
+  const response = await fetch(apiUrl(`/api/projects/${encodeURIComponent(slug)}/unarchive`), {
+    method: 'POST',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) throw new Error(`唤醒项目组失败 (${response.status})`)
+  return (await response.json()) as { ok: boolean; archived: boolean }
 }
 
 export type ActiveProjectOption = {

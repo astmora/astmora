@@ -12882,6 +12882,7 @@ async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_
             owned_projects: Vec::new(),
             collab_peers: Vec::new(),
             trigger: TriggerMode::EventOnly,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })
@@ -13186,6 +13187,7 @@ async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persist
             owned_projects: Vec::new(),
             collab_peers: Vec::new(),
             trigger: TriggerMode::EventOnly,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })
@@ -13370,6 +13372,7 @@ async fn distill_session_memory_requests_expanded_output_budget_and_low_effort()
             owned_projects: Vec::new(),
             collab_peers: Vec::new(),
             trigger: TriggerMode::EventOnly,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })
@@ -13448,6 +13451,7 @@ async fn endurance_maintenance_sweeps_closed_session_maps_and_prunes_telemetry_w
             owned_projects: Vec::new(),
             collab_peers: Vec::new(),
             trigger: TriggerMode::EventOnly,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })

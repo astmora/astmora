@@ -3,6 +3,8 @@ mod collab;
 mod foundry;
 mod orchestrate;
 
+pub use foundry::ProvisionProjectTeamSpec;
+
 use serde_json::Value;
 
 use crate::domain::TriggerMode;
