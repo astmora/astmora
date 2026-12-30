@@ -81,6 +81,10 @@ pub type ProposalNotifier = Arc<dyn Fn(&EvolutionProposalRecord) + Send + Sync>;
 
 pub type FeedbackGroupPoller = Arc<dyn Fn() + Send + Sync>;
 
+/// Callback to broadcast Studio software-delivery milestones into the project's dedicated
+/// `local_chat` collaboration group (`[project:<slug>]`).
+pub type ProjectGroupNotifier = Arc<dyn Fn(String, String, String, Value) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AutonomyKernel {
     inner: Arc<AutonomyInner>,
@@ -134,6 +138,7 @@ struct AutonomyInner {
     feedback_escalator: std::sync::RwLock<Option<FeedbackEscalator>>,
     proposal_notifier: std::sync::RwLock<Option<ProposalNotifier>>,
     feedback_group_poller: std::sync::RwLock<Option<FeedbackGroupPoller>>,
+    project_group_notifier: std::sync::RwLock<Option<ProjectGroupNotifier>>,
 }
 
 struct JobLeaseGuard {
@@ -220,6 +225,7 @@ impl AutonomyKernel {
                 feedback_escalator: std::sync::RwLock::new(None),
                 proposal_notifier: std::sync::RwLock::new(None),
                 feedback_group_poller: std::sync::RwLock::new(None),
+                project_group_notifier: std::sync::RwLock::new(None),
             }),
         })
     }
@@ -237,6 +243,32 @@ impl AutonomyKernel {
     pub fn attach_feedback_group_poller(&self, poller: FeedbackGroupPoller) {
         if let Ok(mut guard) = self.inner.feedback_group_poller.write() {
             *guard = Some(poller);
+        }
+    }
+
+    pub fn attach_project_group_notifier(&self, notifier: ProjectGroupNotifier) {
+        if let Ok(mut guard) = self.inner.project_group_notifier.write() {
+            *guard = Some(notifier);
+        }
+    }
+
+    fn notify_project_group(&self, project_slug: &str, sender: &str, body: &str, payload: Value) {
+        if project_slug.trim().is_empty() {
+            return;
+        }
+        if let Some(cb) = self
+            .inner
+            .project_group_notifier
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            cb(
+                project_slug.to_owned(),
+                sender.to_owned(),
+                body.to_owned(),
+                payload,
+            );
         }
     }
 
@@ -2548,6 +2580,49 @@ impl AutonomyKernel {
             "{instruction}\n\n### 事件上下文（Studio SSOT）\n```json\n{}\n```\n完成后请调用 `directive_report(status=\"done\", summary=...)` 回传结果。",
             serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_owned())
         );
+
+        if !slug.is_empty() {
+            let stage_badge = match event_type {
+                "project.initiated" | "prd.snapshot_frozen" => "📐 立项与需求基线冻结",
+                "prd.changed_stale" => "⚠️ 需求变更（下游已标脏 stale）",
+                "review.approved" => "✅ 用例与原型评审通过，进入研发",
+                "dev.ready_for_qa" => "🧪 研发自测通过，已提测",
+                "bug.created" | "bug.reopened" => {
+                    if bounce_count >= 3 {
+                        "🚨 Bug 连续打回 ≥3 次（熔断升级人工拍板）"
+                    } else {
+                        "🐛 新建/重开缺陷单"
+                    }
+                }
+                "qa.passed" => "🎉 QA 黑盒实测全绿，等待需求方终验",
+                _ => "📣 项目管理 Studio 协作事件",
+            };
+            let group_body = format!(
+                "**{stage_badge}**\n\
+                 - 阶段任务：{title}\n\
+                 - 自动派发给：`@{target_agent}`\n\
+                 - Studio 项目：`{}`\n\n\
+                 > {instruction}",
+                if studio_pid.is_empty() {
+                    "-"
+                } else {
+                    studio_pid
+                }
+            );
+            self.notify_project_group(
+                &slug,
+                "项目管理 Studio",
+                &group_body,
+                json!({
+                    "kind": "studio_delivery_event",
+                    "event_type": event_type,
+                    "project_slug": slug,
+                    "studio_project_id": studio_pid,
+                    "target_agent": target_agent,
+                    "bounce_count": bounce_count,
+                }),
+            );
+        }
 
         if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
             agent_id: Some(target_agent.clone()),
