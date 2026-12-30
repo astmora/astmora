@@ -421,6 +421,169 @@ pub(crate) fn resolve_app_target_plan(
     })
 }
 
+/// Saved host id that the pure plan would have used, or `None` when the caller pinned an
+/// explicit address (`--base` / `ASTMORA_BASE` / `--local`) — those must never fail over.
+fn saved_host_id_for_plan(
+    home: &Path,
+    opts: &AppTargetOpts,
+    env_base: Option<&str>,
+) -> Option<String> {
+    if opts.local {
+        return None;
+    }
+    if opts
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || env_base.map(str::trim).filter(|s| !s.is_empty()).is_some()
+    {
+        return None;
+    }
+
+    let store = hosts::load_host_store(home);
+    let needle = opts
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| store.active_host.clone())?;
+    hosts::find_host(&store, &needle).map(|h| h.id.clone())
+}
+
+/// Actionable error naming the real address source (hosts.json / active_host) instead of
+/// letting users chase `~/.config/astmora/base.txt`, which `astmora app` never reads.
+fn host_unreachable_error(
+    home: &Path,
+    saved: &hosts::SavedHost,
+    tried: &[hosts::SavedEndpoint],
+) -> String {
+    let path = hosts::hosts_file_path(home);
+    let urls: Vec<&str> = tried.iter().map(|e| e.url.trim()).collect();
+    let tried_line = if urls.is_empty() {
+        "（该主机未记录任何候选地址）".to_owned()
+    } else {
+        urls.join(", ")
+    };
+    format!(
+        "无法连接已保存主机 `{}`（id: {}）的任何候选地址：{}\n\
+         地址来源：{} 中的 active_host / 主机清单；`astmora app` 不读 ~/.config/astmora/base.txt（改它对 app 无效）\n\
+         排查建议：运行 `astmora host ls` 核对候选地址；用 `--host <主机名|ID|NodeID>` 指定其他主机，或用 `--base <URL>` 临时指定地址。",
+        saved.name,
+        saved.id,
+        tried_line,
+        path.display()
+    )
+}
+
+/// Probe all candidate endpoints of a saved host, keep `last_working_url` when it is still
+/// reachable, otherwise switch to the best reachable one and persist the new choice.
+async fn failover_saved_host(
+    home: &Path,
+    host_id: &str,
+    token: Option<String>,
+) -> Result<ResolvedAppTarget, String> {
+    let mut store = hosts::load_host_store(home);
+    let Some(idx) = store.hosts.iter().position(|h| h.id == host_id) else {
+        return Err(format!(
+            "主机清单 {} 中已找不到 `{host_id}`，请运行 `astmora host ls` 核对",
+            hosts::hosts_file_path(home).display()
+        ));
+    };
+    let saved = store.hosts[idx].clone();
+    let tok = token.or_else(|| {
+        saved
+            .device_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    if saved.endpoints.is_empty() {
+        let direct = saved
+            .last_working_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| u.trim_end_matches('/').to_owned());
+        return match direct {
+            Some(base) => Ok(ResolvedAppTarget::Direct {
+                ensure_local: crate::mesh_ctl::is_loopback_base(&base),
+                base,
+                token: tok,
+            }),
+            None => Err(host_unreachable_error(home, &saved, &saved.endpoints)),
+        };
+    }
+
+    let reachable = hosts::probe_endpoints(&saved.endpoints).await?;
+    if reachable.is_empty() {
+        return Err(host_unreachable_error(home, &saved, &saved.endpoints));
+    }
+
+    let last_working = saved
+        .last_working_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| u.trim_end_matches('/').to_owned());
+
+    let chosen = last_working
+        .as_deref()
+        .and_then(|lw| reachable.iter().find(|r| r.url == lw).cloned())
+        .or_else(|| hosts::pick_best_endpoint(reachable.clone(), last_working.as_deref()))
+        .ok_or_else(|| host_unreachable_error(home, &saved, &saved.endpoints))?;
+
+    {
+        let entry = &mut store.hosts[idx];
+        entry.last_working_url = Some(chosen.url.clone());
+        entry.last_rtt_ms = Some(chosen.latency_ms);
+        entry.updated_at = chrono::Utc::now().to_rfc3339();
+    }
+    if let Err(err) = hosts::save_host_store(home, &store) {
+        eprintln!(
+            "提示：回写 {} 失败（{err}），本次仍继续使用 {}",
+            hosts::hosts_file_path(home).display(),
+            chosen.url
+        );
+    }
+
+    Ok(ResolvedAppTarget::Direct {
+        ensure_local: crate::mesh_ctl::is_loopback_base(&chosen.url),
+        base: chosen.url,
+        token: tok,
+    })
+}
+
+/// Network-aware wrapper around [`resolve_app_target_plan`]: saved (non-mesh) hosts fail over
+/// across their candidate endpoints instead of dying on a stale `last_working_url`.
+pub(crate) async fn resolve_app_target_plan_with_failover(
+    home: &Path,
+    opts: &AppTargetOpts,
+    env_base: Option<&str>,
+    env_token: Option<&str>,
+) -> Result<ResolvedAppTarget, String> {
+    let plan = resolve_app_target_plan(home, opts, env_base, env_token)?;
+    match plan {
+        ResolvedAppTarget::Direct {
+            base,
+            token,
+            ensure_local,
+        } => match saved_host_id_for_plan(home, opts, env_base) {
+            Some(host_id) => failover_saved_host(home, &host_id, token).await,
+            None => Ok(ResolvedAppTarget::Direct {
+                base,
+                token,
+                ensure_local,
+            }),
+        },
+        other => Ok(other),
+    }
+}
+
 fn with_auth(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
         req.header("authorization", format!("Bearer {tok}"))
@@ -437,7 +600,9 @@ pub fn app_help_text() -> &'static str {
 pub async fn run_app(home: &Path, target: AppTargetOpts, action: AppAction) -> Result<(), String> {
     let env_base = std::env::var("ASTMORA_BASE").ok();
     let env_token = std::env::var("ASTMORA_TOKEN").ok();
-    let plan = resolve_app_target_plan(home, &target, env_base.as_deref(), env_token.as_deref())?;
+    let plan =
+        resolve_app_target_plan_with_failover(home, &target, env_base.as_deref(), env_token.as_deref())
+            .await?;
 
     let (clean, token) = match plan {
         ResolvedAppTarget::Direct {
@@ -737,6 +902,68 @@ mod tests {
     use super::*;
     use crate::hosts::{HostStore, SavedEndpoint, SavedHost};
     use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_health_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    async fn dead_port() -> u16 {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        port
+    }
+
+    fn endpoint(url: String, kind: &str) -> SavedEndpoint {
+        SavedEndpoint {
+            url,
+            kind: kind.into(),
+            label: kind.into(),
+        }
+    }
+
+    fn saved_host(
+        id: &str,
+        endpoints: Vec<SavedEndpoint>,
+        last_working_url: Option<String>,
+    ) -> SavedHost {
+        SavedHost {
+            id: id.into(),
+            daemon_id: format!("d-{id}"),
+            name: format!("Host {id}"),
+            endpoints,
+            device_id: None,
+            device_token: Some("tok-secret".into()),
+            last_working_url,
+            node_id: None,
+            hub_url: None,
+            transport: Some("direct_url".into()),
+            last_path_kind: None,
+            last_rtt_ms: None,
+            updated_at: String::new(),
+        }
+    }
 
     #[test]
     fn coerce_preserves_ids_and_parses_typed_values() {
@@ -879,5 +1106,120 @@ mod tests {
                 ensure_local: false,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn saved_host_failover_switches_when_last_working_stale() {
+        let (alive_port, task) = spawn_health_server().await;
+        let dead = dead_port().await;
+        let dead_url = format!("http://127.0.0.1:{dead}");
+        let alive_url = format!("http://127.0.0.1:{alive_port}");
+
+        let dir = tempdir().unwrap();
+        let store = HostStore {
+            active_host: Some("home-server".into()),
+            hosts: vec![saved_host(
+                "home-server",
+                vec![
+                    endpoint(dead_url.clone(), "lan"),
+                    endpoint(alive_url.clone(), "lan"),
+                ],
+                Some(dead_url.clone()),
+            )],
+        };
+        hosts::save_host_store(dir.path(), &store).unwrap();
+
+        let plan =
+            resolve_app_target_plan_with_failover(dir.path(), &AppTargetOpts::default(), None, None)
+                .await
+                .unwrap();
+        match plan {
+            ResolvedAppTarget::Direct { base, token, .. } => {
+                assert_eq!(base, alive_url);
+                assert_eq!(token.as_deref(), Some("tok-secret"));
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let reloaded = hosts::load_host_store(dir.path());
+        assert_eq!(
+            reloaded.hosts[0].last_working_url.as_deref(),
+            Some(alive_url.as_str())
+        );
+        assert!(reloaded.hosts[0].last_rtt_ms.is_some());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn saved_host_failover_error_names_active_host_and_hosts_json() {
+        let dead_a = dead_port().await;
+        let dead_b = dead_port().await;
+        let dir = tempdir().unwrap();
+        let store = HostStore {
+            active_host: Some("home-server".into()),
+            hosts: vec![saved_host(
+                "home-server",
+                vec![
+                    endpoint(format!("http://127.0.0.1:{dead_a}"), "lan"),
+                    endpoint(format!("http://127.0.0.1:{dead_b}"), "lan"),
+                ],
+                Some(format!("http://127.0.0.1:{dead_a}")),
+            )],
+        };
+        hosts::save_host_store(dir.path(), &store).unwrap();
+
+        let err =
+            resolve_app_target_plan_with_failover(dir.path(), &AppTargetOpts::default(), None, None)
+                .await
+                .unwrap_err();
+        for needle in [
+            "home-server",
+            "hosts.json",
+            "astmora host ls",
+            "--host",
+            "--base",
+            "base.txt",
+        ] {
+            assert!(err.contains(needle), "错误文案缺少 `{needle}`：{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_host_failover_keeps_reachable_last_working() {
+        let (port_a, task_a) = spawn_health_server().await;
+        let (port_b, task_b) = spawn_health_server().await;
+        let url_a = format!("http://127.0.0.1:{port_a}");
+        let url_b = format!("http://127.0.0.1:{port_b}");
+
+        let dir = tempdir().unwrap();
+        let store = HostStore {
+            active_host: Some("home-server".into()),
+            hosts: vec![saved_host(
+                "home-server",
+                vec![
+                    endpoint(url_a.clone(), "lan"),
+                    endpoint(url_b.clone(), "loopback"),
+                ],
+                Some(url_a.clone()),
+            )],
+        };
+        hosts::save_host_store(dir.path(), &store).unwrap();
+
+        let plan =
+            resolve_app_target_plan_with_failover(dir.path(), &AppTargetOpts::default(), None, None)
+                .await
+                .unwrap();
+        match plan {
+            ResolvedAppTarget::Direct { base, .. } => assert_eq!(base, url_a),
+            other => panic!("unexpected plan: {other:?}"),
+        }
+        assert_eq!(
+            hosts::load_host_store(dir.path()).hosts[0]
+                .last_working_url
+                .as_deref(),
+            Some(url_a.as_str())
+        );
+        task_a.abort();
+        task_b.abort();
     }
 }
