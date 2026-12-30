@@ -12,6 +12,7 @@ pub enum Vendor {
     Kimi,
     DeepSeek,
     VolcArk,
+    Grok,
     Anthropic,
     #[default]
     OpenAi,
@@ -29,6 +30,7 @@ impl Vendor {
             "kimi" | "moonshot" => return Self::Kimi,
             "deepseek" => return Self::DeepSeek,
             "volcark" | "volcengine" | "ark" | "doubao" => return Self::VolcArk,
+            "grok" | "xai" | "x.ai" => return Self::Grok,
             "anthropic" => return Self::Anthropic,
             "openai" => return Self::OpenAi,
             _ => {}
@@ -71,6 +73,14 @@ impl Vendor {
             || model.starts_with("doubao")
         {
             Self::VolcArk
+        } else if url.contains("x.ai")
+            || url.contains("grok.com")
+            || provider.contains("grok")
+            || provider.contains("xai")
+            || model.starts_with("grok-")
+            || model.starts_with("grok/")
+        {
+            Self::Grok
         } else if url.contains("api.anthropic.com") || provider.contains("anthropic") {
             Self::Anthropic
         } else {
@@ -85,6 +95,7 @@ impl Vendor {
             Self::Kimi => "kimi",
             Self::DeepSeek => "deepseek",
             Self::VolcArk => "volcark",
+            Self::Grok => "grok",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
         }
@@ -143,8 +154,18 @@ impl Vendor {
                     128_000
                 }
             }
+            Self::Grok => {
+                if model.starts_with("grok-4") || model.starts_with("grok-build") {
+                    256_000
+                } else {
+                    128_000
+                }
+            }
             Self::OpenAi => {
                 if model.starts_with("gpt-5")
+                    || model.starts_with("gpt-6")
+                    || model.starts_with("grok-4")
+                    || model.starts_with("grok-build")
                     || model.contains("codex")
                     || model.starts_with("o3")
                     || model.starts_with("o4")
@@ -217,6 +238,20 @@ impl Vendor {
                     payload.insert("max_tokens".into(), json!(max_tokens));
                 }
             }
+            Self::Grok => {
+                // Non-reasoning Grok variants reject `reasoning_effort`; build/reasoning models accept it.
+                let is_non_reasoning = upstream_model
+                    .to_ascii_lowercase()
+                    .contains("non-reasoning");
+                if !is_non_reasoning {
+                    if let Some(effort) = effort.filter(|e| *e != "none") {
+                        payload.insert("reasoning_effort".into(), json!(effort));
+                    }
+                }
+                if let Some(max_tokens) = req.max_output_tokens {
+                    payload.insert("max_completion_tokens".into(), json!(max_tokens));
+                }
+            }
             Self::OpenAi | Self::Anthropic => {
                 if let Some(effort) = effort {
                     payload.insert("reasoning_effort".into(), json!(effort));
@@ -278,6 +313,16 @@ impl Vendor {
                         "reasoning".into(),
                         json!({ "effort": eff, "summary": "auto" }),
                     );
+                }
+            }
+            Self::Grok => {
+                let is_non_reasoning = upstream_model
+                    .to_ascii_lowercase()
+                    .contains("non-reasoning");
+                if !is_non_reasoning {
+                    if let Some(effort) = effort.filter(|e| *e != "none") {
+                        payload.insert("reasoning".into(), json!({ "effort": effort }));
+                    }
                 }
             }
             Self::VolcArk | Self::OpenAi | Self::DeepSeek | Self::Anthropic => {
@@ -443,5 +488,30 @@ mod tests {
         };
         Vendor::Glm.adapt_responses_payload(&mut payload, &req, "glm-5.3");
         assert_eq!(payload["reasoning"], json!({ "effort": "none" }));
+    }
+
+    #[test]
+    fn vendor_grok_resolves_256k_context_and_omits_effort_for_non_reasoning() {
+        assert_eq!(
+            Vendor::resolve("", "astmora-official", "https://hub.astmora.ai/v1", "grok-4.7-build-fast"),
+            Vendor::Grok
+        );
+        assert_eq!(Vendor::Grok.default_context_tokens("grok-4.7-build-fast"), 256_000);
+        assert_eq!(Vendor::Grok.default_context_tokens("grok-4.7"), 256_000);
+
+        let mut build_payload = Map::new();
+        let req = CompletionRequest {
+            model: "grok-4.7-build-fast".into(),
+            reasoning_effort: Some("high".into()),
+            max_output_tokens: Some(8192),
+            ..Default::default()
+        };
+        Vendor::Grok.adapt_chat_payload(&mut build_payload, &req, "grok-4.7-build-fast");
+        assert_eq!(build_payload["reasoning_effort"], json!("high"));
+        assert_eq!(build_payload["max_completion_tokens"], json!(8192));
+
+        let mut non_reason_payload = Map::new();
+        Vendor::Grok.adapt_chat_payload(&mut non_reason_payload, &req, "grok-4.20-0309-non-reasoning");
+        assert!(non_reason_payload.get("reasoning_effort").is_none());
     }
 }

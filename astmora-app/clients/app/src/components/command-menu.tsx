@@ -583,15 +583,15 @@ export function CommandMenu() {
             <span className="ms-auto truncate text-xs text-muted-foreground">定时任务、外部 Webhook 与自动化脚本</span>
           </CommandItem>
           <CommandItem
-            value="中枢控制台 后脑进化 进化建议 活跃基因 回滚 后脑巡检 平衡守护 自治 hub console gatekeeper autonomy evolution patrol"
+            value="智能中枢 自动优化 优化建议 检查 巡检 设置 hub console gatekeeper autonomy evolution patrol"
             onSelect={() => {
               setOpen(false)
               openHubConsole('evolution')
             }}
           >
             <BrainCircuit size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>中枢控制台 · 后脑进化</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">待拍板建设建议、活跃基因回滚与后脑巡检</span>
+            <span>智能中枢 · 自动优化</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">查看优化建议、自动处理与运行状态</span>
           </CommandItem>
           <CommandItem
             value="凭证管理 密钥 外部系统 token secret credentials vault"

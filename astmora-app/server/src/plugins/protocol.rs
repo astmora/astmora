@@ -666,7 +666,7 @@ pub struct PluginManifest {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PluginRuntimeSnapshot {
     pub kind: String,
-    /// `"running"` | `"starting"` | `"stopped"` | `"error"` | `"on_demand"`
+    /// `"running"` | `"starting"` | `"preparing"` | `"stopped"` | `"error"` | `"on_demand"`
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -684,6 +684,18 @@ pub struct PluginRuntimeSnapshot {
     pub restarts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// `"managed"` | `"bundled"` | `"system"` | `"system_legacy"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_source: Option<String>,
+    /// Detected interpreter version (e.g. `"22.14.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
+    /// Live human-readable status message (e.g. while downloading managed Node.js).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+    /// 0..=100 progress percentage while `state == "preparing"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_percent: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

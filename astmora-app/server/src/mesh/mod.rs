@@ -33,8 +33,9 @@ use astmora_mesh::{
         DeviceCapabilitiesDto, EmailCodeLoginRequest, HubBellEvent, HubInfoResponse,
         MeshGroupInviteView, MeshGroupMemberView, MeshGroupRole, MeshGroupView, NodeAddrResponse,
         NodeSummary, OAuthPollRequest, OAuthStartRequest, OAuthStartResponse, PairInviteMode,
-        PeerGrantView, PeerRelation, RegisterAccountRequest, RegisterDeviceRequest,
-        SendEmailCodeRequest, SendEmailCodeResponse, SignedControlTicket, UpdateMeshGroupRequest,
+        PatchDeviceRequest, PeerGrantView, PeerRelation, RegisterAccountRequest,
+        RegisterDeviceRequest, SendEmailCodeRequest, SendEmailCodeResponse, SignedControlTicket,
+        UpdateMeshGroupRequest,
     },
     open_system_tun_async, start_exit_stack_with_tun, Connection, ControlStreamHandler, EndpointId,
     ExitStackHandle, ExitStackOptions, GroupVoiceConnectionHandler, HubClient, LoopbackTunnel,
@@ -444,6 +445,19 @@ pub struct MeshPersistedState {
     pub tun_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_mesh_ip: Option<String>,
+    /// True when the local device was explicitly renamed while offline/unlogged (or via an
+    /// explicit login `device_name`), so the next Hub boot pushes the local name via
+    /// `PATCH /api/v1/devices/{self}` instead of letting a stale Hub name overwrite it.
+    #[serde(default)]
+    pub pending_name_sync: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshRenameDeviceResult {
+    pub node_id: String,
+    pub name: String,
+    pub is_self: bool,
+    pub synced_to_hub: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -476,6 +490,12 @@ pub struct MeshStatusView {
     pub relay_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_domain: Option<String>,
+    #[serde(default)]
+    pub hubnet: astmora_mesh::HubNetConfig,
+    #[serde(default)]
+    pub hubnet_allow_inbound: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_remote_url: Option<String>,
     #[serde(default)]
@@ -518,6 +538,7 @@ struct MeshInner {
     status: String,
     relay_url: Option<String>,
     mesh_ip: Option<String>,
+    mesh_domain: Option<String>,
     tun_last_error: Option<String>,
     tun_exit_last_error: Option<String>,
     last_error: Option<String>,
@@ -699,6 +720,7 @@ impl MeshManager {
                 status: "disabled".to_owned(),
                 relay_url: None,
                 mesh_ip: initial_mesh_ip,
+                mesh_domain: None,
                 tun_last_error: None,
                 tun_exit_last_error: None,
                 last_error: None,
@@ -869,8 +891,209 @@ impl MeshManager {
 
     pub async fn status_view(&self) -> MeshStatusView {
         let tun = self.tun_status().await;
+        let hubnet = self.network.hubnet_config();
+        let hubnet_allow_inbound = self.network.hubnet_allow_inbound();
         let guard = self.inner.lock().await;
-        Self::build_status_view(&guard, tun)
+        Self::build_status_view(&guard, tun, hubnet, hubnet_allow_inbound)
+    }
+
+    /// Builds the local host owner's verified Astmora SSO identity (used when accessing hosted
+    /// apps from Astmora Desktop/Web or from this host's own loopback / `astmora0` IP).
+    pub async fn self_sso_identity(&self) -> crate::plugins::AstmoraSsoIdentity {
+        let guard = self.inner.lock().await;
+        let node_id = guard.identity.node_id_str();
+        let device_name = guard.identity.name.clone();
+        let user_id = guard
+            .persisted
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("local:{node_id}"));
+        let handle = guard
+            .persisted
+            .account_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                crate::plugins::app_gateway::sanitize_device_slug(&device_name)
+            });
+        let display_name = guard
+            .persisted
+            .account_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if !handle.is_empty() {
+                    handle.clone()
+                } else {
+                    device_name.clone()
+                }
+            });
+        let avatar_url = guard
+            .persisted
+            .account_avatar_url
+            .clone()
+            .unwrap_or_default();
+        crate::plugins::AstmoraSsoIdentity {
+            user_id,
+            handle,
+            display_name,
+            avatar_url,
+            node_id,
+            device_name,
+            relation: "owner".to_owned(),
+            role: "admin".to_owned(),
+        }
+    }
+
+    /// Resolves the cryptographically verified Astmora account identity for an inbound Mesh TCP
+    /// peer IPv4 address (`10.123.45.x`) using `MeshTunHandle`'s anti-spoofing peer table and Hub.
+    pub async fn lookup_verified_mesh_identity(
+        &self,
+        peer_ip: Ipv4Addr,
+    ) -> Option<crate::plugins::AstmoraSsoIdentity> {
+        let self_identity = self.self_sso_identity().await;
+        let self_mesh_ip = {
+            let tun = self.tun.lock().await;
+            tun.as_ref()
+                .map(|h| h.tun_handle().self_ip())
+        };
+        if peer_ip.is_loopback() || self_mesh_ip == Some(peer_ip) {
+            return Some(self_identity);
+        }
+
+        let (peer_ep, is_personal_mesh) = {
+            let tun = self.tun.lock().await;
+            tun.as_ref()?.tun_handle().lookup_peer_by_mesh_ip(peer_ip)?
+        };
+        let peer_node_id = peer_ep.to_string();
+
+        // 1. Check Personal Mesh peer cache (same account & same Mesh groups).
+        let cached_peer = self
+            .peer_cache
+            .read()
+            .ok()
+            .and_then(|c| {
+                c.nodes
+                    .iter()
+                    .find(|n| n.node_id.eq_ignore_ascii_case(&peer_node_id))
+                    .cloned()
+            });
+        if let Some(peer) = cached_peer {
+            let is_same_account = peer.relation == PeerRelation::SelfAccount
+                || (!peer.account_id.is_empty() && peer.account_id == self_identity.user_id);
+            let relation = if is_same_account {
+                "owner".to_owned()
+            } else {
+                "mesh_group".to_owned()
+            };
+            let handle = peer
+                .account_handle
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if is_same_account {
+                        Some(self_identity.handle.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| crate::plugins::app_gateway::sanitize_device_slug(&peer.name));
+            let display_name = peer
+                .account_display_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if is_same_account {
+                        Some(self_identity.display_name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| handle.clone());
+            let avatar_url = peer
+                .account_avatar_url
+                .clone()
+                .or_else(|| {
+                    if is_same_account {
+                        Some(self_identity.avatar_url.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let user_id = if !peer.account_id.is_empty() {
+                peer.account_id
+            } else {
+                format!("node:{peer_node_id}")
+            };
+            return Some(crate::plugins::AstmoraSsoIdentity {
+                user_id,
+                handle,
+                display_name,
+                avatar_url,
+                node_id: peer_node_id,
+                device_name: peer.name,
+                relation,
+                role: if is_same_account {
+                    "admin".to_owned()
+                } else {
+                    "member".to_owned()
+                },
+            });
+        }
+
+        // 2. Cross-account HubNet peer: resolve verified node_id -> account profile on Hub.
+        if !is_personal_mesh {
+            if let Ok(hub) = self.active_hub_client().await {
+                if let Ok(resolved) = hub.resolve_hubnet_node_id(&peer_node_id).await {
+                    let is_same_account = resolved
+                        .account_id
+                        .as_deref()
+                        .is_some_and(|aid| !aid.is_empty() && aid == self_identity.user_id);
+                    let user_id = resolved
+                        .account_id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("node:{peer_node_id}"));
+                    let handle = resolved
+                        .account_handle
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            crate::plugins::app_gateway::sanitize_device_slug(&resolved.name)
+                        });
+                    let display_name = resolved
+                        .account_display_name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| handle.clone());
+                    let avatar_url = resolved.account_avatar_url.unwrap_or_default();
+                    return Some(crate::plugins::AstmoraSsoIdentity {
+                        user_id,
+                        handle,
+                        display_name,
+                        avatar_url,
+                        node_id: peer_node_id,
+                        device_name: resolved.name,
+                        relation: if is_same_account {
+                            "owner".to_owned()
+                        } else {
+                            "hubnet".to_owned()
+                        },
+                        role: if is_same_account {
+                            "admin".to_owned()
+                        } else {
+                            "member".to_owned()
+                        },
+                    });
+                }
+            }
+        }
+        None
     }
 
 
@@ -888,6 +1111,15 @@ impl MeshManager {
             .list_nodes()
             .await
             .map_err(|e| format!("查询 Mesh 节点列表失败：{e}"))?;
+        let self_node_id = self.node_id().await;
+        if let Some(self_node) = resp
+            .nodes
+            .iter()
+            .find(|n| n.node_id.eq_ignore_ascii_case(&self_node_id))
+        {
+            self.sync_self_name_from_hub(&self_node.name).await;
+            self.inner.lock().await.mesh_domain = self_node.mesh_domain.clone();
+        }
         self.update_cached_nodes(&resp.nodes);
         self.sync_tun_peers_from_nodes(&resp.nodes).await;
         Ok(resp.nodes)
@@ -1274,6 +1506,7 @@ mod auth_guard_tests {
             relay_url: None,
             direct_addrs: Vec::new(),
             mesh_ip: None,
+            mesh_domain: None,
             capabilities: DeviceCapabilitiesDto {
                 extra,
                 ..Default::default()
@@ -1281,6 +1514,9 @@ mod auth_guard_tests {
             relation: PeerRelation::SelfAccount,
             scopes: vec![SCOPE_WORKBENCH.to_owned()],
             account_id: String::new(),
+            account_handle: None,
+            account_display_name: None,
+            account_avatar_url: None,
             mesh_group_ids: Vec::new(),
         };
 

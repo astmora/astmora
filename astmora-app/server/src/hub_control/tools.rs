@@ -37,21 +37,18 @@ pub const HUB_CONTROL_TOOL_PROVIDER_ID: &str = "hub_control";
 
 pub(super) fn hub_control_tool_scope(name: &str) -> Option<HubToolScope> {
     match name {
-        "hub_briefing" | "brain_dispatch" | "decision_resolve" => {
-            Some(HubToolScope::MAIN_DECISION)
+        "dispatch_work" | "hub_briefing" | "decision_resolve" => {
+            Some(HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN)
         }
         "directive_report"
         | "hub_decide_choice"
         | "hub_decide_approval"
         | "hub_escalate_to_user" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
-        "hub_strategic_mind" | "hub_manage_autonomy" => {
-            Some(HubToolScope::OPS_BRAIN)
-        }
+        "hub_strategic_mind" | "hub_manage_autonomy" => Some(HubToolScope::OPS_BRAIN),
         "hub_manage_experts" | "hub_manage_plugins" => Some(HubToolScope::FORK_FORGE),
         "hub_manage_schedules" => Some(HubToolScope::FORK_ACTION),
         "report_feedback" => Some(
-            HubToolScope::MAIN_DECISION
-                | HubToolScope::OPS_BRAIN
+            HubToolScope::OPS_BRAIN
                 | HubToolScope::FORK_RESEARCH
                 | HubToolScope::FORK_FORGE
                 | HubToolScope::FORK_ACTION,
@@ -88,18 +85,17 @@ impl ToolProvider for HubControlToolProvider {
         if agent.id != HUB_AGENT_ID {
             let sid = session_id.trim();
             let mut tools = vec![def_report_feedback()];
-            if kind == SessionKind::Main && (sid.is_empty() || sid == MAIN_SESSION_ID) {
-                tools.push(def_brain_dispatch());
-            } else if kind == SessionKind::Background
-                && HubBrainRole::from_session_id(sid).is_some()
+            if kind == SessionKind::Background
+                && (HubBrainRole::from_session_id(sid).is_some()
+                    || astmora_core::domain::is_live_branch_session_id(sid))
             {
                 tools.push(def_directive_report());
             }
             return tools;
         }
         vec![
+            def_dispatch_work(),
             def_hub_briefing(),
-            def_brain_dispatch(),
             def_decision_resolve(),
             def_directive_report(),
             def_report_feedback(),
@@ -122,13 +118,17 @@ impl ToolProvider for HubControlToolProvider {
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
         if matches!(name, "hub_overview" | "hub_briefing") {
             ToolSafetyClass::ReadOnlySpeculative
-        } else if name == "brain_dispatch"
-            && arguments
+        } else if name == "dispatch_work" {
+            match arguments
                 .get("action")
                 .and_then(Value::as_str)
-                .is_some_and(|a| a.trim() == "status")
-        {
-            ToolSafetyClass::ReadOnlySpeculative
+                .map(str::trim)
+                .unwrap_or("run")
+            {
+                "status" => ToolSafetyClass::ReadOnlySpeculative,
+                "run" => ToolSafetyClass::ParallelBatch,
+                _ => ToolSafetyClass::ExclusiveSerial,
+            }
         } else if name == "report_feedback"
             && arguments
                 .get("action")
@@ -149,8 +149,8 @@ impl ToolProvider for HubControlToolProvider {
     ) -> Option<ToolExecutionOutput> {
         let handled = matches!(
             name,
-            "hub_briefing"
-                | "brain_dispatch"
+            "dispatch_work"
+                | "hub_briefing"
                 | "decision_resolve"
                 | "directive_report"
                 | "report_feedback"
@@ -173,7 +173,7 @@ impl ToolProvider for HubControlToolProvider {
             ));
         }
         if ctx.agent.id != HUB_AGENT_ID
-            && !matches!(name, "brain_dispatch" | "directive_report" | "report_feedback")
+            && !matches!(name, "directive_report" | "report_feedback")
         {
             return Some(ToolExecutionOutput::err(
                 "hub_control tools are restricted exclusively to intelligence-hub",
@@ -181,8 +181,8 @@ impl ToolProvider for HubControlToolProvider {
         }
 
         let out = match name {
+            "dispatch_work" => self.exec_dispatch_work(ctx, arguments).await,
             "hub_briefing" => self.exec_briefing(arguments).await,
-            "brain_dispatch" => self.exec_brain_dispatch(ctx, arguments),
             "decision_resolve" => self.exec_decision_resolve(arguments),
             "directive_report" => self.exec_directive_report(ctx, arguments),
             "report_feedback" => self.exec_report_feedback(ctx, arguments).await,
@@ -202,22 +202,400 @@ impl ToolProvider for HubControlToolProvider {
 }
 
 impl HubControlToolProvider {
+    /// Unified Single-Brain v5 worker & specialist dispatcher (`dispatch_work`), replacing
+    /// `session_open` + `brain_dispatch` + `hub_orchestrate` + `hub_queue` on Hub LLM surfaces.
+    /// Enforces physical `ScopeLockRegistry` write locks on non-worktree scopes and auto-escalates
+    /// `worktree: true` coding workers to flagship `grok-4.7` + Independent Diff Critic.
+    async fn exec_dispatch_work(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("run")
+            .trim()
+            .to_ascii_lowercase();
+        let runtime = &self.service.0.runtime;
+        // Prune any detached locks whose backing fork already exited.
+        self.service.scope_locks().prune_stale(|info| {
+            if info.work_id.starts_with("fork-") {
+                runtime
+                    .get_fork(&info.work_id)
+                    .is_some_and(|f| f.status == astmora_core::runtime::ForkRunStatus::Running)
+            } else {
+                true
+            }
+        });
+
+        match action.as_str() {
+            "run" => {
+                let target_agent_id = req_str(args, "target_agent_id")
+                    .or_else(|| req_str(args, "agent_id"))
+                    .filter(|aid| *aid != HUB_AGENT_ID);
+                let raw_role = req_str(args, "role")
+                    .unwrap_or(if target_agent_id.is_some() {
+                        "expert"
+                    } else {
+                        "action"
+                    })
+                    .to_ascii_lowercase();
+                let Some(goal) = req_str(args, "goal").or_else(|| req_str(args, "task")) else {
+                    return ToolExecutionOutput::err("dispatch_work(run) requires `goal`");
+                };
+
+                // Specialist expert delegation branch (`role == "expert"` or explicit `target_agent_id`).
+                if raw_role == "expert" || target_agent_id.is_some() {
+                    let Some(target_aid) = target_agent_id else {
+                        return ToolExecutionOutput::err(
+                            "dispatch_work(role=\"expert\") requires `target_agent_id`",
+                        );
+                    };
+                    let background = args
+                        .get("background")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let mut orch = json!({
+                        "action": "delegate",
+                        "target_agent_id": target_aid,
+                        "task": goal,
+                        "background": background,
+                    });
+                    for key in [
+                        "session_mode",
+                        "inherit_context",
+                        "task_id",
+                        "capability",
+                        "model",
+                        "callback_session",
+                        "force",
+                    ] {
+                        if let Some(v) = args.get(key) {
+                            orch[key] = v.clone();
+                        }
+                    }
+                    return runtime.run_hub_orchestrate_from_provider(ctx, &orch).await;
+                }
+
+                // Local Hub ephemeral worker branch (`action` | `research` | `forge` | `general`).
+                let role = match raw_role.as_str() {
+                    "action" | "research" | "forge" | "general" => raw_role.as_str(),
+                    other => {
+                        return ToolExecutionOutput::err(format!(
+                            "invalid dispatch_work role `{other}` (expected action|research|forge|general|expert)"
+                        ));
+                    }
+                };
+                let worktree = args
+                    .get("worktree")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let read_only = args
+                    .get("read_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(role == "research");
+                let background = args
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let needs_write_lock = !read_only && role != "research";
+
+                let pending_work_id = format!(
+                    "work-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..10]
+                );
+                let scope_guard = if needs_write_lock {
+                    let effective_scope = if worktree {
+                        format!("worktree:{pending_work_id}")
+                    } else if let Some(explicit) = req_str(args, "scope_key") {
+                        explicit.to_owned()
+                    } else if let Some(cwd_arg) = req_str(args, "cwd") {
+                        let p = Path::new(cwd_arg);
+                        if p.is_absolute() {
+                            cwd_arg.to_owned()
+                        } else {
+                            ctx.base_cwd.join(p).to_string_lossy().into_owned()
+                        }
+                    } else {
+                        ctx.base_cwd.to_string_lossy().into_owned()
+                    };
+                    match self.service.scope_locks().try_acquire(
+                        &effective_scope,
+                        &ctx.session_id,
+                        &pending_work_id,
+                        force,
+                    ) {
+                        Ok(g) => Some(g),
+                        Err(conflict) => {
+                            return ToolExecutionOutput::err(conflict.to_string());
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                // Build arguments for the kernel `exec_session_open` engine (Context Fork +
+                // isolated Git worktree + kernel `verified_evidence` + Independent Diff Critic).
+                let mut fork_args = json!({
+                    "goal": goal,
+                    "role": role,
+                    "background": background,
+                    "worktree": worktree,
+                    "read_only": read_only,
+                });
+                for key in [
+                    "cwd",
+                    "capability",
+                    "engine",
+                    "acp_mode",
+                    "callback",
+                    "keep_open",
+                    "inherit_context",
+                    "merge_mode",
+                ] {
+                    if let Some(v) = args.get(key) {
+                        fork_args[key] = v.clone();
+                    }
+                }
+                // Auto-escalate `worktree: true` coding workers to flagship `grok-4.7` (when
+                // resolvable) + enable Independent Diff Critic by default unless overridden.
+                if let Some(explicit_model) = req_str(args, "model") {
+                    fork_args["model"] = json!(explicit_model);
+                } else if worktree && runtime.can_resolve_api_model("grok-4.7").await {
+                    fork_args["model"] = json!("grok-4.7");
+                }
+                if let Some(explicit_critic) = args.get("critic").and_then(Value::as_bool) {
+                    fork_args["critic"] = json!(explicit_critic);
+                } else if worktree {
+                    fork_args["critic"] = json!(true);
+                }
+
+                let out = runtime.run_session_open_from_provider(ctx, &fork_args).await;
+                if background {
+                    if let Some(guard) = scope_guard {
+                        if out.ok {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&out.content) {
+                                if let Some(fork_sid) =
+                                    parsed.get("session_id").and_then(Value::as_str)
+                                {
+                                    let _ = guard.detach_as(fork_sid);
+                                }
+                            }
+                        }
+                    }
+                }
+                // For synchronous execution, `scope_guard` drops right here (RAII release!).
+                out
+            }
+            "status" => {
+                if let Some(wid) = req_str(args, "work_id")
+                    .or_else(|| req_str(args, "session_id"))
+                    .or_else(|| req_str(args, "directive_id"))
+                {
+                    if let Some(fork) = runtime.get_fork(wid) {
+                        return json_out(json!({ "ok": true, "kind": "fork", "worker": fork }));
+                    }
+                    if let Ok(Some(dir)) = self.service.directives().get_directive(wid) {
+                        return json_out(
+                            json!({ "ok": true, "kind": "directive", "directive": dir }),
+                        );
+                    }
+                    if let Some(kernel) = self.service.autonomy_kernel() {
+                        if let Ok(Some(job)) = kernel.jobs().get(wid) {
+                            return json_out(json!({ "ok": true, "kind": "job", "job": job }));
+                        }
+                    }
+                    return ToolExecutionOutput::err(format!("work item not found: {wid}"));
+                }
+                let snap = self.service.brains_status_payload();
+                json_out(json!({
+                    "ok": true,
+                    "active_count": snap["active_count"],
+                    "forks": snap["forks"],
+                    "ephemeral_workers": snap["ephemeral_workers"],
+                    "scope_locks": snap["scope_locks"],
+                    "active_directives": snap["active_directives"],
+                    "brains": snap["brains"],
+                }))
+            }
+            "stop" => {
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("stopped via dispatch_work");
+                let Some(wid) = req_str(args, "work_id")
+                    .or_else(|| req_str(args, "session_id"))
+                    .or_else(|| req_str(args, "directive_id"))
+                else {
+                    return ToolExecutionOutput::err("dispatch_work(stop) requires `work_id`");
+                };
+                let target_agent = req_str(args, "target_agent_id").unwrap_or(HUB_AGENT_ID);
+                if wid.starts_with("dir_") {
+                    match self.service.cancel_directive(wid, reason) {
+                        Ok(rec) => json_out(json!({ "ok": true, "kind": "directive", "directive": rec })),
+                        Err(err) => ToolExecutionOutput::err(err),
+                    }
+                } else if wid.starts_with("fork-") || wid.starts_with("bg-worker-") {
+                    match self.service.stop_brain_for_agent(target_agent, wid, reason) {
+                        Ok(v) => json_out(v),
+                        Err(err) => ToolExecutionOutput::err(err),
+                    }
+                } else if wid.starts_with("job_") {
+                    if let Some(kernel) = self.service.autonomy_kernel() {
+                        match kernel.jobs().cancel(wid, reason) {
+                            Ok(job) => json_out(json!({ "ok": true, "kind": "job", "job": job })),
+                            Err(err) => ToolExecutionOutput::err(err),
+                        }
+                    } else {
+                        ToolExecutionOutput::err("autonomy kernel is not attached")
+                    }
+                } else {
+                    let stopped = runtime.stop(target_agent, wid);
+                    self.service.scope_locks().release_by_work_id(wid);
+                    json_out(json!({
+                        "ok": true,
+                        "work_id": wid,
+                        "agent_id": target_agent,
+                        "stopped": stopped,
+                    }))
+                }
+            }
+            "direct_link" => {
+                let link_action = req_str(args, "link_action")
+                    .unwrap_or("list")
+                    .to_ascii_lowercase();
+                let orch_action = match link_action.as_str() {
+                    "open" => "open_direct_link",
+                    "close" => "close_direct_link",
+                    "list" => "list_direct_links",
+                    other => {
+                        return ToolExecutionOutput::err(format!(
+                            "invalid direct_link `link_action` `{other}` (expected open|close|list)"
+                        ));
+                    }
+                };
+                let mut orch = json!({ "action": orch_action });
+                for key in ["agent_a", "agent_b", "link_id", "task_id", "reason", "ttl_secs"] {
+                    if let Some(v) = args.get(key) {
+                        orch[key] = v.clone();
+                    }
+                }
+                runtime.run_hub_orchestrate_from_provider(ctx, &orch).await
+            }
+            other => ToolExecutionOutput::err(format!(
+                "unknown dispatch_work action `{other}` (expected run|status|stop|direct_link)"
+            )),
+        }
+    }
+
     async fn exec_briefing(&self, args: &Value) -> ToolExecutionOutput {
+        let include_host_health = args
+            .get("include_host_health")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let default_dir_limit = if include_host_health { 5 } else { 10 };
+        let default_evt_limit = if include_host_health { 5 } else { 10 };
         let dir_limit = args
             .get("directives_limit")
             .and_then(Value::as_u64)
-            .unwrap_or(15)
+            .unwrap_or(default_dir_limit)
             .clamp(1, 50) as usize;
         let evt_limit = args
             .get("events_limit")
             .and_then(Value::as_u64)
-            .unwrap_or(12)
+            .unwrap_or(default_evt_limit)
             .clamp(1, 50) as usize;
         let payload = self.service.brains_status_payload();
-        let recent_directives = self
+        let recent_directives_raw = self
             .service
             .directives()
             .list_directives(None, None, dir_limit)
+            .unwrap_or_default();
+        // Compact briefing digests: omit bulky multi-KB `goal`/`context` payloads from old
+        // directives, merges, and shared facts so `hub_briefing` stays <5KB (zero disk spill,
+        // zero truncation of `host_health`). Full detail stays available via `dispatch_work(status)`.
+        let truncate_preview = |s: &str, max_chars: usize| -> String {
+            let mut it = s.chars();
+            let head: String = it.by_ref().take(max_chars).collect();
+            if it.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        };
+        let recent_directives: Vec<Value> = recent_directives_raw
+            .iter()
+            .map(|d| {
+                let mut obj = json!({
+                    "id": d.id,
+                    "agent_id": d.agent_id,
+                    "target_brain": d.target_brain,
+                    "title": truncate_preview(&d.title, 100),
+                    "status": d.status,
+                    "priority": d.priority,
+                    "updated_at": d.updated_at,
+                });
+                if !d.result_summary.trim().is_empty() {
+                    obj["result_summary_preview"] =
+                        json!(truncate_preview(d.result_summary.trim(), 220));
+                }
+                if !d.last_error.trim().is_empty() {
+                    obj["last_error_preview"] =
+                        json!(truncate_preview(d.last_error.trim(), 160));
+                }
+                obj
+            })
+            .collect();
+        let merges_cap = if include_host_health { 4 } else { 8 };
+        let recent_merges: Vec<Value> = payload["recent_merges"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .take(merges_cap)
+                    .map(|m| {
+                        let summary = m
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(|s| truncate_preview(s.trim(), 200))
+                            .unwrap_or_default();
+                        json!({
+                            "id": m["id"],
+                            "branch_session_id": m["branch_session_id"],
+                            "role": m["role"],
+                            "status": m["status"],
+                            "merge_mode": m["merge_mode"],
+                            "consolidated": m["consolidated"],
+                            "created_at": m["created_at"],
+                            "summary_preview": summary,
+                            "facts_count": m.get("facts").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let facts_cap = if include_host_health { 6 } else { 12 };
+        let shared_facts: Vec<Value> = payload["shared_facts"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .take(facts_cap)
+                    .map(|f| {
+                        let val_preview = f
+                            .get("value")
+                            .map(|v| match v {
+                                Value::String(s) => truncate_preview(s.trim(), 160),
+                                other => truncate_preview(&other.to_string(), 160),
+                            })
+                            .unwrap_or_default();
+                        json!({
+                            "fact_key": f["fact_key"],
+                            "durable": f["durable"],
+                            "updated_at": f["updated_at"],
+                            "value_preview": val_preview,
+                        })
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let choices = self
             .service
@@ -231,164 +609,47 @@ impl HubControlToolProvider {
             .list_main_events(Some("pending"), false, evt_limit)
             .unwrap_or_default();
         let svc = self.service.clone();
-        let sensor = tokio::task::spawn_blocking(move || svc.sense_system())
-            .await
-            .unwrap_or_default();
-        json_out(json!({
-            "ok": true,
-            "brains": payload["brains"],
-            "forks": payload["forks"],
-            "recent_merges": payload["recent_merges"],
-            "shared_facts": payload["shared_facts"],
-            "unconsolidated_merges": payload["unconsolidated_merges"],
-            "active_count": payload["active_count"],
-            "active_directives": payload["active_directives"],
-            "recent_directives": recent_directives,
-            "pending_decisions": {
-                "choices_count": choices.items.len(),
-                "choices": choices.items,
-                "approvals_count": approvals.len(),
-                "approvals": approvals,
+        let (sensor, host_health) = tokio::join!(
+            async move {
+                tokio::task::spawn_blocking(move || svc.sense_system())
+                    .await
+                    .unwrap_or_default()
             },
-            "pending_inbox_events": pending_inbox_events,
+            async move {
+                if include_host_health {
+                    Some(collect_host_health_snapshot().await)
+                } else {
+                    None
+                }
+            }
+        );
+        let mut resp = json!({
+            "ok": true,
             "system_health": {
                 "health_alerts": sensor.health_alerts,
                 "feature_freeze_active": sensor.feature_freeze_active,
                 "quota_exhausted_models": sensor.quota_exhausted_models,
-            }
-        }))
-    }
-
-    fn exec_brain_dispatch(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("dispatch")
-            .trim()
-            .to_ascii_lowercase();
-        let requested_agent_id = req_str(args, "target_agent_id").or_else(|| req_str(args, "agent_id"));
-        let target_agent_id = if let Some(req_aid) = requested_agent_id {
-            if !ctx.agent.is_hub && req_aid != ctx.agent.id {
-                return ToolExecutionOutput::err(format!(
-                    "agent `{}` may only dispatch to its own back brain (`{}`); use `collab_send` to collaborate with `{req_aid}`",
-                    ctx.agent.id, ctx.agent.id
-                ));
-            }
-            req_aid.to_owned()
-        } else {
-            ctx.agent.id.clone()
-        };
-        let is_hub_direct_to_specialist =
-            ctx.agent.is_hub && target_agent_id != HUB_AGENT_ID;
-        match action.as_str() {
-            "dispatch" => {
-                let target_brain = req_str(args, "target_brain").unwrap_or(BRAIN_OPS_SESSION_ID);
-                let Some(title) = req_str(args, "title") else {
-                    return ToolExecutionOutput::err("missing title");
-                };
-                let Some(goal) = req_str(args, "goal") else {
-                    return ToolExecutionOutput::err("missing goal");
-                };
-                let source = if is_hub_direct_to_specialist {
-                    "hub_direct".to_owned()
-                } else {
-                    "main".to_owned()
-                };
-                let input = CreateDirectiveInput {
-                    agent_id: Some(target_agent_id.clone()),
-                    target_brain: target_brain.to_owned(),
-                    title: title.to_owned(),
-                    goal: goal.to_owned(),
-                    context: args.get("context").cloned(),
-                    priority: args.get("priority").and_then(Value::as_i64),
-                    source: Some(source),
-                };
-                match self.service.dispatch_directive(input) {
-                    Ok(rec) => json_out(json!({
-                        "ok": true,
-                        "queued": true,
-                        "direct_to_back_brain": is_hub_direct_to_specialist,
-                        "directive": rec,
-                    })),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "status" => {
-                if let Some(did) = req_str(args, "directive_id") {
-                    match self.service.directives().get_directive(did) {
-                        Ok(Some(rec)) => {
-                            if !ctx.agent.is_hub && rec.agent_id != ctx.agent.id {
-                                return ToolExecutionOutput::err("directive belongs to another agent");
-                            }
-                            json_out(json!({ "ok": true, "directive": rec }))
-                        }
-                        Ok(None) => ToolExecutionOutput::err(format!("directive not found: {did}")),
-                        Err(err) => ToolExecutionOutput::err(err),
-                    }
-                } else {
-                    let brain = req_str(args, "target_brain");
-                    let status = req_str(args, "status");
-                    let limit = args
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(20)
-                        .clamp(1, 100) as usize;
-                    match self.service.directives().list_directives_for_agent(
-                        Some(&target_agent_id),
-                        brain,
-                        status,
-                        limit,
-                    ) {
-                        Ok(list) => {
-                            let snap = self.service.agent_brains_status_payload(&target_agent_id);
-                            json_out(json!({
-                                "ok": true,
-                                "agent_id": target_agent_id,
-                                "brains": snap["brains"],
-                                "directives": list,
-                            }))
-                        }
-                        Err(err) => ToolExecutionOutput::err(err),
-                    }
-                }
-            }
-            "stop" => {
-                let reason = args
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("stopped by front brain");
-                if let Some(did) = req_str(args, "directive_id") {
-                    if !ctx.agent.is_hub {
-                        if let Ok(Some(existing)) = self.service.directives().get_directive(did) {
-                            if existing.agent_id != ctx.agent.id {
-                                return ToolExecutionOutput::err("directive belongs to another agent");
-                            }
-                        }
-                    }
-                    match self.service.cancel_directive(did, reason) {
-                        Ok(rec) => json_out(json!({ "ok": true, "directive": rec })),
-                        Err(err) => ToolExecutionOutput::err(err),
-                    }
-                } else if let Some(brain) = req_str(args, "target_brain") {
-                    match self
-                        .service
-                        .stop_brain_for_agent(&target_agent_id, brain, reason)
-                    {
-                        Ok(v) => json_out(v),
-                        Err(err) => ToolExecutionOutput::err(err),
-                    }
-                } else {
-                    ToolExecutionOutput::err(
-                        "stop action requires either `directive_id` or `target_brain`",
-                    )
-                }
-            }
-            other => ToolExecutionOutput::err(format!(
-                "unknown brain_dispatch action `{other}` (expected dispatch|status|stop)"
-            )),
+            },
+        });
+        if let Some(hh) = host_health {
+            resp["host_health"] = hh;
         }
+        resp["brains"] = payload["brains"].clone();
+        resp["forks"] = payload["forks"].clone();
+        resp["active_count"] = payload["active_count"].clone();
+        resp["active_directives"] = payload["active_directives"].clone();
+        resp["unconsolidated_merges"] = payload["unconsolidated_merges"].clone();
+        resp["pending_decisions"] = json!({
+            "choices_count": choices.items.len(),
+            "choices": choices.items,
+            "approvals_count": approvals.len(),
+            "approvals": approvals,
+        });
+        resp["pending_inbox_events"] = json!(pending_inbox_events);
+        resp["recent_directives"] = json!(recent_directives);
+        resp["recent_merges"] = json!(recent_merges);
+        resp["shared_facts"] = json!(shared_facts);
+        json_out(resp)
     }
 
     fn exec_decision_resolve(&self, args: &Value) -> ToolExecutionOutput {
@@ -2094,53 +2355,280 @@ fn def_hub_manage_schedules() -> ToolDefinition {
     }
 }
 
-fn def_hub_briefing() -> ToolDefinition {
+fn def_dispatch_work() -> ToolDefinition {
     ToolDefinition {
-        name: "hub_briefing".into(),
-        description: "主窗口专用只读简报：一次性查看「后台（`brain-ops`）」队列与状态、活跃/近期 Context Fork 分支、最近 Squash Merge 记录与共享工作记忆、待主人拍板项及未消化回报事件。".into(),
+        name: "dispatch_work".into(),
+        description: "智能中枢唯一工作派发与管理入口：\
+                      `action=\"run\"` 派生无状态执行 Worker（`role=\"action\"|\"research\"|\"forge\"|\"general\"`）或直派专职专家（`role=\"expert\"` + `target_agent_id`）；\
+                      同作用域非 worktree 写任务自动加物理 `ScopeLockRegistry` 互斥锁防撞车；设 `worktree: true` 自动隔离 Git worktree、路由旗舰模型并开启独立 Diff Critic，同步返回内核 `verified_evidence` 一手证据。\
+                      `action=\"status\"` 查所有活跃 Worker/锁/指令；`action=\"stop\"` 按 `work_id` 叫停并释放锁；`action=\"direct_link\"` 管理专家直连。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "directives_limit": { "type": "integer", "description": "返回最近指令条数，默认 15" },
-                "events_limit": { "type": "integer", "description": "返回待处理事件条数，默认 12" }
+                "action": { "type": "string", "enum": ["run", "status", "stop", "direct_link"], "default": "run" },
+                "role": { "type": "string", "enum": ["action", "research", "forge", "general", "expert"], "description": "action=动手写/跑命令, research=只读并发调研, forge=铸造技能/专家, expert=直派专职专家" },
+                "goal": { "type": "string", "description": "清晰可执行的任务目标与验收标准（run 必填）" },
+                "target_agent_id": { "type": "string", "description": "直派专职专家时的目标 agent_id（role=\"expert\"）" },
+                "background": { "type": "boolean", "description": "false=同步等待返回实测证据（即时回复主人的短任务默认 false）；true=后台异步跑完回调（专家研发默认 true）" },
+                "worktree": { "type": "boolean", "description": "改仓库源码设 true：自动隔离 Git worktree、独立作用域锁、默认升级旗舰模型并开启独立 Diff Critic" },
+                "scope_key": { "type": "string", "description": "可选写作用域锁标识（非 worktree 写任务默认按 cwd 自动加锁，冲突时报错）" },
+                "force": { "type": "boolean", "description": "是否强制接管已有写锁或重复任务" },
+                "cwd": { "type": "string", "description": "Worker 起始工作目录" },
+                "model": { "type": "string", "description": "可选指定模型（worktree=true 缺省自动升旗舰模型）" },
+                "critic": { "type": "boolean", "description": "是否启用独立只读 Diff Critic 审查（worktree=true 默认 true）" },
+                "read_only": { "type": "boolean", "description": "强制只读模式（不加写锁）" },
+                "capability": { "type": "string", "description": "可选挂载能力包 ID" },
+                "work_id": { "type": "string", "description": "status/stop 目标 ID（fork-*/dir_*/bg-worker-*/job_*）" },
+                "reason": { "type": "string", "description": "stop 或 direct_link 原因" },
+                "link_action": { "type": "string", "enum": ["open", "close", "list"], "description": "direct_link 子动作" },
+                "agent_a": { "type": "string" },
+                "agent_b": { "type": "string" },
+                "link_id": { "type": "string" },
+                "task_id": { "type": "string" }
             }
         }),
     }
 }
 
-fn def_brain_dispatch() -> ToolDefinition {
+fn def_hub_briefing() -> ToolDefinition {
     ToolDefinition {
-        name: "brain_dispatch".into(),
-        description: "将多步复杂任务、重执行实操或后台持续跟踪工作放入动态「后台（`brain-ops`）」后脑行动队列（不阻塞前脑对外/对人对话，自动附带前脑近轮上下文与 `shared_memory` 共享记忆）；智能中枢还可传 `target_agent_id` 直接跳过专家前脑、直达目标专家后脑派活并自动回流汇总。也支持查询进度（status）或停止运行中的后脑/分支（stop）。".into(),
+        name: "hub_briefing".into(),
+        description: "主窗口专用只读简报：一次性查看「后台（`brain-ops`）」队列与状态、活跃/近期 Context Fork 分支、最近 Squash Merge 记录与共享工作记忆、待主人拍板项及未消化回报事件。传 `include_host_health: true` 可在 <100ms 内同步返回本机 hostname/IP、核心端口健康（:8000/:11440/:11441/:8888/:11235/:8317）、Linux GPU 显存与温度、内存/负载及 Mesh 在线与出口节点实测状态，免开 shell Fork。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["dispatch", "status", "stop"],
-                    "default": "dispatch"
-                },
-                "target_agent_id": {
-                    "type": "string",
-                    "description": "可选目标智能体 ID：默认投递到当前智能体自己的后脑；智能中枢传入专职专家 ID 时可跳过专家前脑、直达其后脑行动台干活并自动回流中枢汇总"
-                },
-                "target_brain": {
-                    "type": "string",
-                    "enum": ["brain-ops"],
-                    "description": "目标后脑窗口，默认 `brain-ops`（「后台」）；stop 动作也支持传入运行中的 `fork-*` 分支 ID"
-                },
-                "directive_id": { "type": "string", "description": "指令 ID（用于 status/stop）" },
-                "title": { "type": "string", "description": "简短指令标题（在进度胶囊与后脑卡片显示）" },
-                "goal": { "type": "string", "description": "明确、完整、自包含的执行目标" },
-                "context": { "type": "object", "description": "可选补充上下文 JSON" },
-                "priority": { "type": "integer", "description": "优先级 0..=100，默认 50" },
-                "status": { "type": "string", "enum": ["queued", "running", "waiting_decision", "done", "failed", "cancelled"] },
-                "limit": { "type": "integer" },
-                "reason": { "type": "string" }
-            },
-            "required": ["action"]
+                "directives_limit": { "type": "integer", "description": "返回最近指令条数，默认 15" },
+                "events_limit": { "type": "integer", "description": "返回待处理事件条数，默认 12" },
+                "include_host_health": { "type": "boolean", "description": "是否同步探测本机主机/端口/GPU/Mesh 实时健康状态（<100ms，纯只读），本机体检或查运行状态时传 true", "default": false }
+            }
         }),
     }
+}
+
+/// Fast (<100ms), strictly read-only host runtime health snapshot for `hub_briefing(include_host_health=true)`.
+/// Gathers hostname, IPv4 addresses, system load/memory, Linux DRM GPU VRAM & temperature,
+/// concurrent loopback HTTP probes of Astmora companion services, and live Mesh status.
+async fn collect_host_health_snapshot() -> Value {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(900))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    async fn probe_http(client: &reqwest::Client, url: &str) -> Value {
+        let t0 = std::time::Instant::now();
+        match client.get(url).send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let ms = t0.elapsed().as_millis() as u64;
+                let body = resp.text().await.unwrap_or_default();
+                let preview: String = body.chars().take(160).collect();
+                json!({
+                    "ok": (200..400).contains(&code),
+                    "http_status": code,
+                    "latency_ms": ms,
+                    "url": url,
+                    "preview": preview,
+                })
+            }
+            Err(err) => json!({
+                "ok": false,
+                "url": url,
+                "error": err.to_string(),
+            }),
+        }
+    }
+
+    async fn fetch_json(client: &reqwest::Client, url: &str) -> Option<Value> {
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    }
+
+    let api_base = std::env::var("ASTMORA_NEXT_BIND")
+        .ok()
+        .and_then(|b| b.rsplit_once(':').map(|(_, p)| p.to_owned()))
+        .and_then(|p| p.parse::<u16>().ok())
+        .map(|p| format!("http://127.0.0.1:{p}"))
+        .unwrap_or_else(|| "http://127.0.0.1:8000".to_owned());
+
+    let server_url = format!("{api_base}/health");
+    let mesh_status_url = format!("{api_base}/api/mesh/status");
+    let mesh_net_url = format!("{api_base}/api/mesh/network/status");
+
+    let (
+        sys_info,
+        s_server,
+        s_motor,
+        s_omni,
+        s_searxng,
+        s_crawl4ai,
+        s_router,
+        mesh_st,
+        mesh_net,
+    ) = tokio::join!(
+        tokio::task::spawn_blocking(collect_local_os_and_gpu_info),
+        probe_http(&client, &server_url),
+        probe_http(&client, "http://127.0.0.1:11440/health"),
+        probe_http(&client, "http://127.0.0.1:11441/health"),
+        probe_http(&client, "http://127.0.0.1:8888/healthz"),
+        probe_http(&client, "http://127.0.0.1:11235/health"),
+        probe_http(&client, "http://127.0.0.1:8317/"),
+        fetch_json(&client, &mesh_status_url),
+        fetch_json(&client, &mesh_net_url),
+    );
+
+    let os_gpu = sys_info.unwrap_or_else(|_| json!({}));
+    let mesh_summary = match (mesh_st, mesh_net) {
+        (Some(st), net_opt) => {
+            let online_nodes: Vec<String> = net_opt
+                .as_ref()
+                .and_then(|n| n.get("available_exit_nodes"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|x| x.get("online").and_then(Value::as_bool) == Some(true))
+                        .filter_map(|x| x.get("name").and_then(Value::as_str).map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "status": st["status"],
+                "device_name": st["device_name"],
+                "mesh_ip": st["mesh_ip"],
+                "tun_interface": st["tun"]["interface_name"],
+                "tun_running": st["tun"]["running"],
+                "active_tunnels": st["active_tunnels"].as_array().map(|a| a.len()).unwrap_or(0),
+                "effective_exit_node_name": net_opt.as_ref().and_then(|n| n.get("effective_exit_node_name")).cloned().unwrap_or(Value::Null),
+                "effective_exit_node_id": net_opt.as_ref().and_then(|n| n.get("effective_exit_node_id")).cloned().unwrap_or(Value::Null),
+                "mesh_ready": net_opt.as_ref().and_then(|n| n.get("mesh_ready")).cloned().unwrap_or(Value::Null),
+                "online_exit_candidates": online_nodes,
+            })
+        }
+        _ => json!({ "status": "unavailable" }),
+    };
+
+    json!({
+        "local_time": chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+        "host": os_gpu,
+        "services": {
+            "astmora_server_8000": s_server,
+            "astmora_motor_11440": s_motor,
+            "astmora_omni_11441": s_omni,
+            "astmora_searxng_8888": s_searxng,
+            "astmora_crawl4ai_11235": s_crawl4ai,
+            "astmora_router_8317": s_router,
+        },
+        "mesh": mesh_summary,
+    })
+}
+
+fn collect_local_os_and_gpu_info() -> Value {
+    let hostname = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_default();
+
+    let ipv4_interfaces: Vec<String> = std::process::Command::new("ip")
+        .args(["-4", "-br", "addr"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("lo "))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let loadavg = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+
+    let mut mem_total_mib: Option<u64> = None;
+    let mut mem_avail_mib: Option<u64> = None;
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    mem_total_mib = Some(kb / 1024);
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    mem_avail_mib = Some(kb / 1024);
+                }
+            }
+        }
+    }
+
+    let mut gpus: Vec<Value> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut cards: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("card") && n[4..].chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        cards.sort();
+        for card in cards {
+            let dev = PathBuf::from("/sys/class/drm").join(&card).join("device");
+            let vram_used = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let vram_total = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if vram_used.is_none() && vram_total.is_none() {
+                continue;
+            }
+            let busy_pct = std::fs::read_to_string(dev.join("gpu_busy_percent"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let mut temp_c: Option<i64> = None;
+            if let Ok(hw) = std::fs::read_dir(dev.join("hwmon")) {
+                for entry in hw.flatten() {
+                    if let Ok(t) = std::fs::read_to_string(entry.path().join("temp1_input")) {
+                        if let Ok(mc) = t.trim().parse::<i64>() {
+                            temp_c = Some(mc / 1000);
+                            break;
+                        }
+                    }
+                }
+            }
+            let vram_used_mib = vram_used.map(|b| b / (1024 * 1024));
+            let vram_total_mib = vram_total.map(|b| b / (1024 * 1024));
+            let is_discrete = vram_total_mib.unwrap_or(0) >= 4096;
+            gpus.push(json!({
+                "card": card,
+                "discrete": is_discrete,
+                "vram_used_mib": vram_used_mib,
+                "vram_total_mib": vram_total_mib,
+                "gpu_busy_percent": busy_pct,
+                "temp_c": temp_c,
+            }));
+        }
+    }
+
+    json!({
+        "hostname": hostname,
+        "ipv4_interfaces": ipv4_interfaces,
+        "loadavg": loadavg,
+        "mem_total_mib": mem_total_mib,
+        "mem_available_mib": mem_avail_mib,
+        "gpus": gpus,
+    })
 }
 
 fn def_decision_resolve() -> ToolDefinition {
@@ -2183,40 +2671,25 @@ fn def_directive_report() -> ToolDefinition {
 fn def_report_feedback() -> ToolDefinition {
     ToolDefinition {
         name: "report_feedback".into(),
-        description: "向统一「任务」中心上报结构化 Bug/摩擦/能力缺口（自动经 0-Token 24h 指纹去重与限频防刷屏，自动关联当前活跃父任务，并交由智能中枢后台分诊处理）；智能中枢还可调用 `triage`（4 级分流并直派责任专家后脑修复）和 `resolve`（结案），所有智能体可用 `list` 查看活跃反馈单。".into(),
+        description: "向「任务」中心上报结构化 Bug/摩擦/能力缺口（自动 24h 去重限频并交后台分诊）；中枢可 `triage`（4 级分流直派专家后脑）与 `resolve`，全员可 `list`。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["report", "list", "triage", "resolve"],
-                    "default": "report"
-                },
-                "title": { "type": "string", "description": "简明问题标题（report 必填）" },
-                "detail": { "type": "string", "description": "完整复现步骤、现象、预期与影响（report 必填）" },
-                "category": {
-                    "type": "string",
-                    "enum": ["bug", "friction", "capability_gap", "performance", "ux", "infra", "owner_request"]
-                },
-                "severity": {
-                    "type": "string",
-                    "enum": ["p0", "p1", "p2", "p3"],
-                    "default": "p2"
-                },
-                "fingerprint": { "type": "string", "description": "稳定去重指纹（如 astmora:ws-reconnect-drop）" },
-                "project": { "type": "string", "description": "关联项目名（如 astmora/nabe/myo）" },
-                "evidence": { "type": "object", "description": "可选证据上下文 JSON（文件路径、报错片段、session_id 等）" },
-                "feedback_id": { "type": "string", "description": "反馈单 ID（triage/resolve 必填）" },
-                "triage_level": {
-                    "type": "string",
-                    "enum": ["L1_rule", "L2_forge", "L3_ticket", "L4_owner"],
-                    "description": "中枢 4 级分流结论（triage 必填）"
-                },
-                "assigned_agent_id": { "type": "string", "description": "中枢 L3 分诊时指定的责任专家 ID" },
-                "dispatch_goal": { "type": "string", "description": "可选：中枢 L3 分诊时直派到责任专家后脑（brain-ops）的完整修复目标，修完后自动回群结案" },
-                "ticket_ref": { "type": "string", "description": "可选：关联外部工单号或看板链接" },
-                "summary": { "type": "string", "description": "分诊结论或结案摘要（triage/resolve 必填）" },
-                "artifacts": { "type": "array", "items": { "type": "string" }, "description": "结案产物路径列表" },
+                "action": { "type": "string", "enum": ["report", "list", "triage", "resolve"], "default": "report" },
+                "title": { "type": "string" },
+                "detail": { "type": "string" },
+                "category": { "type": "string", "enum": ["bug", "friction", "capability_gap", "performance", "ux", "infra", "owner_request"] },
+                "severity": { "type": "string", "enum": ["p0", "p1", "p2", "p3"], "default": "p2" },
+                "fingerprint": { "type": "string" },
+                "project": { "type": "string" },
+                "evidence": { "type": "object" },
+                "feedback_id": { "type": "string" },
+                "triage_level": { "type": "string", "enum": ["L1_rule", "L2_forge", "L3_ticket", "L4_owner"] },
+                "assigned_agent_id": { "type": "string" },
+                "dispatch_goal": { "type": "string" },
+                "ticket_ref": { "type": "string" },
+                "summary": { "type": "string" },
+                "artifacts": { "type": "array", "items": { "type": "string" } },
                 "status": { "type": "string", "enum": ["open", "triaged", "in_progress", "resolved", "dismissed"] },
                 "priority": { "type": "integer" },
                 "limit": { "type": "integer" }
@@ -2647,8 +3120,8 @@ mod reflection_log_rotation_tests {
     #[test]
     fn every_hub_control_tool_declares_an_explicit_hub_tool_scope_without_general_leak() {
         let defs = vec![
+            def_dispatch_work(),
             def_hub_briefing(),
-            def_brain_dispatch(),
             def_decision_resolve(),
             def_directive_report(),
             def_report_feedback(),
@@ -2671,5 +3144,13 @@ mod reflection_log_rotation_tests {
                 def.name
             );
         }
+        assert!(hub_control_tool_scope("dispatch_work")
+            .unwrap()
+            .contains(HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN));
+        assert_eq!(
+            hub_control_tool_scope("brain_dispatch"),
+            None,
+            "legacy brain_dispatch must be completely removed"
+        );
     }
 }

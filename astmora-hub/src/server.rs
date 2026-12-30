@@ -228,9 +228,29 @@ impl HubServer {
             web_gateway_key,
             relay.public_url().to_string(),
         );
+        let store_packages_dir = match std::env::var("ASTMORA_HUB_STORE_PACKAGES_DIR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => match config.db_path.as_deref() {
+                Some(p) => p
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("store-packages"),
+                None => std::env::temp_dir().join(format!(
+                    "astmora-hub-store-packages-{}",
+                    uuid::Uuid::new_v4().simple()
+                )),
+            },
+        };
+        let _ = std::fs::create_dir_all(&store_packages_dir);
         let app_state = AppState {
             store: store.clone(),
             blobs,
+            store_packages_dir,
             max_file_bytes: options.max_file_bytes.max(1024 * 1024),
             replay_cache: NonceReplayCache::new(),
             bell_hub,
@@ -240,6 +260,7 @@ impl HubServer {
             oauth,
             require_email_register: options.require_email_register,
             default_billing: options.default_billing,
+            default_hubnet: options.default_hubnet,
             default_gateway: options.default_gateway,
             gateway_http,
             gateway: gateway_state,

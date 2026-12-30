@@ -262,7 +262,7 @@ export function AppStorePane({
             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border-accent bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
           >
             <Upload size={12} className="text-brand dark:text-brand-bright" />
-            <span>发布本地应用</span>
+            <span>发布应用</span>
           </button>
           <button
             type="button"
@@ -516,7 +516,7 @@ export function AppStorePane({
               <div className="rounded-xl border border-dashed border-border bg-card/50 px-6 py-12 text-center">
                 <p className="text-sm font-medium text-foreground">暂无匹配的工作台应用</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  你可以调整筛选条件、点击「同步商店索引」，或点击「发布本地应用」上架你的应用。
+                  你可以调整筛选条件、点击「同步商店索引」，或点击「发布应用」上传你的本地应用包。
                 </p>
               </div>
             ) : (
@@ -564,9 +564,13 @@ export function AppStorePane({
                         </p>
 
                         <div className="flex flex-wrap items-center gap-1">
-                          {item.has_native_ui && (
+                          {item.app_type === 'native' || item.has_native_ui ? (
                             <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                              零 iframe 原生
+                              原生应用
+                            </span>
+                          ) : (
+                            <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                              服务应用
                             </span>
                           )}
                           {item.has_agent_bridge && (

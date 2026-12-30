@@ -22,7 +22,9 @@ use crate::proto::{
     GroupAgentView, GroupAgentsResponse, GroupCatchupResponse, GroupEventView, GroupFileView,
     GroupFilesResponse, GroupListResponse, GroupMemberView, GroupMembersResponse,
     GroupSummaryView, GroupTaskListResponse, GroupTaskView, GroupView, HubInfoResponse,
-    JoinGroupRequestBody, JoinMeshGroupRequest, JoinRequestListResponse, JoinRequestView,
+    HubMarketAppView, HubMarketAppsResponse, HubNetResolveResponse, HubStorePackageView,
+    HubStorePackagesResponse, JoinGroupRequestBody,
+    JoinMeshGroupRequest, JoinRequestListResponse, JoinRequestView,
     MeshGroupInviteView, MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole,
     MeshGroupView, NodeAddrResponse, NodeListResponse, OAuthPollRequest, OAuthPollResponse,
     OAuthStartRequest, OAuthStartResponse, PatchDeviceRequest, PeerGrantsResponse,
@@ -30,12 +32,15 @@ use crate::proto::{
     RedeemControlInviteRequest, RedeemControlInviteResponse, RedeemPairInviteRequest,
     RefreshControlInviteRequest, RegisterAccountRequest, RegisterDeviceRequest, RelayEndpointView,
     RelayListResponse, RelayPeerAuthorizeResponse, ReviewGroupTaskRequest, ReviewJoinRequestBody,
-    RevokeDeviceResponse, SendEmailCodeRequest, SendEmailCodeResponse, SignedEntitlementToken,
-    SignedRequestHeaders, SubmitGroupTaskResultRequest, UpdateControlInviteRequest,
+    RevokeDeviceResponse, SendEmailCodeRequest, SendEmailCodeResponse, SetDeviceMeshDomainRequest,
+    SignedEntitlementToken,
+    SignedRequestHeaders, SubmitGroupTaskResultRequest, SubmitHubMarketAppRequest,
+    UpdateControlInviteRequest,
     UpdateDomainRouteRequest, UpdateEndpointAddrRequest, UpdateGroupAgentRequest,
     UpdateGroupMemberBody, UpdateGroupRequest, UpdateMeshGroupMemberRequest,
-    UpdateMeshGroupRequest, UploadGroupFileMeta, HEADER_FILE_META, HEADER_HUB_KEY, HEADER_NODE_ID,
-    HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    UpdateMeshGroupRequest, UploadGroupFileMeta, UploadHubStorePackageMeta, HEADER_FILE_META,
+    HEADER_HUB_KEY, HEADER_NODE_ID, HEADER_NONCE, HEADER_PACKAGE_META, HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
 };
 
 #[derive(Debug, Error)]
@@ -128,6 +133,8 @@ impl std::fmt::Debug for HubClient {
 
 impl HubClient {
     pub fn new(hub_url: Url, secret_key: SecretKey) -> Result<Self, HubClientError> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(6))
@@ -1398,6 +1405,226 @@ impl HubClient {
             key.as_deref(),
         )
         .await
+    }
+
+    // ========================================================================
+    // HubNet (Hub-Managed Global Private Network & Per-Device Private Domains)
+    // ========================================================================
+
+    /// Claims, updates, or clears (`None`) a device's globally unique private HubNet domain
+    /// (`<slug>.<hubnet_suffix>` + wildcard `*.<slug>.<hubnet_suffix>`).
+    pub async fn set_device_mesh_domain(
+        &self,
+        node_id: &str,
+        mesh_domain: Option<&str>,
+    ) -> Result<DeviceView, HubClientError> {
+        let nid = encode_path_segment(node_id);
+        let path = format!("/api/v1/devices/{nid}/domain");
+        let req = SetDeviceMeshDomainRequest {
+            mesh_domain: mesh_domain.map(str::to_owned),
+        };
+        self.send_signed(Method::PATCH, &path, Some(&req), true)
+            .await
+    }
+
+    /// Resolves a HubNet peer on-demand by claimed private domain slug (e.g. `"las-test"`).
+    pub async fn resolve_hubnet_domain(
+        &self,
+        domain: &str,
+    ) -> Result<HubNetResolveResponse, HubClientError> {
+        let encoded = encode_path_segment(domain.trim());
+        let path = format!("/api/v1/hubnet/resolve?domain={encoded}");
+        self.send_signed::<(), HubNetResolveResponse>(Method::GET, &path, None, false)
+            .await
+    }
+
+    /// Resolves a HubNet peer on-demand by virtual mesh IPv4 (`10.123.x.y`).
+    pub async fn resolve_hubnet_ip(
+        &self,
+        ip: std::net::Ipv4Addr,
+    ) -> Result<HubNetResolveResponse, HubClientError> {
+        let path = format!("/api/v1/hubnet/resolve?ip={ip}");
+        self.send_signed::<(), HubNetResolveResponse>(Method::GET, &path, None, false)
+            .await
+    }
+
+    /// Verifies an inbound HubNet peer's official `mesh_ip` on the Hub by `node_id`
+    /// (anti-spoofing check for unsolicited cross-account `ALPN_TUN` packets).
+    pub async fn resolve_hubnet_node_id(
+        &self,
+        node_id: &str,
+    ) -> Result<HubNetResolveResponse, HubClientError> {
+        let encoded = encode_path_segment(node_id.trim());
+        let path = format!("/api/v1/hubnet/resolve?node_id={encoded}");
+        self.send_signed::<(), HubNetResolveResponse>(Method::GET, &path, None, false)
+            .await
+    }
+
+    /// Lists approved online apps in the HubNet Market (and optionally the caller's own
+    /// pending/rejected submissions when `include_mine == true`).
+    pub async fn list_hub_market_apps(
+        &self,
+        include_mine: bool,
+    ) -> Result<HubMarketAppsResponse, HubClientError> {
+        let path = if include_mine {
+            "/api/v1/hubnet/apps?mine=1"
+        } else {
+            "/api/v1/hubnet/apps"
+        };
+        self.send_signed::<(), HubMarketAppsResponse>(Method::GET, path, None, false)
+            .await
+    }
+
+    /// Submits or updates a hosted app on this device for HubNet Market review.
+    pub async fn submit_hub_market_app(
+        &self,
+        req: &SubmitHubMarketAppRequest,
+    ) -> Result<HubMarketAppView, HubClientError> {
+        self.send_signed(Method::POST, "/api/v1/hubnet/apps", Some(req), false)
+            .await
+    }
+
+    /// Withdraws a previously submitted HubNet Market app owned by this account.
+    pub async fn withdraw_hub_market_app(&self, app_id: &str) -> Result<(), HubClientError> {
+        let encoded = encode_path_segment(app_id.trim());
+        let path = format!("/api/v1/hubnet/apps/{encoded}");
+        let _: serde_json::Value = self
+            .send_signed::<(), serde_json::Value>(Method::DELETE, &path, None, false)
+            .await?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Hub App Store Local Package Distribution (.tar.gz Upload / Review / Install)
+    // ========================================================================
+
+    /// Lists approved local app packages in the Hub App Store (and optionally the caller's own
+    /// pending/rejected/suspended submissions when `include_mine == true`).
+    pub async fn list_hub_store_packages(
+        &self,
+        include_mine: bool,
+    ) -> Result<HubStorePackagesResponse, HubClientError> {
+        let path = if include_mine {
+            "/api/v1/hubnet/packages?mine=1"
+        } else {
+            "/api/v1/hubnet/packages"
+        };
+        self.send_signed::<(), HubStorePackagesResponse>(Method::GET, path, None, false)
+            .await
+    }
+
+    /// Uploads a `.tar.gz` local app bundle containing `APP.yaml` to the Hub App Store for review.
+    pub async fn upload_hub_store_package(
+        &self,
+        archive_bytes: Vec<u8>,
+        changelog: &str,
+    ) -> Result<HubStorePackageView, HubClientError> {
+        let path = "/api/v1/hubnet/packages";
+        let url = self.endpoint_url(path)?;
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let timestamp = Utc::now().timestamp();
+        let nonce = Uuid::new_v4().to_string();
+        let signed = sign_http_request(
+            &self.secret_key,
+            Method::POST.as_str(),
+            &path_and_query,
+            timestamp,
+            &nonce,
+            &archive_bytes,
+        );
+        let meta = UploadHubStorePackageMeta {
+            changelog: changelog.trim().to_owned(),
+        };
+        let meta_b64 = B64_URL.encode(serde_json::to_vec(&meta)?);
+
+        let resp = self
+            .http
+            .post(url)
+            .timeout(FILE_TRANSFER_TIMEOUT)
+            .header(HEADER_NODE_ID, signed.node_id)
+            .header(HEADER_TIMESTAMP, signed.timestamp.to_string())
+            .header(HEADER_NONCE, signed.nonce)
+            .header(HEADER_SIGNATURE, signed.signature)
+            .header(HEADER_PACKAGE_META, meta_b64)
+            .header(reqwest::header::CONTENT_TYPE, "application/gzip")
+            .body(archive_bytes)
+            .send()
+            .await?;
+        Self::decode_response(resp).await
+    }
+
+    /// Downloads an approved (or caller-owned) local app package `.tar.gz` archive from Hub.
+    pub async fn download_hub_store_package(
+        &self,
+        app_id: &str,
+        version: &str,
+    ) -> Result<(Option<HubStorePackageView>, Vec<u8>), HubClientError> {
+        let app_id = encode_path_segment(app_id.trim());
+        let version = encode_path_segment(version.trim());
+        let path = format!("/api/v1/hubnet/packages/{app_id}/{version}/download");
+        let url = self.endpoint_url(&path)?;
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let timestamp = Utc::now().timestamp();
+        let nonce = Uuid::new_v4().to_string();
+        let signed = sign_http_request(
+            &self.secret_key,
+            Method::GET.as_str(),
+            &path_and_query,
+            timestamp,
+            &nonce,
+            &[],
+        );
+
+        let resp = self
+            .http
+            .get(url)
+            .timeout(FILE_TRANSFER_TIMEOUT)
+            .header(HEADER_NODE_ID, signed.node_id)
+            .header(HEADER_TIMESTAMP, signed.timestamp.to_string())
+            .header(HEADER_NONCE, signed.nonce)
+            .header(HEADER_SIGNATURE, signed.signature)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_bytes = Self::read_response_bytes_capped(resp, MAX_JSON_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default();
+            let message = serde_json::from_slice::<serde_json::Value>(&err_bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(|m| m.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| String::from_utf8_lossy(&err_bytes).into_owned());
+            return Err(HubClientError::Api { status, message });
+        }
+        let meta_view = resp
+            .headers()
+            .get(HEADER_PACKAGE_META)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|b64| B64_URL.decode(b64.trim()).ok())
+            .and_then(|bytes| serde_json::from_slice::<HubStorePackageView>(&bytes).ok());
+        let bytes = Self::read_response_bytes_capped(resp, MAX_FILE_DOWNLOAD_BYTES).await?;
+        Ok((meta_view, bytes))
+    }
+
+    /// Withdraws a previously submitted local app package owned by this account.
+    pub async fn withdraw_hub_store_package(&self, id: &str) -> Result<(), HubClientError> {
+        let encoded = encode_path_segment(id.trim());
+        let path = format!("/api/v1/hubnet/packages/{encoded}");
+        let _: serde_json::Value = self
+            .send_signed::<(), serde_json::Value>(Method::DELETE, &path, None, false)
+            .await?;
+        Ok(())
     }
 
     // ========================================================================

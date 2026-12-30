@@ -1353,7 +1353,8 @@ pub fn resolve_session_mcp_servers_with_caps(
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
-    let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
+    let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some()
+        || crate::domain::is_live_branch_session_id(&session.id);
     let window_cap = crate::domain::HubForkRole::plugin_capability(session.capability.as_deref())
         .and_then(parse_capability_id);
     let mut resolved: Vec<McpServerSpec> = specs

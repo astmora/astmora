@@ -51,6 +51,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -1811,10 +1812,17 @@ private fun ActivityCommandRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 28.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(rowHighlight)
+            .clip(RoundedCornerShape(9.dp))
+            .background(
+                if (highlight) rowHighlight else colors.muted.copy(alpha = if (open) 0.45f else 0.28f),
+            )
+            .border(
+                width = 1.dp,
+                color = if (highlight) colors.accent.copy(alpha = 0.35f) else colors.border.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(9.dp),
+            )
             .clickable(enabled = clickable, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 5.dp),
     ) {
         if (live) {
             CircularProgressIndicator(
@@ -1851,20 +1859,7 @@ private fun ActivityCommandRow(
         } else {
             Spacer(modifier = Modifier.weight(1f))
         }
-        if (failed) {
-            Text(
-                text = "失败",
-                color = colors.destructive,
-                fontSize = 11.sp,
-            )
-        } else if (!live && !thinking) {
-            Icon(
-                imageVector = Icons.Filled.Check,
-                contentDescription = null,
-                tint = colors.statusOnline.copy(alpha = 0.78f),
-                modifier = Modifier.size(11.dp),
-            )
-        }
+        ProcessStatusBadge(failed = failed, live = live, thinking = thinking)
         if (clickable) {
             Icon(
                 painter = painterResource(R.drawable.ic_lucide_chevron_right),
@@ -1873,6 +1868,90 @@ private fun ActivityCommandRow(
                 modifier = Modifier
                     .size(12.dp)
                     .graphicsLayer { rotationZ = chevronAngle },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProcessStatusBadge(
+    failed: Boolean,
+    live: Boolean,
+    thinking: Boolean,
+) {
+    val colors = LocalWorkbenchColors.current
+    val pillShape = RoundedCornerShape(999.dp)
+    when {
+        failed -> Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .clip(pillShape)
+                .background(colors.destructive.copy(alpha = 0.12f))
+                .border(1.dp, colors.destructive.copy(alpha = 0.32f), pillShape)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = null,
+                tint = colors.destructive,
+                modifier = Modifier.size(9.dp),
+            )
+            Text(
+                text = "失败",
+                color = colors.destructive,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        live -> Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .clip(pillShape)
+                .background(colors.statusRunning.copy(alpha = 0.12f))
+                .border(1.dp, colors.statusRunning.copy(alpha = 0.32f), pillShape)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+        ) {
+            CircularProgressIndicator(
+                color = colors.statusRunning,
+                strokeWidth = 1.2.dp,
+                modifier = Modifier.size(10.dp),
+            )
+            Text(
+                text = "运行中",
+                color = colors.statusRunning,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        !thinking -> Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .clip(pillShape)
+                .background(colors.statusOnline.copy(alpha = 0.12f))
+                .border(1.dp, colors.statusOnline.copy(alpha = 0.30f), pillShape)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Check,
+                contentDescription = null,
+                tint = colors.statusOnline,
+                modifier = Modifier.size(10.dp),
+            )
+        }
+        else -> Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clip(pillShape)
+                .background(colors.mutedForeground.copy(alpha = 0.10f))
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = "思考",
+                color = colors.mutedForeground,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
             )
         }
     }

@@ -531,16 +531,21 @@ impl HubControlService {
                         })
                     });
                 let role = HubBrainRole::from_session_id(sid);
+                let label = if is_hub {
+                    hub_mind_short_label(sid)
+                } else {
+                    "专职智能体"
+                };
                 let default_goal = if is_hub {
                     hub_mind_role_goal(sid)
                 } else {
-                    "后台 · 行动执行台与并发分支"
+                    "持续在线，所有窗口与任务共享记忆"
                 };
                 json!({
                     "agent_id": aid,
                     "session_id": sid,
                     "role": role,
-                    "label": hub_mind_short_label(sid),
+                    "label": label,
                     "goal": summary
                         .and_then(|s| s.goal.as_deref())
                         .unwrap_or(default_goal),

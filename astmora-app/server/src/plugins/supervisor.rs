@@ -12,7 +12,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::{broadcast, Mutex},
 };
@@ -20,6 +20,9 @@ use tokio::{
 use crate::domain::{validate_id, CredentialStore};
 
 use super::protocol::{PluginRuntimeSnapshot, PluginRuntimeSpec};
+use super::runtime_manager::{
+    ManagedRuntimeManager, NonBlockingResolveOutcome, ResolvedRuntimeBinary,
+};
 
 const MAX_RPC_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 15;
@@ -97,10 +100,13 @@ struct ManagedProcessEntry {
     started_at: String,
     fingerprint: String,
     host_token: String,
+    runtime_source: Option<String>,
+    runtime_version: Option<String>,
 }
 
 type SharedProcMap = Arc<Mutex<BTreeMap<String, ManagedProcessEntry>>>;
 type FailedStartMap = Arc<Mutex<BTreeMap<String, (String, std::time::Instant, String)>>>;
+type PendingLaunchMap = Arc<Mutex<BTreeMap<String, ManagedPluginLaunch>>>;
 
 static ACTIVE_SUPERVISORS: OnceLock<std::sync::Mutex<Vec<Weak<Mutex<BTreeMap<String, ManagedProcessEntry>>>>>> =
     OnceLock::new();
@@ -201,7 +207,13 @@ fn spawn_managed_child(std_cmd: std::process::Command) -> Result<Child, String> 
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_managed_child(std_cmd: std::process::Command) -> Result<Child, String> {
+fn spawn_managed_child(mut std_cmd: std::process::Command) -> Result<Child, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut cmd = Command::from(std_cmd);
     cmd.kill_on_drop(true);
     cmd.spawn().map_err(|e| e.to_string())
@@ -214,7 +226,10 @@ pub struct PluginRuntimeSupervisor {
     http: reqwest::Client,
     procs: SharedProcMap,
     failed_starts: FailedStartMap,
+    pending_launches: PendingLaunchMap,
+    runtime_manager: ManagedRuntimeManager,
     events: PluginEventBus,
+    sso_secret: String,
 }
 
 fn to_env_ident(raw: &str) -> String {
@@ -282,7 +297,12 @@ fn resolve_confined_script(plugin_root: &Path, rel_script: &str) -> Result<(Path
     Ok((canon_root, canon_script))
 }
 
-fn resolve_runtime_command(plugin_root: &Path, raw_cmd: &str) -> Result<PathBuf, String> {
+enum ResolvedCommandTarget {
+    LocalBinary(PathBuf),
+    BareProgram(String),
+}
+
+fn resolve_runtime_command(plugin_root: &Path, raw_cmd: &str) -> Result<ResolvedCommandTarget, String> {
     let trimmed = raw_cmd.trim();
     if trimmed.is_empty()
         || trimmed.contains("..")
@@ -308,7 +328,7 @@ fn resolve_runtime_command(plugin_root: &Path, raw_cmd: &str) -> Result<PathBuf,
         if !canon_bin.starts_with(&canon_root) {
             return Err(format!("插件运行时路径 `{trimmed}` 越界"));
         }
-        return Ok(canon_bin);
+        return Ok(ResolvedCommandTarget::LocalBinary(canon_bin));
     }
     // Bare program name: disallow raw shells (prevents `sh -c` arbitrary injection).
     let lower = trimmed.to_ascii_lowercase();
@@ -320,7 +340,7 @@ fn resolve_runtime_command(plugin_root: &Path, raw_cmd: &str) -> Result<PathBuf,
             "安全策略禁止托管运行时直接调用 shell `{trimmed}`，请使用具体解释器或插件内程序"
         ));
     }
-    Ok(PathBuf::from(trimmed))
+    Ok(ResolvedCommandTarget::BareProgram(trimmed.to_owned()))
 }
 
 fn expand_template(
@@ -383,14 +403,35 @@ impl PluginRuntimeSupervisor {
             .unwrap_or_else(|_| reqwest::Client::new());
         let procs: SharedProcMap = Arc::new(Mutex::new(BTreeMap::new()));
         register_supervisor(&procs);
+        let runtime_manager = ManagedRuntimeManager::new(data_dir.clone(), events.clone());
+        let sso_secret = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
         Self {
             data_dir,
             credentials,
             http,
             procs,
             failed_starts: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_launches: Arc::new(Mutex::new(BTreeMap::new())),
+            runtime_manager,
             events,
+            sso_secret,
         }
+    }
+
+    pub fn sso_secret(&self) -> &str {
+        &self.sso_secret
+    }
+
+    pub fn runtime_manager(&self) -> &ManagedRuntimeManager {
+        &self.runtime_manager
+    }
+
+    pub async fn clear_failed_starts(&self) {
+        self.failed_starts.lock().await.clear();
     }
 
     pub fn plugin_data_dir(&self, plugin_id: &str) -> PathBuf {
@@ -498,28 +539,15 @@ impl PluginRuntimeSupervisor {
             return Some(PluginRuntimeSnapshot {
                 kind,
                 state: if enabled { "on_demand" } else { "stopped" }.to_owned(),
-                pid: None,
-                port: None,
-                base_url: None,
                 rpc_available: enabled && has_script,
-                mcp_url: None,
-                error: None,
-                restarts: 0,
-                started_at: None,
+                ..Default::default()
             });
         }
         if kind == "stdio_mcp" {
             return Some(PluginRuntimeSnapshot {
                 kind,
                 state: if enabled { "on_demand" } else { "stopped" }.to_owned(),
-                pid: None,
-                port: None,
-                base_url: None,
-                rpc_available: false,
-                mcp_url: None,
-                error: None,
-                restarts: 0,
-                started_at: None,
+                ..Default::default()
             });
         }
 
@@ -558,21 +586,165 @@ impl PluginRuntimeSupervisor {
                 error: entry.error.clone(),
                 restarts: entry.restarts,
                 started_at: Some(entry.started_at.clone()),
+                runtime_source: entry.runtime_source.clone(),
+                runtime_version: entry.runtime_version.clone(),
+                status_message: None,
+                progress_percent: None,
             });
+        }
+        drop(guard);
+
+        // If this plugin is currently waiting on managed Node.js / Python provisioning, surface live progress.
+        let is_pending = self.pending_launches.lock().await.contains_key(plugin_id);
+        let managed_rt_name = spec
+            .command
+            .as_deref()
+            .and_then(ManagedRuntimeManager::runtime_name_for_command);
+        if enabled && (is_pending || managed_rt_name.is_some()) {
+            let progress = if let Some(rt_name) = managed_rt_name {
+                self.runtime_manager.current_runtime_progress(rt_name).await
+            } else {
+                match self.runtime_manager.current_runtime_progress("node").await {
+                    Some(p) => Some(p),
+                    None => self.runtime_manager.current_runtime_progress("python3").await,
+                }
+            };
+            if let Some(progress) = progress {
+                return Some(PluginRuntimeSnapshot {
+                    kind,
+                    state: "preparing".to_owned(),
+                    runtime_source: Some("managed".to_owned()),
+                    runtime_version: Some(progress.version),
+                    status_message: Some(progress.message),
+                    progress_percent: progress.percent,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Surface cached recent startup error if present.
+        if enabled {
+            if let Some((_, failed_at, err_msg)) = self.failed_starts.lock().await.get(plugin_id) {
+                if failed_at.elapsed() < FAILED_START_COOLDOWN {
+                    return Some(PluginRuntimeSnapshot {
+                        kind,
+                        state: "error".to_owned(),
+                        error: Some(err_msg.clone()),
+                        ..Default::default()
+                    });
+                }
+            }
         }
 
         Some(PluginRuntimeSnapshot {
             kind,
             state: "stopped".to_owned(),
-            pid: None,
-            port: None,
-            base_url: None,
-            rpc_available: false,
-            mcp_url: None,
-            error: None,
-            restarts: 0,
-            started_at: None,
+            ..Default::default()
         })
+    }
+
+    /// Non-blocking startup used by `GET /api/plugins` reconciliation: if Node.js needs to be
+    /// downloaded for the first time, kicks off background provisioning and immediately returns
+    /// `state = "preparing"` so UI/API stays responsive.
+    pub async fn ensure_started_nonblocking(
+        &self,
+        launch: &ManagedPluginLaunch,
+    ) -> Result<PluginRuntimeSnapshot, String> {
+        validate_id(&launch.plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let kind = launch.spec.kind.trim().to_ascii_lowercase();
+        if kind != "http_service" {
+            return self
+                .status_for(&launch.plugin_id, Some(&launch.spec), true)
+                .await
+                .ok_or_else(|| "无效插件运行时配置".to_owned());
+        }
+
+        let fp = launch_fingerprint(launch);
+        if let Some(snap) = self.existing_running_snapshot(&launch.plugin_id, &kind, &fp).await {
+            return Ok(snap);
+        }
+        if let Some(cached_err) = self.cached_failed_start_error(&launch.plugin_id, &fp).await {
+            return Err(cached_err);
+        }
+
+        let raw_cmd = launch
+            .spec
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("插件 `{}` 的 http_service 运行时缺少 `command`", launch.plugin_id))?;
+
+        let (resolved_cmd, runtime_source, runtime_version) =
+            match resolve_runtime_command(&launch.plugin_root, raw_cmd)? {
+                ResolvedCommandTarget::LocalBinary(bin) => {
+                    (bin, Some("plugin_local".to_owned()), None)
+                }
+                ResolvedCommandTarget::BareProgram(prog) => {
+                    let sup = self.clone();
+                    let plugin_id_for_cb = launch.plugin_id.clone();
+                    let fp_for_cb = fp.clone();
+                    match self
+                        .runtime_manager
+                        .resolve_program_nonblocking(&prog, move |res| {
+                            tokio::spawn(async move {
+                                let pending =
+                                    sup.pending_launches.lock().await.remove(&plugin_id_for_cb);
+                                match res {
+                                    Ok(_) => {
+                                        if let Some(pending_launch) = pending {
+                                            let _ = sup.ensure_started(&pending_launch).await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        sup.failed_starts.lock().await.insert(
+                                            plugin_id_for_cb.clone(),
+                                            (fp_for_cb, std::time::Instant::now(), err.clone()),
+                                        );
+                                        sup.events.publish(
+                                            "plugin.runtime_changed",
+                                            &plugin_id_for_cb,
+                                            json!({ "state": "error", "error": err }),
+                                        );
+                                    }
+                                }
+                            });
+                        })
+                        .await?
+                    {
+                        NonBlockingResolveOutcome::Ready(bin) => (
+                            bin.path,
+                            Some(bin.source.as_str().to_owned()),
+                            bin.version.map(|v| v.to_string()),
+                        ),
+                        NonBlockingResolveOutcome::Preparing(progress) => {
+                            self.pending_launches
+                                .lock()
+                                .await
+                                .insert(launch.plugin_id.clone(), launch.clone());
+                            return Ok(PluginRuntimeSnapshot {
+                                kind,
+                                state: "preparing".to_owned(),
+                                runtime_source: Some("managed".to_owned()),
+                                runtime_version: Some(progress.version),
+                                status_message: Some(progress.message),
+                                progress_percent: progress.percent,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            };
+
+        self.spawn_http_service_with_command(
+            launch,
+            kind,
+            fp,
+            resolved_cmd,
+            runtime_source,
+            runtime_version,
+        )
+        .await
     }
 
     pub async fn ensure_started(
@@ -589,18 +761,118 @@ impl PluginRuntimeSupervisor {
         }
 
         let fp = launch_fingerprint(launch);
+        if let Some(snap) = self.existing_running_snapshot(&launch.plugin_id, &kind, &fp).await {
+            return Ok(snap);
+        }
+        if let Some(cached_err) = self.cached_failed_start_error(&launch.plugin_id, &fp).await {
+            return Err(cached_err);
+        }
+
+        let raw_cmd = launch
+            .spec
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("插件 `{}` 的 http_service 运行时缺少 `command`", launch.plugin_id))?;
+
+        let (resolved_cmd, runtime_source, runtime_version) =
+            match resolve_runtime_command(&launch.plugin_root, raw_cmd)? {
+                ResolvedCommandTarget::LocalBinary(bin) => {
+                    (bin, Some("plugin_local".to_owned()), None)
+                }
+                ResolvedCommandTarget::BareProgram(prog) => {
+                    let bin: ResolvedRuntimeBinary =
+                        self.runtime_manager.resolve_program_blocking(&prog).await?;
+                    (
+                        bin.path,
+                        Some(bin.source.as_str().to_owned()),
+                        bin.version.map(|v| v.to_string()),
+                    )
+                }
+            };
+
+        self.spawn_http_service_with_command(
+            launch,
+            kind,
+            fp,
+            resolved_cmd,
+            runtime_source,
+            runtime_version,
+        )
+        .await
+    }
+
+    async fn existing_running_snapshot(
+        &self,
+        plugin_id: &str,
+        kind: &str,
+        fp: &str,
+    ) -> Option<PluginRuntimeSnapshot> {
+        let mut guard = self.procs.lock().await;
+        let existing = guard.get_mut(plugin_id)?;
+        let alive = existing.child.try_wait().ok().flatten().is_none();
+        if alive && existing.fingerprint == fp && existing.state == "running" {
+            return Some(PluginRuntimeSnapshot {
+                kind: kind.to_owned(),
+                state: existing.state.clone(),
+                pid: existing.pid,
+                port: Some(existing.port),
+                base_url: Some(existing.base_url.clone()),
+                rpc_available: existing
+                    .spec
+                    .rpc_path
+                    .as_deref()
+                    .is_some_and(is_safe_http_subpath)
+                    || existing
+                        .spec
+                        .rpc_script
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                mcp_url: existing
+                    .spec
+                    .mcp_path
+                    .as_deref()
+                    .filter(|p| is_safe_http_subpath(p))
+                    .map(|p| format!("{}{p}", existing.base_url)),
+                error: existing.error.clone(),
+                restarts: existing.restarts,
+                started_at: Some(existing.started_at.clone()),
+                runtime_source: existing.runtime_source.clone(),
+                runtime_version: existing.runtime_version.clone(),
+                status_message: None,
+                progress_percent: None,
+            });
+        }
+        None
+    }
+
+    async fn cached_failed_start_error(&self, plugin_id: &str, fp: &str) -> Option<String> {
+        let failed = self.failed_starts.lock().await;
+        if let Some((cached_fp, failed_at, cached_err)) = failed.get(plugin_id) {
+            if cached_fp == fp && failed_at.elapsed() < FAILED_START_COOLDOWN {
+                return Some(cached_err.clone());
+            }
+        }
+        None
+    }
+
+    async fn spawn_http_service_with_command(
+        &self,
+        launch: &ManagedPluginLaunch,
+        kind: String,
+        fp: String,
+        resolved_cmd: PathBuf,
+        runtime_source: Option<String>,
+        runtime_version: Option<String>,
+    ) -> Result<PluginRuntimeSnapshot, String> {
         let mut prev_restarts = 0u32;
         {
             let mut guard = self.procs.lock().await;
             if let Some(existing) = guard.get_mut(&launch.plugin_id) {
-                let alive = existing
-                    .child
-                    .try_wait()
-                    .ok()
-                    .flatten()
-                    .is_none();
+                let alive = existing.child.try_wait().ok().flatten().is_none();
                 if alive && existing.fingerprint == fp && existing.state == "running" {
-                    let snap = PluginRuntimeSnapshot {
+                    return Ok(PluginRuntimeSnapshot {
                         kind,
                         state: existing.state.clone(),
                         pid: existing.pid,
@@ -625,34 +897,18 @@ impl PluginRuntimeSupervisor {
                         error: existing.error.clone(),
                         restarts: existing.restarts,
                         started_at: Some(existing.started_at.clone()),
-                    };
-                    return Ok(snap);
+                        runtime_source: existing.runtime_source.clone(),
+                        runtime_version: existing.runtime_version.clone(),
+                        status_message: None,
+                        progress_percent: None,
+                    });
                 }
                 prev_restarts = existing.restarts.saturating_add(1);
                 let _ = existing.child.start_kill();
                 guard.remove(&launch.plugin_id);
             }
         }
-
-        // Fast-path: if this exact launch fingerprint recently crashed on startup, return the
-        // cached error immediately without respawning or re-emitting `plugin.runtime_changed`.
-        {
-            let failed = self.failed_starts.lock().await;
-            if let Some((cached_fp, failed_at, cached_err)) = failed.get(&launch.plugin_id) {
-                if *cached_fp == fp && failed_at.elapsed() < FAILED_START_COOLDOWN {
-                    return Err(cached_err.clone());
-                }
-            }
-        }
-
-        let raw_cmd = launch
-            .spec
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("插件 `{}` 的 http_service 运行时缺少 `command`", launch.plugin_id))?;
-        let resolved_cmd = resolve_runtime_command(&launch.plugin_root, raw_cmd)?;
+        self.pending_launches.lock().await.remove(&launch.plugin_id);
         let port = allocate_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
         let plugin_data_dir = self.plugin_data_dir(&launch.plugin_id);
@@ -692,6 +948,7 @@ impl PluginRuntimeSupervisor {
             .stderr(Stdio::piped())
             .env("ASTMORA_PLUGIN_HOST_TOKEN", &host_token)
             .env("ASTMORA_APP_HOST_TOKEN", &host_token)
+            .env("ASTMORA_APP_SSO_SECRET", &self.sso_secret)
             .env("ASTMORA_PLUGIN_API_BASE", &plugin_api_base)
             .env("ASTMORA_APP_API_BASE", &plugin_api_base);
         for (k, v) in env_map {
@@ -736,7 +993,20 @@ impl PluginRuntimeSupervisor {
         let mut err_msg: Option<String> = None;
         while tokio::time::Instant::now() < deadline {
             if let Ok(Some(exit)) = child.try_wait() {
-                err_msg = Some(format!("托管进程启动后立即退出（{exit}）"));
+                let mut stderr_tail = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let mut buf = vec![0u8; 1024];
+                    if let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_millis(200), stderr.read(&mut buf)).await
+                    {
+                        stderr_tail = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
+                    }
+                }
+                err_msg = Some(if stderr_tail.is_empty() {
+                    format!("托管进程启动后立即退出（{exit}）")
+                } else {
+                    format!("托管进程启动后立即退出（{exit}）：{stderr_tail}")
+                });
                 break;
             }
             if let Ok(resp) = self.http.get(&health_url).send().await {
@@ -788,6 +1058,10 @@ impl PluginRuntimeSupervisor {
             error: err_msg.clone(),
             restarts: prev_restarts,
             started_at: Some(started_at.clone()),
+            runtime_source: runtime_source.clone(),
+            runtime_version: runtime_version.clone(),
+            status_message: None,
+            progress_percent: None,
         };
 
         if ready {
@@ -807,12 +1081,19 @@ impl PluginRuntimeSupervisor {
                     started_at,
                     fingerprint: fp,
                     host_token,
+                    runtime_source: runtime_source.clone(),
+                    runtime_version: runtime_version.clone(),
                 },
             );
             self.events.publish(
                 "plugin.runtime_changed",
                 &launch.plugin_id,
-                json!({ "state": "running", "port": port }),
+                json!({
+                    "state": "running",
+                    "port": port,
+                    "runtime_source": runtime_source,
+                    "runtime_version": runtime_version,
+                }),
             );
             Ok(snap)
         } else {
@@ -842,6 +1123,7 @@ impl PluginRuntimeSupervisor {
 
     pub async fn stop(&self, plugin_id: &str) {
         self.failed_starts.lock().await.remove(plugin_id);
+        self.pending_launches.lock().await.remove(plugin_id);
         let mut guard = self.procs.lock().await;
         if let Some(mut entry) = guard.remove(plugin_id) {
             let _ = entry.child.start_kill();
@@ -1013,7 +1295,8 @@ impl PluginRuntimeSupervisor {
 
         let mut cmd = match ext.as_str() {
             "py" => {
-                let mut c = Command::new("python3");
+                let bin = self.runtime_manager.resolve_program_blocking("python3").await?;
+                let mut c = Command::new(bin.path);
                 c.arg(&canon_script);
                 c
             }
@@ -1023,7 +1306,8 @@ impl PluginRuntimeSupervisor {
                 c
             }
             "js" | "mjs" | "cjs" => {
-                let mut c = Command::new("node");
+                let bin = self.runtime_manager.resolve_program_blocking("node").await?;
+                let mut c = Command::new(bin.path);
                 c.arg(&canon_script);
                 c
             }
@@ -1135,7 +1419,8 @@ impl PluginRuntimeSupervisor {
 
         let mut cmd = match ext.as_str() {
             "py" => {
-                let mut c = Command::new("python3");
+                let bin = self.runtime_manager.resolve_program_blocking("python3").await?;
+                let mut c = Command::new(bin.path);
                 c.arg(&canon_script);
                 c
             }
@@ -1145,7 +1430,8 @@ impl PluginRuntimeSupervisor {
                 c
             }
             "js" | "mjs" | "cjs" => {
-                let mut c = Command::new("node");
+                let bin = self.runtime_manager.resolve_program_blocking("node").await?;
+                let mut c = Command::new(bin.path);
                 c.arg(&canon_script);
                 c
             }

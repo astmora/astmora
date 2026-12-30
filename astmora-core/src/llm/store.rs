@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS llm_call_logs (
 
 CREATE INDEX IF NOT EXISTS idx_llm_call_logs_created ON llm_call_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_call_logs_agent ON llm_call_logs (agent_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_call_logs_model_status_created ON llm_call_logs (model_id, status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS llm_provider_oauth (
     provider_id   TEXT PRIMARY KEY,
@@ -122,6 +123,48 @@ pub struct LlmFileConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub models: Vec<ModelConfig>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AutoModelHealthSnapshot {
+    /// Models that completed at least one call with `status = 'ok'` in the last 7 days,
+    /// mapped to their success count.
+    pub verified_ok_7d: HashMap<String, i64>,
+    /// Models whose trailing 1h has zero successes and a hard non-transient error
+    /// (401/403/404, model_not_found, invalid token, quota exhaustion, etc.).
+    pub hard_failed_1h: HashSet<String>,
+    /// Models whose trailing 1h failure indicates upstream vendor credential/key rejection,
+    /// so sibling models in the same provider+vendor billing family are also deprioritized.
+    pub vendor_auth_failed_1h: HashSet<String>,
+}
+
+/// Returns true when an error message indicates an upstream vendor credential/token
+/// rejection on a multi-model aggregator (e.g. `vendor rejected the credential` or
+/// `Invalid token`).
+pub(crate) fn is_vendor_auth_rejected_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("vendor rejected the credential")
+        || lower.contains("invalid token")
+        || lower.contains("invalid api key")
+        || lower.contains("incorrect api key")
+        || lower.contains("authentication_error")
+}
+
+/// Returns true when an error message indicates the specific model/route is currently
+/// unusable (401/403/404, model not found, quota exhausted, or auth rejection) and should
+/// be deprioritized by `auto` routing until it recovers or the cooldown expires.
+pub(crate) fn is_hard_unusable_model_error_text(text: &str) -> bool {
+    if crate::llm::is_quota_billing_text(text) || is_vendor_auth_rejected_text(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("http 404")
+        || lower.contains("not_found_error")
+        || lower.contains("model_not_found")
+        || lower.contains("does not exist")
+        || lower.contains("access denied")
 }
 
 impl LlmStore {
@@ -570,6 +613,13 @@ impl LlmStore {
         let protocol = Protocol::parse(&proto_raw).map_err(LlmError::InvalidConfig)?;
         let vendor = Vendor::resolve(&vendor_raw, &provider_id, &base_url, &upstream_model);
         let extra_headers: Value = serde_json::from_str(&headers_raw).unwrap_or_else(|_| json!({}));
+        // Upgrade legacy SQLite `DEFAULT 128000` (or 0) to the vendor's real context window
+        // so 200K/256K/1M models don't prematurely trigger hard-watermark trimming.
+        let effective_context_tokens = if context_tokens == 0 || context_tokens == 128_000 {
+            vendor.default_context_tokens(&upstream_model).max(128_000)
+        } else {
+            context_tokens
+        };
 
         Ok(Some(ModelRoute {
             model_id,
@@ -581,7 +631,7 @@ impl LlmStore {
             endpoint_path,
             api_key,
             extra_headers,
-            context_tokens,
+            context_tokens: effective_context_tokens,
             strict_protocol: false,
         }))
     }
@@ -635,6 +685,11 @@ impl LlmStore {
             };
             let vendor = Vendor::resolve(&vendor_raw, &provider_id, &base_url, &upstream_model);
             let extra_headers = serde_json::from_str(&headers_raw).unwrap_or_else(|_| json!({}));
+            let effective_context_tokens = if context_tokens == 0 || context_tokens == 128_000 {
+                vendor.default_context_tokens(&upstream_model).max(128_000)
+            } else {
+                context_tokens
+            };
             routes.push(ModelRoute {
                 model_id,
                 provider_id,
@@ -645,7 +700,7 @@ impl LlmStore {
                 endpoint_path,
                 api_key,
                 extra_headers,
-                context_tokens,
+                context_tokens: effective_context_tokens,
                 strict_protocol: false,
             });
         }
@@ -675,7 +730,22 @@ impl LlmStore {
                            AND e.status = 'error'
                            AND e.created_at >= ?1
                          ORDER BY e.id DESC
-                         LIMIT 1) AS last_err
+                         LIMIT 1) AS last_err,
+                        COALESCE((SELECT MAX(ok.id)
+                                  FROM llm_call_logs ok
+                                  WHERE ok.model_id = l.model_id
+                                    AND ok.status = 'ok'
+                                    AND ok.created_at >= ?1), 0) AS last_ok_id,
+                        (SELECT COUNT(*)
+                         FROM llm_call_logs e2
+                         WHERE e2.model_id = l.model_id
+                           AND e2.status = 'error'
+                           AND e2.created_at >= ?1
+                           AND e2.id > COALESCE((SELECT MAX(ok2.id)
+                                                 FROM llm_call_logs ok2
+                                                 WHERE ok2.model_id = l.model_id
+                                                   AND ok2.status = 'ok'
+                                                   AND ok2.created_at >= ?1), 0)) AS trailing_err_cnt
                  FROM llm_call_logs l
                  WHERE l.created_at >= ?1
                  GROUP BY l.model_id",
@@ -688,22 +758,102 @@ impl LlmStore {
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             })
             .map_err(|e| LlmError::Storage(e.to_string()))?;
         let mut out = HashSet::new();
         for item in rows.flatten() {
-            let (model_id, ok_cnt, err_cnt, last_err) = item;
-            if ok_cnt == 0
-                && err_cnt > 0
-                && last_err
-                    .as_deref()
-                    .is_some_and(crate::llm::is_quota_billing_text)
-            {
+            let (model_id, ok_cnt, err_cnt, last_err, _last_ok_id, trailing_err_cnt) = item;
+            let is_quota_err = last_err
+                .as_deref()
+                .is_some_and(crate::llm::is_quota_billing_text);
+            // Flag both pure-error models (`ok_cnt == 0`) AND recently-active models whose
+            // trailing >=2 consecutive calls since the last success hit deterministic quota exhaustion.
+            if is_quota_err && ((ok_cnt == 0 && err_cnt > 0) || trailing_err_cnt >= 2) {
                 out.insert(model_id);
             }
         }
         Ok(out)
+    }
+
+    /// Lightweight call-log health summary used by `auto` model selection:
+    /// - `verified_ok_7d`: models proven to succeed recently (prioritized over untested slugs)
+    /// - `hard_failed_1h`: models with 0 successes and a 401/403/404/quota failure in the last 1h
+    /// - `vendor_auth_failed_1h`: models whose upstream vendor rejected credentials in the last 1h
+    pub fn auto_model_health_snapshot(&self) -> Result<AutoModelHealthSnapshot, LlmError> {
+        let cutoff_7d = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+        let cutoff_1h = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snap = AutoModelHealthSnapshot::default();
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT model_id, COUNT(*)
+                     FROM llm_call_logs
+                     WHERE created_at >= ?1
+                       AND status = 'ok'
+                     GROUP BY model_id",
+                )
+                .map_err(|e| LlmError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![cutoff_7d], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(|e| LlmError::Storage(e.to_string()))?;
+            for item in rows.flatten() {
+                if item.1 > 0 {
+                    snap.verified_ok_7d.insert(item.0, item.1);
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT l.model_id,
+                            SUM(CASE WHEN l.status = 'ok' THEN 1 ELSE 0 END) AS ok_cnt,
+                            SUM(CASE WHEN l.status = 'error' THEN 1 ELSE 0 END) AS err_cnt,
+                            (SELECT e.error_message
+                             FROM llm_call_logs e
+                             WHERE e.model_id = l.model_id
+                               AND e.status = 'error'
+                               AND e.created_at >= ?1
+                             ORDER BY e.id DESC
+                             LIMIT 1) AS last_err
+                     FROM llm_call_logs l
+                     WHERE l.created_at >= ?1
+                     GROUP BY l.model_id",
+                )
+                .map_err(|e| LlmError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![cutoff_1h], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .map_err(|e| LlmError::Storage(e.to_string()))?;
+            for item in rows.flatten() {
+                let (model_id, ok_cnt, err_cnt, last_err) = item;
+                if ok_cnt == 0 && err_cnt > 0 {
+                    if let Some(err) = last_err.as_deref() {
+                        if is_hard_unusable_model_error_text(err) {
+                            snap.hard_failed_1h.insert(model_id.clone());
+                        }
+                        if is_vendor_auth_rejected_text(err) {
+                            snap.vendor_auth_failed_1h.insert(model_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(snap)
     }
 
     /// Persist (insert-or-update) a capability group. Members order defines
@@ -1256,5 +1406,51 @@ mod tests {
             rows[0].failover_reason.as_deref(),
             Some("same_group_failover:skipped_quota_exhausted_1h")
         );
+    }
+
+    #[test]
+    fn resolve_route_upgrades_legacy_128k_default_for_256k_grok_models() {
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "astmora-official".into(),
+                vendor: "astmora_router".into(),
+                base_url: "https://api.example.com/v1".into(),
+                api_key: "sk-test".into(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_model(&ModelConfig {
+                id: "grok-4.7-build-fast".into(),
+                provider_id: "astmora-official".into(),
+                upstream_model: "grok-4.7-build-fast".into(),
+                protocol: Protocol::OpenAiChat,
+                endpoint_path: None,
+                context_tokens: 128_000,
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_model(&ModelConfig {
+                id: "grok-custom-cap".into(),
+                provider_id: "astmora-official".into(),
+                upstream_model: "grok-4.7".into(),
+                protocol: Protocol::OpenAiChat,
+                endpoint_path: None,
+                context_tokens: 64_000,
+                enabled: true,
+            })
+            .unwrap();
+
+        let route = store.resolve_route("grok-4.7-build-fast").unwrap().unwrap();
+        assert_eq!(route.vendor, Vendor::Grok);
+        assert_eq!(route.context_tokens, 256_000);
+
+        // Explicit non-default override must be respected verbatim.
+        let custom = store.resolve_route("grok-custom-cap").unwrap().unwrap();
+        assert_eq!(custom.context_tokens, 64_000);
     }
 }

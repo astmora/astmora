@@ -48,7 +48,30 @@ pub fn apply_edits_in_memory(
     let mut total_replacements = 0usize;
     let mut match_modes: Vec<&'static str> = Vec::with_capacity(specs.len());
 
-    for (idx, spec) in specs.iter().enumerate() {
+    // When multiple edits specify non-overlapping `start_line` ranges, apply them in
+    // descending `start_line` order so earlier line insertions/deletions do not shift
+    // the line numbers of subsequent hunks.
+    let mut order: Vec<usize> = (0..specs.len()).collect();
+    if specs.len() > 1 && specs.iter().all(|s| s.start_line.is_some()) {
+        let mut by_start: Vec<(usize, usize, usize)> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let st = s.start_line.unwrap_or(1);
+                let en = s.end_line.unwrap_or(st);
+                (i, st, en)
+            })
+            .collect();
+        by_start.sort_by_key(|&(_, st, _)| st);
+        let non_overlapping = by_start.windows(2).all(|w| w[0].2 < w[1].1);
+        if non_overlapping {
+            by_start.reverse();
+            order = by_start.into_iter().map(|(i, _, _)| i).collect();
+        }
+    }
+
+    for idx in order {
+        let spec = &specs[idx];
         if spec.old_text.is_empty() {
             return Err(format_edit_err(idx, specs.len(), "old_text cannot be empty"));
         }
@@ -541,5 +564,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("edit #2/2 failed"));
+    }
+
+    #[test]
+    fn multi_hunk_non_overlapping_line_ranges_do_not_drift() {
+        let src = "line1\nline2\nline3\nline4\nline5\n";
+        let res = apply_edits_in_memory(
+            Path::new("t.txt"),
+            src,
+            &[
+                SingleEditSpec {
+                    old_text: "line1".into(),
+                    new_text: "line1_a\nline1_b\nline1_c".into(),
+                    replace_all: false,
+                    start_line: Some(1),
+                    end_line: Some(1),
+                },
+                SingleEditSpec {
+                    old_text: "line5".into(),
+                    new_text: "LINE_FIVE".into(),
+                    replace_all: false,
+                    start_line: Some(5),
+                    end_line: Some(5),
+                },
+            ],
+        )
+        .expect("descending line-range application must prevent hunk drift");
+        assert_eq!(res.edits_applied, 2);
+        assert!(res.updated_content.contains("line1_c"));
+        assert!(res.updated_content.ends_with("LINE_FIVE\n"));
     }
 }

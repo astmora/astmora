@@ -17,9 +17,9 @@ pub use acp::{
     AcpPromptBlock, AcpRuntime, AcpTransport, AcpTurnOutcome, AcpTurnRequest, AcpUsage,
 };
 pub use client::{
-    find_group_of_model, is_failover_eligible_error, route_supports_request,
-    sanitize_openai_oauth_responses_payload, ApiLlmClient, EventSink, LlmClient,
-    ProviderScanReport, ProviderTestReport,
+    find_group_of_model, is_auto_model_id, is_failover_eligible_error, parse_auto_model_spec,
+    route_supports_request, sanitize_openai_oauth_responses_payload, ApiLlmClient, AutoModelSpec,
+    AutoModelTier, EventSink, LlmClient, ProviderScanReport, ProviderTestReport, AUTO_MODEL_ID,
 };
 pub use error::{
     is_network_connect_text, is_quota_billing_text, is_router_error_text, AcpError, LlmError,

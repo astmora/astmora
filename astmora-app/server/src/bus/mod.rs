@@ -1100,7 +1100,13 @@ impl ToolProvider for WorkbenchToolProvider {
             SessionKind::Main | SessionKind::Fork => {
                 vec![ask_choice_tool_def(), notify_user_tool_def(), call_user_tool_def()]
             }
-            SessionKind::Background => vec![notify_user_tool_def(), call_user_tool_def()],
+            SessionKind::Background => {
+                if agent.is_hub {
+                    vec![ask_choice_tool_def(), notify_user_tool_def(), call_user_tool_def()]
+                } else {
+                    vec![notify_user_tool_def(), call_user_tool_def()]
+                }
+            }
             SessionKind::Compact | SessionKind::Review => Vec::new(),
         }
     }
@@ -1108,7 +1114,11 @@ impl ToolProvider for WorkbenchToolProvider {
     fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
         use astmora_core::runtime::HubToolScope;
         match name {
-            "ask_choice" => Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_GENERAL),
+            "ask_choice" => Some(
+                HubToolScope::MAIN_DECISION
+                    | HubToolScope::OPS_BRAIN
+                    | HubToolScope::FORK_GENERAL,
+            ),
             "notify_user" | "call_user" => Some(HubToolScope::FORK_GENERAL),
             _ => None,
         }
@@ -1393,24 +1403,14 @@ impl WorkbenchToolProvider {
 fn ask_choice_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "ask_choice".into(),
-        description: "向用户展示交互式选择卡片（单选/多选/可补充自定义文本），并通过 L3 注意力通知提醒用户决策。调用后会等待用户确认或取消并返回结构化选择结果。适用于方案拍板、高风险确认、多路径分歧等需要人类决策的场景。".into(),
+        description: "向用户展示交互式单选/多选决策卡片并等待确认（仅限需人类拍板的高风险/方向分歧）。".into(),
         parameters: json!({
             "type": "object",
             "required": ["title", "options"],
             "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "卡片标题（简短明确，如“选择数据库迁移方案”）"
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "补充说明或上下文背景"
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["single", "multi"],
-                    "description": "single（默认单选）或 multi（多选）"
-                },
+                "title": { "type": "string" },
+                "prompt": { "type": "string" },
+                "mode": { "type": "string", "enum": ["single", "multi"] },
                 "options": {
                     "type": "array",
                     "minItems": 1,
@@ -1425,19 +1425,9 @@ fn ask_choice_tool_def() -> ToolDefinition {
                         }
                     }
                 },
-                "allow_custom": {
-                    "type": "boolean",
-                    "description": "是否允许用户输入自定义补充说明（默认 true）"
-                },
-                "delivery": {
-                    "type": "string",
-                    "enum": ["auto", "chat", "overlay"],
-                    "description": "展示方式：auto / chat / overlay（默认 auto）"
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "description": "等待用户响应的超时秒数（默认 300）"
-                }
+                "allow_custom": { "type": "boolean" },
+                "delivery": { "type": "string", "enum": ["auto", "chat", "overlay"] },
+                "timeout_sec": { "type": "integer" }
             }
         }),
     }

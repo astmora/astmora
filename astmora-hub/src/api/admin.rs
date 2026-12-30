@@ -169,6 +169,11 @@ pub async fn admin_overview(
         .filter(|s| s.status == "active")
         .count();
     let billing = crate::api::billing::resolve_billing_config(&state).await;
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
     let paid_accounts = accounts
         .iter()
         .filter(|a| a.plan_id != "free" && a.subscription_status == "active")
@@ -186,6 +191,7 @@ pub async fn admin_overview(
             "addr_ttl_secs": state.addr_ttl_secs,
             "edition": billing.edition,
             "billing": billing,
+            "hubnet": hubnet,
             "auth_providers": {
                 "password": true,
                 "email_code": state.mailer.is_configured(),
@@ -342,6 +348,64 @@ pub async fn admin_delete_device(
     Ok(Json(json!({ "ok": true, "node_id": node_id, "deleted": true })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AdminRenameDeviceBody {
+    pub name: String,
+}
+
+pub async fn admin_rename_device(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<AdminRenameDeviceBody>,
+) -> Result<Json<Value>, ApiError> {
+    verify_admin_access(&state, &headers, &client_ip)?;
+    let clean = body.name.trim();
+    if clean.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "设备名称不能为空"));
+    }
+    if clean.chars().count() > 64 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "设备名称长度不能超过 64 个字符",
+        ));
+    }
+    if clean.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "设备名称不能包含控制字符",
+        ));
+    }
+    let updated = state
+        .store
+        .update_device_metadata(&node_id, Some(clean.to_owned()), None)
+        .await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin_rename_device",
+            &updated.node_id,
+            json!({ "name": updated.name }),
+        )
+        .await;
+    let mut notify_targets = vec![updated.node_id.clone()];
+    if let Ok(devs) = state.store.admin_list_devices(Utc::now()).await {
+        for d in devs {
+            if d.online && d.revoked_at.is_none() {
+                notify_targets.push(d.node_id);
+            }
+        }
+    }
+    notify_mesh_group_changed(&state, "", "device_renamed", &notify_targets);
+    Ok(Json(json!({
+        "ok": true,
+        "node_id": updated.node_id,
+        "name": updated.name,
+    })))
+}
+
 pub async fn admin_set_device_mesh_ip(
     State(state): State<AppState>,
     Path(node_id): Path<String>,
@@ -385,6 +449,90 @@ pub async fn admin_set_device_mesh_ip(
         "swapped_node_id": swapped.as_ref().map(|d| &d.node_id),
         "swapped_mesh_ip": swapped.as_ref().and_then(|d| d.mesh_ip.as_ref()),
     })))
+}
+
+pub async fn admin_set_device_mesh_domain(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<astmora_mesh::proto::SetDeviceMeshDomainRequest>,
+) -> Result<Json<Value>, ApiError> {
+    verify_admin_access(&state, &headers, &client_ip)?;
+    let updated = state
+        .store
+        .set_device_mesh_domain(&node_id, body.mesh_domain.as_deref(), None, true)
+        .await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin_set_device_mesh_domain",
+            &node_id,
+            json!({ "mesh_domain": updated.mesh_domain }),
+        )
+        .await;
+    let mut notify_targets = vec![updated.node_id.clone()];
+    if let Ok(devs) = state.store.admin_list_devices(Utc::now()).await {
+        for d in devs {
+            if d.online && d.revoked_at.is_none() {
+                notify_targets.push(d.node_id);
+            }
+        }
+    }
+    notify_mesh_group_changed(&state, "", "mesh_domain_updated", &notify_targets);
+    Ok(Json(json!({
+        "ok": true,
+        "node_id": updated.node_id,
+        "mesh_domain": updated.mesh_domain,
+    })))
+}
+
+pub async fn admin_get_hubnet_config(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    verify_admin_access(&state, &headers, &client_ip)?;
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await?;
+    Ok(Json(json!({ "hubnet": hubnet })))
+}
+
+pub async fn admin_update_hubnet_config(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<astmora_mesh::proto::HubNetConfig>,
+) -> Result<Json<Value>, ApiError> {
+    verify_admin_access(&state, &headers, &client_ip)?;
+    let now = Utc::now();
+    let saved = state.store.save_hubnet_config(&body, now).await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin_update_hubnet_config",
+            "hubnet_config",
+            json!({
+                "enabled": saved.enabled,
+                "domain_suffix": saved.domain_suffix,
+                "allow_self_claim_domain": saved.allow_self_claim_domain,
+            }),
+        )
+        .await;
+    let mut notify_targets = Vec::new();
+    if let Ok(devs) = state.store.admin_list_devices(now).await {
+        for d in devs {
+            if d.online && d.revoked_at.is_none() {
+                notify_targets.push(d.node_id);
+            }
+        }
+    }
+    notify_mesh_group_changed(&state, "", "hubnet_updated", &notify_targets);
+    Ok(Json(json!({ "ok": true, "hubnet": saved })))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -868,4 +1016,103 @@ pub async fn admin_auth_logout(
             .await;
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminMarketAppsQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+pub async fn admin_list_market_apps(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Query(query): Query<AdminMarketAppsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    crate::api::mesh_groups::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
+    let all = state
+        .store
+        .list_hub_market_apps(None, true, None, &hubnet.domain_suffix, Utc::now())
+        .await?;
+    let pending_count = all.iter().filter(|a| a.review_status == "pending").count();
+    let approved_count = all.iter().filter(|a| a.review_status == "approved").count();
+    let filter_norm = query
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let apps: Vec<_> = match filter_norm {
+        Some(st) => all.into_iter().filter(|a| a.review_status == st).collect(),
+        None => all,
+    };
+    Ok(Json(json!({
+        "apps": apps,
+        "pending_count": pending_count,
+        "approved_count": approved_count,
+        "hubnet": hubnet,
+    })))
+}
+
+pub async fn admin_review_market_app(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+    Json(body): Json<astmora_mesh::proto::ReviewHubMarketAppRequest>,
+) -> Result<Json<Value>, ApiError> {
+    crate::api::mesh_groups::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
+    let updated = state
+        .store
+        .review_hub_market_app(
+            &app_id,
+            &body.status,
+            body.review_note.as_deref(),
+            &hubnet.domain_suffix,
+            Utc::now(),
+        )
+        .await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin.market_app.reviewed",
+            &updated.id,
+            json!({
+                "name": updated.name,
+                "owner_handle": updated.owner_handle,
+                "review_status": updated.review_status,
+                "review_note": updated.review_note,
+            }),
+        )
+        .await;
+    Ok(Json(json!({
+        "ok": true,
+        "app": updated,
+    })))
+}
+
+pub async fn admin_delete_market_app(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    crate::api::mesh_groups::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    state.store.delete_hub_market_app(&app_id, None).await?;
+    let _ = state
+        .store
+        .write_audit_log(None, "admin.market_app.deleted", &app_id, json!({}))
+        .await;
+    Ok(Json(json!({ "ok": true, "id": app_id })))
 }

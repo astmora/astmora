@@ -85,6 +85,8 @@ pub struct AdminDeviceView {
     pub account_auth_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_domain: Option<String>,
     pub os: String,
     pub arch: String,
     pub app_version: String,
@@ -99,6 +101,8 @@ pub struct AdminDeviceView {
     #[serde(default)]
     pub advertise_routes: Vec<String>,
     pub allow_jump_lan: bool,
+    #[serde(default)]
+    pub hubnet_allow_inbound: bool,
     pub is_relay: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_scope: Option<String>,
@@ -362,7 +366,7 @@ impl SqliteHubStore {
                             d.mesh_ip, d.os, d.arch, d.app_version, d.capabilities_json,
                             d.revoked_at, d.created_at, d.last_seen_at,
                             e.relay_url, e.direct_addrs_json, e.expires_at,
-                            r.scope, r.region, r.expires_at
+                            r.scope, r.region, r.expires_at, d.mesh_domain
                      FROM devices d
                      LEFT JOIN accounts a ON a.id = d.account_id
                      LEFT JOIN device_endpoints e ON e.node_id = d.node_id
@@ -410,6 +414,7 @@ impl SqliteHubStore {
                         account_handle: r.get(3)?,
                         account_auth_kind: r.get(4)?,
                         mesh_ip: r.get(5)?,
+                        mesh_domain: r.get(19)?,
                         os: r.get(6)?,
                         arch: r.get(7)?,
                         app_version: r.get(8)?,
@@ -420,6 +425,7 @@ impl SqliteHubStore {
                         advertise_exit: caps_advertise_exit(&caps),
                         advertise_routes: caps_advertise_routes(&caps),
                         allow_jump_lan: caps_allow_jump_lan(&caps),
+                        hubnet_allow_inbound: astmora_mesh::proto::capabilities_hubnet_allow_inbound(&caps),
                         is_relay,
                         relay_scope: if is_relay { r_scope } else { None },
                         relay_region: if is_relay { r_region } else { None },

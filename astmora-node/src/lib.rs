@@ -32,14 +32,17 @@ use astmora_mesh::{
         device_key_path, load_or_create_with_legacy, resolve_astmora_home, save_device_keypair,
     },
     parse_advertise_subnets,
-    proto::{DeviceCapabilitiesDto, MeshGroupView, PeerRelation, RegisterDeviceRequest},
-    DeviceKeypair, EndpointId, ForwardServerPolicy, HubClient, MeshNode, MeshNodeConfig,
-    MeshTunHandle, MeshTunRouter, TrafficCounters, Url, ASTMORA_MESH_DEFAULT_TUN_NAME,
-    DEFAULT_MAX_XFER_BYTES,
+    proto::{
+        DeviceCapabilitiesDto, MeshGroupView, PatchDeviceRequest, PeerRelation,
+        RegisterDeviceRequest,
+    },
+    DeviceKeypair, EndpointId, ExitProxyRouter, ForwardServerPolicy, HubClient, HubNetConfig,
+    MeshDnsResolver, MeshDnsServer, MeshNode, MeshNodeConfig, MeshTunHandle, MeshTunRouter,
+    TrafficCounters, Url, ASTMORA_MESH_DEFAULT_TUN_NAME, DEFAULT_MAX_XFER_BYTES,
 };
 use serde_json::json;
 use tokio::{sync::watch, task::JoinHandle};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(feature = "remote-control")]
 use astmora_mesh::ControlInviteKind;
@@ -127,6 +130,14 @@ pub struct NodeRunConfig {
     pub advertise_routes: Vec<String>,
     /// Allow trusted Mesh peers to use this node as an arbitrary TCP/SOCKS5 LAN jump host (`ForwardPurpose::Jump`).
     pub allow_jump_lan: bool,
+    /// Optional globally unique private HubNet domain slug to claim on startup (e.g. `"las-test"` ->
+    /// `las-test.mora` & `*.las-test.mora`).
+    pub mesh_domain: Option<String>,
+    /// Allow cross-account HubNet peers to initiate inbound L3 `ALPN_TUN` connections to this
+    /// node's open ports when HubNet is enabled on the Hub (defaults to `true` for server nodes).
+    pub hubnet_allow_inbound: bool,
+    /// Optional explicit bind address for the built-in private wildcard DNS server (e.g. `127.0.0.54:53`).
+    pub dns_bind: Option<String>,
     #[cfg(feature = "port-forward")]
     pub expose: Vec<ExposeRule>,
     #[cfg(feature = "ingress")]
@@ -171,6 +182,9 @@ impl NodeRunConfig {
             advertise_exit: false,
             advertise_routes: Vec::new(),
             allow_jump_lan: false,
+            mesh_domain: None,
+            hubnet_allow_inbound: true,
+            dns_bind: None,
             #[cfg(feature = "port-forward")]
             expose: Vec::new(),
             #[cfg(feature = "ingress")]
@@ -199,8 +213,12 @@ pub struct RunningNode {
     pub identity: DeviceKeypair,
     pub home: PathBuf,
     pub mesh_ip: Option<String>,
+    pub mesh_domain: Option<String>,
+    pub hubnet: HubNetConfig,
+    pub hubnet_allow_inbound: bool,
     pub node: Arc<MeshNode>,
     pub tun: Option<Arc<MeshTunHandle>>,
+    pub dns_server: Option<MeshDnsServer>,
     pub inbound_forward_counters: Arc<TrafficCounters>,
     pub advertise_exit: bool,
     pub advertise_routes: Vec<String>,
@@ -241,6 +259,9 @@ impl RunningNode {
         let _ = self.shutdown_tx.send(true);
         self.bell_task.abort();
         let _ = self.bell_task.await;
+        if let Some(dns) = self.dns_server {
+            dns.shutdown().await;
+        }
         if let Some(tun) = self.tun {
             tun.shutdown().await;
         }
@@ -292,7 +313,13 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let (home, identity) = load_node_identity(cfg.home.as_deref(), cfg.name.as_deref())?;
+    let (home, mut identity) = load_node_identity(cfg.home.as_deref(), cfg.name.as_deref())?;
+    let explicit_cli_name = cfg
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
     let parsed_advertise_routes = parse_advertise_subnets(&cfg.advertise_routes)?;
     let advertise_route_strings: Vec<String> = parsed_advertise_routes
         .iter()
@@ -308,6 +335,10 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
     capabilities
         .extra
         .insert("allow_jump_lan".to_owned(), json!(cfg.allow_jump_lan));
+    capabilities.extra.insert(
+        "hubnet_allow_inbound".to_owned(),
+        json!(cfg.hubnet_allow_inbound),
+    );
     capabilities.extra.insert(
         "advertise_routes".to_owned(),
         json!(advertise_route_strings),
@@ -380,7 +411,7 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         capabilities: capabilities.clone(),
     };
 
-    let (session_token, mesh_ip) = match (cfg.account.as_deref(), cfg.password.as_deref()) {
+    let (session_token, dev) = match (cfg.account.as_deref(), cfg.password.as_deref()) {
         (Some(handle), Some(password)) => {
             let clean_handle = handle.trim();
             let auth = if cfg.register_account {
@@ -402,7 +433,7 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
                 .register_device(&reg_req)
                 .await
                 .map_err(|e| format!("register device with account failed: {e}"))?;
-            (Some(auth.session_token), dev.mesh_ip)
+            (Some(auth.session_token), dev)
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err("both --account and --password must be provided together".into());
@@ -412,9 +443,58 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
                 .enroll_device(&reg_req)
                 .await
                 .map_err(|e| format!("enroll device with Hub failed: {e}"))?;
-            (None, dev.mesh_ip)
+            (None, dev)
         }
     };
+    let mesh_ip = dev.mesh_ip.clone();
+    let mut mesh_domain = dev.mesh_domain.clone();
+    if let Some(desired_domain) = cfg
+        .mesh_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let desired_lc = desired_domain.to_ascii_lowercase();
+        if mesh_domain.as_deref() != Some(desired_lc.as_str()) {
+            match hub_client
+                .set_device_mesh_domain(&dev.node_id, Some(&desired_lc))
+                .await
+            {
+                Ok(updated_dev) => {
+                    info!(
+                        domain = ?updated_dev.mesh_domain,
+                        "claimed private HubNet mesh_domain on Hub"
+                    );
+                    mesh_domain = updated_dev.mesh_domain;
+                }
+                Err(err) => {
+                    warn!(domain = %desired_lc, %err, "failed to claim requested --domain on Hub");
+                }
+            }
+        }
+    }
+    let hubnet_cfg = hub_client
+        .hub_info()
+        .await
+        .map(|i| i.hubnet)
+        .unwrap_or_default();
+    if explicit_cli_name && dev.name.trim() != identity.name.trim() {
+        let patch = PatchDeviceRequest {
+            name: Some(identity.name.clone()),
+            capabilities: None,
+        };
+        if let Err(err) = hub_client.patch_device(&dev.node_id, &patch).await {
+            warn!(%err, "failed to push explicit CLI --name update to Hub");
+        }
+    } else if !explicit_cli_name
+        && !dev.name.trim().is_empty()
+        && dev.name.trim() != identity.name.trim()
+    {
+        identity.name = dev.name.trim().chars().take(64).collect();
+        if let Err(err) = save_device_keypair(&device_key_path(&home), &identity) {
+            warn!(%err, "failed to persist Hub-customized device name locally");
+        }
+    }
 
     // Startup fixed invite code auto-join (idempotent on repeated boots!).
     let join_codes = parse_join_codes(&cfg.join_codes);
@@ -488,6 +568,7 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         allow_jump_lan: cfg.allow_jump_lan,
         advertise_routes: parsed_advertise_routes,
         web_ui_ingress_port: None,
+        capture_proxy_port: None,
     }));
     let has_mesh_forward =
         cfg.advertise_exit || cfg.allow_jump_lan || !advertise_route_strings.is_empty();
@@ -608,6 +689,15 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
     let _ = mesh_node.publish_now().await;
 
     let node_arc = Arc::new(mesh_node);
+    let dns_router = Arc::new(RwLock::new(ExitProxyRouter::default()));
+    let dns_resolver = Arc::new(MeshDnsResolver::new(Arc::clone(&dns_router), None));
+    dns_resolver.set_node(Some(Arc::clone(&node_arc)));
+    dns_resolver.set_hubnet_config(hubnet_cfg.clone());
+    let self_ip_parsed = mesh_ip.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+    dns_resolver.set_self_record(Some(identity.name.clone()), self_ip_parsed);
+    dns_resolver.set_self_domain(mesh_domain.clone(), self_ip_parsed);
+
+    let mut dns_server: Option<MeshDnsServer> = None;
     let tun_handle = if cfg.enable_tun {
         let self_ip_str = mesh_ip.as_deref().ok_or_else(|| {
             "Hub did not assign a virtual mesh IP (10.123.45.0/24); upgrade astmora-hub first"
@@ -626,22 +716,74 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
             MeshTunRouter::start_system(Arc::clone(&node_arc), self_ip, if_name)
                 .map_err(|e| format!("failed to start L3 TUN '{if_name}' ({self_ip}): {e}"))?,
         );
+        handle
+            .set_hubnet_policy(hubnet_cfg.enabled, cfg.hubnet_allow_inbound)
+            .await;
+        dns_resolver.set_tun_handle(Some(Arc::downgrade(&handle)));
         if let Ok(resp) = node_arc.hub_client().list_nodes().await {
             let local_id = identity.node_id_str();
-            let peers: Vec<(EndpointId, Ipv4Addr)> = resp
-                .nodes
-                .into_iter()
-                .filter(|n| {
-                    n.node_id != local_id
-                        && matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
-                })
-                .filter_map(|n| {
-                    let ep = n.node_id.parse::<EndpointId>().ok()?;
-                    let ip = n.mesh_ip.as_deref()?.parse::<Ipv4Addr>().ok()?;
-                    Some((ep, ip))
-                })
-                .collect();
+            let mut peers: Vec<(EndpointId, Ipv4Addr)> = Vec::new();
+            let mut peer_domains: Vec<(String, Ipv4Addr)> = Vec::new();
+            let mut peer_names = std::collections::HashMap::new();
+            for n in resp.nodes {
+                if n.node_id == local_id
+                    || !matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
+                {
+                    continue;
+                }
+                let Some(ep) = n.node_id.parse::<EndpointId>().ok() else {
+                    continue;
+                };
+                let Some(ip) = n.mesh_ip.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
+                    continue;
+                };
+                peers.push((ep, ip));
+                let name_lc = n.name.trim().to_ascii_lowercase();
+                if !name_lc.is_empty() {
+                    peer_names.insert(name_lc, ep);
+                }
+                if let Some(dom) = n.mesh_domain.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    peer_domains.push((dom.to_ascii_lowercase(), ip));
+                }
+            }
             handle.update_peers(&peers).await;
+            dns_resolver.update_peers(&peers);
+            dns_resolver.update_peer_domains(&peer_domains);
+            if let Ok(mut r) = dns_router.write() {
+                r.peer_names = peer_names;
+            }
+        }
+
+        // Start lightweight private wildcard DNS listener if explicitly requested via `--dns-bind`
+        // OR automatically on Linux hosts where `systemd-resolved` is active (routing ONLY
+        // `~astmora` and `~<hubnet_suffix>` so normal internet DNS is untouched).
+        let explicit_dns = cfg
+            .dns_bind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let auto_resolved = explicit_dns.is_none() && bell::is_systemd_resolved_active();
+        let bind_target = explicit_dns.or_else(|| auto_resolved.then(|| format!("{self_ip}:53")));
+        if let Some(bind_addr) = bind_target {
+            match MeshDnsServer::start(&bind_addr, Arc::clone(&dns_resolver)).await {
+                Ok(srv) => {
+                    let bound = srv.local_addr();
+                    info!(%bound, "started private wildcard Mesh DNS server");
+                    if bound.port() == 53 {
+                        bell::configure_systemd_resolved_split_dns(
+                            if_name,
+                            bound.ip(),
+                            &hubnet_cfg,
+                        );
+                    }
+                    dns_server = Some(srv);
+                }
+                Err(err) => {
+                    debug!(%bind_addr, %err, "skipped private wildcard Mesh DNS listener");
+                }
+            }
         }
         Some(handle)
     } else {
@@ -656,6 +798,13 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         access_key: clean_hub_key,
         node: Arc::clone(&node_arc),
         tun: tun_handle.clone(),
+        dns_resolver: Some(Arc::clone(&dns_resolver)),
+        dns_router: Some(Arc::clone(&dns_router)),
+        dns_bound_ip: dns_server
+            .as_ref()
+            .filter(|s| s.local_addr().port() == 53)
+            .map(|s| s.local_addr().ip()),
+        hubnet_allow_inbound: cfg.hubnet_allow_inbound,
         #[cfg(feature = "remote-control")]
         control_state: control_state.clone(),
         shutdown_rx,
@@ -672,8 +821,12 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         identity,
         home,
         mesh_ip,
+        mesh_domain,
+        hubnet: hubnet_cfg,
+        hubnet_allow_inbound: cfg.hubnet_allow_inbound,
         node: node_arc,
         tun: tun_handle,
+        dns_server,
         inbound_forward_counters,
         advertise_exit: cfg.advertise_exit,
         advertise_routes: advertise_route_strings,

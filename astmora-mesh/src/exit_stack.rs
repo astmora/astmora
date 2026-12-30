@@ -105,7 +105,7 @@ pub struct ExitStackOptions {
 }
 
 pub struct ExitStackHandle {
-    mesh_tun: MeshTunHandle,
+    mesh_tun: Arc<MeshTunHandle>,
     dns: Arc<MeshDnsResolver>,
     stop_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -116,6 +116,10 @@ impl ExitStackHandle {
         self.mesh_tun.status()
     }
 
+    pub fn tun_handle(&self) -> &Arc<MeshTunHandle> {
+        &self.mesh_tun
+    }
+
     /// Clears cached DNS replies and snooped IP->domain mappings (call when bypass/exit rules change).
     pub fn clear_dns_cache(&self) {
         self.dns.clear_cache();
@@ -124,6 +128,10 @@ impl ExitStackHandle {
     pub async fn update_peers(&self, entries: &[(EndpointId, Ipv4Addr)]) {
         self.dns.update_peers(entries);
         self.mesh_tun.update_peers(entries).await;
+    }
+
+    pub async fn set_hubnet_policy(&self, enabled: bool, allow_inbound: bool) {
+        self.mesh_tun.set_hubnet_policy(enabled, allow_inbound).await;
     }
 
     pub async fn shutdown(mut self) {
@@ -657,6 +665,9 @@ pub fn start_exit_stack_with_tun(
         bypass_mark = ?bypass_mark,
         "started unified L3 Mesh + smoltcp smart-exit stack"
     );
+
+    let mesh_tun = Arc::new(mesh_tun);
+    dns.set_tun_handle(Some(Arc::downgrade(&mesh_tun)));
 
     Ok(ExitStackHandle {
         mesh_tun,

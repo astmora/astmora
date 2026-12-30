@@ -1,0 +1,134 @@
+schema_version: 1
+id: net-studio
+name: 抓包工作台 (Mesh · HTTP · HTTPS · WS · AI)
+version: 1.0.0
+category: engineering
+tags:
+- capture
+- proxy
+- mitm
+- http
+- https
+- websocket
+- sse
+- mesh
+- mobile
+- debug
+- ai
+license: Apache-2.0
+authors:
+- astmora-official
+icon: radar
+description: 依托 Astmora Mesh 的跨设备零依赖抓包工作台（纯 Node.js + 内置 SQLite WAL/FTS5 + 原生零 iframe UI）：支持手机经 Mesh QUIC 跨公网透明抓包电脑实时查看、本机 HTTP/HTTPS/SOCKS5/WebSocket/SSE/Raw TCP 全协议抓包、纯 JS 本地 CA 证书签发与域名按需解密/透传、Rewrite/Mock/Map Remote/实时断点/JS 脚本钩子、Schemaless Protobuf 解析、LLM 流式 SSE 重组与 TTFT/Token 统计、语义 Diff、Composer 重放与智能体协同排错。
+ui:
+  url: ''
+  ui_module: ui/entry.mjs
+  title: 抓包工作台
+  icon: radar
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: '#0ea5e9'
+  bridge_scopes:
+  - rpc
+  - storage
+  - mesh:read
+  - chat:compose
+  - ui:statusbar
+contributes:
+  commands:
+  - id: open-net-studio
+    title: 打开抓包工作台 (Mesh · HTTP · HTTPS · AI)
+    category: 网络调试
+    description: 进入全屏跨设备抓包与接口调试工作台（手机 Mesh 抓包 / HTTPS 解密 / Mock / 断点 / AI 流解析）
+    icon: radar
+    action:
+      type: open_ui
+  - id: open-net-panel
+    title: 在右侧工作台打开实时抓包流
+    category: 网络调试
+    description: 边和智能体对话边实时观察手机/本机抓包并一键注入上下文排查
+    icon: radar
+    action:
+      type: open_panel
+      target: net-studio-live
+  slash_commands:
+  - name: sniff
+    title: 智能抓包排查助手
+    description: 让智能体通过 `astmora app call net-studio` 查询实时抓包、定位报错、对比差异或生成 Mock
+    arg_hint: <域名、关键词或要排查的网络问题>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 net-studio 的 SKILL.md，然后通过 `astmora app call net-studio <method>` 查询抓包记录（先 `status` 或 `flows.list` / `flows.search`）完成以下网络接口排查任务：{{args}}
+  - name: capture
+    title: 手机/本机抓包控制助手
+    description: 启动/停止抓包代理、一键接管 Mesh 手机流量或查看 CA 证书与过滤规则
+    arg_hint: <操作指令，如开启手机抓包、配置 Mock 或导出 HAR>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 net-studio 的 SKILL.md，使用 `astmora app call net-studio <method>` 处理以下抓包控制与规则配置需求：{{args}}
+  - name: netdiff
+    title: 抓包语义对比助手
+    description: 对比两次抓包请求的 Header 与 JSON 响应差异（自动过滤时间戳与 TraceID 噪声）
+    arg_hint: <两条流量 ID 或待对比的接口路径>
+    action:
+      type: run_prompt
+      prompt: 请通过 `astmora app call net-studio` 的 `flows.list` 与 `flows.diff` 对比以下两次请求的语义差异并给出根因分析：{{args}}
+  workbench_panels:
+  - id: net-studio-live
+    title: 实时抓包
+    icon: radar
+    ui_module: ui/panel.mjs
+    default_width: 460
+    bridge_scopes:
+    - rpc
+    - storage
+    - mesh:read
+    - chat:compose
+    - ui:statusbar
+  status_bar:
+  - id: net-studio-quick
+    side: right
+    priority: 76
+    label: 抓包
+    title: 在右侧打开实时抓包流面板
+    tone: default
+    command: open-net-panel
+  composer_actions:
+  - id: net-studio-panel
+    label: 抓包
+    title: 打开右侧实时抓包流协作
+    icon: radar
+    command: open-net-panel
+runtime:
+  kind: http_service
+  command: node
+  args:
+  - scripts/server.mjs
+  - --port
+  - ${PORT}
+  - --data-dir
+  - ${DATA_DIR}
+  health_path: /health
+  rpc_path: /rpc
+  auto_start: true
+  timeout_secs: 20
+agent:
+  guide: SKILL.md
+  cli:
+    name: net-studio
+    summary: astmora app call net-studio <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  exec_scripts: true
+  filesystem_write: plugin_data_only
+  network_domains:
+  - '*'
+config_schema:
+- key: default_proxy_port
+  label: 默认抓包代理端口
+  type: string
+  default: '18888'
+  description: 本地 HTTP/HTTPS/SOCKS5 抓包代理监听端口（重启应用生效，亦可在界面内随时修改）

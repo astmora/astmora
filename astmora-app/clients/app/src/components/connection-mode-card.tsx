@@ -5,6 +5,7 @@ import {
   fetchDesktopConnectionState,
   fetchMeshStatus,
   getConnectionProfile,
+  isLoopbackUrl,
   isTauriDesktop,
   listMeshNodes,
   notifySpaceSwitched,
@@ -87,12 +88,18 @@ export function ConnectionModeCard() {
     setError('')
     setMessage('')
     try {
+      const keepMeshIdentity =
+        nextMode === 'server' &&
+        Boolean(trimmedServerUrl) &&
+        isLoopbackUrl(trimmedServerUrl) &&
+        trimmedServerUrl !== trimmedLocalUrl
       const updated = await switchDesktopConnectionMode({
         mode: nextMode,
         server_url: trimmedServerUrl,
         local_url: trimmedLocalUrl,
         workspace: workspace.trim(),
         read_only: readOnly,
+        ...(keepMeshIdentity ? {} : { mesh_node_id: '', mesh_hub_url: '' }),
       })
       setMode(nextMode)
       if (updated) {
@@ -171,7 +178,7 @@ export function ConnectionModeCard() {
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
           <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
             <span className="truncate font-mono text-[11px] text-foreground/90">
-              {desktopState?.mesh_node_id
+              {desktopState?.mesh_node_id && mode === 'server' && isLoopbackUrl(activeAddress)
                 ? `Mesh 隧道 · ${desktopState.mesh_node_id.slice(0, 14)}… (${activeAddress})`
                 : activeAddress}
             </span>

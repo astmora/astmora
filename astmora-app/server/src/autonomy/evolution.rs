@@ -1366,13 +1366,33 @@ pub async fn commit_approved_proposal(
         }
         "memory_rule" => {
             let mem_scope = parse_memory_scope(&scope_str);
-            let full = format!("{}: {}", proposal.title.trim(), proposal.content_markdown.trim());
+            // Gene hygiene guard: keep Hot Memory rules ultra-crisp (<=320 chars single-line)
+            // so auto-evolution never bloats fixed prompt tokens across every agent turn.
+            // When the proposal carries a verbose multi-paragraph runbook (>360 chars), store
+            // the full evidence/playbook in `Archive` (0 fixed tokens, semantically searchable)
+            // and keep only the crisp distilled rule in `Hot`.
+            let compact_body_src = if !proposal.summary.trim().is_empty() {
+                proposal.summary.trim()
+            } else {
+                proposal.content_markdown.trim()
+            };
+            let flattened_body: String = compact_body_src
+                .lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hot_rule = format!(
+                "{}: {}",
+                truncate_str(proposal.title.trim(), 80),
+                truncate_str(&flattened_body, 240)
+            );
             let (rec, _, _) = runtime
                 .memory()
                 .write_memory_with_options(
                     &mem_scope,
                     MemoryKind::Rule,
-                    &full,
+                    &hot_rule,
                     MemoryTier::Hot,
                     MemoryWriteOptions {
                         origin: Some("autonomy_v3_evolution".to_owned()),
@@ -1382,6 +1402,21 @@ pub async fn commit_approved_proposal(
                     },
                 )
                 .map_err(|e| format!("memory commit failed: {e}"))?;
+            let full_essay = format!("{}: {}", proposal.title.trim(), proposal.content_markdown.trim());
+            if full_essay.chars().count() > 360 {
+                let _ = runtime.memory().write_memory_with_options(
+                    &mem_scope,
+                    MemoryKind::Rule,
+                    &full_essay,
+                    MemoryTier::Archive,
+                    MemoryWriteOptions {
+                        origin: Some("autonomy_v3_evolution".to_owned()),
+                        confidence: Some(0.90),
+                        pinned: Some(false),
+                        ..Default::default()
+                    },
+                );
+            }
 
             let mut snap = json!({
                 "kind": "memory_rule",
@@ -1952,12 +1987,37 @@ pub fn inspect_session_trace(
     session_id: Option<&str>,
     limit: usize,
 ) -> Result<Value, String> {
-    let clean_agent = agent_id.trim();
-    if clean_agent.is_empty() {
-        return Err("agent_id is required".to_owned());
-    }
     let cap = limit.clamp(1, 60) as i64;
     let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+
+    // Auto-resolve `agent_id` from `session_id` when the caller omitted `agent_id`
+    // (eliminates repeated `agent_id is required` tool errors during self-evolution).
+    let resolved_agent: String = if !agent_id.trim().is_empty() {
+        agent_id.trim().to_owned()
+    } else if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        conn.query_row(
+            "SELECT agent_id FROM trace_spans WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![sid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .or_else(|| {
+            conn.query_row(
+                "SELECT agent_id FROM chat_history WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![sid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .unwrap_or_else(|| "intelligence-hub".to_owned())
+    } else {
+        return Err("agent_id is required".to_owned());
+    };
+    let clean_agent = resolved_agent.as_str();
 
     let resolved_session: String = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => s.to_owned(),

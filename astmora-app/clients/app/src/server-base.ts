@@ -467,6 +467,11 @@ export function pluginApiUrl(path: string, pluginId?: string | null): string {
   return shouldRunPluginsLocally(resolvedId) ? localApiUrl(path) : apiUrl(path)
 }
 
+export function pluginWebsocketUrl(path: string, pluginId?: string | null): string {
+  const resolvedId = pluginId ?? extractPluginIdFromPath(path)
+  return shouldRunPluginsLocally(resolvedId) ? localWebsocketUrl(path) : websocketUrl(path)
+}
+
 /**
  * True when this client has a local Astmora daemon AND is currently connected to a
  * different remote Host A (LAN / WAN / Mesh P2P tunnel), so bidirectional P2P plugin
@@ -1091,6 +1096,11 @@ export async function switchDesktopConnectionMode(input: {
     input.server_url !== undefined
       ? normalizeBase(input.server_url)
       : prev?.serverUrl || ''
+  const nextIsMeshLoopback =
+    input.mode === 'server' &&
+    Boolean(nextServerUrl) &&
+    isLoopbackUrl(nextServerUrl) &&
+    nextServerUrl !== nextLocalUrl
   saveConnectionProfile({
     mode: input.mode,
     localUrl: nextLocalUrl,
@@ -1102,13 +1112,17 @@ export async function switchDesktopConnectionMode(input: {
         ? undefined
         : input.mesh_node_id !== undefined
           ? input.mesh_node_id || undefined
-          : prev?.meshNodeId,
+          : nextIsMeshLoopback
+            ? prev?.meshNodeId
+            : undefined,
     meshHubUrl:
       input.mode === 'local'
         ? undefined
         : input.mesh_hub_url !== undefined
           ? input.mesh_hub_url || undefined
-          : prev?.meshHubUrl,
+          : nextIsMeshLoopback
+            ? prev?.meshHubUrl
+            : undefined,
   })
   return null
 }
@@ -1209,6 +1223,12 @@ export type OAuthPollResult = {
   error?: string | null
 }
 
+export type HubNetConfigView = {
+  enabled: boolean
+  domain_suffix: string
+  allow_self_claim_domain: boolean
+}
+
 export type MeshStatusView = {
   node_id: string
   device_name: string
@@ -1222,6 +1242,9 @@ export type MeshStatusView = {
   status: string
   relay_url?: string | null
   mesh_ip?: string | null
+  mesh_domain?: string | null
+  hubnet?: HubNetConfigView
+  hubnet_allow_inbound?: boolean
   web_remote_url?: string | null
   tun?: MeshTunStatusView | null
   last_error?: string | null
@@ -1238,6 +1261,7 @@ export type MeshNodeSummary = {
   account_id: string
   name: string
   mesh_ip?: string | null
+  mesh_domain?: string | null
   direct_addrs?: string[]
   relay_url?: string | null
   os: string
@@ -1787,9 +1811,13 @@ export function activeSpaceSummary(): ActiveSpaceSummary {
     }
   }
 
+  // Only trust `profile.meshNodeId` when the active runtime URL is actually an ephemeral
+  // Mesh loopback tunnel (`127.0.0.1:<port>` != localUrl). If `serverUrl` points to a direct
+  // LAN/VPN/WAN URL (e.g. `http://10.126.126.88:8000`), never mislabel it with a stale Mesh node name.
+  const isMeshLoopbackRuntime = isLoopbackUrl(runtimeUrl) && runtimeUrl !== localUrl
   const matchedHost = hosts.find(
     (host) =>
-      (profile.meshNodeId && host.nodeId === profile.meshNodeId) ||
+      (isMeshLoopbackRuntime && Boolean(profile.meshNodeId) && host.nodeId === profile.meshNodeId) ||
       (Boolean(host.activeUrl) && normalizeBase(host.activeUrl) === runtimeUrl) ||
       host.endpoints.some((ep) => normalizeBase(ep.url) === runtimeUrl),
   )
@@ -2774,6 +2802,120 @@ export async function listMeshNodes(timeoutMs = 8_000): Promise<MeshNodeSummary[
   return data.nodes ?? []
 }
 
+export type MeshRenameDeviceResult = {
+  node_id: string
+  name: string
+  is_self: boolean
+  synced_to_hub: boolean
+}
+
+async function syncRenamedDeviceLocally(result: MeshRenameDeviceResult): Promise<void> {
+  const cleanName = result.name.trim()
+  if (!cleanName) return
+  if (result.node_id) {
+    const saved = listSavedHosts()
+    for (const host of saved) {
+      if (
+        (host.nodeId && host.nodeId.toLowerCase() === result.node_id.toLowerCase()) ||
+        host.daemonId.toLowerCase() === `mesh:${result.node_id.toLowerCase()}`
+      ) {
+        if (host.name !== cleanName) {
+          saveHostProfile({
+            ...host,
+            name: cleanName,
+            updatedAt: new Date().toISOString(),
+          })
+        }
+      }
+    }
+  }
+  if (result.is_self) {
+    const current = getConnectionProfile()
+    if (current && current.deviceName !== cleanName) {
+      saveConnectionProfile({
+        ...current,
+        deviceName: cleanName,
+      })
+    }
+    if (isTauriDesktop()) {
+      await tauriInvoke<DesktopConnectionState>('set_desktop_device_name', {
+        name: cleanName,
+      }).catch(() => null)
+    }
+  }
+}
+
+export type MeshDomainUpdateResult = {
+  node_id: string
+  name: string
+  mesh_ip?: string | null
+  mesh_domain?: string | null
+}
+
+export async function setMeshNodeDomain(
+  nodeId: string,
+  meshDomain: string | null,
+): Promise<MeshDomainUpdateResult> {
+  assertDesktopControlContext('设置设备私网域名')
+  const normalized = meshDomain ? meshDomain.trim().toLowerCase() : null
+  const response = await fetch(
+    localApiUrl(`/api/mesh/nodes/${encodeURIComponent(nodeId)}/domain`),
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ mesh_domain: normalized || null }),
+    },
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '设置设备私网域名失败')
+  }
+  return (await response.json()) as MeshDomainUpdateResult
+}
+
+export async function renameMeshNode(
+  nodeId: string,
+  name: string,
+): Promise<MeshRenameDeviceResult> {
+  assertDesktopControlContext('修改设备名称')
+  const trimmed = name.trim()
+  if (!trimmed) {
+    throw new Error('设备名称不能为空')
+  }
+  const response = await fetch(
+    localApiUrl(`/api/mesh/nodes/${encodeURIComponent(nodeId)}/name`),
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ name: trimmed }),
+    },
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '修改设备名称失败')
+  }
+  const res = (await response.json()) as MeshRenameDeviceResult
+  await syncRenamedDeviceLocally(res)
+  return res
+}
+
+export async function renameSelfDevice(name: string): Promise<MeshRenameDeviceResult> {
+  assertDesktopControlContext('修改本机设备名称')
+  const trimmed = name.trim()
+  if (!trimmed) {
+    throw new Error('设备名称不能为空')
+  }
+  const response = await fetch(localApiUrl('/api/mesh/self/name'), {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ name: trimmed }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '修改本机设备名称失败')
+  }
+  const res = (await response.json()) as MeshRenameDeviceResult
+  await syncRenamedDeviceLocally(res)
+  return res
+}
+
 export async function setMeshNodeIp(
   nodeId: string,
   meshIp: string,
@@ -3429,6 +3571,8 @@ export async function switchToSavedHost(
   await switchDesktopConnectionMode({
     mode: 'server',
     server_url: targetUrl,
+    mesh_node_id: '',
+    mesh_hub_url: '',
   })
   if (isTauriDesktop()) {
     void tauriInvoke('set_active_shared_host', { activeHost: cleanHost.daemonId }).catch(() => undefined)
@@ -3454,6 +3598,7 @@ export type ExitNetworkConfig = {
   advertise_routes: string[]
   accept_routes: boolean
   allow_jump_lan: boolean
+  hubnet_allow_inbound?: boolean
   exit_proxy_enabled: boolean
   system_proxy_enabled?: boolean
   tun_exit_enabled?: boolean
@@ -3473,6 +3618,7 @@ export type ExitNetworkPatch = {
   advertise_routes?: string[]
   accept_routes?: boolean
   allow_jump_lan?: boolean
+  hubnet_allow_inbound?: boolean
   exit_proxy_enabled?: boolean
   system_proxy_enabled?: boolean
   tun_exit_enabled?: boolean

@@ -9,6 +9,7 @@ import {
   Coins,
   Copy,
   Cpu,
+  Download,
   ExternalLink,
   KeyRound,
   Loader2,
@@ -55,6 +56,8 @@ import {
   type ModelCatalog,
   type StartOpenAiOAuthResult,
 } from '@/api'
+import { ensurePluginRuntime } from '@/components/plugins/api'
+import { subscribePluginRealtimeEvents } from '@/lib/plugin-runtime-host'
 import {
   Dialog,
   DialogContent,
@@ -271,6 +274,34 @@ export function LlmProviderManager() {
   const [error, setError] = useState('')
   const [probingId, setProbingId] = useState('')
   const [probingAllAcp, setProbingAllAcp] = useState(false)
+  const [codexInstalling, setCodexInstalling] = useState(false)
+  const [codexInstallProgress, setCodexInstallProgress] = useState<{
+    message: string
+    percent?: number
+  } | null>(null)
+
+  useEffect(() => {
+    return subscribePluginRealtimeEvents((ev) => {
+      if (ev.event_type === 'plugin.runtime_progress') {
+        const rt = typeof ev.payload?.runtime === 'string' ? ev.payload.runtime : ''
+        if (rt === 'codex' || rt === 'codex-acp') {
+          setCodexInstallProgress({
+            message:
+              typeof ev.payload?.message === 'string'
+                ? ev.payload.message
+                : '正在托管安装 Codex CLI…',
+            percent: typeof ev.payload?.percent === 'number' ? ev.payload.percent : undefined,
+          })
+        }
+      } else if (ev.event_type === 'plugin.runtime_changed') {
+        const rt = typeof ev.payload?.runtime === 'string' ? ev.payload.runtime : ''
+        const nextState = typeof ev.payload?.state === 'string' ? ev.payload.state : ''
+        if ((rt === 'codex' || rt === 'codex-acp') && nextState !== 'preparing') {
+          setCodexInstallProgress(null)
+        }
+      }
+    })
+  }, [])
   const [expandedAcpIds, setExpandedAcpIds] = useState<Record<string, boolean>>({})
   const [showUnavailableAcp, setShowUnavailableAcp] = useState(false)
 
@@ -774,6 +805,27 @@ export function LlmProviderManager() {
       setError(caught instanceof Error ? caught.message : '探测 ACP 引擎失败')
     } finally {
       setProbingId((curr) => (curr === id ? '' : curr))
+    }
+  }
+
+  async function handleInstallManagedCodex() {
+    if (codexInstalling) return
+    setCodexInstalling(true)
+    setError('')
+    setCodexInstallProgress({ message: '正在获取 Codex CLI 最新版本…', percent: 2 })
+    try {
+      const installed = await ensurePluginRuntime('codex')
+      setNotice(
+        `Codex CLI${installed.version ? ` v${installed.version}` : ''} 托管安装完成（自动共享 ~/.codex 鉴权），正在探测模型…`,
+      )
+      await queryClient.invalidateQueries({ queryKey: ['model-catalog'] })
+      await queryClient.invalidateQueries({ queryKey: ['plugins'] })
+      await handleProbeAcp('codex')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '托管安装 Codex CLI 失败')
+    } finally {
+      setCodexInstalling(false)
+      setCodexInstallProgress(null)
     }
   }
 
@@ -1327,9 +1379,44 @@ export function LlmProviderManager() {
                   })}
                 </ul>
               ) : (
-                <p className="px-4 py-3 text-xs text-muted-foreground">
-                  暂未检测到已安装的本机 ACP CLI。安装 Codex、Claude Code、Gemini CLI 等工具后会自动识别。
-                </p>
+                <div className="space-y-2 px-4 py-3 text-xs text-muted-foreground">
+                  <p>
+                    暂未检测到已安装的本机 ACP CLI。安装 Codex、Claude Code、Gemini CLI 等工具后会自动识别。
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={codexInstalling}
+                      onClick={() => void handleInstallManagedCodex()}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-brand/40 bg-brand/10 px-2.5 text-[11.5px] font-medium text-brand-bright transition-colors hover:bg-brand/15 disabled:opacity-50"
+                    >
+                      {codexInstalling ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Download size={12} />
+                      )}
+                      <span>{codexInstalling ? '正在安装 Codex CLI…' : '一键托管安装 Codex CLI'}</span>
+                    </button>
+                    <span className="text-[11px] opacity-80">
+                      免 Node/npm，自动共享 ~/.codex 鉴权
+                    </span>
+                  </div>
+                  {codexInstallProgress ? (
+                    <div className="space-y-1 pt-0.5">
+                      <p className="text-[11px] text-sky-600 dark:text-sky-300">
+                        {codexInstallProgress.message}
+                      </p>
+                      <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                          style={{
+                            width: `${Math.max(6, Math.min(100, codexInstallProgress.percent ?? 10))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
               )}
 
               {unavailableAcp.length > 0 && (
@@ -1356,11 +1443,48 @@ export function LlmProviderManager() {
                       {unavailableAcp.map((agent) => (
                         <li
                           key={agent.id}
-                          className="flex items-center gap-2.5 px-4 py-2 text-muted-foreground"
+                          className="space-y-1.5 px-4 py-2 text-muted-foreground"
                         >
-                          <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/35" />
-                          <span className="text-xs">{agent.name}</span>
-                          <span className="font-mono text-[10.5px] opacity-75">acp:{agent.id}</span>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/35" />
+                              <span className="text-xs">{agent.name}</span>
+                              <span className="font-mono text-[10.5px] opacity-75">
+                                acp:{agent.id}
+                              </span>
+                            </div>
+                            {agent.id === 'codex' ? (
+                              <button
+                                type="button"
+                                disabled={codexInstalling}
+                                title="免 Node/npm 自动下载原生 Codex CLI，完全共享 ~/.codex 鉴权"
+                                onClick={() => void handleInstallManagedCodex()}
+                                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-brand/35 bg-brand/10 px-2 text-[11px] font-medium text-brand-bright transition-colors hover:bg-brand/15 disabled:opacity-50"
+                              >
+                                {codexInstalling ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Download size={11} />
+                                )}
+                                <span>{codexInstalling ? '安装中…' : '一键托管安装'}</span>
+                              </button>
+                            ) : null}
+                          </div>
+                          {agent.id === 'codex' && codexInstallProgress ? (
+                            <div className="space-y-1 pl-4">
+                              <p className="text-[11px] text-sky-600 dark:text-sky-300">
+                                {codexInstallProgress.message}
+                              </p>
+                              <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-muted">
+                                <div
+                                  className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                                  style={{
+                                    width: `${Math.max(6, Math.min(100, codexInstallProgress.percent ?? 10))}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          ) : null}
                         </li>
                       ))}
                     </ul>

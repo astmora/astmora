@@ -26,6 +26,9 @@ struct Cli {
     #[arg(long, env = "ASTMORA_PM_EVENT_SECRET")]
     event_secret: Option<String>,
 
+    #[arg(long, env = "ASTMORA_APP_SSO_SECRET")]
+    sso_secret: Option<String>,
+
     #[arg(long, env = "ASTMORA_PM_DEFAULT_AGENT")]
     default_agent: Option<String>,
 
@@ -100,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: cli.token.filter(|s| !s.trim().is_empty()),
         astmora_url: cli.astmora_url.filter(|s| !s.trim().is_empty()),
         event_secret,
+        sso_secret: cli.sso_secret.filter(|s| !s.trim().is_empty()),
         default_agent_id: default_agent,
     };
 

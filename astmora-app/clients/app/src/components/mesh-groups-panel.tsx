@@ -36,6 +36,8 @@ import {
   listMeshGroups,
   pingMeshNode,
   removeMeshGroupMember,
+  renameMeshNode,
+  renameSelfDevice,
   setMeshNodeIp,
   switchToMeshNode,
   unbindMeshHubAccount,
@@ -134,6 +136,9 @@ export function MeshGroupsPanel({
   const [memberActionKey, setMemberActionKey] = useState<string | null>(null)
   const [pingingNodeId, setPingingNodeId] = useState<string | null>(null)
   const [pingMap, setPingMap] = useState<Record<string, { label: string; rttMs: number }>>({})
+  const [renamingKey, setRenamingKey] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renamingBusy, setRenamingBusy] = useState(false)
 
   const [copiedKey, setCopiedKey] = useState('')
   const [notice, setNotice] = useState('')
@@ -442,6 +447,66 @@ export function MeshGroupsPanel({
     }
   }
 
+  const startRename = (key: string, currentName: string) => {
+    setError('')
+    setNotice('')
+    setRenamingKey(key)
+    setRenameDraft(currentName)
+  }
+
+  const cancelRename = () => {
+    setRenamingKey(null)
+    setRenameDraft('')
+  }
+
+  const submitSelfRename = async () => {
+    const next = renameDraft.trim()
+    if (!next) {
+      setError('设备名称不能为空')
+      return
+    }
+    setRenamingBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const res = await renameSelfDevice(next)
+      setRenamingKey(null)
+      setRenameDraft('')
+      setNotice(
+        res.synced_to_hub
+          ? `已将本机设备名修改为「${res.name}」，并同步到组网节点。`
+          : `已将本机设备名修改为「${res.name}」（登录组网后将自动同步）。`,
+      )
+      await Promise.all([fetchGroups(), onAfterChange()])
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setRenamingBusy(false)
+    }
+  }
+
+  const submitMemberRename = async (member: MeshGroupMemberView) => {
+    const next = renameDraft.trim()
+    if (!next) {
+      setError('设备名称不能为空')
+      return
+    }
+    setRenamingBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const res = await renameMeshNode(member.node_id, next)
+      setRenamingKey(null)
+      setRenameDraft('')
+      setNotice(`已将设备名修改为「${res.name}」。`)
+      await Promise.all([fetchGroups(), onAfterChange()])
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setRenamingBusy(false)
+    }
+  }
+
   const handleEditMemberIp = async (member: MeshGroupMemberView) => {
     const input = window.prompt(
       `为设备「${memberDisplayName(member)}」设置固定 Mesh IP（填完整如 10.123.45.4 或直接填尾号如 4；若已被本账号其他设备占用将自动互换）：`,
@@ -541,6 +606,58 @@ export function MeshGroupsPanel({
                   <span>{meshStatus.mesh_ip}</span>
                   {copiedKey === 'self-mesh-ip' ? <Check size={10} /> : <Copy size={10} />}
                 </button>
+              )}
+              {meshStatus && (
+                renamingKey === '__self__' ? (
+                  <span className="inline-flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={renameDraft}
+                      maxLength={64}
+                      autoFocus
+                      disabled={renamingBusy}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void submitSelfRename()
+                        if (e.key === 'Escape') cancelRename()
+                      }}
+                      aria-label="本机设备名"
+                      placeholder="输入设备名"
+                      className="h-6 w-36 rounded border border-brand/50 bg-card px-2 text-[11px] text-foreground outline-none focus:border-brand"
+                    />
+                    <button
+                      type="button"
+                      disabled={renamingBusy || !renameDraft.trim()}
+                      onClick={() => void submitSelfRename()}
+                      title="保存设备名"
+                      className="inline-flex size-6 items-center justify-center rounded bg-brand text-on-brand hover:bg-brand/90 disabled:opacity-40"
+                    >
+                      {renamingBusy ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={renamingBusy}
+                      onClick={cancelRename}
+                      title="取消"
+                      className="inline-flex size-6 items-center justify-center rounded border border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded bg-muted/80 px-2 py-0.5 text-[11px] text-foreground">
+                    <Laptop size={10.5} className="text-muted-foreground" />
+                    <span className="max-w-[160px] truncate">{meshStatus.device_name || '本机设备'}</span>
+                    <button
+                      type="button"
+                      onClick={() => startRename('__self__', meshStatus.device_name || '')}
+                      title="修改本机设备名"
+                      className="inline-flex size-4 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                    >
+                      <Pencil size={10} />
+                    </button>
+                  </span>
+                )
               )}
             </div>
             <p className="text-[11px] text-muted-foreground">
@@ -1059,9 +1176,69 @@ export function MeshGroupsPanel({
                               </span>
                               <div className="min-w-0 space-y-0.5">
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="truncate font-medium text-foreground">
-                                    {memberDisplayName(member)}
-                                  </span>
+                                  {renamingKey === `member:${group.id}:${member.node_id}` ? (
+                                    <span className="inline-flex items-center gap-1">
+                                      <input
+                                        type="text"
+                                        value={renameDraft}
+                                        maxLength={64}
+                                        autoFocus
+                                        disabled={renamingBusy}
+                                        onChange={(e) => setRenameDraft(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') void submitMemberRename(member)
+                                          if (e.key === 'Escape') cancelRename()
+                                        }}
+                                        aria-label="设备名"
+                                        placeholder="输入新设备名"
+                                        className="h-6 w-36 rounded border border-brand/50 bg-card px-2 text-xs text-foreground outline-none focus:border-brand"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={renamingBusy || !renameDraft.trim()}
+                                        onClick={() => void submitMemberRename(member)}
+                                        title="保存设备名"
+                                        className="inline-flex size-6 items-center justify-center rounded bg-brand text-on-brand hover:bg-brand/90 disabled:opacity-40"
+                                      >
+                                        {renamingBusy ? (
+                                          <Loader2 size={11} className="animate-spin" />
+                                        ) : (
+                                          <Check size={11} />
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={renamingBusy}
+                                        onClick={cancelRename}
+                                        title="取消"
+                                        className="inline-flex size-6 items-center justify-center rounded border border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex min-w-0 items-center gap-1">
+                                      <span className="truncate font-medium text-foreground">
+                                        {memberDisplayName(member)}
+                                      </span>
+                                      {(isSelf || isAccountOwnedMember) && (
+                                        <button
+                                          type="button"
+                                          disabled={renamingBusy}
+                                          onClick={() =>
+                                            startRename(
+                                              `member:${group.id}:${member.node_id}`,
+                                              memberDisplayName(member),
+                                            )
+                                          }
+                                          title="修改设备名"
+                                          className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                                        >
+                                          <Pencil size={10} />
+                                        </button>
+                                      )}
+                                    </span>
+                                  )}
                                   {member.mesh_ip && (
                                     <span className="inline-flex items-center gap-0.5">
                                       <button

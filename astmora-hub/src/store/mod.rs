@@ -19,7 +19,8 @@ use astmora_mesh::proto::{
     CreateGroupRequest, CreateGroupTaskRequest, CreateMeshGroupInviteRequest,
     CreateMeshGroupRequest, CreditLedgerEntryDto, DeviceCapabilitiesDto, DomainRouteView,
     GroupAgentView, GroupCatchupResponse, GroupEventView, GroupMemberView, GroupSummaryView,
-    GroupTaskView, GroupView, JoinRequestView, MeshGroupInviteView, MeshGroupMemberView,
+    GroupTaskView, GroupView, HubNetConfig, JoinRequestView, MeshGroupInviteView,
+    MeshGroupMemberView,
     MeshGroupRole, MeshGroupView, PairInviteMode, PostGroupEventRequest, PostGroupSummaryRequest,
     PublishRelayRequest, RelayEndpointView, ReviewGroupTaskRequest, ReviewJoinRequestBody,
     SubmitGroupTaskResultRequest, UpdateDomainRouteRequest, UpdateGroupAgentRequest,
@@ -100,6 +101,7 @@ pub struct DeviceRecord {
     pub account_id: String,
     pub name: String,
     pub mesh_ip: Option<String>,
+    pub mesh_domain: Option<String>,
     pub legacy_device_id: Option<String>,
     pub machine_id: Option<String>,
     pub os: String,
@@ -156,6 +158,27 @@ pub struct PeerGrantRecord {
     pub mode: PairInviteMode,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubmitHubStorePackageInput {
+    pub app_id: String,
+    pub version: String,
+    pub owner_account_id: String,
+    pub host_node_id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub icon: String,
+    pub tags: Vec<String>,
+    pub runtime_kind: String,
+    pub has_native_ui: bool,
+    pub permissions: astmora_mesh::proto::HubStorePackagePermissions,
+    pub min_core_version: Option<String>,
+    pub package_sha256: String,
+    pub package_size_bytes: i64,
+    pub file_rel_path: String,
+    pub changelog: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -353,6 +376,104 @@ pub trait HubStore: Send + Sync {
         &self,
         account_id: Option<&str>,
     ) -> Result<Vec<astmora_mesh::proto::CompactMeshIpChange>, StoreError>;
+
+    async fn set_device_mesh_domain(
+        &self,
+        node_id: &str,
+        raw_domain: Option<&str>,
+        owner_account_id: Option<&str>,
+        allow_reserved: bool,
+    ) -> Result<DeviceRecord, StoreError>;
+
+    async fn get_hubnet_config(
+        &self,
+        fallback: &HubNetConfig,
+    ) -> Result<HubNetConfig, StoreError>;
+
+    async fn save_hubnet_config(
+        &self,
+        cfg: &HubNetConfig,
+        now: DateTime<Utc>,
+    ) -> Result<HubNetConfig, StoreError>;
+
+    async fn resolve_hubnet_device(
+        &self,
+        domain: Option<&str>,
+        mesh_ip: Option<&str>,
+        node_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<NodeWithStatus>, StoreError>;
+
+    async fn submit_hub_market_app(
+        &self,
+        owner_account_id: &str,
+        host_node_id: &str,
+        req: &astmora_mesh::proto::SubmitHubMarketAppRequest,
+        hubnet_suffix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::HubMarketAppView, StoreError>;
+
+    async fn list_hub_market_apps(
+        &self,
+        viewer_account_id: Option<&str>,
+        include_all_statuses: bool,
+        status_filter: Option<&str>,
+        hubnet_suffix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<astmora_mesh::proto::HubMarketAppView>, StoreError>;
+
+    async fn review_hub_market_app(
+        &self,
+        app_id: &str,
+        status: &str,
+        review_note: Option<&str>,
+        hubnet_suffix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::HubMarketAppView, StoreError>;
+
+    async fn delete_hub_market_app(
+        &self,
+        app_id: &str,
+        owner_account_id: Option<&str>,
+    ) -> Result<(), StoreError>;
+
+    async fn submit_hub_store_package(
+        &self,
+        input: SubmitHubStorePackageInput,
+        now: DateTime<Utc>,
+    ) -> Result<(astmora_mesh::proto::HubStorePackageView, Option<String>), StoreError>;
+
+    async fn list_hub_store_packages(
+        &self,
+        viewer_account_id: Option<&str>,
+        include_all_statuses: bool,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<astmora_mesh::proto::HubStorePackageView>, StoreError>;
+
+    async fn get_hub_store_package_for_download(
+        &self,
+        app_id: &str,
+        version: &str,
+    ) -> Result<Option<(astmora_mesh::proto::HubStorePackageView, String)>, StoreError>;
+
+    async fn get_hub_store_package_by_id(
+        &self,
+        id: &str,
+    ) -> Result<Option<(astmora_mesh::proto::HubStorePackageView, String)>, StoreError>;
+
+    async fn review_hub_store_package(
+        &self,
+        id: &str,
+        status: &str,
+        review_note: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::HubStorePackageView, StoreError>;
+
+    async fn delete_hub_store_package(
+        &self,
+        id: &str,
+        owner_account_id: Option<&str>,
+    ) -> Result<String, StoreError>;
 
     async fn upsert_device_endpoint(
         &self,

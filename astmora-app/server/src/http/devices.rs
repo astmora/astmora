@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Request, State},
     http::StatusCode,
     Json,
 };
@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use crate::{
     config::{ConfigStore, UpsertConfigItem},
     devices::DeviceError,
-    mesh::{parse_mesh_node_id, MeshManager, MESH_DEVICE_PREFIX},
+    mesh::{
+        is_local_or_trusted_web_request, parse_mesh_node_id, MeshManager, MESH_DEVICE_PREFIX,
+    },
 };
 
 use super::{ApiError, AppState};
@@ -162,16 +164,57 @@ pub async fn get_device_status(
 
 pub async fn rename_device(
     State(state): State<AppState>,
+    Extension(mesh): Extension<MeshManager>,
     Path(id): Path<String>,
-    Json(body): Json<RenameDeviceBody>,
+    req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if parse_mesh_node_id(&id).is_some() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Mesh 节点名称由对端设备自身维护，请在对端节点设置设备名",
-        ));
+    let trusted = is_local_or_trusted_web_request(req.extensions());
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: RenameDeviceBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+
+    if let Some(node_id) = parse_mesh_node_id(&id) {
+        if !trusted {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "仅允许本机原生客户端或可信 Web 会话修改 Mesh 设备名称",
+            ));
+        }
+        let renamed = mesh
+            .rename_device(Some(node_id), &body.name)
+            .await
+            .map_err(|msg| {
+                let code = if msg.contains("403") || msg.contains("another account") {
+                    StatusCode::FORBIDDEN
+                } else if msg.contains("404") || msg.contains("not found") {
+                    StatusCode::NOT_FOUND
+                } else if msg.contains("不能为空") || msg.contains("长度") || msg.contains("控制字符") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                ApiError::new(code, msg)
+            })?;
+        let _ = state
+            .devices
+            .rename_by_mesh_node_id(&renamed.node_id, &renamed.name);
+        return Ok(Json(json!({
+            "id": id,
+            "node_id": renamed.node_id,
+            "name": renamed.name,
+            "is_self": renamed.is_self,
+            "synced_to_hub": renamed.synced_to_hub,
+        })));
     }
+
     let updated = state.devices.rename(&id, &body.name)?;
+    if trusted {
+        if let Some(ref mesh_node_id) = updated.mesh_node_id {
+            let _ = mesh.rename_device(Some(mesh_node_id), &updated.name).await;
+        }
+    }
     Ok(Json(
         serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
     ))

@@ -99,6 +99,29 @@ export function HostSpaceSwitcher({
       if (status) setMeshStatus(status)
       setMeshNodes(nodes)
 
+      if (nodes.length > 0) {
+        const nameByNodeId = new Map(
+          nodes
+            .filter((n) => n.node_id && n.name?.trim())
+            .map((n) => [n.node_id.toLowerCase(), n.name.trim()]),
+        )
+        for (const host of current) {
+          const nid =
+            host.nodeId?.toLowerCase() ||
+            (host.daemonId.toLowerCase().startsWith('mesh:')
+              ? host.daemonId.slice('mesh:'.length).toLowerCase()
+              : '')
+          const latestName = nid ? nameByNodeId.get(nid) : undefined
+          if (latestName && latestName !== host.name) {
+            saveHostProfile({
+              ...host,
+              name: latestName,
+              updatedAt: new Date().toISOString(),
+            })
+          }
+        }
+      }
+
       const directHosts = current.filter((h) => h.transport !== 'mesh' && h.endpoints.length > 0)
       await Promise.all(
         directHosts.map(async (host) => {

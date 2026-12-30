@@ -1,7 +1,7 @@
 schema_version: 1
 id: script-rpc-toolkit
 name: 脚本 RPC 工具箱（按需后端示例）
-version: 1.0.0
+version: 1.1.0
 category: engineering
 tags:
 - example
@@ -15,7 +15,7 @@ icon: wrench
 description: 开发者进阶示例
 ui:
   url: ''
-  html_entry: ui/index.html
+  ui_module: ui/entry.mjs
   title: RPC 工具箱
   icon: wrench
   open_mode: embed
@@ -50,7 +50,7 @@ contributes:
   - id: rpc-panel
     title: 工具箱
     icon: wrench
-    html_entry: ui/index.html
+    ui_module: ui/entry.mjs
     default_width: 440
     bridge_scopes:
     - rpc

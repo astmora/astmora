@@ -34,6 +34,7 @@ export type AppStoreItem = {
   tags: string[]
   description: string
   license: string
+  app_type?: 'native' | 'service' | string
   has_native_ui: boolean
   has_agent_bridge: boolean
   has_config_schema: boolean

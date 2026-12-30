@@ -2945,8 +2945,107 @@ fn is_strictly_readonly_command(bin: &str, args: &[String]) -> bool {
         // NOTE `env` as a *wrapper* is still pierced by `split_command_head` (the real binary
         // gets classified instead), so this arm only covers the bare `env` snapshot usage.
         | "ss" | "netstat" | "lsof" | "pgrep" | "env" | "printenv" | "groups" | "hostname"
-        | "vmstat" | "iostat" => {
+        | "vmstat" | "iostat" | "getcap" | "lsblk" | "lscpu" | "lspci" | "nproc" | "readelf"
+        | "strings" | "hexdump" | "xxd" | "shasum" => {
             true
+        }
+        "unzip" => {
+            args.iter().any(|a| matches!(a.as_str(), "-l" | "-Z" | "-t"))
+                && !args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-d" | "-o" | "-u" | "-f" | "-n"))
+        }
+        "tar" => {
+            let has_list = args.iter().any(|a| {
+                a == "-t"
+                    || a == "--list"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.contains('t')
+                        && !a.contains('c')
+                        && !a.contains('x')
+                        && !a.contains('r')
+                        && !a.contains('u'))
+            });
+            let has_write = args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-c" | "-x" | "-r" | "-u" | "--create" | "--extract" | "--get" | "--delete"
+                )
+            });
+            has_list && !has_write
+        }
+        "awk" | "gawk" | "mawk" => !args.iter().any(|a| {
+            let lower = a.to_ascii_lowercase();
+            lower.contains("system(")
+                || lower.contains("getline")
+                || a.contains('>')
+                || a.contains("|&")
+        }),
+        // Pure read-only HTTP GET/HEAD probe (note: `curl | sh` is already blocked as Critical).
+        "curl" => {
+            let mut is_ro = true;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(
+                    a,
+                    "-o" | "-O"
+                        | "--output"
+                        | "--remote-name"
+                        | "--remote-name-all"
+                        | "-K"
+                        | "--config"
+                        | "-c"
+                        | "--cookie-jar"
+                        | "-D"
+                        | "--dump-header"
+                        | "-d"
+                        | "--data"
+                        | "--data-raw"
+                        | "--data-binary"
+                        | "--data-urlencode"
+                        | "--json"
+                        | "-F"
+                        | "--form"
+                        | "--form-string"
+                        | "-T"
+                        | "--upload-file"
+                ) || a.starts_with("--output=")
+                    || a.starts_with("--data")
+                    || a.starts_with("--form")
+                    || a.starts_with("--config=")
+                    || (a.starts_with("-o") && a.len() > 2)
+                    || (a.starts_with("-d") && a.len() > 2)
+                    || (a.starts_with("-T") && a.len() > 2)
+                {
+                    is_ro = false;
+                    break;
+                }
+                if matches!(a, "-X" | "--request") {
+                    let method = args
+                        .get(i + 1)
+                        .map(|m| m.trim().to_ascii_uppercase())
+                        .unwrap_or_default();
+                    if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+                        is_ro = false;
+                        break;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(m) = a.strip_prefix("--request=") {
+                    if !matches!(
+                        m.trim().to_ascii_uppercase().as_str(),
+                        "GET" | "HEAD" | "OPTIONS"
+                    ) {
+                        is_ro = false;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            is_ro
         }
         "journalctl" => !args.iter().any(|a| {
             a.starts_with("--vacuum")
@@ -3984,6 +4083,26 @@ mod tests {
         ));
         assert!(!is_strictly_readonly_shell_command(
             "sed -i 's/a/b/' src/lib.rs"
+        ));
+    }
+
+    #[test]
+    fn readonly_allowlist_permits_safe_unzip_tar_awk_and_get_curl_while_blocking_mutations() {
+        assert!(is_strictly_readonly_shell_command("unzip -l /tmp/app.apk | head -n 20"));
+        assert!(is_strictly_readonly_shell_command("tar -tzf /tmp/backup.tar.gz | wc -l"));
+        assert!(is_strictly_readonly_shell_command("ss -ltnp | awk 'NR==1 || /:8000/'"));
+        assert!(is_strictly_readonly_shell_command(
+            "curl -sS -m 10 https://dl.astmora.ai/api/v1/apps/astmora/latest"
+        ));
+        assert!(is_strictly_readonly_shell_command("getcap /usr/bin/astmora"));
+        assert!(!is_strictly_readonly_shell_command("unzip /tmp/app.apk -d /tmp/out"));
+        assert!(!is_strictly_readonly_shell_command("tar -xzf /tmp/backup.tar.gz"));
+        assert!(!is_strictly_readonly_shell_command("awk 'BEGIN{system(\"rm -rf /tmp/x\")}'"));
+        assert!(!is_strictly_readonly_shell_command(
+            "curl -X POST -d '{\"a\":1}' https://example.com/api"
+        ));
+        assert!(!is_strictly_readonly_shell_command(
+            "curl -o /tmp/out.bin https://example.com/file"
         ));
     }
 }

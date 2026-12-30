@@ -971,19 +971,36 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               <RailLink
                 to="/home"
                 search={{}}
-                active={homeActive || messagesActive}
+                active={homeActive}
+                expanded={false}
+                icon={Home}
+                shortLabel="指挥台"
+                label="指挥台 · 快速发起任务与新会话"
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '指挥台', to: '/home' })
+                }
+              />
+              <RailLink
+                to="/"
+                search={{ agent: activeAgent || lastDesktopAgent, window: '' }}
+                active={messagesActive}
                 expanded={false}
                 icon={MessageSquare}
-                shortLabel="对话与协作"
+                shortLabel="消息"
                 label={
                   totalMessagesUnread > 0
-                    ? `对话与协作（${totalMessagesUnread} 条未读）`
-                    : '对话与协作 · 新建会话与群聊'
+                    ? `消息工作台（${totalMessagesUnread} 条未读）`
+                    : '消息工作台 · 智能体、群聊与服务通知'
                 }
                 dot={anyRunning ? 'running' : undefined}
                 badge={totalMessagesUnread}
+                onClick={() => ensureMessagesRoster()}
                 onContextMenu={(e) =>
-                  openBuiltinContextMenu(e, { label: '对话与协作', to: '/home' })
+                  openBuiltinContextMenu(e, {
+                    label: '消息工作台',
+                    to: '/',
+                    search: { agent: activeAgent || lastDesktopAgent, window: '' },
+                  })
                 }
               />
               <RailLink
@@ -1091,7 +1108,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="right" sideOffset={8}>
-                  更多（通讯录 · 文件 · 数字世界 · 凭证 · 经典消息页）
+                  更多（通讯录 · 文件 · 数字世界 · 凭证）
                 </TooltipContent>
               </Tooltip>
             </>
@@ -1192,15 +1209,6 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                 { id: 'files', label: '文件管理', icon: Folder, go: () => void navigate({ to: '/files', search: { path: '', client: fileClient } }) },
                 { id: 'world', label: '数字世界', icon: Globe, go: () => void navigate({ to: '/world' }) },
                 { id: 'credentials', label: '凭证管理', icon: KeyRound, go: () => void navigate({ to: '/credentials' }) },
-                {
-                  id: 'classic-messages',
-                  label: '经典消息工作台',
-                  icon: MessageSquare,
-                  go: () => {
-                    ensureMessagesRoster()
-                    void navigate({ to: '/', search: { agent: activeAgent || lastDesktopAgent, window: '' } })
-                  },
-                },
               ] as const
             ).map((entry) => {
               const Icon = entry.icon

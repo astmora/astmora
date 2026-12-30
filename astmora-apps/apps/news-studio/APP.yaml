@@ -1,0 +1,132 @@
+schema_version: 1
+id: news-studio
+name: 情报资讯台 (战情大屏 · 实体图谱 · 板块矩阵 · 雷达 · AI 简报)
+version: 3.6.0
+category: intelligence
+tags:
+- news
+- rss
+- feed
+- brief
+- radar
+- hot-trends
+- intelligence
+- rsshub
+- opml
+- readability
+- sqlite
+license: Apache-2.0
+authors:
+- astmora-official
+icon: compass
+description: 旗舰级 AI-Native 全球战略情报与战情指挥工作台（纯单文件零依赖 Node.js + 内置 SQLite WAL/FTS5，免编译一键即用）：内置沉浸式全球战情指挥大屏（多时区实时时钟 + 实时增量推送）、8 大战略板块情绪热力矩阵、实体情报关系图谱与情绪档案、Ground News 风格多视角光谱与报道盲区雷达、复合战情预警与飞书/钉钉/企微/Telegram Webhook 外推、任意网址 RSS 自动嗅探、Ctrl+K 全局 Omnibar 命令面板、arXiv 论文速读与 GitHub Releases 一键订阅、12 项全球实时行情、高清世界地缘态势图、7 天专题追踪与 24h 脉搏、每日定时早晚报与口语播客电台、研究档案包导出（YAML Frontmatter）及多篇情报篮子 AI 交叉对比，支持代理及 Astmora Mesh 出口。
+ui:
+  url: ''
+  ui_module: ui/entry.mjs
+  title: 情报资讯台
+  icon: compass
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: '#16774e'
+  bridge_scopes:
+  - rpc
+  - storage
+  - mesh:read
+  - chat:compose
+  - ui:statusbar
+  - events:emit
+contributes:
+  commands:
+  - id: open-news-studio
+    title: 打开情报资讯台 (热榜 · RSS · 雷达 · AI 简报)
+    category: 情报与资讯
+    description: 进入全屏 AI 情报资讯工作台（实时热榜、跨源热点聚类、三栏沉浸阅读、主题雷达与每日简报）
+    icon: compass
+    action:
+      type: open_ui
+  - id: open-news-panel
+    title: 在右侧工作台打开情报资讯台
+    category: 情报与资讯
+    description: 边和智能体对话边浏览实时热榜、全文阅读与 AI 情报简报
+    icon: compass
+    action:
+      type: open_panel
+      target: news-studio
+  slash_commands:
+  - name: news
+    title: AI 情报与资讯助手
+    description: 让智能体通过 `astmora app call news-studio` 查今日热点、搜历史库、加订阅或解读资讯
+    arg_hint: <想了解的热点、关键词或订阅需求>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 news-studio 的 SKILL.md，通过 `astmora app call news-studio <method>`（优先 `news_overview` / `news_search` / `news_list_items`）处理以下情报与资讯需求：{{args}}
+  - name: brief
+    title: 生成 AI 每日/专题情报简报
+    description: 让智能体汇总近 24 小时跨源热点与高信号雷达，撰写出稿并持久化到简报中心
+    arg_hint: '[可选：专题领域或时间窗口，如 AI / 安全 / 48h]'
+    action:
+      type: run_prompt
+      prompt: 请先阅读 news-studio 的 SKILL.md，调用 `news_overview` 与 `news_list_items` 收集最新热点与高信号条目，结合用户要求（{{args}}）撰写高信噪比结构化简报（附原始链接），完成后务必调用 `news_save_brief` 写入简报中心。
+  - name: radar
+    title: 配置或巡检情报主题雷达
+    description: 让智能体创建、调整情报监控雷达关键词，或汇报近期高信号预警
+    arg_hint: <想盯紧的主题、竞品、技术栈或漏洞关键词>
+    action:
+      type: run_prompt
+      prompt: 请通过 `astmora app call news-studio` 的 `news_list_radars` / `news_upsert_radar` / `news_list_items` 处理以下情报雷达需求：{{args}}
+  workbench_panels:
+  - id: news-studio
+    title: 情报资讯台
+    icon: compass
+    ui_module: ui/entry.mjs
+    default_width: 680
+    bridge_scopes:
+    - rpc
+    - storage
+    - mesh:read
+    - chat:compose
+    - ui:statusbar
+    - events:emit
+  status_bar:
+  - id: news-quick
+    side: right
+    priority: 76
+    label: 情报资讯台
+    title: 在右侧打开情报资讯台（热榜 / RSS / 雷达 / 简报）
+    tone: default
+    command: open-news-panel
+  composer_actions:
+  - id: news-panel
+    label: 情报
+    title: 打开右侧情报资讯台协作
+    icon: compass
+    command: open-news-panel
+runtime:
+  kind: http_service
+  command: node
+  args:
+  - scripts/server.mjs
+  - --port
+  - ${PORT}
+  - --data-dir
+  - ${DATA_DIR}
+  health_path: /health
+  rpc_path: /rpc
+  auto_start: true
+  timeout_secs: 25
+agent:
+  guide: SKILL.md
+  cli:
+    name: news-studio
+    summary: astmora app call news-studio <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  network_domains:
+  - '*'
+  filesystem_write: plugin_data_only
+  exec_scripts: true
+compatibility:
+  min_core_version: 0.1.0

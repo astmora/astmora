@@ -86,6 +86,16 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     plugins: [],
   },
   {
+    id: 'chief-intel-officer',
+    name: '首席资讯官',
+    category: 'data',
+    description: '深度绑定情报资讯台（news-studio）的 24×7 战情值班官与情报总编：自动巡检热榜、8 大战略板块热力、实体图谱、12 项行情与报道盲区，定时撰写双语研判早晚报并回写简报中心。',
+    persona: 'skeptic_auditor',
+    workflow: 'probe_verify_report',
+    trigger: 'proactive_pulse',
+    plugins: ['news-studio'],
+  },
+  {
     id: 'office-specialist',
     name: '办公与文档专家',
     category: 'office',
@@ -681,7 +691,8 @@ export function DeviceEngineSelector({
           <div className="space-y-1">
             <Select value={selectedModel}
             onChange={(event) => onSelectedModelChange(event.target.value)}
-            className={selectClassName}><option value="">中心默认 API 模型</option>
+            className={selectClassName}><option value="auto">自动（JEV 智能决策 · 推荐）</option>
+            <option value="">中心默认 API 模型</option>
             {(modelsQuery.data ?? []).map((m) => (
               <option key={m} value={m}>
                 {m}

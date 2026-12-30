@@ -172,6 +172,13 @@
     border: 1px solid var(--border); border-radius: var(--radius); padding: 28px;
   }
   .section-box { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
+  .user-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 4px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); font-size: 12px; }
+  .user-avatar { width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 600; font-size: 11px; display: inline-flex; align-items: center; justify-content: center; overflow: hidden; flex-shrink: 0; }
+  .user-avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .live-dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; display: inline-block; box-shadow: 0 0 0 3px rgba(16,185,129,.2); }
+  .live-dot.off { background: #9ca3af; box-shadow: none; }
+  .chip-active { background: var(--accent) !important; color: #fff !important; border-color: var(--accent) !important; }
+  .member-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
 </style>
 </head>
 <body>
@@ -182,9 +189,14 @@
       <span>Astmora 项目管理</span>
     </div>
     <select id="projectSelect" title="切换项目" style="min-width:190px;"></select>
-    <button onclick="openProjectModal()">+ 新建项目</button>
+    <button id="newProjectBtn" onclick="openProjectModal()">+ 新建项目</button>
     <div class="spacer"></div>
-    <button class="primary" onclick="openNewItemModal()">+ 新建工作项</button>
+    <span id="liveStatus" style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);" title="实时多人协同同步状态">
+      <span class="live-dot off" id="liveDot"></span><span id="liveText">连接中</span>
+    </span>
+    <button id="membersBtn" onclick="openMembersModal()" title="查看协作团队成员与角色权限">成员 (0)</button>
+    <div id="userPill" class="user-pill" title="已通过 Astmora 账号自动免登"></div>
+    <button id="newItemBtn" class="primary" onclick="openNewItemModal()">+ 新建工作项</button>
     <button onclick="loadAll()" title="刷新数据">刷新</button>
     <button onclick="toggleTheme()" id="themeBtn" title="切换浅色/深色主题">主题</button>
   </header>
@@ -217,7 +229,9 @@
     <select id="filterMilestone" onchange="renderActiveView()">
       <option value="">全部里程碑</option>
     </select>
-    <input id="filterAssignee" placeholder="按负责人筛选..." oninput="renderActiveView()" style="width:140px;" />
+    <input id="filterAssignee" list="memberSuggestions" placeholder="按负责人筛选..." oninput="renderActiveView()" style="width:140px;" />
+    <button id="onlyMineBtn" onclick="toggleOnlyMine()" title="只看指派给我的工作项">指派给我</button>
+    <datalist id="memberSuggestions"></datalist>
     <div class="spacer"></div>
     <span id="statusSummary" style="color:var(--muted);font-size:12px;"></span>
   </div>
@@ -265,10 +279,18 @@ let state = {
   milestones: [],
   testCases: [],
   summary: null,
+  me: null,
+  canWrite: true,
+  canAdmin: true,
+  members: [],
+  onlyMine: false,
   view: 'kanban',
   drawerItemId: null,
   token: sessionStorage.getItem('astmora_pm_token') || ''
 };
+
+const ROLE_LABELS = { admin: '管理员', member: '协作成员', viewer: '只读访客' };
+const RELATION_LABELS = { owner: '宿主机', mesh_group: '同组', hubnet: '全局私网' };
 
 function initTheme() {
   const qs = new URLSearchParams(location.search);
@@ -287,6 +309,7 @@ function applyTheme(t) {
   document.documentElement.setAttribute('data-theme', t);
   document.documentElement.style.colorScheme = t === 'dark' ? 'dark' : 'light';
   localStorage.setItem('astmora_pm_theme', t);
+  const btn = document.getElementById('themeBtn');
   if (btn) btn.textContent = t === 'dark' ? '浅色主题' : '深色主题';
 }
 
@@ -352,9 +375,138 @@ function saveAuthToken() {
   loadAll();
 }
 
+function renderIdentityBar() {
+  const pill = document.getElementById('userPill');
+  const mBtn = document.getElementById('membersBtn');
+  const newItemBtn = document.getElementById('newItemBtn');
+  const newProjBtn = document.getElementById('newProjectBtn');
+  if (mBtn) mBtn.textContent = `成员 (${state.members.length})`;
+  if (newItemBtn) newItemBtn.style.display = state.canWrite ? '' : 'none';
+  if (newProjBtn) newProjBtn.style.display = state.canWrite ? '' : 'none';
+  if (!pill) return;
+  if (!state.me) {
+    pill.innerHTML = '';
+    return;
+  }
+  const u = state.me;
+  const label = u.display_name || u.handle || '用户';
+  const initial = label.slice(0, 1).toUpperCase();
+  const avatarHtml = u.avatar_url
+    ? `<span class="user-avatar"><img src="${esc(u.avatar_url)}" alt="${esc(initial)}" /></span>`
+    : `<span class="user-avatar">${esc(initial)}</span>`;
+  const roleLabel = ROLE_LABELS[u.role] || u.role;
+  pill.innerHTML = `${avatarHtml}<span>${esc(label)}</span><span class="badge">${esc(roleLabel)}</span>`;
+  const dl = document.getElementById('memberSuggestions');
+  if (dl) {
+    dl.innerHTML = state.members.map(m =>
+      `<option value="${esc(m.handle)}">${esc(m.display_name || m.handle)} (@${esc(m.handle)})</option>`
+    ).join('');
+  }
+}
+
+function toggleOnlyMine() {
+  state.onlyMine = !state.onlyMine;
+  const btn = document.getElementById('onlyMineBtn');
+  if (btn) btn.classList.toggle('chip-active', state.onlyMine);
+  renderActiveView();
+}
+
+function openMembersModal() {
+  const rows = state.members.map(m => {
+    const initial = (m.display_name || m.handle || '?').slice(0, 1).toUpperCase();
+    const rel = RELATION_LABELS[m.relation] || m.relation;
+    const isOwner = m.relation === 'owner';
+    const roleControl = state.canAdmin && !isOwner
+      ? `<select onchange="changeMemberRole('${esc(m.id)}', this.value)" style="height:28px;font-size:12px;">
+           <option value="admin" ${m.role === 'admin' ? 'selected' : ''}>管理员</option>
+           <option value="member" ${m.role === 'member' ? 'selected' : ''}>协作成员</option>
+           <option value="viewer" ${m.role === 'viewer' ? 'selected' : ''}>只读访客</option>
+         </select>`
+      : `<span class="badge">${esc(ROLE_LABELS[m.role] || m.role)}</span>`;
+    return `
+      <div class="member-row">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+          <span class="user-avatar">${m.avatar_url ? `<img src="${esc(m.avatar_url)}" />` : esc(initial)}</span>
+          <div style="min-width:0;">
+            <div style="font-weight:600;font-size:13px;">${esc(m.display_name || m.handle)} <span style="color:var(--muted);font-weight:400;">@${esc(m.handle)}</span></div>
+            <div style="font-size:11px;color:var(--muted);">${esc(rel)}${m.last_device ? ' · ' + esc(m.last_device) : ''} · 最近活跃 ${esc((m.last_seen_at || '').slice(0, 16).replace('T', ' '))}</div>
+          </div>
+        </div>
+        ${roleControl}
+      </div>`;
+  }).join('') || '<p style="color:var(--muted);font-size:12px;margin:0;">暂无已加入的 Astmora 成员，其他同事打开本应用私网域名后将自动免登加入。</p>';
+  openModal(`
+    <h3 style="margin:0;">协作团队成员（Astmora 免登 SSO）</h3>
+    <p style="margin:0;font-size:12px;color:var(--muted);">通过 Astmora 私网域名访问的成员会自动同步账号身份，无需注册或输入密码。</p>
+    <div style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto;">${rows}</div>
+    <div style="display:flex;justify-content:flex-end;">
+      <button onclick="closeModal()">关闭</button>
+    </div>
+  `);
+}
+
+async function changeMemberRole(userId, role) {
+  try {
+    await api(`/api/members/${encodeURIComponent(userId)}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role })
+    });
+    toast('已更新成员角色权限');
+    await loadIdentity();
+    openMembersModal();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function loadIdentity() {
+  try {
+    const [meRes, memRes] = await Promise.all([
+      api('/api/me'),
+      api('/api/members').catch(() => ({ members: [] }))
+    ]);
+    state.me = meRes.user || null;
+    state.canWrite = meRes.can_write !== false;
+    state.canAdmin = meRes.can_admin !== false;
+    state.members = memRes.members || [];
+    renderIdentityBar();
+  } catch (_) {}
+}
+
+let __sseSource = null;
+let __sseReloadTimer = null;
+function connectLiveEvents() {
+  if (typeof EventSource === 'undefined') return;
+  try {
+    if (__sseSource) __sseSource.close();
+    const url = resolveApiPath('/api/events');
+    const es = new EventSource(url);
+    __sseSource = es;
+    const setLive = (ok) => {
+      const dot = document.getElementById('liveDot');
+      const txt = document.getElementById('liveText');
+      if (dot) dot.classList.toggle('off', !ok);
+      if (txt) txt.textContent = ok ? '实时协同' : '重连中';
+    };
+    es.addEventListener('connected', () => setLive(true));
+    es.onopen = () => setLive(true);
+    es.onerror = () => setLive(false);
+    es.addEventListener('change', () => {
+      clearTimeout(__sseReloadTimer);
+      __sseReloadTimer = setTimeout(() => {
+        void loadIdentity();
+        void loadAll();
+      }, 350);
+    });
+  } catch (_) {}
+}
+
 async function loadAll() {
   try {
-    const pData = await api('/api/projects');
+    const [pData] = await Promise.all([
+      api('/api/projects'),
+      state.me ? Promise.resolve() : loadIdentity()
+    ]);
     state.projects = pData.projects || [];
     if (!state.projects.some(p => p.id === state.activeProjectId)) {
       state.activeProjectId = state.projects[0]?.id || '';
@@ -429,6 +581,12 @@ function filteredItems() {
     if (pr && it.priority !== pr) return false;
     if (kd && it.kind !== kd) return false;
     if (ms && it.milestone_id !== ms) return false;
+    if (state.onlyMine && state.me) {
+      const a = (it.assignee || '').trim().toLowerCase();
+      const myH = (state.me.handle || '').trim().toLowerCase();
+      const myN = (state.me.display_name || '').trim().toLowerCase();
+      if (!a || (a !== myH && a !== myN)) return false;
+    }
     if (asg && !(it.assignee || '').toLowerCase().includes(asg)) return false;
     if (q) {
       const hay = `${it.seq_key} ${it.title} ${it.description} ${(it.labels || []).join(' ')}`.toLowerCase();
@@ -801,7 +959,8 @@ async function openDrawer(itemId, keepScroll = false) {
         <div class="field"><label>类型</label>
           <select id="eKind">${Object.keys(KIND_LABELS).map(k => `<option value="${k}" ${k === it.kind ? 'selected' : ''}>${KIND_LABELS[k]}</option>`).join('')}</select>
         </div>
-        <div class="field"><label>负责人</label><input id="eAssignee" value="${esc(it.assignee)}" placeholder="如 agent-backend" /></div>
+        <div class="field"><label>负责人 ${state.me ? `<a href="javascript:void(0)" onclick="document.getElementById('eAssignee').value='${esc(state.me.handle)}'" style="color:var(--accent);margin-left:6px;text-decoration:none;font-size:11px;">指派给我</a>` : ''}</label><input id="eAssignee" list="memberSuggestions" value="${esc(it.assignee)}" placeholder="选择团队成员或输入 handle" /></div>
+        <div class="field"><label>创建人</label><input value="${esc(it.reporter || '-')}" disabled style="opacity:0.7;" /></div>
         <div class="field"><label>里程碑</label><select id="eMilestone">${msOpts}</select></div>
         <div class="field"><label>预估工时 (h)</label><input id="eHours" type="number" step="0.5" value="${it.estimate_hours ?? ''}" /></div>
         <div class="field"><label>开始日期</label><input id="eStart" type="date" value="${esc(it.start_date || '')}" /></div>
@@ -809,11 +968,11 @@ async function openDrawer(itemId, keepScroll = false) {
       </div>
       <div class="field"><label>标签 (逗号分隔)</label><input id="eLabels" value="${esc((it.labels || []).join(', '))}" /></div>
       <div class="field"><label>详细描述</label><textarea id="eDesc" rows="4">${esc(it.description)}</textarea></div>
-      <div style="display:flex;justify-content:flex-end;">
+      ${state.canWrite ? `<div style="display:flex;justify-content:flex-end;">
         <button class="primary" onclick="saveDrawerItem()">保存修改</button>
-      </div>
+      </div>` : `<div style="font-size:11.5px;color:var(--muted);">当前为只读访客角色，仅可查看内容。</div>`}
 
-      <div class="section-box">
+      ${state.canAdmin ? `<div class="section-box">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong>🤖 派发给 Astmora AI Agent</strong>
           ${it.linked_job_id ? `<span class="badge pill-passed">已关联 Job: ${esc(it.linked_job_id)}</span>` : ''}
@@ -823,7 +982,7 @@ async function openDrawer(itemId, keepScroll = false) {
           <div class="field"><label>额外指令 (可选)</label><input id="dAgentPrompt" placeholder="补充执行上下文..." /></div>
         </div>
         <button class="primary" onclick="dispatchItem('${esc(it.id)}')">发送任务到 Astmora 队列</button>
-      </div>
+      </div>` : ''}
 
       <div class="section-box">
         <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -849,9 +1008,20 @@ async function openDrawer(itemId, keepScroll = false) {
               <div style="margin-top:4px;white-space:pre-wrap;">${esc(c.body)}</div>
             </div>`).join('') || '<span style="color:var(--muted);font-size:12px;">暂无评论</span>'}
         </div>
-        <div style="display:flex;gap:8px;margin-top:4px;">
-          <input id="cBody" placeholder="输入评论或评审意见..." style="flex:1;" />
+        ${state.canWrite ? `<div style="display:flex;gap:8px;margin-top:4px;">
+          <input id="cBody" placeholder="${state.me ? `以 ${esc(state.me.display_name || state.me.handle)} 身份发表评论...` : '输入评论或评审意见...'}" style="flex:1;" />
           <button class="primary" onclick="submitComment('${esc(it.id)}')">发送</button>
+        </div>` : ''}
+      </div>
+
+      <div class="section-box">
+        <strong>协同动态 (${(detail.activities || []).length})</strong>
+        <div style="display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--muted);">
+          ${(detail.activities || []).slice(0, 8).map(a => `
+            <div style="display:flex;justify-content:space-between;gap:8px;">
+              <span><strong>${esc(a.actor)}</strong> ${esc(a.action)}${a.detail ? ' · ' + esc(a.detail) : ''}</span>
+              <span>${esc((a.created_at || '').slice(5, 16).replace('T', ' '))}</span>
+            </div>`).join('') || '<span>暂无记录</span>'}
         </div>
       </div>
     `;
@@ -977,7 +1147,7 @@ function openNewItemModal(defaultStatus = 'todo') {
       <div class="field"><label>类型</label><select id="niKind"><option value="task">任务</option><option value="story">需求</option><option value="bug">缺陷</option><option value="epic">史诗</option></select></div>
       <div class="field"><label>状态</label><select id="niStatus">${BOARD_STATUSES.map(s => `<option value="${s}" ${s === defaultStatus ? 'selected' : ''}>${STATUS_LABELS[s]}</option>`).join('')}</select></div>
       <div class="field"><label>优先级</label><select id="niPriority"><option value="p0">P0</option><option value="p1">P1</option><option value="p2" selected>P2</option><option value="p3">P3</option></select></div>
-      <div class="field"><label>负责人</label><input id="niAssignee" placeholder="如 agent-dev" /></div>
+      <div class="field"><label>负责人 ${state.me ? `<a href="javascript:void(0)" onclick="document.getElementById('niAssignee').value='${esc(state.me.handle)}'" style="color:var(--accent);margin-left:6px;text-decoration:none;font-size:11px;">指派给我</a>` : ''}</label><input id="niAssignee" list="memberSuggestions" placeholder="选择成员或输入 handle" /></div>
       <div class="field"><label>里程碑</label><select id="niMilestone">${msOpts}</select></div>
       <div class="field"><label>截止日期</label><input id="niDue" type="date" /></div>
     </div>
@@ -1085,7 +1255,9 @@ async function seedDemo() {
 }
 
 initTheme();
+loadIdentity();
 loadAll();
+connectLiveEvents();
 </script>
 </body>
 </html>

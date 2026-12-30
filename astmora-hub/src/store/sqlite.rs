@@ -25,7 +25,8 @@ use super::{
     AccountRecord, AdminAccountView, AdminAuditLogView, AdminControlSessionView, AdminDeviceView,
     AdminRelayView, CreateAccountProfileInput, DeviceEndpointRecord, DeviceRecord,
     EnrollDeviceInput, HubStore, NodeWithStatus, OAuthUpsertAccountInput, PeerGrantRecord,
-    RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError, UpsertDeviceInput,
+    RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError,
+    SubmitHubStorePackageInput, UpsertDeviceInput,
 };
 
 const HUB_SCHEMA_USER_VERSION: i64 = 1;
@@ -210,11 +211,100 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         conn.execute("ALTER TABLE devices ADD COLUMN mesh_ip TEXT", [])
             .map_err(map_sqlite_err)?;
     }
+    if !dcols.iter().any(|c| c == "mesh_domain") {
+        conn.execute("ALTER TABLE devices ADD COLUMN mesh_domain TEXT", [])
+            .map_err(map_sqlite_err)?;
+    }
+    if !dcols.iter().any(|c| c == "name_customized") {
+        conn.execute(
+            "ALTER TABLE devices ADD COLUMN name_customized INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_devices_machine_id ON devices(machine_id)",
         [],
     )
     .map_err(map_sqlite_err)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hub_market_apps (
+            id TEXT PRIMARY KEY,
+            owner_account_id TEXT NOT NULL,
+            host_node_id TEXT NOT NULL,
+            plugin_id TEXT NOT NULL,
+            subdomain TEXT NOT NULL,
+            port INTEGER NOT NULL DEFAULT 80,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'general',
+            icon TEXT NOT NULL DEFAULT 'globe',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            access_mode TEXT NOT NULL DEFAULT 'open',
+            default_role TEXT NOT NULL DEFAULT 'member',
+            review_account TEXT,
+            review_instructions TEXT,
+            review_status TEXT NOT NULL DEFAULT 'pending',
+            review_note TEXT,
+            reviewed_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(host_node_id, plugin_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_hub_market_apps_status ON hub_market_apps(review_status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hub_market_apps_owner ON hub_market_apps(owner_account_id);
+        CREATE TABLE IF NOT EXISTS hub_store_packages (
+            id TEXT PRIMARY KEY,
+            app_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            owner_account_id TEXT NOT NULL,
+            host_node_id TEXT,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'general',
+            icon TEXT NOT NULL DEFAULT 'box',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            runtime_kind TEXT NOT NULL DEFAULT 'frontend_only',
+            has_native_ui INTEGER NOT NULL DEFAULT 0,
+            permissions_json TEXT NOT NULL DEFAULT '{}',
+            min_core_version TEXT,
+            package_sha256 TEXT NOT NULL,
+            package_size_bytes INTEGER NOT NULL,
+            file_rel_path TEXT NOT NULL,
+            changelog TEXT NOT NULL DEFAULT '',
+            review_status TEXT NOT NULL DEFAULT 'pending',
+            review_note TEXT,
+            reviewed_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(app_id, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_hub_store_packages_status ON hub_store_packages(review_status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hub_store_packages_app ON hub_store_packages(app_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hub_store_packages_owner ON hub_store_packages(owner_account_id);",
+    )
+    .map_err(map_sqlite_err)?;
+    {
+        let mut mstmt = conn
+            .prepare("PRAGMA table_info(hub_market_apps)")
+            .map_err(map_sqlite_err)?;
+        let mcols: Vec<String> = mstmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+        if !mcols.iter().any(|c| c == "review_account") {
+            conn.execute("ALTER TABLE hub_market_apps ADD COLUMN review_account TEXT", [])
+                .map_err(map_sqlite_err)?;
+        }
+        if !mcols.iter().any(|c| c == "review_instructions") {
+            conn.execute(
+                "ALTER TABLE hub_market_apps ADD COLUMN review_instructions TEXT",
+                [],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+    }
     conn.execute(
         "UPDATE devices SET mesh_ip = NULL WHERE revoked_at IS NOT NULL AND mesh_ip IS NOT NULL",
         [],
@@ -223,6 +313,12 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_mesh_ip
          ON devices(mesh_ip) WHERE mesh_ip IS NOT NULL",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_mesh_domain
+         ON devices(mesh_domain) WHERE mesh_domain IS NOT NULL",
         [],
     )
     .map_err(map_sqlite_err)?;
@@ -733,11 +829,13 @@ pub(super) fn read_device_row(row: &rusqlite::Row<'_>) -> Result<DeviceRecord, r
     let last_seen_raw: String = row.get(10)?;
     let machine_id: Option<String> = row.get(11)?;
     let mesh_ip: Option<String> = row.get(12)?;
+    let mesh_domain: Option<String> = row.get("mesh_domain").unwrap_or(None);
     Ok(DeviceRecord {
         node_id: row.get(0)?,
         account_id: row.get(1)?,
         name: row.get(2)?,
         mesh_ip,
+        mesh_domain,
         legacy_device_id: row.get(3)?,
         machine_id,
         os: row.get(4)?,
@@ -785,7 +883,7 @@ fn update_existing_device_sync(
 ) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE devices
-         SET name = ?2,
+         SET name = CASE WHEN name_customized = 1 THEN name ELSE ?2 END,
              legacy_device_id = COALESCE(?3, legacy_device_id),
              machine_id = COALESCE(?4, machine_id),
              os = ?5,
@@ -993,7 +1091,8 @@ fn supersede_offline_same_machine_devices_tx(
 fn fetch_device_sync(conn: &Connection, node_id: &str) -> Result<Option<DeviceRecord>, StoreError> {
     conn.query_row(
         "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
-                capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip,
+                mesh_domain
          FROM devices WHERE node_id = ?1",
         params![node_id],
         read_device_row,
@@ -2096,7 +2195,7 @@ impl HubStore for SqliteHubStore {
                             d.app_version, d.capabilities_json, d.revoked_at, d.created_at,
                             d.last_seen_at, d.machine_id, d.mesh_ip,
                             CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online,
-                            e.direct_addrs_json, e.relay_url
+                            e.direct_addrs_json, e.relay_url, d.mesh_domain
                      FROM devices d
                      LEFT JOIN device_endpoints e ON e.node_id = d.node_id
                      WHERE d.account_id = ?1 AND d.revoked_at IS NULL
@@ -2139,18 +2238,42 @@ impl HubStore for SqliteHubStore {
             if existing.revoked_at.is_some() {
                 return Err(StoreError::Forbidden("device is revoked".into()));
             }
-            let next_name = name
-                .map(|s| s.trim().chars().take(64).collect::<String>())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(existing.name);
+            let explicit_name = match name {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(StoreError::InvalidInput("device name is empty".into()));
+                    }
+                    if trimmed.chars().count() > 64 {
+                        return Err(StoreError::InvalidInput(
+                            "device name exceeds 64 characters".into(),
+                        ));
+                    }
+                    if trimmed.chars().any(char::is_control) {
+                        return Err(StoreError::InvalidInput(
+                            "device name contains control characters".into(),
+                        ));
+                    }
+                    Some(trimmed.to_owned())
+                }
+                None => None,
+            };
             let next_caps = capabilities.unwrap_or(existing.capabilities);
             let caps_json =
                 serde_json::to_string(&next_caps).unwrap_or_else(|_| "{}".into());
-            conn.execute(
-                "UPDATE devices SET name = ?2, capabilities_json = ?3 WHERE node_id = ?1",
-                params![node_id, next_name, caps_json],
-            )
-            .map_err(map_sqlite_err)?;
+            if let Some(next_name) = explicit_name {
+                conn.execute(
+                    "UPDATE devices SET name = ?2, name_customized = 1, capabilities_json = ?3 WHERE node_id = ?1",
+                    params![node_id, next_name, caps_json],
+                )
+                .map_err(map_sqlite_err)?;
+            } else {
+                conn.execute(
+                    "UPDATE devices SET capabilities_json = ?2 WHERE node_id = ?1",
+                    params![node_id, caps_json],
+                )
+                .map_err(map_sqlite_err)?;
+            }
             fetch_device_sync(conn, &node_id)?
                 .ok_or_else(|| StoreError::NotFound("device not found".into()))
         })
@@ -2227,7 +2350,8 @@ impl HubStore for SqliteHubStore {
             let target = tx
                 .query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
-                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip,
+                            mesh_domain
                      FROM devices WHERE node_id = ?1",
                     params![node_id],
                     read_device_row,
@@ -2262,7 +2386,8 @@ impl HubStore for SqliteHubStore {
             let occupant = tx
                 .query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
-                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip,
+                            mesh_domain
                      FROM devices WHERE mesh_ip = ?1 AND node_id != ?2 AND revoked_at IS NULL",
                     params![target_ip, node_id],
                     read_device_row,
@@ -2319,7 +2444,8 @@ impl HubStore for SqliteHubStore {
             let updated = tx
                 .query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
-                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip,
+                            mesh_domain
                      FROM devices WHERE node_id = ?1",
                     params![node_id],
                     read_device_row,
@@ -2328,7 +2454,8 @@ impl HubStore for SqliteHubStore {
             let swapped_dev = if let Some(ref sid) = swapped_node_id {
                 tx.query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
-                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip,
+                            mesh_domain
                      FROM devices WHERE node_id = ?1",
                     params![sid],
                     read_device_row,
@@ -2461,6 +2588,832 @@ impl HubStore for SqliteHubStore {
 
             tx.commit().map_err(map_sqlite_err)?;
             Ok(changes)
+        })
+        .await
+    }
+
+    async fn set_device_mesh_domain(
+        &self,
+        node_id: &str,
+        raw_domain: Option<&str>,
+        owner_account_id: Option<&str>,
+        allow_reserved: bool,
+    ) -> Result<DeviceRecord, StoreError> {
+        let normalized = match raw_domain.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                astmora_mesh::proto::validate_domain_slug(raw, allow_reserved)
+                    .map_err(StoreError::InvalidInput)?,
+            ),
+            None => None,
+        };
+        let node_id = node_id.trim().to_owned();
+        let owner_filter = owner_account_id.map(str::to_owned);
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let target = tx
+                .query_row(
+                    "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip,
+                            mesh_domain
+                     FROM devices WHERE node_id = ?1",
+                    params![node_id],
+                    read_device_row,
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .ok_or_else(|| StoreError::NotFound("device not found".into()))?;
+
+            if target.revoked_at.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "已吊销设备无法修改私网域名，请先恢复设备".into(),
+                ));
+            }
+            if let Some(ref owner) = owner_filter {
+                if &target.account_id != owner {
+                    return Err(StoreError::Forbidden(
+                        "无权修改其他账号设备的私网域名".into(),
+                    ));
+                }
+            }
+            if target.mesh_domain == normalized {
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(target);
+            }
+            if let Some(ref slug) = normalized {
+                // Release any revoked device holding the same slug.
+                tx.execute(
+                    "UPDATE devices SET mesh_domain = NULL WHERE mesh_domain = ?1 AND revoked_at IS NOT NULL",
+                    params![slug],
+                )
+                .map_err(map_sqlite_err)?;
+                let conflict: Option<String> = tx
+                    .query_row(
+                        "SELECT name FROM devices WHERE mesh_domain = ?1 AND node_id != ?2 AND revoked_at IS NULL",
+                        params![slug, node_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if let Some(holder_name) = conflict {
+                    return Err(StoreError::Conflict(format!(
+                        "私网域名 '{slug}' 已被设备「{holder_name}」占用，请换一个名称"
+                    )));
+                }
+            }
+            tx.execute(
+                "UPDATE devices SET mesh_domain = ?2 WHERE node_id = ?1",
+                params![node_id, normalized],
+            )
+            .map_err(map_sqlite_err)?;
+            let updated = tx
+                .query_row(
+                    "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip,
+                            mesh_domain
+                     FROM devices WHERE node_id = ?1",
+                    params![node_id],
+                    read_device_row,
+                )
+                .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    async fn get_hubnet_config(
+        &self,
+        fallback: &astmora_mesh::proto::HubNetConfig,
+    ) -> Result<astmora_mesh::proto::HubNetConfig, StoreError> {
+        let fb = fallback.clone();
+        self.run(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM hub_settings WHERE key = 'hubnet_config'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            match raw {
+                Some(s) => serde_json::from_str(&s).or(Ok(fb)),
+                None => Ok(fb),
+            }
+        })
+        .await
+    }
+
+    async fn save_hubnet_config(
+        &self,
+        cfg: &astmora_mesh::proto::HubNetConfig,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::HubNetConfig, StoreError> {
+        let suffix = astmora_mesh::proto::validate_hubnet_domain_suffix(&cfg.domain_suffix)
+            .map_err(StoreError::InvalidInput)?;
+        let saved = astmora_mesh::proto::HubNetConfig {
+            enabled: cfg.enabled,
+            domain_suffix: suffix,
+            allow_self_claim_domain: cfg.allow_self_claim_domain,
+        };
+        let raw = serde_json::to_string(&saved)
+            .map_err(|e| StoreError::Storage(format!("serialize hubnet config: {e}")))?;
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO hub_settings (key, value_json, updated_at)
+                 VALUES ('hubnet_config', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at",
+                params![raw, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(saved)
+        })
+        .await
+    }
+
+    async fn resolve_hubnet_device(
+        &self,
+        domain: Option<&str>,
+        mesh_ip: Option<&str>,
+        node_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<NodeWithStatus>, StoreError> {
+        let domain = domain
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let mesh_ip = mesh_ip.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let node_id = node_id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let (where_clause, param_val) = if let Some(d) = domain {
+                ("d.mesh_domain = ?1", d)
+            } else if let Some(ip) = mesh_ip {
+                ("d.mesh_ip = ?1", ip)
+            } else if let Some(nid) = node_id {
+                ("d.node_id = ?1", nid)
+            } else {
+                return Ok(None);
+            };
+            let sql = format!(
+                "SELECT d.node_id, d.account_id, d.name, d.legacy_device_id, d.os, d.arch,
+                        d.app_version, d.capabilities_json, d.revoked_at, d.created_at,
+                        d.last_seen_at, d.machine_id, d.mesh_ip,
+                        CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online,
+                        e.direct_addrs_json, e.relay_url, d.mesh_domain
+                 FROM devices d
+                 LEFT JOIN accounts a ON a.id = d.account_id
+                 LEFT JOIN device_endpoints e ON e.node_id = d.node_id
+                 WHERE {where_clause}
+                   AND d.revoked_at IS NULL
+                   AND COALESCE(a.disabled_at, '') = ''
+                 LIMIT 1"
+            );
+            conn.query_row(&sql, params![param_val, now_str], |r| {
+                let dev = read_device_row(r)?;
+                let online = r.get::<_, i64>(13)? != 0;
+                let direct_addrs = parse_endpoint_addrs_json(r.get(14)?, online);
+                let relay_url = parse_endpoint_relay_url(r.get(15)?, online);
+                Ok(NodeWithStatus {
+                    device: dev,
+                    online,
+                    direct_addrs,
+                    relay_url,
+                })
+            })
+            .optional()
+            .map_err(map_sqlite_err)
+        })
+        .await
+    }
+
+    async fn submit_hub_market_app(
+        &self,
+        owner_account_id: &str,
+        host_node_id: &str,
+        req: &astmora_mesh::proto::SubmitHubMarketAppRequest,
+        hubnet_suffix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::HubMarketAppView, StoreError> {
+        let plugin_id = req.plugin_id.trim().to_owned();
+        if plugin_id.is_empty() || plugin_id.len() > 64 {
+            return Err(StoreError::InvalidInput("无效的应用 ID".into()));
+        }
+        let subdomain = req.subdomain.trim().to_ascii_lowercase();
+        if subdomain.is_empty()
+            || subdomain.len() > 32
+            || subdomain.starts_with('-')
+            || subdomain.ends_with('-')
+            || !subdomain
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(StoreError::InvalidInput(
+                "应用子域名须为 1~32 位小写字母、数字或连字符".into(),
+            ));
+        }
+        let name = req.name.trim().to_owned();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(StoreError::InvalidInput("应用名称不能为空且不超过 64 字".into()));
+        }
+        let description: String = req.description.trim().chars().take(400).collect();
+        let category = if req.category.trim().is_empty() {
+            "general".to_owned()
+        } else {
+            req.category.trim().chars().take(32).collect()
+        };
+        let icon = if req.icon.trim().is_empty() {
+            "globe".to_owned()
+        } else {
+            req.icon.trim().chars().take(48).collect()
+        };
+        let tags: Vec<String> = req
+            .tags
+            .iter()
+            .map(|t| t.trim().chars().take(24).collect::<String>())
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .collect();
+        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_owned());
+        let access_mode = match req.access_mode.trim().to_ascii_lowercase().as_str() {
+            "passcode" => "passcode".to_owned(),
+            "allowlist" => "allowlist".to_owned(),
+            _ => "open".to_owned(),
+        };
+        let default_role = match req.default_role.trim().to_ascii_lowercase().as_str() {
+            "viewer" => "viewer".to_owned(),
+            _ => "member".to_owned(),
+        };
+        let review_account = req
+            .review_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(300).collect::<String>());
+        let review_instructions = req
+            .review_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(1200).collect::<String>());
+        let port = if req.port == 0 { 80 } else { req.port };
+        let owner_id = owner_account_id.to_owned();
+        let node_id = host_node_id.to_owned();
+        let suffix = hubnet_suffix.to_owned();
+        let now_str = now.to_rfc3339();
+
+        self.run(move |conn| {
+            let existing: Option<(String, String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT id, subdomain, name, description, category, review_status
+                     FROM hub_market_apps
+                     WHERE host_node_id = ?1 AND plugin_id = ?2",
+                    params![node_id, plugin_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+
+            let app_id = if let Some((id, prev_sub, prev_name, prev_desc, prev_cat, prev_status)) = existing {
+                if prev_status == "suspended" {
+                    return Err(StoreError::Forbidden(
+                        "该应用已被 Hub 管理员封禁下架，请联系管理员处理".into(),
+                    ));
+                }
+                let content_changed = prev_sub != subdomain
+                    || prev_name != name
+                    || prev_desc != description
+                    || prev_cat != category;
+                let (next_status, clear_note) = if prev_status == "approved" && !content_changed {
+                    ("approved", false)
+                } else {
+                    ("pending", true)
+                };
+                if clear_note {
+                    conn.execute(
+                        "UPDATE hub_market_apps
+                         SET subdomain = ?2, port = ?3, name = ?4, description = ?5,
+                             category = ?6, icon = ?7, tags_json = ?8, access_mode = ?9,
+                             default_role = ?10, review_account = ?11, review_instructions = ?12,
+                             review_status = ?13, review_note = NULL,
+                             updated_at = ?14
+                         WHERE id = ?1",
+                        params![
+                            id, subdomain, port as i64, name, description, category, icon,
+                            tags_json, access_mode, default_role, review_account,
+                            review_instructions, next_status, now_str
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                } else {
+                    conn.execute(
+                        "UPDATE hub_market_apps
+                         SET port = ?2, icon = ?3, tags_json = ?4, access_mode = ?5,
+                             default_role = ?6, review_account = ?7, review_instructions = ?8,
+                             updated_at = ?9
+                         WHERE id = ?1",
+                        params![
+                            id, port as i64, icon, tags_json, access_mode, default_role,
+                            review_account, review_instructions, now_str
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                id
+            } else {
+                let id = format!("hma_{}", Uuid::new_v4().simple());
+                conn.execute(
+                    "INSERT INTO hub_market_apps
+                     (id, owner_account_id, host_node_id, plugin_id, subdomain, port, name,
+                      description, category, icon, tags_json, access_mode, default_role,
+                      review_account, review_instructions,
+                      review_status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'pending', ?16, ?16)",
+                    params![
+                        id, owner_id, node_id, plugin_id, subdomain, port as i64, name,
+                        description, category, icon, tags_json, access_mode, default_role,
+                        review_account, review_instructions, now_str
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                id
+            };
+
+            query_hub_market_app_by_id(conn, &app_id, &suffix, &now_str)?
+                .ok_or_else(|| StoreError::NotFound("市场应用记录不存在".into()))
+        })
+        .await
+    }
+
+    async fn list_hub_market_apps(
+        &self,
+        viewer_account_id: Option<&str>,
+        include_all_statuses: bool,
+        status_filter: Option<&str>,
+        hubnet_suffix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<astmora_mesh::proto::HubMarketAppView>, StoreError> {
+        let viewer = viewer_account_id.map(ToOwned::to_owned);
+        let filter = status_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let suffix = hubnet_suffix.to_owned();
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let mut sql = String::from(
+                "SELECT m.id, m.plugin_id, m.owner_account_id, COALESCE(a.handle, ''),
+                        a.display_name, a.avatar_url,
+                        m.host_node_id, COALESCE(d.name, m.host_node_id), d.mesh_domain, d.mesh_ip,
+                        CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?1 THEN 1 ELSE 0 END AS is_online,
+                        COALESCE(d.capabilities_json, '{}'),
+                        m.subdomain, m.port, m.name, m.description, m.category, m.icon, m.tags_json,
+                        m.access_mode, m.default_role, m.review_status, m.review_note, m.reviewed_at,
+                        m.created_at, m.updated_at, m.review_account, m.review_instructions
+                 FROM hub_market_apps m
+                 LEFT JOIN devices d ON d.node_id = m.host_node_id
+                 LEFT JOIN accounts a ON a.id = m.owner_account_id
+                 LEFT JOIN device_endpoints e ON e.node_id = m.host_node_id
+                 WHERE COALESCE(d.revoked_at, '') = '' AND COALESCE(a.disabled_at, '') = ''",
+            );
+            let mut rows_out = Vec::new();
+            if include_all_statuses {
+                if let Some(st) = filter {
+                    sql.push_str(" AND m.review_status = ?2 ORDER BY CASE m.review_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, m.updated_at DESC");
+                    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                    let mapped = stmt
+                        .query_map(params![now_str, st], |r| read_hub_market_app_row(r, &suffix))
+                        .map_err(map_sqlite_err)?;
+                    for item in mapped {
+                        rows_out.push(item.map_err(map_sqlite_err)?);
+                    }
+                } else {
+                    sql.push_str(" ORDER BY CASE m.review_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, m.updated_at DESC");
+                    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                    let mapped = stmt
+                        .query_map(params![now_str], |r| read_hub_market_app_row(r, &suffix))
+                        .map_err(map_sqlite_err)?;
+                    for item in mapped {
+                        rows_out.push(item.map_err(map_sqlite_err)?);
+                    }
+                }
+            } else if let Some(ref viewer_id) = viewer {
+                sql.push_str(" AND (m.review_status = 'approved' OR m.owner_account_id = ?2) ORDER BY CASE WHEN m.review_status = 'approved' THEN 0 ELSE 1 END, is_online DESC, m.updated_at DESC");
+                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                let mapped = stmt
+                    .query_map(params![now_str, viewer_id], |r| read_hub_market_app_row(r, &suffix))
+                    .map_err(map_sqlite_err)?;
+                for item in mapped {
+                    rows_out.push(item.map_err(map_sqlite_err)?);
+                }
+            } else {
+                sql.push_str(" AND m.review_status = 'approved' ORDER BY is_online DESC, m.updated_at DESC");
+                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                let mapped = stmt
+                    .query_map(params![now_str], |r| read_hub_market_app_row(r, &suffix))
+                    .map_err(map_sqlite_err)?;
+                for item in mapped {
+                    rows_out.push(item.map_err(map_sqlite_err)?);
+                }
+            }
+            // Strictly redact admin-only review credentials for non-admin, non-owner viewers.
+            if !include_all_statuses {
+                for item in &mut rows_out {
+                    let is_owner = viewer.as_deref() == Some(item.owner_account_id.as_str());
+                    if !is_owner {
+                        item.review_account = None;
+                        item.review_instructions = None;
+                    }
+                }
+            }
+            Ok(rows_out)
+        })
+        .await
+    }
+
+    async fn review_hub_market_app(
+        &self,
+        app_id: &str,
+        status: &str,
+        review_note: Option<&str>,
+        hubnet_suffix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::HubMarketAppView, StoreError> {
+        let norm_status = match status.trim().to_ascii_lowercase().as_str() {
+            "approved" => "approved".to_owned(),
+            "rejected" => "rejected".to_owned(),
+            "suspended" => "suspended".to_owned(),
+            "pending" => "pending".to_owned(),
+            other => {
+                return Err(StoreError::InvalidInput(format!(
+                    "无效的审核状态 `{other}`（支持 approved / rejected / suspended / pending）"
+                )));
+            }
+        };
+        let note = review_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(300).collect::<String>());
+        let id = app_id.trim().to_owned();
+        let suffix = hubnet_suffix.to_owned();
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE hub_market_apps
+                     SET review_status = ?2, review_note = ?3, reviewed_at = ?4, updated_at = ?4
+                     WHERE id = ?1",
+                    params![id, norm_status, note, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+            if affected == 0 {
+                return Err(StoreError::NotFound(format!("未找到应用上架记录 `{id}`")));
+            }
+            query_hub_market_app_by_id(conn, &id, &suffix, &now_str)?
+                .ok_or_else(|| StoreError::NotFound(format!("未找到应用上架记录 `{id}`")))
+        })
+        .await
+    }
+
+    async fn delete_hub_market_app(
+        &self,
+        app_id: &str,
+        owner_account_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let id = app_id.trim().to_owned();
+        let owner = owner_account_id.map(ToOwned::to_owned);
+        self.run(move |conn| {
+            let affected = if let Some(acct) = owner {
+                conn.execute(
+                    "DELETE FROM hub_market_apps WHERE id = ?1 AND owner_account_id = ?2",
+                    params![id, acct],
+                )
+                .map_err(map_sqlite_err)?
+            } else {
+                conn.execute("DELETE FROM hub_market_apps WHERE id = ?1", params![id])
+                    .map_err(map_sqlite_err)?
+            };
+            if affected == 0 {
+                return Err(StoreError::NotFound("未找到对应的市场应用记录或无权撤回".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn submit_hub_store_package(
+        &self,
+        input: SubmitHubStorePackageInput,
+        now: DateTime<Utc>,
+    ) -> Result<(astmora_mesh::proto::HubStorePackageView, Option<String>), StoreError> {
+        let now_str = now.to_rfc3339();
+        let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".to_owned());
+        let perms_json =
+            serde_json::to_string(&input.permissions).unwrap_or_else(|_| "{}".to_owned());
+        self.run(move |conn| {
+            // Enforce per-app_id ownership across accounts to prevent package hijacking.
+            let existing_owner: Option<String> = conn
+                .query_row(
+                    "SELECT owner_account_id FROM hub_store_packages WHERE app_id = ?1 LIMIT 1",
+                    params![input.app_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if let Some(owner) = existing_owner {
+                if owner != input.owner_account_id {
+                    return Err(StoreError::Forbidden(format!(
+                        "应用 ID `{}` 已被其他开发者认领，无法覆盖发布",
+                        input.app_id
+                    )));
+                }
+            }
+
+            let existing_ver: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT id, review_status, file_rel_path
+                     FROM hub_store_packages
+                     WHERE app_id = ?1 AND version = ?2",
+                    params![input.app_id, input.version],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+
+            let (pkg_id, replaced_file) = if let Some((id, status, old_path)) = existing_ver {
+                if status == "approved" {
+                    return Err(StoreError::Conflict(format!(
+                        "应用 `{}` v{} 已审核上架不可覆盖，请升级 APP.yaml 中的 version 后再上传",
+                        input.app_id, input.version
+                    )));
+                }
+                if status == "suspended" {
+                    return Err(StoreError::Forbidden(format!(
+                        "应用 `{}` v{} 已被管理员封禁下架，请联系管理员处理",
+                        input.app_id, input.version
+                    )));
+                }
+                conn.execute(
+                    "UPDATE hub_store_packages
+                     SET host_node_id = ?2, name = ?3, description = ?4, category = ?5,
+                         icon = ?6, tags_json = ?7, runtime_kind = ?8, has_native_ui = ?9,
+                         permissions_json = ?10, min_core_version = ?11, package_sha256 = ?12,
+                         package_size_bytes = ?13, file_rel_path = ?14, changelog = ?15,
+                         review_status = 'pending', review_note = NULL, reviewed_at = NULL,
+                         updated_at = ?16
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        input.host_node_id,
+                        input.name,
+                        input.description,
+                        input.category,
+                        input.icon,
+                        tags_json,
+                        input.runtime_kind,
+                        if input.has_native_ui { 1i64 } else { 0i64 },
+                        perms_json,
+                        input.min_core_version,
+                        input.package_sha256,
+                        input.package_size_bytes,
+                        input.file_rel_path,
+                        input.changelog,
+                        now_str,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                (id, Some(old_path))
+            } else {
+                let id = format!("hsp_{}", Uuid::new_v4().simple());
+                conn.execute(
+                    "INSERT INTO hub_store_packages
+                     (id, app_id, version, owner_account_id, host_node_id, name, description,
+                      category, icon, tags_json, runtime_kind, has_native_ui, permissions_json,
+                      min_core_version, package_sha256, package_size_bytes, file_rel_path,
+                      changelog, review_status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                             ?16, ?17, ?18, 'pending', ?19, ?19)",
+                    params![
+                        id,
+                        input.app_id,
+                        input.version,
+                        input.owner_account_id,
+                        input.host_node_id,
+                        input.name,
+                        input.description,
+                        input.category,
+                        input.icon,
+                        tags_json,
+                        input.runtime_kind,
+                        if input.has_native_ui { 1i64 } else { 0i64 },
+                        perms_json,
+                        input.min_core_version,
+                        input.package_sha256,
+                        input.package_size_bytes,
+                        input.file_rel_path,
+                        input.changelog,
+                        now_str,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                (id, None)
+            };
+
+            let (view, _) = query_hub_store_package_by_id(conn, &pkg_id)?
+                .ok_or_else(|| StoreError::NotFound("本地应用包记录不存在".into()))?;
+            Ok((view, replaced_file))
+        })
+        .await
+    }
+
+    async fn list_hub_store_packages(
+        &self,
+        viewer_account_id: Option<&str>,
+        include_all_statuses: bool,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<astmora_mesh::proto::HubStorePackageView>, StoreError> {
+        let viewer = viewer_account_id.map(ToOwned::to_owned);
+        let filter = status_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        self.run(move |conn| {
+            let mut sql = String::from(
+                "SELECT p.id, p.app_id, p.version, p.owner_account_id, COALESCE(a.handle, ''),
+                        a.display_name, p.host_node_id, p.name, p.description, p.category,
+                        p.icon, p.tags_json, p.runtime_kind, p.has_native_ui, p.permissions_json,
+                        p.min_core_version, p.package_sha256, p.package_size_bytes, p.changelog,
+                        p.review_status, p.review_note, p.reviewed_at, p.created_at, p.updated_at,
+                        p.file_rel_path
+                 FROM hub_store_packages p
+                 LEFT JOIN accounts a ON a.id = p.owner_account_id
+                 WHERE COALESCE(a.disabled_at, '') = ''",
+            );
+            let mut out = Vec::new();
+            if include_all_statuses {
+                if let Some(st) = filter {
+                    sql.push_str(" AND p.review_status = ?1 ORDER BY CASE p.review_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, p.updated_at DESC");
+                    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                    let mapped = stmt
+                        .query_map(params![st], |r| Ok(read_hub_store_package_row(r)?.0))
+                        .map_err(map_sqlite_err)?;
+                    for item in mapped {
+                        out.push(item.map_err(map_sqlite_err)?);
+                    }
+                } else {
+                    sql.push_str(" ORDER BY CASE p.review_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, p.updated_at DESC");
+                    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                    let mapped = stmt
+                        .query_map([], |r| Ok(read_hub_store_package_row(r)?.0))
+                        .map_err(map_sqlite_err)?;
+                    for item in mapped {
+                        out.push(item.map_err(map_sqlite_err)?);
+                    }
+                }
+            } else if let Some(viewer_id) = viewer {
+                sql.push_str(" AND (p.review_status = 'approved' OR p.owner_account_id = ?1) ORDER BY CASE WHEN p.review_status = 'approved' THEN 0 ELSE 1 END, p.updated_at DESC");
+                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                let mapped = stmt
+                    .query_map(params![viewer_id], |r| Ok(read_hub_store_package_row(r)?.0))
+                    .map_err(map_sqlite_err)?;
+                for item in mapped {
+                    out.push(item.map_err(map_sqlite_err)?);
+                }
+            } else {
+                sql.push_str(" AND p.review_status = 'approved' ORDER BY p.updated_at DESC");
+                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                let mapped = stmt
+                    .query_map([], |r| Ok(read_hub_store_package_row(r)?.0))
+                    .map_err(map_sqlite_err)?;
+                for item in mapped {
+                    out.push(item.map_err(map_sqlite_err)?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn get_hub_store_package_for_download(
+        &self,
+        app_id: &str,
+        version: &str,
+    ) -> Result<Option<(astmora_mesh::proto::HubStorePackageView, String)>, StoreError> {
+        let app_id = app_id.trim().to_ascii_lowercase();
+        let version = version.trim().to_owned();
+        self.run(move |conn| {
+            conn.query_row(
+                "SELECT p.id, p.app_id, p.version, p.owner_account_id, COALESCE(a.handle, ''),
+                        a.display_name, p.host_node_id, p.name, p.description, p.category,
+                        p.icon, p.tags_json, p.runtime_kind, p.has_native_ui, p.permissions_json,
+                        p.min_core_version, p.package_sha256, p.package_size_bytes, p.changelog,
+                        p.review_status, p.review_note, p.reviewed_at, p.created_at, p.updated_at,
+                        p.file_rel_path
+                 FROM hub_store_packages p
+                 LEFT JOIN accounts a ON a.id = p.owner_account_id
+                 WHERE p.app_id = ?1 AND p.version = ?2
+                 LIMIT 1",
+                params![app_id, version],
+                read_hub_store_package_row,
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+        })
+        .await
+    }
+
+    async fn get_hub_store_package_by_id(
+        &self,
+        id: &str,
+    ) -> Result<Option<(astmora_mesh::proto::HubStorePackageView, String)>, StoreError> {
+        let id = id.trim().to_owned();
+        self.run(move |conn| query_hub_store_package_by_id(conn, &id))
+            .await
+    }
+
+    async fn review_hub_store_package(
+        &self,
+        id: &str,
+        status: &str,
+        review_note: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::HubStorePackageView, StoreError> {
+        let norm_status = match status.trim().to_ascii_lowercase().as_str() {
+            "approved" => "approved".to_owned(),
+            "rejected" => "rejected".to_owned(),
+            "suspended" => "suspended".to_owned(),
+            "pending" => "pending".to_owned(),
+            other => {
+                return Err(StoreError::InvalidInput(format!(
+                    "无效的审核状态 `{other}`（支持 approved / rejected / suspended / pending）"
+                )));
+            }
+        };
+        let note = review_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(300).collect::<String>());
+        let id = id.trim().to_owned();
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE hub_store_packages
+                     SET review_status = ?2, review_note = ?3, reviewed_at = ?4, updated_at = ?4
+                     WHERE id = ?1",
+                    params![id, norm_status, note, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+            if affected == 0 {
+                return Err(StoreError::NotFound(format!("未找到应用包记录 `{id}`")));
+            }
+            let (view, _) = query_hub_store_package_by_id(conn, &id)?
+                .ok_or_else(|| StoreError::NotFound(format!("未找到应用包记录 `{id}`")))?;
+            Ok(view)
+        })
+        .await
+    }
+
+    async fn delete_hub_store_package(
+        &self,
+        id: &str,
+        owner_account_id: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let id = id.trim().to_owned();
+        let owner = owner_account_id.map(ToOwned::to_owned);
+        self.run(move |conn| {
+            let rel_path: Option<String> = if let Some(ref acct) = owner {
+                conn.query_row(
+                    "SELECT file_rel_path FROM hub_store_packages WHERE id = ?1 AND owner_account_id = ?2",
+                    params![id, acct],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+            } else {
+                conn.query_row(
+                    "SELECT file_rel_path FROM hub_store_packages WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+            };
+            let Some(file_rel_path) = rel_path else {
+                return Err(StoreError::NotFound("未找到对应的应用包记录或无权撤回".into()));
+            };
+            if let Some(acct) = owner {
+                conn.execute(
+                    "DELETE FROM hub_store_packages WHERE id = ?1 AND owner_account_id = ?2",
+                    params![id, acct],
+                )
+                .map_err(map_sqlite_err)?;
+            } else {
+                conn.execute("DELETE FROM hub_store_packages WHERE id = ?1", params![id])
+                    .map_err(map_sqlite_err)?;
+            }
+            Ok(file_rel_path)
         })
         .await
     }
@@ -3559,7 +4512,7 @@ impl HubStore for SqliteHubStore {
                 .query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
                             capabilities_json, revoked_at, created_at, last_seen_at, machine_id,
-                            mesh_ip
+                            mesh_ip, mesh_domain
                      FROM devices WHERE node_id = ?1",
                     params![node_id],
                     read_device_row,
@@ -4164,6 +5117,150 @@ impl HubStore for SqliteHubStore {
         self.consume_account_credits_impl(account_id, credits, reason, ref_id, now)
             .await
     }
+}
+
+fn read_hub_market_app_row(
+    r: &rusqlite::Row<'_>,
+    hubnet_suffix: &str,
+) -> rusqlite::Result<astmora_mesh::proto::HubMarketAppView> {
+    let host_mesh_domain: Option<String> = r.get(8)?;
+    let subdomain: String = r.get(12)?;
+    let port: u16 = r.get::<_, i64>(13)?.clamp(1, 65535) as u16;
+    let caps_json: String = r.get(11)?;
+    let caps: DeviceCapabilitiesDto = serde_json::from_str(&caps_json).unwrap_or_default();
+    let host_hubnet_allow_inbound =
+        astmora_mesh::proto::capabilities_hubnet_allow_inbound(&caps);
+    let tags_json: String = r.get(18)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let port_suffix = if port == 80 {
+        String::new()
+    } else {
+        format!(":{port}")
+    };
+    let access_url = host_mesh_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|dom| format!("http://{subdomain}.{dom}.{hubnet_suffix}{port_suffix}"));
+    Ok(astmora_mesh::proto::HubMarketAppView {
+        id: r.get(0)?,
+        plugin_id: r.get(1)?,
+        owner_account_id: r.get(2)?,
+        owner_handle: r.get(3)?,
+        owner_display_name: r.get(4)?,
+        owner_avatar_url: r.get(5)?,
+        host_node_id: r.get(6)?,
+        host_device_name: r.get(7)?,
+        host_mesh_domain,
+        host_mesh_ip: r.get(9)?,
+        host_online: r.get::<_, i64>(10)? != 0,
+        host_hubnet_allow_inbound,
+        subdomain,
+        port,
+        access_url,
+        name: r.get(14)?,
+        description: r.get(15)?,
+        category: r.get(16)?,
+        icon: r.get(17)?,
+        tags,
+        access_mode: r.get(19)?,
+        default_role: r.get(20)?,
+        review_account: r.get(26)?,
+        review_instructions: r.get(27)?,
+        review_status: r.get(21)?,
+        review_note: r.get(22)?,
+        reviewed_at: r.get(23)?,
+        created_at: r.get(24)?,
+        updated_at: r.get(25)?,
+    })
+}
+
+fn query_hub_market_app_by_id(
+    conn: &Connection,
+    app_id: &str,
+    hubnet_suffix: &str,
+    now_str: &str,
+) -> Result<Option<astmora_mesh::proto::HubMarketAppView>, StoreError> {
+    conn.query_row(
+        "SELECT m.id, m.plugin_id, m.owner_account_id, COALESCE(a.handle, ''),
+                a.display_name, a.avatar_url,
+                m.host_node_id, COALESCE(d.name, m.host_node_id), d.mesh_domain, d.mesh_ip,
+                CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online,
+                COALESCE(d.capabilities_json, '{}'),
+                m.subdomain, m.port, m.name, m.description, m.category, m.icon, m.tags_json,
+                m.access_mode, m.default_role, m.review_status, m.review_note, m.reviewed_at,
+                m.created_at, m.updated_at, m.review_account, m.review_instructions
+         FROM hub_market_apps m
+         LEFT JOIN devices d ON d.node_id = m.host_node_id
+         LEFT JOIN accounts a ON a.id = m.owner_account_id
+         LEFT JOIN device_endpoints e ON e.node_id = m.host_node_id
+         WHERE m.id = ?1
+         LIMIT 1",
+        params![app_id, now_str],
+        |r| read_hub_market_app_row(r, hubnet_suffix),
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+fn read_hub_store_package_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(astmora_mesh::proto::HubStorePackageView, String)> {
+    let tags_json: String = r.get(11)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let perms_json: String = r.get(14)?;
+    let permissions: astmora_mesh::proto::HubStorePackagePermissions =
+        serde_json::from_str(&perms_json).unwrap_or_default();
+    let view = astmora_mesh::proto::HubStorePackageView {
+        id: r.get(0)?,
+        app_id: r.get(1)?,
+        version: r.get(2)?,
+        owner_account_id: r.get(3)?,
+        owner_handle: r.get(4)?,
+        owner_display_name: r.get(5)?,
+        host_node_id: r.get(6)?,
+        name: r.get(7)?,
+        description: r.get(8)?,
+        category: r.get(9)?,
+        icon: r.get(10)?,
+        tags,
+        runtime_kind: r.get(12)?,
+        has_native_ui: r.get::<_, i64>(13)? != 0,
+        permissions,
+        min_core_version: r.get(15)?,
+        package_sha256: r.get(16)?,
+        package_size_bytes: r.get(17)?,
+        changelog: r.get(18)?,
+        review_status: r.get(19)?,
+        review_note: r.get(20)?,
+        reviewed_at: r.get(21)?,
+        created_at: r.get(22)?,
+        updated_at: r.get(23)?,
+    };
+    let file_rel_path: String = r.get(24)?;
+    Ok((view, file_rel_path))
+}
+
+fn query_hub_store_package_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(astmora_mesh::proto::HubStorePackageView, String)>, StoreError> {
+    conn.query_row(
+        "SELECT p.id, p.app_id, p.version, p.owner_account_id, COALESCE(a.handle, ''),
+                a.display_name, p.host_node_id, p.name, p.description, p.category,
+                p.icon, p.tags_json, p.runtime_kind, p.has_native_ui, p.permissions_json,
+                p.min_core_version, p.package_sha256, p.package_size_bytes, p.changelog,
+                p.review_status, p.review_note, p.reviewed_at, p.created_at, p.updated_at,
+                p.file_rel_path
+         FROM hub_store_packages p
+         LEFT JOIN accounts a ON a.id = p.owner_account_id
+         WHERE p.id = ?1
+         LIMIT 1",
+        params![id],
+        read_hub_store_package_row,
+    )
+    .optional()
+    .map_err(map_sqlite_err)
 }
 
 #[cfg(test)]

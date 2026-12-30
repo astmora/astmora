@@ -6,4 +6,5 @@ pub mod domain_routes;
 pub mod gateway;
 pub mod groups;
 pub mod mesh_groups;
+pub mod store_packages;
 pub mod web_remote;

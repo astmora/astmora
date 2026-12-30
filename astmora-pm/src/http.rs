@@ -1,29 +1,196 @@
-use std::sync::Arc;
+use std::{
+    convert::Infallible,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse, Redirect, Response,
+    },
     routing::{get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
+use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
-    constant_time_eq, hmac_sha256_hex,
+    constant_time_eq, hmac_sha256_hex, percent_decode_utf8,
     mcp::{handle_mcp_request, JsonRpcRequest},
     store::{
         CreateItemInput, CreateMilestoneInput, CreateProjectInput, ListItemsFilter, PmError,
-        UpdateItemInput, UpdateMilestoneInput, UpdateProjectInput, UpdateTestCaseInput,
-        UpsertTestCaseInput,
+        PmMember, SsoMemberUpsert, UpdateItemInput, UpdateMilestoneInput, UpdateProjectInput,
+        UpdateTestCaseInput, UpsertTestCaseInput,
     },
     AppState,
 };
+
+/// Verified caller identity attached by `astmora_sso_middleware`.
+#[derive(Debug, Clone)]
+pub struct CallerContext {
+    pub member: PmMember,
+    pub sso_authenticated: bool,
+}
+
+impl CallerContext {
+    pub fn can_write(&self) -> bool {
+        matches!(self.member.role.as_str(), "admin" | "member")
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.member.role == "admin"
+    }
+
+    pub fn display_actor(&self) -> String {
+        if !self.member.display_name.is_empty() && self.member.display_name != self.member.handle {
+            format!("{} (@{})", self.member.display_name, self.member.handle)
+        } else if !self.member.handle.is_empty() {
+            format!("@{}", self.member.handle)
+        } else {
+            self.member.id.clone()
+        }
+    }
+
+    pub fn handle_or_name(&self) -> String {
+        if !self.member.handle.is_empty() {
+            self.member.handle.clone()
+        } else {
+            self.member.display_name.clone()
+        }
+    }
+}
+
+fn hdr_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn default_local_caller() -> CallerContext {
+    let now = Utc::now().to_rfc3339();
+    CallerContext {
+        member: PmMember {
+            id: "local-owner".to_owned(),
+            handle: "owner".to_owned(),
+            display_name: "本机管理员".to_owned(),
+            avatar_url: String::new(),
+            role: "admin".to_owned(),
+            relation: "owner".to_owned(),
+            last_device: "local".to_owned(),
+            first_seen_at: now.clone(),
+            last_seen_at: now,
+        },
+        sso_authenticated: false,
+    }
+}
+
+async fn astmora_sso_middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    if let Some(user_id) = hdr_str(headers, "x-astmora-user-id") {
+        let handle = hdr_str(headers, "x-astmora-user-handle").unwrap_or_else(|| user_id.clone());
+        let display_name = hdr_str(headers, "x-astmora-user-name")
+            .map(|s| percent_decode_utf8(&s))
+            .unwrap_or_else(|| handle.clone());
+        let avatar_url = hdr_str(headers, "x-astmora-user-avatar").unwrap_or_default();
+        let device_name = hdr_str(headers, "x-astmora-device-name")
+            .map(|s| percent_decode_utf8(&s))
+            .unwrap_or_default();
+        let relation = hdr_str(headers, "x-astmora-user-relation").unwrap_or_else(|| "hubnet".to_owned());
+        let role = hdr_str(headers, "x-astmora-user-role").unwrap_or_else(|| "member".to_owned());
+
+        if let Some(secret) = state.config.sso_secret.as_deref() {
+            let ts_str = hdr_str(headers, "x-astmora-auth-ts").unwrap_or_default();
+            let sig = hdr_str(headers, "x-astmora-auth-sig").unwrap_or_default();
+            let ts_ok = ts_str
+                .parse::<i64>()
+                .ok()
+                .is_some_and(|ts| (Utc::now().timestamp() - ts).abs() <= 300);
+            let payload = format!("{ts_str}\nastmora-pm\n{user_id}\n{handle}\n{role}\n{relation}");
+            let expected = hmac_sha256_hex(secret, payload.as_bytes());
+            if !ts_ok || !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "Astmora SSO 身份签名校验失败" })),
+                )
+                    .into_response();
+            }
+        }
+
+        let upsert = SsoMemberUpsert {
+            id: user_id,
+            handle,
+            display_name,
+            avatar_url,
+            default_role: role,
+            relation,
+            device_name,
+        };
+        let member = match state.store.upsert_sso_member(&upsert) {
+            Ok(m) => m,
+            Err(e) => return ApiError(e).into_response(),
+        };
+        req.extensions_mut().insert(CallerContext {
+            member,
+            sso_authenticated: true,
+        });
+    } else {
+        req.extensions_mut().insert(default_local_caller());
+    }
+    next.run(req).await
+}
+
+fn ensure_write(caller: &CallerContext) -> Result<(), Response> {
+    if caller.can_write() {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "当前为只读访客角色（viewer），无权修改数据，请联系管理员升级为协作成员" })),
+        )
+            .into_response())
+    }
+}
+
+fn ensure_admin(caller: &CallerContext) -> Result<(), Response> {
+    if caller.is_admin() {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "仅管理员可执行此操作" })),
+        )
+            .into_response())
+    }
+}
+
+struct ChannelSseStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for ChannelSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
 
 const EMBEDDED_UI_HTML: &str = include_str!("../ui/index.html");
 
@@ -96,6 +263,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let protected_routes = Router::new()
         .route("/mcp", post(mcp_endpoint))
         .route("/rpc", post(rpc_endpoint))
+        .route("/api/me", get(get_me))
+        .route("/api/members", get(list_members))
+        .route("/api/members/{id}/role", patch(update_member_role))
+        .route("/api/events", get(stream_events))
         .route("/api/projects", get(list_projects).post(create_project))
         .route(
             "/api/projects/{id}",
@@ -126,6 +297,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             patch(update_test_case).delete(delete_test_case),
         )
         .route("/api/demo/seed", post(seed_demo))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            astmora_sso_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             bearer_auth_middleware,
@@ -289,6 +464,86 @@ async fn rpc_endpoint(
     Ok(Json(json!({ "ok": true, "result": result })))
 }
 
+async fn get_me(Extension(caller): Extension<CallerContext>) -> Json<Value> {
+    Json(json!({
+        "user": caller.member,
+        "sso_authenticated": caller.sso_authenticated,
+        "can_write": caller.can_write(),
+        "can_admin": caller.is_admin(),
+    }))
+}
+
+async fn list_members(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let members = state.store.list_members()?;
+    Ok(Json(json!({ "members": members })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateMemberRolePayload {
+    role: String,
+}
+
+async fn update_member_role(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateMemberRolePayload>,
+) -> Response {
+    if let Err(resp) = ensure_admin(&caller) {
+        return resp;
+    }
+    match state.store.update_member_role(&id, &input.role) {
+        Ok(member) => {
+            state.broadcast_event("member_changed", None, &caller.handle_or_name());
+            Json(json!({ "member": member })).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+async fn stream_events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut bcast_rx = state.events_tx.subscribe();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(Event::default().event("connected").data("{\"ok\":true}")))
+            .await;
+        loop {
+            match bcast_rx.recv().await {
+                Ok(val) => {
+                    let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                    if tx
+                        .send(Ok(Event::default().event("change").data(payload)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if tx
+                        .send(Ok(Event::default()
+                            .event("change")
+                            .data("{\"type\":\"resync\"}")))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Sse::new(ChannelSseStream { rx }).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("ping"),
+    )
+}
+
 async fn list_projects(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     let projects = state.store.list_projects()?;
     Ok(Json(json!({ "projects": projects })))
@@ -296,10 +551,22 @@ async fn list_projects(State(state): State<Arc<AppState>>) -> Result<Json<Value>
 
 async fn create_project(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<CreateProjectInput>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let project = state.store.create_project(input)?;
-    Ok((StatusCode::CREATED, Json(json!({ "project": project }))))
+    Extension(caller): Extension<CallerContext>,
+    Json(mut input): Json<CreateProjectInput>,
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    if input.lead.trim().is_empty() && caller.sso_authenticated {
+        input.lead = caller.handle_or_name();
+    }
+    match state.store.create_project(input) {
+        Ok(project) => {
+            state.broadcast_event("project_changed", Some(&project.id), &caller.handle_or_name());
+            (StatusCode::CREATED, Json(json!({ "project": project }))).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn get_project(
@@ -312,19 +579,37 @@ async fn get_project(
 
 async fn update_project(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
     Json(input): Json<UpdateProjectInput>,
-) -> Result<Json<Value>, ApiError> {
-    let project = state.store.update_project(&id, input)?;
-    Ok(Json(json!({ "project": project })))
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    match state.store.update_project(&id, input) {
+        Ok(project) => {
+            state.broadcast_event("project_changed", Some(&project.id), &caller.handle_or_name());
+            Json(json!({ "project": project })).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn delete_project(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    state.store.delete_project(&id)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Response {
+    if let Err(resp) = ensure_admin(&caller) {
+        return resp;
+    }
+    match state.store.delete_project(&id) {
+        Ok(()) => {
+            state.broadcast_event("project_changed", Some(&id), &caller.handle_or_name());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn project_summary(
@@ -350,27 +635,62 @@ async fn list_milestones(
 
 async fn create_milestone(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Json(input): Json<CreateMilestoneInput>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let milestone = state.store.create_milestone(input)?;
-    Ok((StatusCode::CREATED, Json(json!({ "milestone": milestone }))))
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    match state.store.create_milestone(input) {
+        Ok(milestone) => {
+            state.broadcast_event(
+                "milestone_changed",
+                Some(&milestone.project_id),
+                &caller.handle_or_name(),
+            );
+            (StatusCode::CREATED, Json(json!({ "milestone": milestone }))).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn update_milestone(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
     Json(input): Json<UpdateMilestoneInput>,
-) -> Result<Json<Value>, ApiError> {
-    let milestone = state.store.update_milestone(&id, input)?;
-    Ok(Json(json!({ "milestone": milestone })))
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    match state.store.update_milestone(&id, input) {
+        Ok(milestone) => {
+            state.broadcast_event(
+                "milestone_changed",
+                Some(&milestone.project_id),
+                &caller.handle_or_name(),
+            );
+            Json(json!({ "milestone": milestone })).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn delete_milestone(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    state.store.delete_milestone(&id)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    match state.store.delete_milestone(&id) {
+        Ok(()) => {
+            state.broadcast_event("milestone_changed", None, &caller.handle_or_name());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn list_items(
@@ -383,10 +703,22 @@ async fn list_items(
 
 async fn create_item(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<CreateItemInput>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let item = state.store.create_item(input)?;
-    Ok((StatusCode::CREATED, Json(json!({ "item": item }))))
+    Extension(caller): Extension<CallerContext>,
+    Json(mut input): Json<CreateItemInput>,
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    if input.reporter.trim().is_empty() && caller.sso_authenticated {
+        input.reporter = caller.handle_or_name();
+    }
+    match state.store.create_item(input) {
+        Ok(item) => {
+            state.broadcast_event("item_changed", Some(&item.project_id), &caller.handle_or_name());
+            (StatusCode::CREATED, Json(json!({ "item": item }))).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn get_item(
@@ -399,19 +731,40 @@ async fn get_item(
 
 async fn update_item(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
-    Json(input): Json<UpdateItemInput>,
-) -> Result<Json<Value>, ApiError> {
-    let item = state.store.update_item(&id, input)?;
-    Ok(Json(json!({ "item": item })))
+    Json(mut input): Json<UpdateItemInput>,
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    if caller.sso_authenticated {
+        input.actor = Some(caller.display_actor());
+    }
+    match state.store.update_item(&id, input) {
+        Ok(item) => {
+            state.broadcast_event("item_changed", Some(&item.project_id), &caller.handle_or_name());
+            Json(json!({ "item": item })).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn delete_item(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    state.store.delete_item(&id)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    match state.store.delete_item(&id) {
+        Ok(()) => {
+            state.broadcast_event("item_changed", None, &caller.handle_or_name());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -427,11 +780,25 @@ fn default_author() -> String {
 
 async fn add_comment(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
     Json(input): Json<AddCommentPayload>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let comment = state.store.add_comment(&id, &input.author, &input.body)?;
-    Ok((StatusCode::CREATED, Json(json!({ "comment": comment }))))
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    let author = if caller.sso_authenticated {
+        caller.display_actor()
+    } else {
+        input.author
+    };
+    match state.store.add_comment(&id, &author, &input.body) {
+        Ok(comment) => {
+            state.broadcast_event("comment_added", None, &caller.handle_or_name());
+            (StatusCode::CREATED, Json(json!({ "comment": comment }))).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -444,10 +811,14 @@ struct DispatchPayload {
 
 async fn dispatch_item(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(input): Json<DispatchPayload>,
 ) -> Response {
+    if let Err(resp) = ensure_admin(&caller) {
+        return resp;
+    }
     let Some(astmora_base) = state
         .config
         .astmora_url
@@ -757,30 +1128,82 @@ async fn list_test_cases(
 
 async fn create_test_case(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<UpsertTestCaseInput>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let test_case = state.store.upsert_test_case(input)?;
-    Ok((StatusCode::CREATED, Json(json!({ "test_case": test_case }))))
+    Extension(caller): Extension<CallerContext>,
+    Json(mut input): Json<UpsertTestCaseInput>,
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    if input.last_run_by.is_none() && caller.sso_authenticated {
+        input.last_run_by = Some(caller.handle_or_name());
+    }
+    match state.store.upsert_test_case(input) {
+        Ok(test_case) => {
+            state.broadcast_event(
+                "testcase_changed",
+                Some(&test_case.project_id),
+                &caller.handle_or_name(),
+            );
+            (StatusCode::CREATED, Json(json!({ "test_case": test_case }))).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn update_test_case(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
-    Json(input): Json<UpdateTestCaseInput>,
-) -> Result<Json<Value>, ApiError> {
-    let test_case = state.store.update_test_case(&id, input)?;
-    Ok(Json(json!({ "test_case": test_case })))
+    Json(mut input): Json<UpdateTestCaseInput>,
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    if input.last_run_by.is_none() && caller.sso_authenticated {
+        input.last_run_by = Some(caller.handle_or_name());
+    }
+    match state.store.update_test_case(&id, input) {
+        Ok(test_case) => {
+            state.broadcast_event(
+                "testcase_changed",
+                Some(&test_case.project_id),
+                &caller.handle_or_name(),
+            );
+            Json(json!({ "test_case": test_case })).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
 async fn delete_test_case(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    state.store.delete_test_case(&id)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    match state.store.delete_test_case(&id) {
+        Ok(()) => {
+            state.broadcast_event("testcase_changed", None, &caller.handle_or_name());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }
 
-async fn seed_demo(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let seeded = state.store.seed_demo_if_empty()?;
-    Ok(Json(json!({ "seeded": seeded })))
+async fn seed_demo(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if let Err(resp) = ensure_write(&caller) {
+        return resp;
+    }
+    match state.store.seed_demo_if_empty() {
+        Ok(seeded) => {
+            state.broadcast_event("project_changed", None, &caller.handle_or_name());
+            Json(json!({ "seeded": seeded })).into_response()
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
 }

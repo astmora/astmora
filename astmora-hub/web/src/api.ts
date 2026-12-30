@@ -104,6 +104,12 @@ export async function loginAdminWithPassword(
   return data as unknown as AdminLoginResponse
 }
 
+export type HubNetConfig = {
+  enabled: boolean
+  domain_suffix: string
+  allow_self_claim_domain: boolean
+}
+
 export type PublicHubInfo = {
   version: string
   relay_url: string
@@ -116,6 +122,7 @@ export type PublicHubInfo = {
   auth_providers?: AuthProvidersInfo
   edition?: 'personal_saas' | 'enterprise'
   billing?: BillingConfig
+  hubnet?: HubNetConfig
 }
 
 export type AdminOverview = {
@@ -130,6 +137,7 @@ export type AdminOverview = {
     addr_ttl_secs: number
     edition?: 'personal_saas' | 'enterprise'
     billing?: BillingConfig
+    hubnet?: HubNetConfig
     auth_providers?: AuthProvidersInfo
   }
   stats: {
@@ -178,6 +186,7 @@ export type AdminDevice = {
   account_handle: string
   account_auth_kind: string
   mesh_ip?: string | null
+  mesh_domain?: string | null
   os: string
   arch: string
   app_version: string
@@ -188,6 +197,7 @@ export type AdminDevice = {
   advertise_exit: boolean
   advertise_routes: string[]
   allow_jump_lan: boolean
+  hubnet_allow_inbound?: boolean
   is_relay: boolean
   relay_scope?: string | null
   relay_region?: string | null
@@ -525,6 +535,80 @@ export class HubApiError extends Error {
     super(message)
     this.status = status
   }
+}
+
+export interface AdminMarketApp {
+  id: string
+  plugin_id: string
+  owner_account_id: string
+  owner_handle: string
+  owner_display_name?: string | null
+  owner_avatar_url?: string | null
+  host_node_id: string
+  host_device_name: string
+  host_mesh_domain?: string | null
+  host_mesh_ip?: string | null
+  host_online: boolean
+  host_hubnet_allow_inbound: boolean
+  subdomain: string
+  port: number
+  access_url?: string | null
+  name: string
+  description: string
+  category: string
+  icon: string
+  tags: string[]
+  access_mode: string
+  default_role: string
+  review_account?: string | null
+  review_instructions?: string | null
+  review_status: 'pending' | 'approved' | 'rejected' | 'suspended' | string
+  review_note?: string | null
+  reviewed_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface AdminStorePackagePermissions {
+  network_domains: string[]
+  filesystem_write: boolean
+  exec_scripts: boolean
+  credential_kinds: string[]
+  bridge_scopes: string[]
+}
+
+export interface AdminStorePackage {
+  id: string
+  app_id: string
+  version: string
+  owner_account_id: string
+  owner_handle: string
+  owner_display_name?: string | null
+  host_node_id?: string | null
+  name: string
+  description: string
+  category: string
+  icon: string
+  tags: string[]
+  runtime_kind: string
+  has_native_ui: boolean
+  permissions: AdminStorePackagePermissions
+  min_core_version?: string | null
+  package_sha256: string
+  package_size_bytes: number
+  changelog: string
+  review_status: 'pending' | 'approved' | 'rejected' | 'suspended' | string
+  review_note?: string | null
+  reviewed_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
 export async function fetchPublicHubInfo(): Promise<PublicHubInfo> {

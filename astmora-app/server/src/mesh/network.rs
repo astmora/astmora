@@ -79,6 +79,7 @@ impl MeshManager {
                 if !run_peer_sync {
                     continue;
                 }
+                let _ = manager.sync_hubnet_from_hub().await;
                 if let Ok(nodes) = manager.list_nodes().await {
                     // Keep exit / subnet routing in sync with the refreshed node list (health
                     // flips, newly advertised subnets, nodes going offline) without another Hub
@@ -483,6 +484,11 @@ impl MeshManager {
         }
 
         let view = self.reconcile_network_with_nodes(&nodes).await;
+        if let Some(tun) = self.tun.lock().await.as_ref() {
+            let hubnet = self.network.hubnet_config();
+            tun.set_hubnet_policy(hubnet.enabled, self.network.hubnet_allow_inbound())
+                .await;
+        }
         if !prev_sys_proxy && next_sys_proxy && !view.system_proxy_active {
             self.network.set_system_proxy_enabled_persisted(false);
             let err = view
@@ -758,6 +764,14 @@ impl MeshManager {
 
     pub fn set_web_ui_ingress_port(&self, port: Option<u16>) {
         self.network.set_web_ui_ingress_port(port);
+    }
+
+    pub fn set_capture_proxy_port(&self, port: Option<u16>) {
+        self.network.set_capture_proxy_port(port);
+    }
+
+    pub fn capture_proxy_port(&self) -> Option<u16> {
+        self.network.capture_proxy_port()
     }
 
     pub async fn list_domain_routes(

@@ -25,7 +25,7 @@ pub fn streaming_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
 }
 
@@ -400,13 +400,106 @@ pub async fn send_for_stream_with_timeouts(
         match result {
             Ok(Ok(response)) => {
                 let code = response.status().as_u16();
+                // Inspect HTTP 429 bodies before retrying: deterministic quota/billing
+                // exhaustion (e.g. `upstream stopped after quota exhaustion`) will never
+                // recover within a retry backoff and must fail fast so caller can fail over
+                // immediately instead of burning ~63s of blind backoff.
+                if code == 429 {
+                    let retry_after = parse_retry_after_secs(response.headers());
+                    let body_text = response.text().await.unwrap_or_default();
+                    let snippet: String = body_text.chars().take(2048).collect();
+                    if is_non_retryable_quota_exhausted(&snippet) {
+                        tracing::warn!(
+                            http_status = 429,
+                            error = %snippet,
+                            "LLM upstream returned deterministic quota exhaustion (HTTP 429); skipping backoff to fail over immediately"
+                        );
+                        return Err(LlmError::UpstreamHttp(429, snippet));
+                    }
+                    if let Some(retry_req) = next_builder {
+                        let jitter_ms = (std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_millis() as u64)
+                            .unwrap_or(0)
+                            % 350)
+                            + 50;
+                        let delay = retry_backoff_delay_with_jitter(
+                            attempt,
+                            base_backoff,
+                            retry_after,
+                            jitter_ms,
+                        );
+                        tracing::warn!(
+                            http_status = 429,
+                            attempt = attempt + 1,
+                            max_retries,
+                            backoff_ms = delay.as_millis() as u64,
+                            "LLM upstream returned retryable HTTP 429; backing off before retry"
+                        );
+                        sleep_with_cancel(delay, cancel.as_deref_mut()).await?;
+                        builder = retry_req;
+                        continue;
+                    }
+                    return Err(LlmError::UpstreamHttp(429, snippet));
+                }
                 // Do not blindly drop HTTP 500 bodies before caller inspection: upstream proxies
                 // often wrap deterministic billing/plan-quota exhaustion (e.g. code 2056) in 500,
                 // and callers handle bounded body-aware retries for 500.
+                // Also inspect 502/503 bodies for deterministic quota exhaustion so we fail over
+                // immediately instead of burning retry backoffs.
+                if matches!(code, 502 | 503) {
+                    let retry_after = parse_retry_after_secs(response.headers());
+                    let body_text = response.text().await.unwrap_or_default();
+                    let snippet: String = body_text.chars().take(2048).collect();
+                    if is_non_retryable_quota_exhausted(&snippet) {
+                        tracing::warn!(
+                            http_status = code,
+                            error = %snippet,
+                            "LLM upstream returned deterministic quota exhaustion in 502/503; failing over immediately"
+                        );
+                        return Err(LlmError::UpstreamHttp(code, snippet));
+                    }
+                    if let Some(retry_req) = next_builder {
+                        let jitter_ms = (std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_millis() as u64)
+                            .unwrap_or(0)
+                            % 350)
+                            + 50;
+                        let delay = retry_backoff_delay_with_jitter(
+                            attempt,
+                            base_backoff,
+                            retry_after,
+                            jitter_ms,
+                        );
+                        tracing::warn!(
+                            http_status = code,
+                            attempt = attempt + 1,
+                            max_retries,
+                            backoff_ms = delay.as_millis() as u64,
+                            "LLM upstream returned retryable HTTP status; backing off before retry"
+                        );
+                        sleep_with_cancel(delay, cancel.as_deref_mut()).await?;
+                        builder = retry_req;
+                        continue;
+                    }
+                    return Err(LlmError::UpstreamHttp(code, snippet));
+                }
                 if is_retryable_http_status(code) && code != 500 {
                     if let Some(retry_req) = next_builder {
                         let retry_after = parse_retry_after_secs(response.headers());
-                        let delay = retry_backoff_delay(attempt, base_backoff, retry_after);
+                        let jitter_ms = (std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_millis() as u64)
+                            .unwrap_or(0)
+                            % 350)
+                            + 50;
+                        let delay = retry_backoff_delay_with_jitter(
+                            attempt,
+                            base_backoff,
+                            retry_after,
+                            jitter_ms,
+                        );
                         tracing::warn!(
                             http_status = code,
                             attempt = attempt + 1,

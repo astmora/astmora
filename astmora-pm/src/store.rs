@@ -21,6 +21,33 @@ pub const ITEM_STATUSES: &[&str] = &[
 pub const ITEM_PRIORITIES: &[&str] = &["p0", "p1", "p2", "p3"];
 pub const MILESTONE_STATUSES: &[&str] = &["open", "closed"];
 pub const TEST_CASE_STATUSES: &[&str] = &["draft", "passed", "failed", "blocked"];
+pub const MEMBER_ROLES: &[&str] = &["admin", "member", "viewer"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PmMember {
+    pub id: String,
+    pub handle: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    pub role: String,
+    pub relation: String,
+    #[serde(default)]
+    pub last_device: String,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SsoMemberUpsert {
+    pub id: String,
+    pub handle: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub default_role: String,
+    pub relation: String,
+    pub device_name: String,
+}
 
 #[derive(Debug)]
 pub enum PmError {
@@ -420,6 +447,18 @@ impl PmStore {
                 action TEXT NOT NULL,
                 detail TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pm_users (
+                id TEXT PRIMARY KEY,
+                handle TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                avatar_url TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'member',
+                relation TEXT NOT NULL DEFAULT 'hubnet',
+                last_device TEXT NOT NULL DEFAULT '',
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_pm_items_project_status ON pm_items(project_id, status);
@@ -1631,5 +1670,150 @@ impl PmStore {
             last_run_by: Some("qa-bot".into()),
         })?;
         Ok(true)
+    }
+
+    fn read_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PmMember> {
+        Ok(PmMember {
+            id: row.get(0)?,
+            handle: row.get(1)?,
+            display_name: row.get(2)?,
+            avatar_url: row.get(3)?,
+            role: row.get(4)?,
+            relation: row.get(5)?,
+            last_device: row.get(6)?,
+            first_seen_at: row.get(7)?,
+            last_seen_at: row.get(8)?,
+        })
+    }
+
+    /// JIT auto-provisioning & profile sync for zero-login Astmora SSO users.
+    /// Preserves any admin-assigned role override while guaranteeing `owner` is always `"admin"`.
+    pub fn upsert_sso_member(&self, input: &SsoMemberUpsert) -> Result<PmMember, PmError> {
+        let id = input.id.trim();
+        if id.is_empty() {
+            return Err(PmError::InvalidInput("member id cannot be empty".into()));
+        }
+        let handle = if input.handle.trim().is_empty() {
+            id.to_owned()
+        } else {
+            input.handle.trim().to_owned()
+        };
+        let display_name = if input.display_name.trim().is_empty() {
+            handle.clone()
+        } else {
+            input.display_name.trim().to_owned()
+        };
+        let relation = if input.relation.trim().is_empty() {
+            "hubnet".to_owned()
+        } else {
+            input.relation.trim().to_ascii_lowercase()
+        };
+        let requested_role = if relation == "owner" {
+            "admin".to_owned()
+        } else {
+            validate_enum(&input.default_role, MEMBER_ROLES, "role")
+                .unwrap_or_else(|_| "member".to_owned())
+        };
+        let now = now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_role: Option<String> = conn
+            .query_row(
+                "SELECT role FROM pm_users WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev_role) = existing_role {
+            let final_role = if relation == "owner" {
+                "admin".to_owned()
+            } else {
+                prev_role
+            };
+            conn.execute(
+                "UPDATE pm_users
+                 SET handle = ?2, display_name = ?3, avatar_url = ?4, role = ?5,
+                     relation = ?6, last_device = ?7, last_seen_at = ?8
+                 WHERE id = ?1",
+                params![
+                    id,
+                    handle,
+                    display_name,
+                    input.avatar_url.trim(),
+                    final_role,
+                    relation,
+                    input.device_name.trim(),
+                    now
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO pm_users
+                 (id, handle, display_name, avatar_url, role, relation, last_device, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                params![
+                    id,
+                    handle,
+                    display_name,
+                    input.avatar_url.trim(),
+                    requested_role,
+                    relation,
+                    input.device_name.trim(),
+                    now
+                ],
+            )?;
+        }
+        let member = conn.query_row(
+            "SELECT id, handle, display_name, avatar_url, role, relation, last_device, first_seen_at, last_seen_at
+             FROM pm_users WHERE id = ?1",
+            params![id],
+            Self::read_member_row,
+        )?;
+        Ok(member)
+    }
+
+    pub fn list_members(&self) -> Result<Vec<PmMember>, PmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, handle, display_name, avatar_url, role, relation, last_device, first_seen_at, last_seen_at
+             FROM pm_users
+             ORDER BY CASE WHEN relation = 'owner' THEN 0 WHEN role = 'admin' THEN 1 ELSE 2 END,
+                      last_seen_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::read_member_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_member_role(&self, id: &str, role: &str) -> Result<PmMember, PmError> {
+        let norm_role = validate_enum(role, MEMBER_ROLES, "role")?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let current: Option<PmMember> = conn
+            .query_row(
+                "SELECT id, handle, display_name, avatar_url, role, relation, last_device, first_seen_at, last_seen_at
+                 FROM pm_users WHERE id = ?1",
+                params![id.trim()],
+                Self::read_member_row,
+            )
+            .optional()?;
+        let Some(existing) = current else {
+            return Err(PmError::NotFound(format!("member '{id}' not found")));
+        };
+        if existing.relation == "owner" && norm_role != "admin" {
+            return Err(PmError::InvalidInput(
+                "cannot demote the host owner from admin role".into(),
+            ));
+        }
+        conn.execute(
+            "UPDATE pm_users SET role = ?2 WHERE id = ?1",
+            params![existing.id, norm_role],
+        )?;
+        let updated = conn.query_row(
+            "SELECT id, handle, display_name, avatar_url, role, relation, last_device, first_seen_at, last_seen_at
+             FROM pm_users WHERE id = ?1",
+            params![existing.id],
+            Self::read_member_row,
+        )?;
+        Ok(updated)
     }
 }

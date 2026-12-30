@@ -27,16 +27,22 @@ type DeviceFilter = 'all' | 'online' | 'exit' | 'relay' | 'revoked'
 
 export function DevicesPanel({
   devices,
+  hubnetSuffix,
   onCopy,
+  onRename,
   onEditIp,
+  onEditDomain,
   onCompactIps,
   onRevoke,
   onRestore,
   onDelete,
 }: {
   devices: AdminDevice[]
+  hubnetSuffix: string
   onCopy: (label: string, value: string) => void
+  onRename: (device: AdminDevice) => void
   onEditIp: (device: AdminDevice) => void
+  onEditDomain: (device: AdminDevice) => void
   onCompactIps: () => void
   onRevoke: (device: AdminDevice) => void
   onRestore: (device: AdminDevice) => void
@@ -57,6 +63,7 @@ export function DevicesPanel({
           d.name,
           d.node_id,
           d.mesh_ip,
+          d.mesh_domain,
           d.account_handle,
           d.account_id,
           d.os,
@@ -134,7 +141,7 @@ export function DevicesPanel({
                 <tr className="border-b border-line bg-subtle/50 text-[11px] font-medium text-fg-muted">
                   <th className="px-4 py-3">设备 / Node ID</th>
                   <th className="px-4 py-3">状态</th>
-                  <th className="px-4 py-3">虚拟 Mesh IP</th>
+                  <th className="px-4 py-3">虚拟 Mesh IP / 私网域名</th>
                   <th className="px-4 py-3">归属账号 &amp; 分组</th>
                   <th className="px-4 py-3">角色能力</th>
                   <th className="px-4 py-3">地址 / 中继</th>
@@ -175,15 +182,25 @@ export function DevicesPanel({
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      {d.mesh_ip ? (
-                        <CopyPill
-                          value={d.mesh_ip}
-                          accent
-                          onCopied={(v) => onCopy('Mesh IP', v)}
-                        />
-                      ) : (
-                        <span className="text-fg-muted">-</span>
-                      )}
+                      <div className="space-y-1">
+                        {d.mesh_ip ? (
+                          <CopyPill
+                            value={d.mesh_ip}
+                            accent
+                            onCopied={(v) => onCopy('Mesh IP', v)}
+                          />
+                        ) : (
+                          <span className="text-fg-muted">-</span>
+                        )}
+                        {d.mesh_domain && (
+                          <div>
+                            <CopyPill
+                              value={`${d.mesh_domain}.${hubnetSuffix}`}
+                              onCopied={(v) => onCopy('私网域名', v)}
+                            />
+                          </div>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3">
                       <div>
@@ -208,6 +225,7 @@ export function DevicesPanel({
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap gap-1">
                         {d.advertise_exit && <Badge tone="violet">出口 Exit</Badge>}
+                        {d.hubnet_allow_inbound && <Badge tone="jade">全局入站</Badge>}
                         {d.is_relay && (
                           <Badge tone="sky">中继 {d.relay_scope || ''}</Badge>
                         )}
@@ -215,6 +233,7 @@ export function DevicesPanel({
                           <Badge tone="amber">子网 {d.advertise_routes.length}</Badge>
                         )}
                         {!d.advertise_exit &&
+                          !d.hubnet_allow_inbound &&
                           !d.is_relay &&
                           (!d.advertise_routes || d.advertise_routes.length === 0) && (
                             <span className="text-[11px] text-fg-muted">普通节点</span>
@@ -253,11 +272,27 @@ export function DevicesPanel({
                           <>
                             <button
                               type="button"
+                              onClick={() => onRename(d)}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-subtle px-2.5 text-[11px] font-medium text-fg hover:border-line-strong"
+                            >
+                              <Pencil className="size-3" />
+                              <span>改名</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => onEditIp(d)}
                               className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-subtle px-2.5 text-[11px] font-medium text-fg hover:border-line-strong"
                             >
                               <Pencil className="size-3" />
                               <span>改 IP</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onEditDomain(d)}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-subtle px-2.5 text-[11px] font-medium text-fg hover:border-line-strong"
+                            >
+                              <Pencil className="size-3" />
+                              <span>改域名</span>
                             </button>
                             <button
                               type="button"

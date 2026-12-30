@@ -99,6 +99,38 @@ impl EngineTier {
     }
 }
 
+/// Complexity tier selected by System One (JEV) for automatic API model routing (`model = "auto"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTier {
+    /// Low-latency lightweight model for greetings, simple Q&A, and trivial lookups.
+    Fast,
+    /// Well-rounded daily workhorse for routine chat, business queries, and standard tool use.
+    #[default]
+    Balanced,
+    /// High-reasoning flagship model for complex coding, debugging, planning, and deep analysis.
+    Strong,
+}
+
+impl ModelTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Strong => "strong",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" | "flash" | "light" | "lite" | "mini" => Some(Self::Fast),
+            "balanced" | "standard" | "normal" | "default" | "medium" => Some(Self::Balanced),
+            "strong" | "heavy" | "pro" | "reasoning" | "flagship" | "deep" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration controlling the System One pre-flight decision router and Plan Mode defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionRouterConfig {
@@ -364,6 +396,10 @@ pub struct DecisionRouteResult {
     #[serde(default)]
     pub engine_tier_confidence: f64,
     #[serde(default)]
+    pub model_tier: ModelTier,
+    #[serde(default)]
+    pub model_tier_confidence: f64,
+    #[serde(default)]
     pub need_workbench_app: f64,
     pub latency_ms: u64,
 }
@@ -560,6 +596,12 @@ impl DecisionRouter {
                     IntentRoute::QuickAction | IntentRoute::PlanMode => EngineTier::HeavyAcp,
                 },
                 engine_tier_confidence: 1.0,
+                model_tier: match explicit {
+                    IntentRoute::Chat => ModelTier::Fast,
+                    IntentRoute::QuickAction => ModelTier::Balanced,
+                    IntentRoute::PlanMode => ModelTier::Strong,
+                },
+                model_tier_confidence: 1.0,
                 need_workbench_app: 0.0,
                 latency_ms: 0,
             });
@@ -681,6 +723,15 @@ pub(crate) fn build_systemone_payload(
             "need_workbench_app": {
                 "type": "noul",
                 "instructions": "该请求是否涉及已安装的工作台应用（如米家智能家居风扇/灯/空调/喂食器、运维工作台、项目管理台）的查询或控制？"
+            },
+            "model_tier": {
+                "type": "choice",
+                "instructions": "根据本轮任务的推理复杂度与工具使用难度，为自动路由选择最合适的模型档位",
+                "criteria": {
+                    "fast": "寒暄问候、简单常识问答、轻量状态查询或极短指令，用低延迟轻量模型即可",
+                    "balanced": "常规多轮对话、业务数据查询、普通工具调用、文档整理与日常办公任务，用综合均衡主力模型",
+                    "strong": "复杂代码编写与重构、深度排障、跨模块架构设计、严谨数学/财务精算或长链路多步规划，需要高推理强模型"
+                }
             }
         }
     });
@@ -836,6 +887,52 @@ pub fn interpret_systemone_response(
         (EngineTier::HeavyAcp, confidence)
     };
 
+    let (model_tier, model_tier_confidence) =
+        if let Some(mt_obj) = answers.get("model_tier").and_then(Value::as_object) {
+            let mut best_tier = ModelTier::Balanced;
+            let mut best_prob = -1.0f64;
+            if let Some(pmap) = mt_obj.get("probabilities").and_then(Value::as_object) {
+                for (k, v) in pmap {
+                    if let (Some(tier), Some(p)) = (ModelTier::parse(k), v.as_f64()) {
+                        let clamped = p.clamp(0.0, 1.0);
+                        if clamped > best_prob {
+                            best_prob = clamped;
+                            best_tier = tier;
+                        }
+                    }
+                }
+            }
+            if best_prob < 0.0 {
+                best_tier = mt_obj
+                    .get("choice")
+                    .and_then(Value::as_str)
+                    .and_then(ModelTier::parse)
+                    .unwrap_or(ModelTier::Balanced);
+                best_prob = mt_obj
+                    .get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(confidence)
+                    .clamp(0.0, 1.0);
+            }
+            // Guardrail: never downgrade high-risk, PlanMode, or vision turns to `fast`.
+            let guarded = if route == IntentRoute::PlanMode {
+                ModelTier::Strong
+            } else if (input.has_images || high_risk_flagged) && best_tier == ModelTier::Fast {
+                ModelTier::Balanced
+            } else {
+                best_tier
+            };
+            (guarded, best_prob)
+        } else {
+            let derived = match route {
+                IntentRoute::Chat if !input.has_images && !high_risk_flagged => ModelTier::Fast,
+                IntentRoute::PlanMode => ModelTier::Strong,
+                _ if high_risk_flagged => ModelTier::Strong,
+                _ => ModelTier::Balanced,
+            };
+            (derived, confidence)
+        };
+
     Some(DecisionRouteResult {
         route,
         source: "systemone".to_owned(),
@@ -847,6 +944,8 @@ pub fn interpret_systemone_response(
         recommended_tool_groups,
         engine_tier,
         engine_tier_confidence,
+        model_tier,
+        model_tier_confidence,
         need_workbench_app,
         latency_ms,
     })
@@ -1106,5 +1205,41 @@ mod tests {
             .expect("risky decision");
         assert!(risky_res.high_risk_flagged);
         assert_eq!(risky_res.engine_tier, EngineTier::HeavyAcp);
+        assert_eq!(risky_res.model_tier, ModelTier::Strong);
+    }
+
+    #[test]
+    fn model_tier_question_and_guardrails_drive_auto_routing() {
+        let cfg = DecisionRouterConfig::default();
+        let payload = build_systemone_payload(&cfg, &sample_input("帮我重构路由模块并写测试"));
+        assert!(payload["questions"]["model_tier"]["criteria"]["fast"].is_string());
+        assert!(payload["questions"]["model_tier"]["criteria"]["balanced"].is_string());
+        assert!(payload["questions"]["model_tier"]["criteria"]["strong"].is_string());
+
+        // Strong coding task
+        let strong_body = json!({
+            "answers": {
+                "route": { "choice": "quick_action", "probabilities": { "chat": 0.05, "quick_action": 0.80, "plan_mode": 0.15 }, "confidence": 0.80 },
+                "model_tier": { "choice": "strong", "probabilities": { "fast": 0.05, "balanced": 0.15, "strong": 0.80 }, "confidence": 0.80 }
+            }
+        });
+        let strong_res = interpret_systemone_response(&cfg, &sample_input("重构路由并写单测"), &strong_body, 110).unwrap();
+        assert_eq!(strong_res.model_tier, ModelTier::Strong);
+
+        // Simple greeting -> fast
+        let fast_body = json!({
+            "answers": {
+                "route": { "choice": "chat", "probabilities": { "chat": 0.96, "quick_action": 0.03, "plan_mode": 0.01 }, "confidence": 0.96 },
+                "model_tier": { "choice": "fast", "probabilities": { "fast": 0.92, "balanced": 0.06, "strong": 0.02 }, "confidence": 0.92 }
+            }
+        });
+        let fast_res = interpret_systemone_response(&cfg, &sample_input("你好"), &fast_body, 90).unwrap();
+        assert_eq!(fast_res.model_tier, ModelTier::Fast);
+
+        // Vision turn refuses downgrade to fast -> upgraded to balanced
+        let mut with_img = sample_input("看看这张图");
+        with_img.has_images = true;
+        let img_res = interpret_systemone_response(&cfg, &with_img, &fast_body, 95).unwrap();
+        assert_eq!(img_res.model_tier, ModelTier::Balanced);
     }
 }

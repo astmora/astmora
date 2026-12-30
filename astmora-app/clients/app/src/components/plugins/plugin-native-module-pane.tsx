@@ -3,6 +3,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { AlertTriangle, Cpu, RotateCw, Settings2, Sparkles } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
+import { openExternalUrl } from '@/components/apps/api'
 import { callPluginRpc, fetchPluginUiModule, type PluginsListResponse } from '@/components/plugins/api'
 import { toggleGlobalCopilotDrawer, useGlobalUiDockState } from '@/lib/global-ui-dock'
 import { registerPageContextOverride } from '@/lib/page-context'
@@ -35,7 +36,7 @@ import {
   unregisterStatusBarItem,
   type StatusBarTone,
 } from '@/lib/status-bar'
-import { activeRuntimeBaseUrl, apiUrl, pluginApiUrl, SPACE_SWITCHED_EVENT } from '@/server-base'
+import { activeRuntimeBaseUrl, apiUrl, pluginApiUrl, pluginWebsocketUrl, SPACE_SWITCHED_EVENT } from '@/server-base'
 import { useTheme } from '@/theme'
 
 type ToastNotice = {
@@ -267,6 +268,7 @@ export function PluginNativeModulePane({
     let cleanupFn: (() => void) | null = null
     let moduleUnmount: ((container: HTMLElement) => void) | undefined
     let styleEl: HTMLStyleElement | null = null
+    const openSockets = new Set<WebSocket>()
     setMountError(null)
 
     const scopes = modData.bridge_scopes ?? ['storage']
@@ -336,6 +338,26 @@ export function PluginNativeModulePane({
         async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
           assertScope('rpc.call')
           return (await callPluginRpc(pluginId, method, params)) as T
+        },
+      },
+      ws: {
+        connect(subPath: string): WebSocket {
+          assertScope('rpc.call')
+          const clean = (subPath ?? '').trim().replace(/^\/+/, '')
+          if (!clean || clean.includes('..')) {
+            throw new Error('非法的插件 WebSocket 路径')
+          }
+          if (openSockets.size >= 16) {
+            throw new Error('插件 WebSocket 并发连接数已达上限 (16)')
+          }
+          const wsUrl = pluginWebsocketUrl(`/api/plugins/${encodedId}/app/${clean}`, pluginId)
+          const sock = new WebSocket(wsUrl)
+          sock.binaryType = 'arraybuffer'
+          openSockets.add(sock)
+          sock.addEventListener('close', () => {
+            openSockets.delete(sock)
+          })
+          return sock
         },
       },
       async hostFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -589,6 +611,11 @@ export function PluginNativeModulePane({
             void navigate({ to })
           }
         },
+        async openExternal(url: string) {
+          const clean = typeof url === 'string' ? url.trim() : ''
+          if (!clean) return
+          await openExternalUrl(clean)
+        },
         openPanel(panelId: string) {
           if (typeof panelId !== 'string' || !panelId.trim()) return
           if (typeof window !== 'undefined' && window.location.pathname !== '/') {
@@ -713,6 +740,14 @@ export function PluginNativeModulePane({
 
     return () => {
       disposed = true
+      for (const sock of openSockets) {
+        try {
+          sock.close()
+        } catch {
+          // ignore close error
+        }
+      }
+      openSockets.clear()
       try {
         cleanupFn?.()
       } catch {

@@ -97,7 +97,11 @@ pub fn detect_masked_test_failure(raw_stdout: &str, raw_stderr: &str) -> bool {
                 || t.starts_with("FAILED (errors=")
                 || t.starts_with("test result: FAILED.")
                 || t.starts_with("--- FAIL: ")
+                || t.contains("BUILD FAILURE")
+                || t.contains("BUILD FAILED")
                 || (t.starts_with("# fail ") && !t.ends_with(" 0"))
+                || (t.starts_with("Tests:") && t.contains("failed"))
+                || (t.starts_with("====") && (t.contains(" failed") || t.contains(" error")))
             {
                 return true;
             }
@@ -229,5 +233,13 @@ mod tests {
         let digest = extract_failure_digest(&stdout, "").expect("unittest failure digest");
         assert!(digest.contains("FAIL: test_discount_clamped"));
         assert!(digest.contains("AssertionError: 1500 != 1505"));
+    }
+
+    #[test]
+    fn detects_masked_pytest_jest_and_gradle_failures() {
+        assert!(detect_masked_test_failure("==== 2 failed, 10 passed in 0.41s ====\n", ""));
+        assert!(detect_masked_test_failure("Tests: 1 failed, 9 passed, 10 total\n", ""));
+        assert!(detect_masked_test_failure("", "FAILURE: Build failed with an exception.\nBUILD FAILED in 3s\n"));
+        assert!(!detect_masked_test_failure("==== 12 passed in 0.20s ====\n", ""));
     }
 }

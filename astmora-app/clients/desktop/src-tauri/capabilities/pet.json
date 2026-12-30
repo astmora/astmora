@@ -9,7 +9,9 @@
   "webviews": ["main", "pet"],
   "permissions": [
     "allow-desktop-pet-control",
+    "allow-desktop-pet-sync-layout",
     "allow-desktop-capture-screenshot-region",
+    "allow-desktop-read-clipboard-image",
     "allow-get-desktop-connection-state",
     "core:event:allow-listen",
     "core:event:allow-unlisten"

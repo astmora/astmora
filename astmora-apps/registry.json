@@ -3,12 +3,13 @@
   "store_name": "Astmora 官方应用商店",
   "repo_name": "astmora-apps",
   "repo_url": "https://github.com/astmora/astmora-apps",
-  "generated_at": "2026-12-28T06:38:08Z",
-  "git_commit": "97d4e8f90154ca7969acb5c3ac30cca46afa9868",
+  "generated_at": "2026-12-30T04:10:43Z",
+  "git_commit": "bf83b26dd527a047326b5f09df9bba1a282a745e",
   "apps": {
     "astmora-pm": {
       "name": "Astmora 项目管理",
       "latest": "1.0.0",
+      "app_type": "service",
       "category": "engineering",
       "tags": [
         "pm",
@@ -38,12 +39,15 @@
     },
     "astmora-studio": {
       "name": "项目管理 Studio",
-      "latest": "2.1.1",
+      "latest": "2.2.1",
+      "app_type": "service",
       "category": "product",
       "tags": [
         "pm",
         "project",
         "studio",
+        "collab",
+        "sso",
         "prd",
         "canvas",
         "kanban",
@@ -51,7 +55,7 @@
         "qa",
         "apifox"
       ],
-      "description": "纯本地全流程产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，免编译、免装库、一键安装即用）：集成项目总览、需求收件箱、结构化 PRD 审批、交互活原型画布 Canvas、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽图、API 集合与 Mock 网关、4 层 QA 与自动化测试以及 41 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
+      "description": "全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成项目总览、需求收件箱、结构化 PRD 审批、交互活原型画布 Canvas、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽图、API 集合与 Mock 网关、4 层 QA 与自动化测试以及 41 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
       "license": "Apache-2.0",
       "has_native_ui": false,
       "has_agent_bridge": true,
@@ -63,6 +67,18 @@
           "path": "apps/astmora-studio",
           "tree_sha256": "sha256:a24e5ea5fd5959f6a1c802e96aca2a4b397ab37c299371975ccafb3033fa288b",
           "min_core_version": "0.1.0"
+        },
+        "2.2.0": {
+          "git_tag": "apps/astmora-studio/v2.2.0",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:de9c8352eb08bfc1f12ca770775920465e388a7e820167402cb5d0be48815efb",
+          "min_core_version": "0.1.0"
+        },
+        "2.2.1": {
+          "git_tag": "apps/astmora-studio/v2.2.1",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:de866e40231d0f01e59e2cf875ddc7a549eb22478da7c1f7aa4838c44d32af93",
+          "min_core_version": "0.1.0"
         }
       },
       "icon": "folder-kanban",
@@ -71,7 +87,8 @@
     },
     "hello-workbench": {
       "name": "灵感便签（原生零 iframe 示例）",
-      "latest": "1.1.0",
+      "latest": "1.2.0",
+      "app_type": "native",
       "category": "engineering",
       "tags": [
         "example",
@@ -91,6 +108,12 @@
           "path": "apps/hello-workbench",
           "tree_sha256": "sha256:aebcce64333fce7fddd08de71703a64171fa1652dbe6962729f6b22132a321a6",
           "min_core_version": "0.1.0"
+        },
+        "1.2.0": {
+          "git_tag": "apps/hello-workbench/v1.2.0",
+          "path": "apps/hello-workbench",
+          "tree_sha256": "sha256:1105e968e5ae0cc2cb0ddb9044d2a3166101381e1fcf1ee88f5cd0950008419f",
+          "min_core_version": "0.1.0"
         }
       },
       "icon": "sparkles",
@@ -100,6 +123,7 @@
     "managed-http-service": {
       "name": "团队书签库（托管全栈服务示例）",
       "latest": "1.0.0",
+      "app_type": "service",
       "category": "engineering",
       "tags": [
         "example",
@@ -128,6 +152,7 @@
     "mijia-home": {
       "name": "米家智能家居",
       "latest": "1.0.0",
+      "app_type": "native",
       "category": "life",
       "tags": [
         "mijia",
@@ -156,9 +181,123 @@
       "icon_file": "ui/icon.svg",
       "accent_color": "#00b894"
     },
+    "net-studio": {
+      "name": "抓包工作台 (Mesh · HTTP · HTTPS · WS · AI)",
+      "latest": "1.0.0",
+      "app_type": "native",
+      "category": "engineering",
+      "tags": [
+        "capture",
+        "proxy",
+        "mitm",
+        "http",
+        "https",
+        "websocket",
+        "sse",
+        "mesh",
+        "mobile",
+        "debug",
+        "ai"
+      ],
+      "description": "依托 Astmora Mesh 的跨设备零依赖抓包工作台（纯 Node.js + 内置 SQLite WAL/FTS5 + 原生零 iframe UI）：支持手机经 Mesh QUIC 跨公网透明抓包电脑实时查看、本机 HTTP/HTTPS/SOCKS5/WebSocket/SSE/Raw TCP 全协议抓包、纯 JS 本地 CA 证书签发与域名按需解密/透传、Rewrite/Mock/Map Remote/实时断点/JS 脚本钩子、Schemaless Protobuf 解析、LLM 流式 SSE 重组与 TTFT/Token 统计、语义 Diff、Composer 重放与智能体协同排错。",
+      "license": "Apache-2.0",
+      "has_native_ui": true,
+      "has_agent_bridge": true,
+      "has_config_schema": true,
+      "runtime_kind": "http_service",
+      "versions": {
+        "1.0.0": {
+          "git_tag": "apps/net-studio/v1.0.0",
+          "path": "apps/net-studio",
+          "tree_sha256": "sha256:ea87f1b7ce6b539739439c54c4ea4796b80e997624e12538595e30945b3342c1",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "radar",
+      "icon_file": "ui/icon.svg",
+      "accent_color": "#0ea5e9"
+    },
+    "news-studio": {
+      "name": "情报资讯台 (战情大屏 · 实体图谱 · 板块矩阵 · 雷达 · AI 简报)",
+      "latest": "3.6.0",
+      "app_type": "native",
+      "category": "intelligence",
+      "tags": [
+        "news",
+        "rss",
+        "feed",
+        "brief",
+        "radar",
+        "hot-trends",
+        "intelligence",
+        "rsshub",
+        "opml",
+        "readability",
+        "sqlite"
+      ],
+      "description": "旗舰级 AI-Native 全球战略情报与战情指挥工作台（纯单文件零依赖 Node.js + 内置 SQLite WAL/FTS5，免编译一键即用）：内置沉浸式全球战情指挥大屏（多时区实时时钟 + 实时增量推送）、8 大战略板块情绪热力矩阵、实体情报关系图谱与情绪档案、Ground News 风格多视角光谱与报道盲区雷达、复合战情预警与飞书/钉钉/企微/Telegram Webhook 外推、任意网址 RSS 自动嗅探、Ctrl+K 全局 Omnibar 命令面板、arXiv 论文速读与 GitHub Releases 一键订阅、12 项全球实时行情、高清世界地缘态势图、7 天专题追踪与 24h 脉搏、每日定时早晚报与口语播客电台、研究档案包导出（YAML Frontmatter）及多篇情报篮子 AI 交叉对比，支持代理及 Astmora Mesh 出口。",
+      "license": "Apache-2.0",
+      "has_native_ui": true,
+      "has_agent_bridge": true,
+      "has_config_schema": false,
+      "runtime_kind": "http_service",
+      "versions": {
+        "1.0.0": {
+          "git_tag": "apps/news-studio/v1.0.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:569bbdfb85e50f9f90319a455d00cc889ceb2be6c9662c4b1abda6d8251ccc14",
+          "min_core_version": "0.1.0"
+        },
+        "1.1.0": {
+          "git_tag": "apps/news-studio/v1.1.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:f1c357ed1c6176ea918f90875eefdeecef20fdba0900c662daf5df00b7993c26",
+          "min_core_version": "0.1.0"
+        },
+        "2.0.0": {
+          "git_tag": "apps/news-studio/v2.0.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:946011104032561f533ccda9a47d4bf9bb000717de9bad96282ab35fffdb2413",
+          "min_core_version": "0.1.0"
+        },
+        "2.1.0": {
+          "git_tag": "apps/news-studio/v2.1.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:df74fe446eba54f9335fe1f22517f56897b4f735d88c5de4fce83260c2d9383e",
+          "min_core_version": "0.1.0"
+        },
+        "2.5.0": {
+          "git_tag": "apps/news-studio/v2.5.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:ebae946e1810c4c058e15ed6af409bdef8c6f9d1d0b909ed118423b1ed8a8129",
+          "min_core_version": "0.1.0"
+        },
+        "3.0.0": {
+          "git_tag": "apps/news-studio/v3.0.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:8a23345644e343e3a04710edbe17bac9d96e0d4fd7a0d571244db2402b1118b5",
+          "min_core_version": "0.1.0"
+        },
+        "3.5.0": {
+          "git_tag": "apps/news-studio/v3.5.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:53bf3b37f9afc1b63c1ac0d5e57bcd91feb11e17c5d39b0b775a6cd607042db4",
+          "min_core_version": "0.1.0"
+        },
+        "3.6.0": {
+          "git_tag": "apps/news-studio/v3.6.0",
+          "path": "apps/news-studio",
+          "tree_sha256": "sha256:b7f62b8388e92c4c8e8911c9b6fd24b2ed631a6f094f703a4b6efbcbcf14ed6c",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "compass",
+      "accent_color": "#16774e"
+    },
     "ops-studio": {
       "name": "运维工作台 (SSH · SQL · Redis · ES)",
-      "latest": "1.1.2",
+      "latest": "1.5.0",
+      "app_type": "native",
       "category": "ops",
       "tags": [
         "ops",
@@ -175,7 +314,7 @@
       ],
       "description": "MoraLink 专业级一体化运维与数据工作台（单文件 JS，免编译、免安装依赖）：同屏集成 SSH 交互终端/SFTP/集群批量运维、MySQL/PostgreSQL/SQLite、Redis 与 Elasticsearch，100% 跟随 Astmora 明暗与品牌主题，支持分组与彩色标签筛选、SOCKS5 代理与 SSH 跳板机穿透，全部凭据加密托管在 Astmora 凭证库（Vault）。",
       "license": "Apache-2.0",
-      "has_native_ui": false,
+      "has_native_ui": true,
       "has_agent_bridge": true,
       "has_config_schema": false,
       "runtime_kind": "http_service",
@@ -191,6 +330,24 @@
           "path": "apps/ops-studio",
           "tree_sha256": "sha256:12902fa2b3ded034d1827542035de5e0a90720230c3725d03c312ea0a419e3c2",
           "min_core_version": "0.1.0"
+        },
+        "1.3.0": {
+          "git_tag": "apps/ops-studio/v1.3.0",
+          "path": "apps/ops-studio",
+          "tree_sha256": "sha256:176dc94e5c0460e92c4719bd4d4257e674e719e9bf5c9bacbbcf3ace7fecdaec",
+          "min_core_version": "0.1.0"
+        },
+        "1.4.0": {
+          "git_tag": "apps/ops-studio/v1.4.0",
+          "path": "apps/ops-studio",
+          "tree_sha256": "sha256:d781f3a87b48e36876088381d1e2d342adb98a38d2dc70f6f7dbbad67c2af8b0",
+          "min_core_version": "0.1.0"
+        },
+        "1.5.0": {
+          "git_tag": "apps/ops-studio/v1.5.0",
+          "path": "apps/ops-studio",
+          "tree_sha256": "sha256:a83d945108763b6d603186924820aeb6ce9d40aaa2efaf662699cad36775a42d",
+          "min_core_version": "0.1.0"
         }
       },
       "icon": "server",
@@ -199,7 +356,8 @@
     },
     "script-rpc-toolkit": {
       "name": "脚本 RPC 工具箱（按需后端示例）",
-      "latest": "1.0.0",
+      "latest": "1.1.0",
+      "app_type": "native",
       "category": "engineering",
       "tags": [
         "example",
@@ -209,7 +367,7 @@
       ],
       "description": "开发者进阶示例",
       "license": "Apache-2.0",
-      "has_native_ui": false,
+      "has_native_ui": true,
       "has_agent_bridge": true,
       "has_config_schema": true,
       "runtime_kind": "script_rpc",
@@ -218,6 +376,12 @@
           "git_tag": "apps/script-rpc-toolkit/v1.0.0",
           "path": "apps/script-rpc-toolkit",
           "tree_sha256": "sha256:57b5fd66d8ff9f79da093e6fde371dba5acee26dad19132acf3ec6c183b6ab44",
+          "min_core_version": "0.1.0"
+        },
+        "1.1.0": {
+          "git_tag": "apps/script-rpc-toolkit/v1.1.0",
+          "path": "apps/script-rpc-toolkit",
+          "tree_sha256": "sha256:26c80f2c22241e26870cc93694e3c0eb7cd52d4318629ff7f8c88d3cb40fe3c9",
           "min_core_version": "0.1.0"
         }
       },

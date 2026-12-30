@@ -45,7 +45,41 @@ impl MeshManager {
 
     pub(super) async fn refresh_mesh_auth_and_nodes(&self) {
         let _ = self.sync_authorizations().await;
+        let _ = self.sync_hubnet_from_hub().await;
         let _ = self.list_nodes().await;
+    }
+
+    pub async fn sync_hubnet_from_hub(&self) -> Result<astmora_mesh::HubNetConfig, String> {
+        let hub = self.active_hub_client().await?;
+        let info = hub
+            .hub_info()
+            .await
+            .map_err(|e| format!("查询 HubNet 全局私网配置失败：{e}"))?;
+        let hubnet = info.hubnet;
+        self.network.set_hubnet_config(hubnet.clone());
+        let allow_inbound = self.network.hubnet_allow_inbound();
+        if let Some(tun) = self.tun.lock().await.as_ref() {
+            tun.set_hubnet_policy(hubnet.enabled, allow_inbound).await;
+        }
+        Ok(hubnet)
+    }
+
+    pub async fn set_device_mesh_domain(
+        &self,
+        node_id: &str,
+        mesh_domain: Option<&str>,
+    ) -> Result<astmora_mesh::proto::DeviceView, String> {
+        let hub = self.active_hub_client().await?;
+        let updated = hub
+            .set_device_mesh_domain(node_id, mesh_domain)
+            .await
+            .map_err(|e| format!("修改设备私网域名失败：{e}"))?;
+        let self_node_id = self.node_id().await;
+        if updated.node_id.eq_ignore_ascii_case(&self_node_id) {
+            self.inner.lock().await.mesh_domain = updated.mesh_domain.clone();
+        }
+        let _ = self.list_nodes().await;
+        Ok(updated)
     }
 
     pub async fn set_device_mesh_ip(
@@ -61,6 +95,156 @@ impl MeshManager {
             .map_err(|e| format!("修改设备 Mesh IP 失败：{e}"))?;
         let _ = self.list_nodes().await;
         Ok(resp)
+    }
+
+    pub(super) async fn sync_self_name_from_hub(&self, hub_name: &str) {
+        let clean = hub_name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let clean_owned: String = clean.chars().take(64).collect();
+        let mut guard = self.inner.lock().await;
+        if guard.persisted.pending_name_sync {
+            return;
+        }
+        if guard.identity.name != clean_owned {
+            guard.identity.name = clean_owned;
+            if let Err(err) = astmora_mesh::identity::save_device_keypair(
+                &astmora_mesh::identity::device_key_path(&self.home),
+                &guard.identity,
+            ) {
+                tracing::warn!(%err, "failed to save Hub-synced device name locally");
+            }
+        }
+    }
+
+    pub async fn rename_device(
+        &self,
+        target_node_id: Option<&str>,
+        raw_name: &str,
+    ) -> Result<MeshRenameDeviceResult, String> {
+        let clean = raw_name.trim();
+        if clean.is_empty() {
+            return Err("设备名称不能为空".to_owned());
+        }
+        if clean.chars().count() > 64 {
+            return Err("设备名称长度不能超过 64 个字符".to_owned());
+        }
+        if clean.chars().any(char::is_control) {
+            return Err("设备名称不能包含控制字符".to_owned());
+        }
+        let clean_owned = clean.to_owned();
+        let self_node_id = self.node_id().await;
+        let resolved_target = target_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("self"))
+            .unwrap_or(self_node_id.as_str());
+        let is_self = resolved_target.eq_ignore_ascii_case(&self_node_id);
+
+        if is_self {
+            if let Ok(hub) = self.active_hub_client().await {
+                let updated = hub
+                    .patch_device(
+                        &self_node_id,
+                        &PatchDeviceRequest {
+                            name: Some(clean_owned.clone()),
+                            capabilities: None,
+                        },
+                    )
+                    .await
+                    .map_err(|e| format!("修改设备名称失败：{e}"))?;
+                let effective_name = updated.name.trim().to_owned();
+                {
+                    let mut guard = self.inner.lock().await;
+                    guard.identity.name = effective_name.clone();
+                    guard.persisted.pending_name_sync = false;
+                    let _ = astmora_mesh::identity::save_device_keypair(
+                        &astmora_mesh::identity::device_key_path(&self.home),
+                        &guard.identity,
+                    );
+                    self.save_persisted(&guard.persisted);
+                }
+                if let Ok(mut cache) = self.peer_cache.write() {
+                    if let Some(node) = cache
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.node_id.eq_ignore_ascii_case(&self_node_id))
+                    {
+                        node.name = effective_name.clone();
+                    }
+                }
+                let _ = self.list_nodes().await;
+                self.standalone_control.emit_event(json!({
+                    "type": "mesh_group_changed",
+                    "group_id": "",
+                    "reason": "device_renamed",
+                }));
+                return Ok(MeshRenameDeviceResult {
+                    node_id: self_node_id,
+                    name: effective_name,
+                    is_self: true,
+                    synced_to_hub: true,
+                });
+            }
+
+            // Standalone / offline mode: persist locally and push on next Hub boot.
+            {
+                let mut guard = self.inner.lock().await;
+                guard.identity.name = clean_owned.clone();
+                astmora_mesh::identity::save_device_keypair(
+                    &astmora_mesh::identity::device_key_path(&self.home),
+                    &guard.identity,
+                )
+                .map_err(|e| format!("保存本机设备名称失败：{e}"))?;
+                guard.persisted.pending_name_sync = true;
+                self.save_persisted(&guard.persisted);
+            }
+            self.standalone_control.emit_event(json!({
+                "type": "mesh_group_changed",
+                "group_id": "",
+                "reason": "device_renamed",
+            }));
+            return Ok(MeshRenameDeviceResult {
+                node_id: self_node_id,
+                name: clean_owned,
+                is_self: true,
+                synced_to_hub: false,
+            });
+        }
+
+        let hub = self.active_hub_client().await?;
+        let updated = hub
+            .patch_device(
+                resolved_target,
+                &PatchDeviceRequest {
+                    name: Some(clean_owned),
+                    capabilities: None,
+                },
+            )
+            .await
+            .map_err(|e| format!("修改设备名称失败：{e}"))?;
+        let effective_name = updated.name.trim().to_owned();
+        if let Ok(mut cache) = self.peer_cache.write() {
+            if let Some(node) = cache
+                .nodes
+                .iter_mut()
+                .find(|n| n.node_id.eq_ignore_ascii_case(&updated.node_id))
+            {
+                node.name = effective_name.clone();
+            }
+        }
+        let _ = self.list_nodes().await;
+        self.standalone_control.emit_event(json!({
+            "type": "mesh_group_changed",
+            "group_id": "",
+            "reason": "device_renamed",
+        }));
+        Ok(MeshRenameDeviceResult {
+            node_id: updated.node_id,
+            name: effective_name,
+            is_self: false,
+            synced_to_hub: true,
+        })
     }
 
     pub async fn compact_mesh_ips(
@@ -85,6 +269,7 @@ impl MeshManager {
         let self_node_id = self.node_id().await;
         let mut peer_ips: HashMap<EndpointId, Ipv4Addr> = HashMap::new();
         let mut found_self_ip: Option<String> = None;
+        let mut found_self_name: Option<String> = None;
         let mut inferred_handle: Option<(String, String)> = None;
         for g in &mut resp.groups {
             Self::unseal_mesh_group_invites_with_key(&sk, g);
@@ -94,6 +279,12 @@ impl MeshManager {
                     self_account_id = Some(m.account_id.as_str());
                     if found_self_ip.is_none() {
                         found_self_ip = m.mesh_ip.clone();
+                    }
+                    if found_self_name.is_none() {
+                        let trimmed = m.device_name.trim();
+                        if !trimmed.is_empty() {
+                            found_self_name = Some(trimmed.to_owned());
+                        }
                     }
                 } else if let (Ok(ep), Some(Ok(ip))) = (
                     m.node_id.parse::<EndpointId>(),
@@ -130,6 +321,9 @@ impl MeshManager {
                 guard.persisted.anonymous = false;
                 self.save_persisted(&guard.persisted);
             }
+        }
+        if let Some(name) = found_self_name {
+            self.sync_self_name_from_hub(&name).await;
         }
         let mut self_ip_changed = false;
         if let Some(ip) = found_self_ip {

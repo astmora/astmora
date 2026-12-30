@@ -320,6 +320,11 @@ pub struct ForwardServerPolicy {
     /// Local loopback port of the token-protected `ServerWebAccess` Web UI listener when public
     /// wildcard-domain Ingress (`ForwardPurpose::Ingress`) is allowed. `None` fails closed.
     pub web_ui_ingress_port: Option<u16>,
+    /// Optional local loopback port of an authorized Workbench packet-capture proxy (e.g.
+    /// `net-studio`). When `Some(port)`, inbound `ForwardPurpose::Exit` flows are tunnelled via
+    /// local HTTP `CONNECT` (carrying `X-Astmora-Peer`) so mobile/remote Mesh peers can be
+    /// inspected on this desktop host. Falls back to normal Exit dialing if the local sink is down.
+    pub capture_proxy_port: Option<u16>,
 }
 
 impl Default for ForwardServerPolicy {
@@ -329,6 +334,7 @@ impl Default for ForwardServerPolicy {
             allow_jump_lan: true,
             advertise_routes: Vec::new(),
             web_ui_ingress_port: None,
+            capture_proxy_port: None,
         }
     }
 }
@@ -934,6 +940,89 @@ fn describe_send_stopped(res: Result<Option<VarInt>, StoppedError>) -> String {
 /// our send half, or RESET_STREAM / connection loss on our receive half. A clean half-close (the
 /// client `finish()`ing its send half after pipelining early payload) is NOT abandonment, so the
 /// watch falls back to the send half instead of aborting the dial.
+/// Guard for capture-sink routing: rejects literal loopback/metadata/unadvertised private IPs and
+/// obvious local hostnames before forwarding a `CONNECT` request to the local capture proxy.
+fn is_capture_host_ssrf_blocked(host: &str, advertise_routes: &[Ipv4Cidr]) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return is_exit_ssrf_blocked(ip, advertise_routes);
+    }
+    let lower = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "ip6-localhost"
+        || lower == "localhost.localdomain"
+}
+
+/// Dials a local loopback capture proxy via HTTP `CONNECT` carrying Mesh peer provenance headers.
+/// Reads the response header byte-by-byte up to `\r\n\r\n` so no tunnel payload bytes are consumed.
+async fn dial_capture_proxy_sink(
+    cap_port: u16,
+    host: &str,
+    port: u16,
+    remote_node_id: &str,
+    purpose: ForwardPurpose,
+) -> Result<(TcpStream, SocketAddr), String> {
+    let sink_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cap_port);
+    let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(sink_addr))
+        .await
+        .map_err(|_| format!("连接本机抓包代理 127.0.0.1:{cap_port} 超时"))?
+        .map_err(|e| format!("连接本机抓包代理 127.0.0.1:{cap_port} 失败：{e}"))?;
+    let _ = stream.set_nodelay(true);
+
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let clean_peer: String = remote_node_id
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+        .take(128)
+        .collect();
+    let purpose_label = match purpose {
+        ForwardPurpose::Exit => "exit",
+        ForwardPurpose::Jump => "jump",
+        ForwardPurpose::Ingress => "ingress",
+    };
+    let req_bytes = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nX-Astmora-Capture: 1\r\nX-Astmora-Peer: {clean_peer}\r\nX-Astmora-Purpose: {purpose_label}\r\n\r\n"
+    );
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req_bytes.as_bytes()))
+        .await
+        .map_err(|_| "写入抓包代理 CONNECT 握手超时".to_owned())?
+        .map_err(|e| format!("写入抓包代理 CONNECT 握手失败：{e}"))?;
+
+    let mut hdr = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    let read_res = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let n = stream.read(&mut byte).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("抓包代理在完成 CONNECT 握手前关闭了连接".to_owned());
+            }
+            hdr.push(byte[0]);
+            if hdr.len() >= 4 && &hdr[hdr.len() - 4..] == b"\r\n\r\n" {
+                return Ok(());
+            }
+            if hdr.len() >= 4096 {
+                return Err("抓包代理 CONNECT 响应头过长".to_owned());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "等待抓包代理 CONNECT 响应超时".to_owned())?;
+    read_res?;
+
+    let text = String::from_utf8_lossy(&hdr);
+    let status_line = text.lines().next().unwrap_or("").trim();
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return Err(format!("抓包代理拒绝 CONNECT 隧道：{status_line}"));
+    }
+    Ok((stream, sink_addr))
+}
+
 async fn wait_client_gone(send: &SendStream, recv: &mut RecvStream) -> String {
     let mut watch_recv = true;
     loop {
@@ -1119,6 +1208,85 @@ pub async fn handle_mesh_forward_stream(
                         }
                     }
                     ForwardPurpose::Ingress => unreachable!(),
+                }
+
+                // Optional local packet-capture sink hook: when enabled on this Exit host, tunnel
+                // inbound Exit flows through the local capture proxy (`127.0.0.1:<port>`) carrying
+                // `X-Astmora-Peer` provenance so remote/mobile devices can be inspected live.
+                // Falls open to normal Exit dialing if the local capture proxy is down so mobile
+                // connectivity is never disrupted when the capture app restarts.
+                if req.purpose == ForwardPurpose::Exit {
+                    if let Some(cap_port) = pol.capture_proxy_port.filter(|&p| p > 0) {
+                        if is_capture_host_ssrf_blocked(&host, &pol.advertise_routes) {
+                            let _ = write_json_frame(
+                                &mut send,
+                                &ForwardConnectResponse {
+                                    ok: false,
+                                    resolved_addr: None,
+                                    error: Some(
+                                        "出口模式拒绝访问目标节点本机回环或未宣告的私网地址"
+                                            .to_owned(),
+                                    ),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            return;
+                        }
+                        let cap_res = tokio::select! {
+                            res = dial_capture_proxy_sink(
+                                cap_port,
+                                &host,
+                                req.port,
+                                &peer_auth.remote_node_id,
+                                req.purpose,
+                            ) => res,
+                            gone = wait_client_gone(&send, &mut recv) => {
+                                debug!(
+                                    remote_peer = %peer_auth.remote_node_id,
+                                    reason = %gone,
+                                    "client abandoned /astmora/fwd/1 stream while dialing capture sink"
+                                );
+                                return;
+                            }
+                        };
+                        match cap_res {
+                            Ok((upstream, peer_addr)) => {
+                                if write_json_frame(
+                                    &mut send,
+                                    &ForwardConnectResponse {
+                                        ok: true,
+                                        resolved_addr: Some(format!("capture:{peer_addr}")),
+                                        error: None,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return;
+                                }
+                                debug!(
+                                    remote_peer = %peer_auth.remote_node_id,
+                                    target = %host,
+                                    port = req.port,
+                                    capture_port = cap_port,
+                                    "routed /astmora/fwd/1 exit stream to local capture sink"
+                                );
+                                bridge_counted(upstream, send, recv, counters).await;
+                                return;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    remote_peer = %peer_auth.remote_node_id,
+                                    target = %host,
+                                    port = req.port,
+                                    capture_port = cap_port,
+                                    %err,
+                                    "local capture sink unavailable; falling back to direct exit dial"
+                                );
+                            }
+                        }
+                    }
                 }
 
                 // Resolve DNS on the jump/exit node (with 60s in-process cache for musl Exit Nodes)
@@ -1614,8 +1782,12 @@ impl Drop for TcpForwardProxy {
 pub struct ExitProxyRouter {
     /// Active effective Exit Node for public internet traffic (None = exit disabled).
     pub exit_peer: Option<EndpointId>,
-    /// Named Mesh peers (`node_name_lc -> EndpointId`), enabling `<name>.astmora:<port>` access.
+    /// Named Mesh peers (`node_name_lc -> EndpointId`), enabling `<name>.astmora:<port>` and
+    /// wildcard `*.<name>.astmora:<port>` access.
     pub peer_names: HashMap<String, EndpointId>,
+    /// Optional active HubNet private DNS suffix (e.g. `Some("mora")`), ensuring HubNet private
+    /// domains (`<slug>.mora` & `*.<slug>.mora`) route locally rather than leaking to a public Exit.
+    pub hubnet_domain_suffix: Option<String>,
     /// Remote advertised LAN subnets sorted longest-prefix-first (`192.168.2.0/24 -> peer`).
     pub subnet_routes: Vec<(Ipv4Cidr, EndpointId)>,
     /// Split-routing bypass policy (LAN, geoip:cn, custom CIDRs & domain suffixes).
@@ -1777,19 +1949,32 @@ fn resolve_proxy_route(mode: &MixedProxyMode, host: &str, port: u16) -> ProxyRou
         MixedProxyMode::SmartExit { router } => {
             let snap = router.read().unwrap_or_else(|e| e.into_inner()).clone();
 
-            // 1. Named Mesh peer (`<name>.astmora` only; bare hostnames must never be hijacked
-            //    by peer names such as "github.com" or "localhost").
+            // 1. Named Personal Mesh peer (`<name>.astmora` or wildcard `*.<name>.astmora`;
+            //    bare hostnames must never be hijacked by peer names such as "github.com").
             let lower = trimmed.to_ascii_lowercase();
-            if let Some(canonical) = lower.strip_suffix(".astmora") {
-                if !canonical.is_empty() && !canonical.contains('.') {
-                    if let Some(&peer) = snap.peer_names.get(canonical) {
-                        return ProxyRouteDecision::MeshPeer {
-                            peer,
-                            host: "127.0.0.1".to_owned(),
-                            port,
-                            purpose: ForwardPurpose::Jump,
-                        };
-                    }
+            if let Some(canonical) = crate::proto::extract_wildcard_device_label(
+                &lower,
+                crate::proto::DEFAULT_PERSONAL_MESH_DOMAIN_SUFFIX,
+            ) {
+                if let Some(&peer) = snap.peer_names.get(canonical) {
+                    return ProxyRouteDecision::MeshPeer {
+                        peer,
+                        host: "127.0.0.1".to_owned(),
+                        port,
+                        purpose: ForwardPurpose::Jump,
+                    };
+                }
+            }
+
+            // 1b. HubNet private domain (`<slug>.<suffix>` / `*.<slug>.<suffix>`, e.g. `*.mora`):
+            //     never leak to public Exit Node; dial directly so local Split-DNS + `astmora0`
+            //     TUN routes it to the target's `10.123.x.y` IP.
+            if let Some(ref hubnet_suffix) = snap.hubnet_domain_suffix {
+                if crate::proto::extract_wildcard_device_label(&lower, hubnet_suffix).is_some() {
+                    return ProxyRouteDecision::Direct {
+                        host: trimmed.to_owned(),
+                        port,
+                    };
                 }
             }
 
@@ -3192,9 +3377,17 @@ mod tests {
                 ..
             } if peer == peer_exit
         ));
-        // Single-label `<name>.astmora` still resolves to the peer.
+        // Single-label `<name>.astmora` and wildcard `*.<name>.astmora` resolve to the peer.
         assert!(matches!(
             resolve_proxy_route(&mode, "desktop-a.astmora", 3389),
+            ProxyRouteDecision::MeshPeer {
+                peer,
+                purpose: ForwardPurpose::Jump,
+                ..
+            } if peer == peer_a
+        ));
+        assert!(matches!(
+            resolve_proxy_route(&mode, "api.desktop-a.astmora", 8080),
             ProxyRouteDecision::MeshPeer {
                 peer,
                 purpose: ForwardPurpose::Jump,
@@ -3321,5 +3514,67 @@ mod tests {
             EXIT_DNS_TIMEOUT + EXIT_DIAL_BUDGET <= FWD_RESPONSE_TIMEOUT,
             "exit-side DNS ({EXIT_DNS_TIMEOUT:?}) + dial ({EXIT_DIAL_BUDGET:?}) must fit within client response wait ({FWD_RESPONSE_TIMEOUT:?})"
         );
+    }
+
+    #[test]
+    fn capture_host_ssrf_guard_blocks_loopback_and_unadvertised_private_ips() {
+        assert!(is_capture_host_ssrf_blocked("127.0.0.1", &[]));
+        assert!(is_capture_host_ssrf_blocked("::1", &[]));
+        assert!(is_capture_host_ssrf_blocked("localhost", &[]));
+        assert!(is_capture_host_ssrf_blocked("dev.localhost", &[]));
+        assert!(is_capture_host_ssrf_blocked("169.254.169.254", &[]));
+        assert!(is_capture_host_ssrf_blocked("192.168.1.10", &[]));
+        assert!(!is_capture_host_ssrf_blocked("api.example.com", &[]));
+        assert!(!is_capture_host_ssrf_blocked("1.1.1.1", &[]));
+        let allowed_lan = vec![Ipv4Cidr::new(Ipv4Addr::new(192, 168, 1, 0), 24).unwrap()];
+        assert!(!is_capture_host_ssrf_blocked("192.168.1.10", &allowed_lan));
+        assert!(is_capture_host_ssrf_blocked("127.0.0.1", &allowed_lan));
+    }
+
+    #[tokio::test]
+    async fn dial_capture_proxy_sink_sends_connect_provenance_and_bridges_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                let n = sock.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                buf.push(b[0]);
+                if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+                    break;
+                }
+            }
+            let req = String::from_utf8(buf).unwrap();
+            assert!(req.starts_with("CONNECT api.example.com:443 HTTP/1.1\r\n"));
+            assert!(req.contains("X-Astmora-Capture: 1\r\n"));
+            assert!(req.contains("X-Astmora-Peer: peer-mobile-01\r\n"));
+            assert!(req.contains("X-Astmora-Purpose: exit\r\n"));
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut payload = [0u8; 5];
+            sock.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"hello");
+            sock.write_all(b"world").await.unwrap();
+        });
+
+        let (mut upstream, addr) = dial_capture_proxy_sink(
+            port,
+            "api.example.com",
+            443,
+            "peer-mobile-01",
+            ForwardPurpose::Exit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(addr.port(), port);
+        upstream.write_all(b"hello").await.unwrap();
+        let mut reply = [0u8; 5];
+        upstream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"world");
+        server_task.await.unwrap();
     }
 }

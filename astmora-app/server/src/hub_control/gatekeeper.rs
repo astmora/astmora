@@ -40,6 +40,7 @@ use super::feedback::{
     is_trivial_feedback_group_chatter, sanitize_anomaly_text, severity_priority, FeedbackRecord,
     FeedbackStore, FeedbackSubmitOutcome, SubmitFeedbackInput,
 };
+use super::scope_lock::ScopeLockRegistry;
 use super::store::{
     approval_red_line_reason, HubAutonomyPolicy, HubDecisionKind, HubDecisionRecord,
     HubDecisionStatus, HubDecisionStore, HubGatekeeperPolicy,
@@ -50,6 +51,98 @@ const INCIDENT_COOLDOWN_SECS: u64 = 600;
 const MAIN_EVENT_DIGEST_PREFIX: &str = "[事件 · 执行脑回报汇总]";
 const MAIN_DIGEST_TIMEOUT_API_SECS: u64 = 180;
 const MAIN_DIGEST_TIMEOUT_ACP_SECS: u64 = 240;
+const MAX_HUB_EPHEMERAL_WORKERS: usize = 3;
+const DEFAULT_HUB_BG_WORKER_MODEL: &str = "MiniMax-M4";
+
+/// Autonomous/system directive sources on `intelligence-hub` that execute in isolated, stateless
+/// ephemeral `bg-worker-*` sessions rather than occupying the Single True Brain (`brain-ops`).
+pub(crate) fn is_ephemeral_hub_directive_source(source: &str) -> bool {
+    matches!(
+        source.trim(),
+        "autonomy_evolution_patrol"
+            | "autonomy_ops_heal"
+            | "autonomy_long_term"
+            | "autonomy_plugin_event"
+            | "sensor_anomaly"
+            | "feedback_group"
+            | "feedback_group_watcher"
+            | "evolve_dev_review"
+            | "pulse"
+    )
+}
+
+fn ephemeral_worker_slug(source: &str) -> &'static str {
+    match source.trim() {
+        "autonomy_evolution_patrol" => "patrol",
+        "autonomy_ops_heal" | "sensor_anomaly" => "heal",
+        "autonomy_long_term" => "longterm",
+        "autonomy_plugin_event" => "plugin",
+        "feedback_group" | "feedback_group_watcher" => "triage",
+        "evolve_dev_review" => "review",
+        "pulse" => "pulse",
+        _ => "job",
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveDirectiveSlot {
+    directive_id: String,
+    priority: i64,
+    preempted: Arc<AtomicBool>,
+    worker_session_id: String,
+    title: String,
+    source: String,
+    started_at: String,
+}
+
+#[derive(Clone, Debug)]
+struct P0OwnerBridgeEntry {
+    agent_id: String,
+    caller_session_id: String,
+    exec_session_id: String,
+    started_at: String,
+}
+
+/// Execution slot allocated for an interactive `P0 OwnerLive` turn on ANY agent:
+/// - `PrimaryBrain`: that agent's `brain-ops` is free (or just preempted a background directive)
+///   → run directly on `brain-ops` with zero fork overhead and 100% KV cache reuse.
+/// - `AutoFork`: another live owner window is currently executing on that agent's `brain-ops`
+///   → immediately run on an isolated cloned `bg-live-<8hex>` branch in true parallel and
+///   auto-Squash-Merge back into that agent's `brain-ops` on completion!
+pub enum P0ExecAllocation {
+    PrimaryBrain {
+        guard: P0OwnerBridgeGuard,
+    },
+    AutoFork {
+        branch_session_id: String,
+        guard: P0OwnerBridgeGuard,
+    },
+}
+
+/// RAII guard tracking an active interactive `P0 OwnerLive` bridge from any tab (`main`/`chat-*`)
+/// onto an agent's `brain-ops` or concurrent `bg-live-*` auto-fork.
+pub struct P0OwnerBridgeGuard {
+    svc: HubControlService,
+    agent_id: String,
+    caller_session_id: String,
+    exec_session_id: String,
+}
+
+impl Drop for P0OwnerBridgeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.svc.0.p0_owner_bridges.lock() {
+            let key = (self.agent_id.clone(), self.caller_session_id.clone());
+            if map
+                .get(&key)
+                .is_some_and(|e| e.exec_session_id == self.exec_session_id)
+            {
+                map.remove(&key);
+            }
+        }
+        self.svc.emit_agent_brains_updated(&self.agent_id);
+        self.svc.notify_directive_bus();
+    }
+}
 
 fn select_unanswered_main_digest_seqs(
     rows: &[crate::domain::HistoryRow],
@@ -288,8 +381,11 @@ pub(super) struct HubControlInner {
     pub(super) task_center: RwLock<Option<crate::tasks::TaskCenterService>>,
     policy: RwLock<HubGatekeeperPolicy>,
     pub(super) autonomy_policy: RwLock<HubAutonomyPolicy>,
+    pub scope_locks: ScopeLockRegistry,
     bus_notify: Arc<Notify>,
-    active_brain_directives: Mutex<HashMap<(String, String), String>>,
+    active_brain_directives: Mutex<HashMap<(String, String), ActiveDirectiveSlot>>,
+    active_ephemeral_workers: Mutex<HashMap<String, ActiveDirectiveSlot>>,
+    p0_owner_bridges: Mutex<HashMap<(String, String), P0OwnerBridgeEntry>>,
     main_digest_in_flight: Mutex<HashSet<String>>,
     main_digest_retry: Mutex<HashMap<String, (u32, Option<Instant>)>>,
     in_flight_keys: Mutex<HashSet<String>>,
@@ -318,11 +414,32 @@ impl Drop for DirectiveExecutionGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.svc.0.active_brain_directives.lock() {
             let key = (self.agent_id.clone(), self.brain_sid.clone());
-            if map.get(&key).is_some_and(|v| v == &self.directive_id) {
+            if map.get(&key).is_some_and(|v| v.directive_id == self.directive_id) {
                 map.remove(&key);
             }
         }
         self.svc.emit_agent_brains_updated(&self.agent_id);
+        self.svc.notify_directive_bus();
+    }
+}
+
+struct EphemeralWorkerGuard {
+    svc: HubControlService,
+    worker_sid: String,
+    directive_id: String,
+}
+
+impl Drop for EphemeralWorkerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.svc.0.active_ephemeral_workers.lock() {
+            if map
+                .get(&self.worker_sid)
+                .is_some_and(|v| v.directive_id == self.directive_id)
+            {
+                map.remove(&self.worker_sid);
+            }
+        }
+        self.svc.emit_brains_updated();
         self.svc.notify_directive_bus();
     }
 }
@@ -354,15 +471,14 @@ impl astmora_core::runtime::RuntimeHook for HubControlRuntimeHook {
         agent: &astmora_core::domain::AgentConfig,
         session: &astmora_core::domain::HotSession,
     ) -> Option<astmora_core::runtime::SessionPlaneOverride> {
-        if agent.is_hub
-            && session.kind == astmora_core::domain::SessionKind::Background
-            && (session
-                .capability
-                .as_deref()
-                .is_some_and(|c| c.trim() == "hub_gatekeeper")
-                || session.id.starts_with("bg-gatekeeper-"))
-        {
+        if !agent.is_hub || session.kind != astmora_core::domain::SessionKind::Background {
+            return None;
+        }
+        let cap = session.capability.as_deref().map(str::trim);
+        if cap == Some("hub_gatekeeper") || session.id.starts_with("bg-gatekeeper-") {
             Some(astmora_core::runtime::SessionPlaneOverride::Gatekeeper)
+        } else if cap == Some("hub_bg_worker") || session.id.starts_with("bg-worker-") {
+            Some(astmora_core::runtime::SessionPlaneOverride::OpsBrain)
         } else {
             None
         }
@@ -415,8 +531,11 @@ impl HubControlService {
             task_center: RwLock::new(None),
             policy: RwLock::new(initial_policy),
             autonomy_policy: RwLock::new(initial_autonomy_policy),
+            scope_locks: ScopeLockRegistry::new(),
             bus_notify: Arc::new(Notify::new()),
             active_brain_directives: Mutex::new(HashMap::new()),
+            active_ephemeral_workers: Mutex::new(HashMap::new()),
+            p0_owner_bridges: Mutex::new(HashMap::new()),
             main_digest_in_flight: Mutex::new(HashSet::new()),
             main_digest_retry: Mutex::new(HashMap::new()),
             in_flight_keys: Mutex::new(HashSet::new()),
@@ -527,6 +646,240 @@ impl HubControlService {
 
     pub fn feedback(&self) -> &FeedbackStore {
         &self.0.feedback
+    }
+
+    pub fn scope_locks(&self) -> &ScopeLockRegistry {
+        &self.0.scope_locks
+    }
+
+    /// Allocates an execution session for an interactive `P0 OwnerLive` turn on ANY agent
+    /// (Hub or specialist):
+    /// - When that agent's `brain-ops` is free (or running a lower-priority background directive
+    ///   that gets preempted immediately), allocates `PrimaryBrain` (`brain-ops`).
+    /// - When ANOTHER owner window/device is already actively executing on that agent's
+    ///   `brain-ops`, allocates an immediate concurrent `AutoFork` (`bg-live-<8hex>`) so
+    ///   multi-window requests NEVER block in a serial queue — and auto-Squash-Merge back!
+    pub fn acquire_p0_exec_target(&self, agent_id: &str, caller_session_id: &str) -> P0ExecAllocation {
+        let aid = if agent_id.trim().is_empty() {
+            HUB_AGENT_ID.to_owned()
+        } else {
+            agent_id.trim().to_owned()
+        };
+        let caller = caller_session_id.trim().to_owned();
+        let preempted_directive = self.preempt_agent_brain_for_owner(&aid);
+        let now = Utc::now().to_rfc3339();
+        let key = (aid.clone(), caller.clone());
+        let mut map = self
+            .0
+            .p0_owner_bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let another_owner_holds_brain = map.values().any(|e| {
+            e.agent_id == aid
+                && e.exec_session_id == BRAIN_OPS_SESSION_ID
+                && e.caller_session_id != caller
+        });
+        let same_owner_holds_brain = map
+            .get(&key)
+            .is_some_and(|e| e.exec_session_id == BRAIN_OPS_SESSION_ID);
+        let runtime_brain_busy_untracked = !preempted_directive
+            && !same_owner_holds_brain
+            && self.0.runtime.is_session_active(&aid, BRAIN_OPS_SESSION_ID);
+
+        if caller != BRAIN_OPS_SESSION_ID && (another_owner_holds_brain || runtime_brain_busy_untracked) {
+            let branch_sid = format!(
+                "{}{}",
+                astmora_core::domain::LIVE_BRANCH_PREFIX,
+                &Uuid::new_v4().simple().to_string()[..8]
+            );
+            map.insert(
+                key,
+                P0OwnerBridgeEntry {
+                    agent_id: aid.clone(),
+                    caller_session_id: caller.clone(),
+                    exec_session_id: branch_sid.clone(),
+                    started_at: now,
+                },
+            );
+            drop(map);
+            self.emit_agent_brains_updated(&aid);
+            tracing::info!(
+                agent_id = %aid,
+                caller_session_id = %caller,
+                branch_session_id = %branch_sid,
+                "multi-window concurrency: auto-forking live Single-Brain branch"
+            );
+            P0ExecAllocation::AutoFork {
+                branch_session_id: branch_sid.clone(),
+                guard: P0OwnerBridgeGuard {
+                    svc: self.clone(),
+                    agent_id: aid,
+                    caller_session_id: caller,
+                    exec_session_id: branch_sid,
+                },
+            }
+        } else {
+            map.insert(
+                key,
+                P0OwnerBridgeEntry {
+                    agent_id: aid.clone(),
+                    caller_session_id: caller.clone(),
+                    exec_session_id: BRAIN_OPS_SESSION_ID.to_owned(),
+                    started_at: now,
+                },
+            );
+            drop(map);
+            self.emit_agent_brains_updated(&aid);
+            P0ExecAllocation::PrimaryBrain {
+                guard: P0OwnerBridgeGuard {
+                    svc: self.clone(),
+                    agent_id: aid,
+                    caller_session_id: caller,
+                    exec_session_id: BRAIN_OPS_SESSION_ID.to_owned(),
+                },
+            }
+        }
+    }
+
+    /// Marks a direct `brain-ops` session on `agent_id` as currently bridged.
+    pub fn enter_p0_owner_bridge(&self, agent_id: &str, caller_session_id: &str) -> P0OwnerBridgeGuard {
+        let aid = if agent_id.trim().is_empty() {
+            HUB_AGENT_ID.to_owned()
+        } else {
+            agent_id.trim().to_owned()
+        };
+        let sid = caller_session_id.trim().to_owned();
+        if let Ok(mut map) = self.0.p0_owner_bridges.lock() {
+            map.insert(
+                (aid.clone(), sid.clone()),
+                P0OwnerBridgeEntry {
+                    agent_id: aid.clone(),
+                    caller_session_id: sid.clone(),
+                    exec_session_id: BRAIN_OPS_SESSION_ID.to_owned(),
+                    started_at: Utc::now().to_rfc3339(),
+                },
+            );
+        }
+        self.emit_agent_brains_updated(&aid);
+        P0OwnerBridgeGuard {
+            svc: self.clone(),
+            agent_id: aid,
+            caller_session_id: sid,
+            exec_session_id: BRAIN_OPS_SESSION_ID.to_owned(),
+        }
+    }
+
+    /// Returns the active execution session (`brain-ops` or `bg-live-*`) currently serving
+    /// `(agent_id, caller_session_id)` so `steer` / `stop` target the exact right branch.
+    pub fn resolve_p0_bridge_target(&self, agent_id: &str, caller_session_id: &str) -> Option<String> {
+        let aid = if agent_id.trim().is_empty() {
+            HUB_AGENT_ID
+        } else {
+            agent_id.trim()
+        };
+        let sid = caller_session_id.trim();
+        self.0
+            .p0_owner_bridges
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&(aid.to_owned(), sid.to_owned()))
+                    .map(|e| e.exec_session_id.clone())
+            })
+    }
+
+    pub fn list_active_live_branches_for_agent(&self, agent_id: &str) -> Vec<Value> {
+        let aid = if agent_id.trim().is_empty() {
+            HUB_AGENT_ID
+        } else {
+            agent_id.trim()
+        };
+        let Ok(map) = self.0.p0_owner_bridges.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<Value> = map
+            .values()
+            .filter(|e| {
+                e.agent_id == aid
+                    && astmora_core::domain::is_live_branch_session_id(&e.exec_session_id)
+            })
+            .map(|e| {
+                json!({
+                    "session_id": e.exec_session_id,
+                    "caller_session_id": e.caller_session_id,
+                    "started_at": e.started_at,
+                    "running": true,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a["started_at"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["started_at"].as_str().unwrap_or(""))
+        });
+        out
+    }
+
+    /// Preempts any lower-priority (`priority < 90`) background directive currently executing on
+    /// `(agent_id, brain-ops)` so an interactive `P0 OwnerLive` turn gets immediate access.
+    /// The preempted directive is cleanly requeued (never marked Failed).
+    pub fn preempt_agent_brain_for_owner(&self, agent_id: &str) -> bool {
+        let aid = if agent_id.trim().is_empty() {
+            HUB_AGENT_ID
+        } else {
+            agent_id.trim()
+        };
+        let key = (aid.to_owned(), BRAIN_OPS_SESSION_ID.to_owned());
+        let preempt_flag = self
+            .0
+            .active_brain_directives
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&key)
+                    .filter(|slot| slot.priority < 90)
+                    .map(|slot| slot.preempted.clone())
+            });
+        let Some(flag) = preempt_flag else {
+            return false;
+        };
+        flag.store(true, Ordering::SeqCst);
+        let stopped = self.0.runtime.stop(aid, BRAIN_OPS_SESSION_ID);
+        tracing::info!(
+            agent_id = %aid,
+            stopped,
+            "P0 OwnerLive preempted lower-priority directive on agent brain-ops"
+        );
+        true
+    }
+
+    pub fn list_active_ephemeral_workers(&self) -> Vec<Value> {
+        let Ok(map) = self.0.active_ephemeral_workers.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<Value> = map
+            .values()
+            .map(|slot| {
+                json!({
+                    "session_id": slot.worker_session_id,
+                    "directive_id": slot.directive_id,
+                    "title": slot.title,
+                    "source": slot.source,
+                    "priority": slot.priority,
+                    "started_at": slot.started_at,
+                    "running": true,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a["started_at"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["started_at"].as_str().unwrap_or(""))
+        });
+        out
     }
 
     /// Wires `GroupManager` so the built-in 「问题与优化反馈群」 (`lgrp_feedback_triage`) routes
@@ -1618,7 +1971,19 @@ impl HubControlService {
         let unconsolidated_merges = shared_mem.count_unconsolidated_merges(aid, MAIN_SESSION_ID)
             + shared_mem.count_unconsolidated_merges(aid, BRAIN_OPS_SESSION_ID);
 
-        let active_count = running_brains + running_forks;
+        let ephemeral_workers = if aid == HUB_AGENT_ID {
+            self.list_active_ephemeral_workers()
+        } else {
+            Vec::new()
+        };
+        let live_branches = self.list_active_live_branches_for_agent(aid);
+        let scope_locks = if aid == HUB_AGENT_ID {
+            self.0.scope_locks.list_active()
+        } else {
+            Vec::new()
+        };
+        let active_count =
+            running_brains + running_forks + ephemeral_workers.len() + live_branches.len();
         let active_directives = self
             .0
             .directives
@@ -1629,6 +1994,9 @@ impl HubControlService {
             "agent_id": aid,
             "brains": brains,
             "forks": forks,
+            "ephemeral_workers": ephemeral_workers,
+            "live_branches": live_branches,
+            "scope_locks": scope_locks,
             "recent_merges": recent_merges,
             "shared_facts": shared_facts,
             "unconsolidated_merges": unconsolidated_merges,
@@ -2094,19 +2462,30 @@ impl HubControlService {
     pub fn cancel_directive(&self, id: &str, reason: &str) -> Result<HubDirectiveRecord, String> {
         let rec = self.0.directives.cancel_directive(id, reason)?;
         let key = (rec.agent_id.clone(), rec.target_brain.clone());
-        let should_stop = self
+        let brain_match = self
             .0
             .active_brain_directives
             .lock()
             .ok()
-            .is_some_and(|map| map.get(&key).is_some_and(|cur| cur == &rec.id));
-        if should_stop {
+            .is_some_and(|map| map.get(&key).is_some_and(|cur| cur.directive_id == rec.id));
+        if brain_match {
             if let Ok(mut map) = self.0.active_brain_directives.lock() {
-                if map.get(&key).is_some_and(|cur| cur == &rec.id) {
+                if map.get(&key).is_some_and(|cur| cur.directive_id == rec.id) {
                     map.remove(&key);
                 }
             }
             let _ = self.0.runtime.stop(&rec.agent_id, &rec.target_brain);
+        }
+        let ephemeral_sid = self.0.active_ephemeral_workers.lock().ok().and_then(|map| {
+            map.iter()
+                .find(|(_, slot)| slot.directive_id == rec.id)
+                .map(|(sid, _)| sid.clone())
+        });
+        if let Some(worker_sid) = ephemeral_sid {
+            if let Ok(mut map) = self.0.active_ephemeral_workers.lock() {
+                map.remove(&worker_sid);
+            }
+            let _ = self.0.runtime.stop(&rec.agent_id, &worker_sid);
         }
         self.notify_directive_bus();
         self.emit_agent_brains_updated(&rec.agent_id);
@@ -2131,6 +2510,7 @@ impl HubControlService {
         let trimmed = brain_sid.trim();
         if trimmed.starts_with("fork-") {
             let stopped = self.0.runtime.stop(aid, trimmed);
+            self.0.scope_locks.release_by_work_id(trimmed);
             self.emit_brains_updated();
             return Ok(json!({
                 "ok": true,
@@ -2139,6 +2519,30 @@ impl HubControlService {
                 "kind": "fork",
                 "stopped": stopped,
                 "cancelled_directives": Vec::<String>::new(),
+            }));
+        }
+        if trimmed.starts_with("bg-worker-") {
+            let cancelled_dir = self
+                .0
+                .active_ephemeral_workers
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(trimmed))
+                .and_then(|slot| {
+                    self.0
+                        .directives
+                        .cancel_directive(&slot.directive_id, reason)
+                        .ok()
+                });
+            let stopped = self.0.runtime.stop(aid, trimmed);
+            self.emit_brains_updated();
+            return Ok(json!({
+                "ok": true,
+                "agent_id": aid,
+                "brain_id": trimmed,
+                "kind": "ephemeral_worker",
+                "stopped": stopped,
+                "cancelled_directives": cancelled_dir.into_iter().map(|d| d.id).collect::<Vec<_>>(),
             }));
         }
         let canonical = HubBrainRole::from_session_id(trimmed)
@@ -2207,12 +2611,20 @@ impl HubControlService {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| {
-                let key = (aid.to_owned(), caller_session_id.trim().to_owned());
+                let sid = caller_session_id.trim();
+                let key = (aid.to_owned(), sid.to_owned());
                 self.0
                     .active_brain_directives
                     .lock()
                     .ok()
-                    .and_then(|map| map.get(&key).cloned())
+                    .and_then(|map| map.get(&key).map(|s| s.directive_id.clone()))
+                    .or_else(|| {
+                        self.0
+                            .active_ephemeral_workers
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(sid).map(|s| s.directive_id.clone()))
+                    })
             });
 
         let (updated_dir, owner_agent_id, source_brain, title, dir_source, late_reconciled) =
@@ -2570,7 +2982,18 @@ impl HubControlService {
                                     .lock()
                                     .ok()
                                     .is_some_and(|m| m.contains_key(&key));
-                                if !is_directive && !content.trim().is_empty() {
+                                let is_p0_bridged = svc
+                                    .0
+                                    .p0_owner_bridges
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|m| {
+                                        m.values().any(|e| {
+                                            e.agent_id == done_aid
+                                                && e.exec_session_id == BRAIN_OPS_SESSION_ID
+                                        })
+                                    });
+                                if !is_directive && !is_p0_bridged && !content.trim().is_empty() {
                                     let _ =
                                         svc.0.directives.enqueue_main_event(EnqueueMainEventInput {
                                             agent_id: done_aid.clone(),
@@ -2599,11 +3022,21 @@ impl HubControlService {
                         {
                             svc.emit_brains_updated();
                         }
-                        RuntimeEvent::SessionForked { .. }
-                        | RuntimeEvent::SessionFinished { .. }
-                        | RuntimeEvent::BranchMerged { .. }
-                            if agent_id == HUB_AGENT_ID =>
-                        {
+                        RuntimeEvent::SessionFinished { session_id, .. } => {
+                            svc.0.scope_locks.release_by_work_id(&session_id);
+                            if agent_id == HUB_AGENT_ID {
+                                svc.emit_brains_updated();
+                            }
+                        }
+                        RuntimeEvent::BranchMerged {
+                            branch_session_id, ..
+                        } => {
+                            svc.0.scope_locks.release_by_work_id(&branch_session_id);
+                            if agent_id == HUB_AGENT_ID {
+                                svc.emit_brains_updated();
+                            }
+                        }
+                        RuntimeEvent::SessionForked { .. } if agent_id == HUB_AGENT_ID => {
                             svc.emit_brains_updated();
                         }
                         _ => {}
@@ -2704,10 +3137,65 @@ impl HubControlService {
         self.reconcile_unreviewed_approvals();
         self.maybe_scan_and_dispatch_system_anomalies();
 
-        // A. Dynamically dispatch queued directives to ANY agent's idle back brain (`brain-ops`).
-        //    Non-hub specialists lazily instantiate their `brain-ops` session only upon first dispatch.
+        // A. Dynamically dispatch queued directives:
+        //    - On `intelligence-hub:brain-ops`, autonomous/patrol/feedback/sensor directives run
+        //      in parallel stateless ephemeral `bg-worker-*` sessions so they NEVER occupy or
+        //      pollute the Single True Brain (`brain-ops`), while user/recovery directives run on
+        //      `brain-ops` with P0 preemption support.
+        //    - On non-hub specialists, directives claim onto their dynamic `brain-ops` action bench.
         if let Ok(queued_targets) = self.0.directives.list_agents_with_queued_directives() {
             for (aid, sid) in queued_targets {
+                let is_hub_ops = aid == HUB_AGENT_ID && sid == BRAIN_OPS_SESSION_ID;
+                if is_hub_ops {
+                    loop {
+                        let running_ephemeral = self
+                            .0
+                            .active_ephemeral_workers
+                            .lock()
+                            .ok()
+                            .map(|m| m.len())
+                            .unwrap_or(MAX_HUB_EPHEMERAL_WORKERS);
+                        if running_ephemeral >= MAX_HUB_EPHEMERAL_WORKERS {
+                            break;
+                        }
+                        match self.0.directives.claim_next_for_agent_brain_matching(
+                            &aid,
+                            &sid,
+                            is_ephemeral_hub_directive_source,
+                        ) {
+                            Ok(Some(dir)) => {
+                                let slug = ephemeral_worker_slug(&dir.source);
+                                let worker_sid = format!(
+                                    "bg-worker-{slug}-{}",
+                                    &Uuid::new_v4().simple().to_string()[..8]
+                                );
+                                let slot = ActiveDirectiveSlot {
+                                    directive_id: dir.id.clone(),
+                                    priority: dir.priority,
+                                    preempted: Arc::new(AtomicBool::new(false)),
+                                    worker_session_id: worker_sid.clone(),
+                                    title: dir.title.clone(),
+                                    source: dir.source.clone(),
+                                    started_at: Utc::now().to_rfc3339(),
+                                };
+                                if let Ok(mut map) = self.0.active_ephemeral_workers.lock() {
+                                    map.insert(worker_sid.clone(), slot);
+                                }
+                                self.emit_brains_updated();
+                                let svc = self.clone();
+                                tokio::spawn(async move {
+                                    svc.execute_ephemeral_hub_directive(dir, worker_sid).await;
+                                });
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                tracing::warn!(%err, "claim ephemeral hub directive failed");
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 let key = (aid.clone(), sid.clone());
                 let already_tracked = self
                     .0
@@ -2718,15 +3206,34 @@ impl HubControlService {
                 if already_tracked || self.0.runtime.is_session_active(&aid, &sid) {
                     continue;
                 }
-                match self.0.directives.claim_next_for_agent_brain(&aid, &sid) {
+                let claim_res = if is_hub_ops {
+                    self.0.directives.claim_next_for_agent_brain_matching(
+                        &aid,
+                        &sid,
+                        |src| !is_ephemeral_hub_directive_source(src),
+                    )
+                } else {
+                    self.0.directives.claim_next_for_agent_brain(&aid, &sid)
+                };
+                match claim_res {
                     Ok(Some(dir)) => {
+                        let preempted = Arc::new(AtomicBool::new(false));
+                        let slot = ActiveDirectiveSlot {
+                            directive_id: dir.id.clone(),
+                            priority: dir.priority,
+                            preempted: preempted.clone(),
+                            worker_session_id: sid.clone(),
+                            title: dir.title.clone(),
+                            source: dir.source.clone(),
+                            started_at: Utc::now().to_rfc3339(),
+                        };
                         if let Ok(mut map) = self.0.active_brain_directives.lock() {
-                            map.insert(key, dir.id.clone());
+                            map.insert(key, slot);
                         }
                         self.emit_agent_brains_updated(&aid);
                         let svc = self.clone();
                         tokio::spawn(async move {
-                            svc.execute_claimed_directive(dir).await;
+                            svc.execute_claimed_directive(dir, preempted).await;
                         });
                     }
                     Ok(None) => {}
@@ -2806,7 +3313,102 @@ impl HubControlService {
         next_wait
     }
 
-    async fn execute_claimed_directive(&self, dir: HubDirectiveRecord) {
+    async fn resolve_ephemeral_worker_model(&self) -> Option<String> {
+        let candidate = std::env::var("ASTMORA_BG_WORKER_MODEL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_HUB_BG_WORKER_MODEL.to_owned());
+        if self.0.runtime.can_resolve_api_model(&candidate).await {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    async fn execute_ephemeral_hub_directive(&self, dir: HubDirectiveRecord, worker_sid: String) {
+        let _guard = EphemeralWorkerGuard {
+            svc: self.clone(),
+            worker_sid: worker_sid.clone(),
+            directive_id: dir.id.clone(),
+        };
+        let policy = self.autonomy_policy();
+        let model_override = self.resolve_ephemeral_worker_model().await;
+        let ctx_block = if dir.context.as_object().is_none_or(|m| m.is_empty()) {
+            String::new()
+        } else {
+            format!(
+                "上下文参数：\n```json\n{}\n```\n",
+                serde_json::to_string_pretty(&dir.context).unwrap_or_else(|_| "{}".to_owned())
+            )
+        };
+        let prompt = format!(
+            "[无状态后台 Worker · `{}` · 指令 `{}`]\n\
+             标题：{}\n\
+             来源：{}\n\
+             目标：{}\n\
+             {}\
+             执行要求：你正在隔离的一次性后台 Worker（`{}`）中独立执行巡检/分诊/自愈/进化任务，不占用主大脑（`brain-ops`）。你拥有只读探测工具、`hub_evolve`/`hub_fitness`/`work_task`/`report_feedback` 及统一派发工具 `dispatch_work`（需要改代码或跑写操作时用 `dispatch_work(role=\"action\"|\"forge\"|\"expert\", ...)`）。完成后务必调用 `directive_report(directive_id=\"{}\", status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 汇报，随后本 Worker 将自动销毁。",
+            worker_sid, dir.id, dir.title, dir.source, dir.goal, ctx_block, worker_sid, dir.id
+        );
+        let timeout_secs = resolve_directive_timeout_secs(
+            policy.cycle_timeout_secs,
+            true,
+            &dir.source,
+            false,
+        );
+        let res = self
+            .open_and_run_background_turn_with_model(
+                &worker_sid,
+                &dir.title,
+                "hub_bg_worker",
+                model_override,
+                prompt,
+                Duration::from_secs(timeout_secs),
+            )
+            .await;
+
+        if let Ok(Some(current)) = self.0.directives.get_directive(&dir.id) {
+            if current.status == DirectiveStatus::Running {
+                match res {
+                    Ok(outcome) => {
+                        let summary: String = if outcome.content.trim().is_empty() {
+                            format!("已完成后台巡检指令「{}」", dir.title)
+                        } else {
+                            outcome.content.trim().chars().take(1200).collect()
+                        };
+                        let _ = self.report_directive_for_agent(
+                            HUB_AGENT_ID,
+                            &worker_sid,
+                            Some(&dir.id),
+                            DirectiveStatus::Done,
+                            &summary,
+                            vec![],
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        let summary = format!("执行失败：{err}");
+                        let _ = self.report_directive_for_agent(
+                            HUB_AGENT_ID,
+                            &worker_sid,
+                            Some(&dir.id),
+                            DirectiveStatus::Failed,
+                            &summary,
+                            vec![],
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    async fn execute_claimed_directive(
+        &self,
+        dir: HubDirectiveRecord,
+        preempted: Arc<AtomicBool>,
+    ) {
         let _guard = DirectiveExecutionGuard {
             svc: self.clone(),
             agent_id: dir.agent_id.clone(),
@@ -2861,15 +3463,8 @@ impl HubControlService {
             }
         };
 
-        let max_hot = policy.brain_max_hot_entries;
-        if max_hot > 0 && sess.entries.len() > max_hot {
-            let _ = self
-                .0
-                .runtime
-                .sessions()
-                .trim_entries_on_user_boundary(&dir.agent_id, &dir.target_brain, max_hot)
-                .await;
-        }
+        // Universal Single-Brain v6: EVERY agent's `brain-ops` is its continuous Single True Brain
+        // compacted cleanly by the host compactor — never hard-truncate entries on turn boundaries.
         let model_override = if !is_hub || sess.model.is_some() {
             None
         } else {
@@ -2898,11 +3493,11 @@ impl HubControlService {
                 .is_some_and(|s| !s.trim().is_empty());
         let prompt = if is_hub {
             format!(
-                "[主脑调度指令 · `{}`]\n\
+                "[中枢唯一主脑指令 · `{}`]\n\
                  标题：{}\n\
                  目标：{}\n\
                  {}{}\
-                 执行要求：你正在「后台（`brain-ops`）」消费队列。对多步、并行或耗时操作，请优先并发开记忆共享 Context Fork（`session_open(role=\"research\"|\"action\"|\"forge\", background=true)`）或用 `hub_orchestrate` / `hub_queue` 直派专职专家，不要在后台窗亲自写源码或长时间阻塞队列；中间发现与结论通过 `shared_memory` 与主窗口互通，完成后务必调用 `directive_report(directive_id=\"{}\", status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 汇报。",
+                 执行要求：你正在「中枢唯一主脑（`brain-ops`）」消费高优先级/跨端指令。只读排查优先并发 `read`/`grep`/`symbols`/只读 `codemode`；凡需要动手改文件、跑命令、开隔离 worktree 或直派专职专家，统一调用 `dispatch_work(role=\"action\"|\"research\"|\"forge\"|\"expert\", ...)`，绝不阻塞主脑；完成后务必调用 `directive_report(directive_id=\"{}\", status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 汇报。",
                 dir.id, dir.title, dir.goal, ctx_block, front_ctx, dir.id
             )
         } else {
@@ -2947,28 +3542,19 @@ impl HubControlService {
             )
             .await;
 
-        let max_hot_after = policy.brain_max_hot_entries;
-        if max_hot_after > 0 {
-            if let Ok(after) = self
-                .0
-                .runtime
-                .sessions()
-                .get(&dir.agent_id, &dir.target_brain)
-                .await
-            {
-                if after.entries.len() > max_hot_after {
-                    let _ = self
-                        .0
-                        .runtime
-                        .sessions()
-                        .trim_entries_on_user_boundary(
-                            &dir.agent_id,
-                            &dir.target_brain,
-                            max_hot_after,
-                        )
-                        .await;
+        // If preempted by a P0 OwnerLive request, cleanly put the directive back into `queued`
+        // without marking it Failed or emitting any error/alert event.
+        if preempted.load(Ordering::SeqCst) {
+            if let Ok(Some(current)) = self.0.directives.get_directive(&dir.id) {
+                if current.status == DirectiveStatus::Running {
+                    let _ = self.0.directives.requeue_preempted_directive(&dir.id);
+                    tracing::info!(
+                        directive_id = %dir.id,
+                        "requeued preempted directive after P0 OwnerLive interruption"
+                    );
                 }
             }
+            return;
         }
 
         // Fallback safety net: if the back brain ended without calling `directive_report`,

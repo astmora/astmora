@@ -1,13 +1,21 @@
+pub mod app_gateway;
 pub mod builtin_wecom;
 pub mod data_store;
 pub mod external;
 pub mod market;
 pub mod protocol;
 pub mod registry;
+pub mod runtime_manager;
 pub mod skill_plugins;
 pub mod supervisor;
 pub mod sync;
 
+pub use app_gateway::{
+    build_signed_sso_headers, AppAccessMode, AppGatewayManager, AppGatewayStatusView,
+    AppPublishEntryView, AppPublishRoute, AppPublishScope, AstmoraSsoIdentity,
+    PluginPublishMetadata, SubmitPluginMarketRequest, UpsertAppPublishRequest,
+    CONFIG_KEY_APP_PUBLISH_ROUTES_JSON,
+};
 pub use builtin_wecom::{BuiltinWeComPluginManager, PLUGIN_ID_WECOM_AIBOT};
 pub use data_store::{
     KvSyncMergeStats, PluginDataError, PluginDataStore, PluginKvEntry, PluginKvSyncRecord,
@@ -32,6 +40,10 @@ pub use protocol::{
     UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 pub use registry::PluginRegistry;
+pub use runtime_manager::{
+    ManagedRuntimeManager, ManagedRuntimeStatus, ResolvedRuntimeBinary, RuntimeProvisionProgress,
+    RuntimeSource,
+};
 pub use skill_plugins::{
     BundledPluginUi, MarketInstalledMeta, NativePluginModule, SkillPluginManager,
     SyncNativeModuleRequest, CONFIG_KEY_DISABLED_PLUGINS_JSON, CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON,

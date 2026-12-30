@@ -397,6 +397,18 @@ impl DirectiveStore {
         agent_id: &str,
         brain_sid: &str,
     ) -> Result<Option<HubDirectiveRecord>, String> {
+        self.claim_next_for_agent_brain_matching(agent_id, brain_sid, |_| true)
+    }
+
+    pub fn claim_next_for_agent_brain_matching<F>(
+        &self,
+        agent_id: &str,
+        brain_sid: &str,
+        predicate: F,
+    ) -> Result<Option<HubDirectiveRecord>, String>
+    where
+        F: Fn(&str) -> bool,
+    {
         let Some(role) = HubBrainRole::from_session_id(brain_sid) else {
             return Ok(None);
         };
@@ -404,18 +416,21 @@ impl DirectiveStore {
         let canonical = role.session_id();
         let now = Utc::now().to_rfc3339();
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
-        let next_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM hub_directives
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source FROM hub_directives
                  WHERE agent_id = ?1 AND target_brain = ?2 AND status = 'queued'
                  ORDER BY priority DESC, created_at ASC
-                 LIMIT 1",
-                params![aid, canonical],
-                |row| row.get(0),
+                 LIMIT 32",
             )
-            .optional()
-            .map_err(|e| format!("select next directive for {aid}/{canonical}: {e}"))?;
-        let Some(id) = next_id else {
+            .map_err(|e| format!("prepare claim directive for {aid}/{canonical}: {e}"))?;
+        let candidates: Vec<(String, String)> = stmt
+            .query_map(params![aid, canonical], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| format!("select next directive for {aid}/{canonical}: {e}"))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        let Some((id, _)) = candidates.into_iter().find(|(_, src)| predicate(src)) else {
             return Ok(None);
         };
         let changed = conn
@@ -430,6 +445,26 @@ impl DirectiveStore {
             return Ok(None);
         }
         get_directive_locked(&conn, &id)
+    }
+
+    /// Cleanly requeues a running directive that was preempted by a higher-priority `P0 OwnerLive`
+    /// turn on the Single True Brain (`brain-ops`). Preserves `created_at` and avoids setting
+    /// `finished_at` or `last_error` so no failure/alert noise is emitted.
+    pub fn requeue_preempted_directive(&self, id: &str) -> Result<bool, String> {
+        let id = id.trim();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
+        let changed = conn
+            .execute(
+                "UPDATE hub_directives
+                 SET status = 'queued',
+                     started_at = NULL,
+                     updated_at = ?2
+                 WHERE id = ?1 AND status = 'running'",
+                params![id, now],
+            )
+            .map_err(|e| format!("requeue preempted directive {id}: {e}"))?;
+        Ok(changed > 0)
     }
 
     pub fn get_directive(&self, id: &str) -> Result<Option<HubDirectiveRecord>, String> {
@@ -1613,5 +1648,57 @@ mod tests {
             .unwrap();
         assert_eq!(t3, DirectiveReportTransition::AlreadyTerminal);
         assert_eq!(after.status, DirectiveStatus::Done);
+    }
+
+    #[test]
+    fn requeue_preempted_directive_restores_queued_without_errors_and_filtered_claim_works() {
+        let store = DirectiveStore::open_in_memory().unwrap();
+        let patrol = store
+            .enqueue_directive(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "patrol".into(),
+                goal: "run evolution patrol".into(),
+                priority: Some(60),
+                source: Some("autonomy_evolution_patrol".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let user_dir = store
+            .enqueue_directive(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "user work".into(),
+                goal: "complete user request".into(),
+                priority: Some(50),
+                source: Some("main".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Filtered claim skips patrol when predicate rejects autonomous sources.
+        let claimed_user = store
+            .claim_next_for_agent_brain_matching(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID, |src| {
+                src != "autonomy_evolution_patrol"
+            })
+            .unwrap()
+            .expect("should claim non-patrol directive");
+        assert_eq!(claimed_user.id, user_dir.id);
+        assert_eq!(claimed_user.status, DirectiveStatus::Running);
+
+        // Preemption cleanly puts it back to queued with empty last_error & same created_at.
+        assert!(store.requeue_preempted_directive(&user_dir.id).unwrap());
+        let after = store.get_directive(&user_dir.id).unwrap().unwrap();
+        assert_eq!(after.status, DirectiveStatus::Queued);
+        assert_eq!(after.created_at, user_dir.created_at);
+        assert!(after.last_error.is_empty());
+        assert!(after.finished_at.is_none());
+
+        // Patrol directive is independently claimable via matching predicate.
+        let claimed_patrol = store
+            .claim_next_for_agent_brain_matching(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID, |src| {
+                src == "autonomy_evolution_patrol"
+            })
+            .unwrap()
+            .expect("should claim patrol directive");
+        assert_eq!(claimed_patrol.id, patrol.id);
     }
 }

@@ -1091,7 +1091,9 @@ fn extract_cache_creation_tokens(usage: &Value) -> Option<u32> {
     usage
         .get("cache_creation_input_tokens")
         .or_else(|| usage.pointer("/prompt_tokens_details/cache_creation_tokens"))
+        .or_else(|| usage.pointer("/prompt_tokens_details/cache_write_tokens"))
         .or_else(|| usage.pointer("/input_tokens_details/cache_creation_tokens"))
+        .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
         .and_then(Value::as_u64)
         .map(sat_u32)
 }
@@ -1115,7 +1117,9 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
         .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
     let cached_tokens = usage
         .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.pointer("/prompt_tokens_details/cached_prompt_text_tokens"))
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+        .or_else(|| usage.pointer("/input_tokens_details/cached_prompt_text_tokens"))
         .or_else(|| usage.get("cache_read_input_tokens"))
         .or_else(|| usage.get("prompt_cache_hit_tokens"))
         .or_else(|| usage.get("cached_tokens"))
@@ -1552,5 +1556,21 @@ mod tests {
         );
         decoder.push(message_added.as_bytes());
         assert_eq!(decoder.progress_ticks(), 3);
+    }
+
+    #[test]
+    fn parse_usage_reads_xai_cached_prompt_text_tokens_and_cache_write_tokens() {
+        let u = json!({
+            "prompt_tokens": 4096,
+            "completion_tokens": 128,
+            "total_tokens": 4224,
+            "prompt_tokens_details": {
+                "cached_prompt_text_tokens": 3200,
+                "cache_write_tokens": 512
+            }
+        });
+        let parsed = parse_usage(&u).expect("usage");
+        assert_eq!(parsed.cached_tokens, Some(3200));
+        assert_eq!(extract_cache_creation_tokens(&u), Some(512));
     }
 }

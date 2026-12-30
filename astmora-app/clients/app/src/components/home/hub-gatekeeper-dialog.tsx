@@ -71,8 +71,8 @@ const FALLBACK_BRAINS: HubBrainStatus[] = [
   {
     session_id: 'brain-ops',
     role: 'ops',
-    label: '后台',
-    goal: '后台 · 队列消费、并发分支、健康巡检与进化',
+    label: '智能中枢',
+    goal: '持续在线，所有设备与窗口共享记忆',
     exists: false,
     running: false,
     queued_count: 0,
@@ -318,34 +318,34 @@ export function HubGatekeeperDialog({
     onSuccess: (res) => {
       setEvolutionMessage(
         res.dispatched
-          ? `已向中枢后脑派发动态进化巡检指令${res.directive_id ? `（${res.directive_id}）` : ''}`
-          : `本轮未派发：${res.reason || '后脑忙碌或暂无新机会'}`,
+          ? `已开始后台检查与优化${res.directive_id ? `（${res.directive_id}）` : ''}`
+          : `本轮未启动：${res.reason || '当前暂无可优化项'}`,
       )
       void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
       void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
     },
     onError: (err) => {
-      setEvolutionMessage(err instanceof Error ? err.message : '触发后脑巡检失败')
+      setEvolutionMessage(err instanceof Error ? err.message : '启动后台检查失败')
     },
   })
 
   const approveProposalMutation = useMutation({
     mutationFn: (proposalId: string) => approveEvolutionProposal(proposalId),
     onSuccess: ({ proposal }) => {
-      setEvolutionMessage(`已批准建设建议「${proposal.title}」，并入队派发执行`)
+      setEvolutionMessage(`已同意优化建议「${proposal.title}」，开始自动处理`)
       void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
       void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
     },
     onError: (err) => {
-      setEvolutionMessage(err instanceof Error ? err.message : '批准建设建议失败')
+      setEvolutionMessage(err instanceof Error ? err.message : '提交确认失败')
     },
   })
 
   const dismissProposalMutation = useMutation({
     mutationFn: (proposalId: string) =>
-      dismissEvolutionProposal(proposalId, { note: '用户在自治面板忽略' }),
+      dismissEvolutionProposal(proposalId, { note: '用户在设置中忽略' }),
     onSuccess: ({ proposal }) => {
-      setEvolutionMessage(`已忽略建议「${proposal.title}」（后脑 14 天内不会重复提出）`)
+      setEvolutionMessage(`已忽略建议「${proposal.title}」（14 天内不会再提醒）`)
       void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
     },
     onError: (err) => {
@@ -402,17 +402,17 @@ export function HubGatekeeperDialog({
   const decisions = decisionsQuery.data?.items ?? []
   const brains = brainsQuery.data?.brains ?? autonomy?.brains ?? FALLBACK_BRAINS
   const forks = brainsQuery.data?.forks ?? []
-  const sharedFacts = brainsQuery.data?.shared_facts ?? []
-  const unconsolidatedMerges = brainsQuery.data?.unconsolidated_merges ?? 0
+  const liveBranches = brainsQuery.data?.live_branches ?? []
+  const ephemeralWorkers = brainsQuery.data?.ephemeral_workers ?? []
   const runningCount = brains.filter((b) => b.running).length
   const runningForksCount = forks.filter((f) => f.running).length
-  const activeTotal = brainsQuery.data?.active_count ?? runningCount + runningForksCount
+  const activeTotal =
+    brainsQuery.data?.active_count ??
+    runningCount + runningForksCount + liveBranches.length + ephemeralWorkers.length
   const sortedForks = [
     ...forks.filter((f) => f.running),
     ...forks.filter((f) => !f.running),
   ].slice(0, 6)
-  const pendingEventsCount =
-    brainsQuery.data?.pending_events_count ?? autonomy?.pending_events_count ?? 0
 
   useEffect(() => {
     if (!autonomy?.policy) return
@@ -458,10 +458,10 @@ export function HubGatekeeperDialog({
         <DialogHeader className="border-b border-border px-5 py-4">
           <DialogTitle className="flex items-center gap-2 text-base">
             <ShieldCheck size={17} className="text-link" />
-            <span>智能中枢 · 平衡守护与快慢双脑</span>
+            <span>智能中枢</span>
           </DialogTitle>
           <DialogDescription className="text-xs">
-            主窗口负责快速对话、单步直办与把重活放进「后台」队列；「后台（brain-ops）」消费队列并通过并发分支执行、巡检、门禁代决与进化。
+            手机、电脑、语音和多个窗口里聊的都是同一个助手，记忆自动互通；同时处理多件事互不卡顿，后台维护也不会打扰对话。
           </DialogDescription>
         </DialogHeader>
 
@@ -470,9 +470,9 @@ export function HubGatekeeperDialog({
             <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
               <label className="flex items-center justify-between gap-3">
                 <div>
-                  <div className="font-medium text-foreground">启用平衡守护</div>
+                  <div className="font-medium text-foreground">自动帮我处理</div>
                   <div className="text-[11px] text-muted-foreground">
-                    关闭后所有选择与审批均直接送达人工弹窗
+                    关闭后，所有提问和权限确认都会弹窗等你亲自决定
                   </div>
                 </div>
                 <input
@@ -486,7 +486,7 @@ export function HubGatekeeperDialog({
 
               <div className="grid grid-cols-1 gap-2.5 border-t border-border/60 pt-3 sm:grid-cols-2">
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>拦截子专家 Choice 提问</span>
+                  <span>自动替我回答常规问题</span>
                   <input
                     type="checkbox"
                     checked={policy.intercept_choices}
@@ -499,7 +499,7 @@ export function HubGatekeeperDialog({
                 </label>
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>预审限流超窗 (秒)</span>
+                  <span>等待超时时间 (秒)</span>
                   <Select value={policy.choice_timeout_secs}
                   disabled={!policy.enabled || !policy.intercept_choices || patchMutation.isPending}
                   onChange={(e) =>
@@ -512,7 +512,7 @@ export function HubGatekeeperDialog({
                 </label>
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>预审低/中风险工具审批</span>
+                  <span>自动通过低/中风险操作</span>
                   <input
                     type="checkbox"
                     checked={policy.intercept_approvals}
@@ -525,7 +525,7 @@ export function HubGatekeeperDialog({
                 </label>
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>自动批准上限等级</span>
+                  <span>自动通过的最高风险</span>
                   <Select value={policy.max_auto_approve_risk}
                   disabled={!policy.enabled || !policy.intercept_approvals || patchMutation.isPending}
                   onChange={(e) =>
@@ -533,13 +533,13 @@ export function HubGatekeeperDialog({
                       max_auto_approve_risk: e.target.value as 'low' | 'medium' | 'high',
                     })
                   }
-                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="low">仅 Low</option>
-                  <option value="medium">Low / Medium（推荐）</option>
-                  <option value="high">含 High（不含 Critical）</option></Select>
+                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="low">仅低风险</option>
+                  <option value="medium">低 / 中风险（推荐）</option>
+                  <option value="high">含高风险（不含关键安全项）</option></Select>
                 </label>
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>后台分诊报错与卡住工单</span>
+                  <span>后台自动排查报错</span>
                   <input
                     type="checkbox"
                     checked={policy.intercept_incidents}
@@ -552,7 +552,7 @@ export function HubGatekeeperDialog({
                 </label>
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>代决后在工作台留痕摘要</span>
+                  <span>自动处理后留一条摘要</span>
                   <input
                     type="checkbox"
                     checked={policy.notify_on_auto_decision}
@@ -568,12 +568,12 @@ export function HubGatekeeperDialog({
               <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
                 <ShieldAlert size={14} className="mt-0.5 shrink-0" />
                 <span>
-                  安全红线由内核强执行：永久项目授权（allow_project）、Critical 风险、中枢自批、凭证读取及外网 E2EE 群审批一律直达人工，不可被智能体覆盖。
+                  安全底线：永久权限、高危操作、读取密码凭证及跨设备远程控制，一律必须由你亲自确认，系统不会越权代决。
                 </span>
               </div>
             </div>
           ) : (
-            <p className="text-xs text-muted-foreground">正在加载策略…</p>
+            <p className="text-xs text-muted-foreground">正在加载设置…</p>
           )}
 
           {autonomy ? (
@@ -582,13 +582,11 @@ export function HubGatekeeperDialog({
                 <div className="flex items-start gap-2">
                   <BrainCircuit size={15} className="mt-0.5 shrink-0 text-link" />
                   <div>
-                    <div className="font-medium text-foreground">
-                      后台（brain-ops）与并发上下文分支
-                    </div>
+                    <div className="font-medium text-foreground">当前运行状态</div>
                     <div className="text-[11px] text-muted-foreground tabular-nums">
-                      活跃分支 {runningForksCount} · 共享记忆 {sharedFacts.length} 条 · 待整理合并{' '}
-                      {unconsolidatedMerges}/5 · 告警 {autonomy.sensor.health_alerts.length} 条 ·
-                      待汇总汇报 {pendingEventsCount} 条 · 活记忆 {autonomy.mind_files.length} 份
+                      正在处理 {runningCount + liveBranches.length + runningForksCount} 项 ·
+                      后台巡检 {ephemeralWorkers.length} 项 · 异常告警{' '}
+                      {autonomy.sensor.health_alerts.length} 条
                     </div>
                   </div>
                 </div>
@@ -937,7 +935,7 @@ export function HubGatekeeperDialog({
                     ) : (
                       <Sparkles size={11} />
                     )}
-                    <span>后脑巡检</span>
+                    <span>检查一次</span>
                   </button>
                   <button
                     type="button"
@@ -950,7 +948,7 @@ export function HubGatekeeperDialog({
                     ) : (
                       <Play size={11} />
                     )}
-                    <span>快速进化</span>
+                    <span>立即优化</span>
                   </button>
                 </div>
               </div>
@@ -1112,7 +1110,7 @@ export function HubGatekeeperDialog({
               evolution.pending_proposals.length > 0 ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
-                    <span>后脑待拍板建设建议</span>
+                    <span>待你确认的优化建议</span>
                     <span className="tabular-nums">{evolution.pending_proposals.length} 条</span>
                   </div>
                   <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">

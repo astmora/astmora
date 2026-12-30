@@ -539,27 +539,27 @@ function asSessionWindow(value: unknown): AgentWindow | null {
     engine && engine.type === 'acp' && typeof engine.agent_id === 'string' ? engine.agent_id : ''
   const explicitTitle = typeof row.title === 'string' ? row.title.trim() : ''
   const goalText = typeof row.goal === 'string' ? row.goal.trim() : ''
-  const isBackBrain = id === 'brain-ops'
+  const isPrimaryBrain = id === 'brain-ops'
   const fallbackSessionTitle = id.startsWith('chat-')
     ? `会话 ${id.slice(5, 11)}`
     : id.startsWith('fork-')
-      ? `分叉 ${id.slice(5, 11)}`
+      ? `分支 ${id.slice(5, 11)}`
       : id
   const title =
     id === 'main'
       ? '主会话'
-      : isBackBrain
-        ? '后台'
+      : isPrimaryBrain
+        ? '智能中枢'
         : explicitTitle ||
           goalText ||
           (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : '') ||
           fallbackSessionTitle
-  const windowType = isBackBrain
-    ? '后台'
+  const windowType = isPrimaryBrain
+    ? '中枢'
     : kind === 'fork'
-      ? '子窗'
+      ? '任务'
       : kind === 'background'
-        ? '后台'
+        ? '巡检'
         : undefined
   return {
     id,
@@ -584,7 +584,7 @@ function asSessionWindow(value: unknown): AgentWindow | null {
     acpModel: typeof row.acp_model === 'string' ? row.acp_model : '',
     model: typeof row.model === 'string' ? row.model : '',
     windowType,
-    parentSessionId: isBackBrain
+    parentSessionId: isPrimaryBrain
       ? undefined
       : typeof row.parent_session_id === 'string' && row.parent_session_id.trim()
         ? row.parent_session_id.trim()
@@ -2899,10 +2899,37 @@ export type HubDirectiveRecord = {
   updated_at: string
 }
 
+export type HubLiveBranchStatus = {
+  session_id: string
+  caller_session_id: string
+  started_at: string
+  running: boolean
+}
+
+export type HubEphemeralWorkerStatus = {
+  session_id: string
+  directive_id: string
+  title: string
+  source: string
+  priority: number
+  started_at: string
+  running: boolean
+}
+
+export type HubScopeLockInfo = {
+  scope_key: string
+  owner_session_id: string
+  work_id: string
+  acquired_at: string
+}
+
 export type HubBrainsStatusResponse = {
   agent_id?: string
   brains: HubBrainStatus[]
   forks?: HubForkStatus[]
+  live_branches?: HubLiveBranchStatus[]
+  ephemeral_workers?: HubEphemeralWorkerStatus[]
+  scope_locks?: HubScopeLockInfo[]
   recent_merges?: HubBranchMergeRecord[]
   shared_facts?: HubSharedFactRecord[]
   unconsolidated_merges?: number
@@ -3122,7 +3149,7 @@ export async function triggerBackbrainPatrol(
     headers: { ...jsonHeaders, 'Content-Type': 'application/json' },
     body: JSON.stringify({ reason, force }),
   })
-  if (!response.ok) throw new Error(await readError(response, '触发后脑动态巡检失败'))
+  if (!response.ok) throw new Error(await readError(response, '启动后台检查失败'))
   return (await response.json()) as {
     ok: boolean
     dispatched: boolean
@@ -3242,7 +3269,7 @@ export async function getHubBrains(agentId?: string): Promise<HubBrainsStatusRes
     headers: jsonHeaders,
     cache: 'no-store',
   })
-  if (!response.ok) throw new Error(await readError(response, '读取执行脑状态失败'))
+  if (!response.ok) throw new Error(await readError(response, '读取运行状态失败'))
   return (await response.json()) as HubBrainsStatusResponse
 }
 
@@ -3260,7 +3287,7 @@ export async function stopHubBrain(
     headers: { ...jsonHeaders, 'content-type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!response.ok) throw new Error(await readError(response, '停止执行脑失败'))
+  if (!response.ok) throw new Error(await readError(response, '停止任务失败'))
   return (await response.json()) as Record<string, unknown>
 }
 

@@ -38,7 +38,13 @@ import {
   unregisterStatusBarItem,
   type StatusBarTone,
 } from '@/lib/status-bar'
-import { activeRuntimeBaseUrl, apiUrl, pluginApiUrl, SPACE_SWITCHED_EVENT } from '@/server-base'
+import {
+  activeRuntimeBaseUrl,
+  apiUrl,
+  pluginApiUrl,
+  pluginWebsocketUrl,
+  SPACE_SWITCHED_EVENT,
+} from '@/server-base'
 import { useTheme } from '@/theme'
 
 type ToastNotice = {
@@ -132,6 +138,7 @@ export function PluginHtmlSandboxPane({
   const { copilotOpen } = useGlobalUiDockState()
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const dynamicStatusBarIdsRef = useRef<Set<string>>(new Set())
+  const pluginSocketsRef = useRef<Map<string, WebSocket>>(new Map())
   const [reloadSeq, setReloadSeq] = useState(0)
   const [channelToken, setChannelToken] = useState(() => makeChannelToken())
   const [themeSnap, setThemeSnap] = useState(() => readWorkbenchThemeSnapshot())
@@ -140,6 +147,36 @@ export function PluginHtmlSandboxPane({
     subtitle?: string
     details?: Record<string, string>
   } | null>(null)
+  const [runtimePrep, setRuntimePrep] = useState<{
+    message: string
+    percent?: number
+  } | null>(() => {
+    const cached = queryClient.getQueryData<PluginsListResponse>(['plugins'])
+    const rt = cached?.plugins?.find((p) => p.manifest.id === pluginId)?.status.runtime
+    if (rt?.state === 'preparing') {
+      return {
+        message: rt.status_message || '正在首次准备托管运行时，完成后将自动启动服务…',
+        percent: rt.progress_percent,
+      }
+    }
+    return null
+  })
+  const wasPreparingRef = useRef(Boolean(runtimePrep))
+
+  useEffect(() => {
+    const cached = queryClient.getQueryData<PluginsListResponse>(['plugins'])
+    const rt = cached?.plugins?.find((p) => p.manifest.id === pluginId)?.status.runtime
+    if (rt?.state === 'preparing') {
+      wasPreparingRef.current = true
+      setRuntimePrep({
+        message: rt.status_message || '正在首次准备托管运行时，完成后将自动启动服务…',
+        percent: rt.progress_percent,
+      })
+    } else {
+      wasPreparingRef.current = false
+      setRuntimePrep(null)
+    }
+  }, [pluginId, queryClient])
 
   const resolvedContext = useMemo<PluginWorkbenchContextSnapshot>(
     () => workbenchContext ?? { surface: compact ? 'workbench_panel' : 'page' },
@@ -182,9 +219,32 @@ export function PluginHtmlSandboxPane({
 
   // Rotate channel token whenever plugin, entry, or explicit reload changes
   useEffect(() => {
+    for (const sock of pluginSocketsRef.current.values()) {
+      try {
+        sock.close()
+      } catch {
+        // ignore
+      }
+    }
+    pluginSocketsRef.current.clear()
     setChannelToken(makeChannelToken())
     setPluginPageCtx(null)
   }, [pluginId, htmlEntry, reloadSeq])
+
+  // Close all bridged WebSockets when sandbox unmounts
+  useEffect(() => {
+    const sockets = pluginSocketsRef.current
+    return () => {
+      for (const sock of sockets.values()) {
+        try {
+          sock.close()
+        } catch {
+          // ignore
+        }
+      }
+      sockets.clear()
+    }
+  }, [])
 
   // Track workbench theme changes and live-push to sandboxed iframe
   useEffect(() => {
@@ -232,6 +292,56 @@ export function PluginHtmlSandboxPane({
   // Forward plugin-scoped & synced Vault realtime SSE events (data changes, credentials, runtime changes)
   useEffect(() => {
     return subscribePluginRealtimeEvents((ev) => {
+      if (ev.event_type === 'plugin.runtime_progress') {
+        const cached = queryClient.getQueryData<PluginsListResponse>(['plugins'])
+        const rt = cached?.plugins?.find((p) => p.manifest.id === pluginId)?.status.runtime
+        if (wasPreparingRef.current || rt?.state === 'preparing') {
+          wasPreparingRef.current = true
+          const message =
+            typeof ev.payload?.message === 'string' && ev.payload.message.trim()
+              ? ev.payload.message
+              : '正在首次准备托管运行时…'
+          const percent =
+            typeof ev.payload?.percent === 'number' ? ev.payload.percent : undefined
+          setRuntimePrep({ message, percent })
+        }
+        return
+      }
+      if (ev.event_type === 'plugin.runtime_changed') {
+        const nextState = typeof ev.payload?.state === 'string' ? ev.payload.state : ''
+        if (ev.plugin_id === '__runtime__' && nextState === 'preparing') {
+          const cached = queryClient.getQueryData<PluginsListResponse>(['plugins'])
+          const rt = cached?.plugins?.find((p) => p.manifest.id === pluginId)?.status.runtime
+          if (rt?.state === 'preparing') {
+            wasPreparingRef.current = true
+            setRuntimePrep({
+              message:
+                typeof ev.payload?.message === 'string'
+                  ? ev.payload.message
+                  : '正在首次准备托管运行时…',
+              percent: typeof ev.payload?.percent === 'number' ? ev.payload.percent : 0,
+            })
+          }
+          return
+        }
+        if (ev.plugin_id === pluginId && nextState === 'running' && wasPreparingRef.current) {
+          wasPreparingRef.current = false
+          setRuntimePrep(null)
+          setToast({ id: Date.now(), message: '托管运行时已就绪，服务已自动启动', tone: 'success' })
+          setReloadSeq((n) => n + 1)
+        } else if (
+          (ev.plugin_id === pluginId || ev.plugin_id === '__runtime__') &&
+          nextState === 'error'
+        ) {
+          wasPreparingRef.current = false
+          setRuntimePrep(null)
+          const errMsg =
+            typeof ev.payload?.error === 'string' && ev.payload.error.trim()
+              ? ev.payload.error
+              : '托管运行时准备失败'
+          setToast({ id: Date.now(), message: errMsg, tone: 'error' })
+        }
+      }
       if (ev.plugin_id !== pluginId && ev.plugin_id !== 'system') return
       if (ev.plugin_id === pluginId && ev.event_type === 'plugin.updated') {
         void queryClient.invalidateQueries({
@@ -375,6 +485,23 @@ export function PluginHtmlSandboxPane({
           }
           return { ok: true, panelId: targetPanel }
         }
+        case 'ui.openExternal': {
+          const rawUrl = typeof params.url === 'string' ? params.url.trim() : ''
+          if (!rawUrl) {
+            throw new BridgeHttpError('ui.openExternal requires url', 400)
+          }
+          let parsed: URL
+          try {
+            parsed = new URL(rawUrl)
+          } catch {
+            throw new BridgeHttpError('无效的外部链接地址', 400)
+          }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new BridgeHttpError(`仅允许打开 http/https 链接，拒绝协议: ${parsed.protocol}`, 400)
+          }
+          window.open(parsed.toString(), '_blank', 'noopener,noreferrer')
+          return { ok: true, url: parsed.toString() }
+        }
         case 'commands.execute': {
           const commandId = typeof params.commandId === 'string' ? params.commandId.trim() : ''
           if (!commandId) throw new BridgeHttpError('commands.execute requires commandId', 400)
@@ -397,6 +524,75 @@ export function PluginHtmlSandboxPane({
               ? (params.params as Record<string, unknown>)
               : {}
           return callPluginRpc(pluginId, rpcMethod, rpcParams)
+        }
+        case 'ws.open': {
+          const sockId = typeof params.sockId === 'string' ? params.sockId.trim() : ''
+          const rawPath = typeof params.path === 'string' ? params.path.trim() : ''
+          if (!sockId || !rawPath) {
+            throw new BridgeHttpError('ws.open requires sockId and path', 400)
+          }
+          const cleanPath = rawPath.replace(/^\/+/, '')
+          if (cleanPath.includes('..')) {
+            throw new BridgeHttpError('非法的插件 WebSocket 路径', 400)
+          }
+          if (pluginSocketsRef.current.size >= 16) {
+            throw new BridgeHttpError('插件 WebSocket 并发连接数已达上限 (16)', 429)
+          }
+          const wsTarget = pluginWebsocketUrl(
+            `/api/plugins/${encId}/app/${cleanPath}`,
+            pluginId,
+          )
+          const activeToken = channelToken
+          const sock = new WebSocket(wsTarget)
+          sock.binaryType = 'arraybuffer'
+          pluginSocketsRef.current.set(sockId, sock)
+
+          const postWs = (payload: Record<string, unknown>, transfer?: Transferable[]) => {
+            const win = iframeRef.current?.contentWindow
+            if (!win) return
+            if (transfer && transfer.length > 0) {
+              win.postMessage(
+                { __astmoraPluginWs: 1, token: activeToken, sockId, ...payload },
+                '*',
+                transfer,
+              )
+            } else {
+              win.postMessage(
+                { __astmoraPluginWs: 1, token: activeToken, sockId, ...payload },
+                '*',
+              )
+            }
+          }
+
+          sock.onopen = () => postWs({ event: 'open' })
+          sock.onmessage = (msgEv) => {
+            if (msgEv.data instanceof ArrayBuffer) {
+              postWs({ event: 'message', data: msgEv.data }, [msgEv.data])
+            } else {
+              postWs({ event: 'message', data: String(msgEv.data ?? '') })
+            }
+          }
+          sock.onerror = () => postWs({ event: 'error', error: '插件 WebSocket 连接异常' })
+          sock.onclose = (closeEv) => {
+            if (pluginSocketsRef.current.get(sockId) === sock) {
+              pluginSocketsRef.current.delete(sockId)
+            }
+            postWs({ event: 'close', code: closeEv.code, reason: closeEv.reason })
+          }
+          return { ok: true, sockId }
+        }
+        case 'ws.close': {
+          const sockId = typeof params.sockId === 'string' ? params.sockId.trim() : ''
+          const sock = sockId ? pluginSocketsRef.current.get(sockId) : undefined
+          if (sock) {
+            pluginSocketsRef.current.delete(sockId)
+            try {
+              sock.close()
+            } catch {
+              // ignore
+            }
+          }
+          return { ok: true }
         }
         case 'chat.insertContext': {
           const text = typeof params.text === 'string' ? params.text.trim() : ''
@@ -699,7 +895,7 @@ export function PluginHtmlSandboxPane({
           throw new BridgeHttpError(`未知的桥接方法: ${method}`, 400)
       }
     },
-    [bundle?.bridge_scopes, navigate, onInsertContext, onSendPrompt, pluginId, queryClient, title, version],
+    [bundle?.bridge_scopes, channelToken, navigate, onInsertContext, onSendPrompt, pluginId, queryClient, title, version],
   )
 
   useEffect(() => {
@@ -707,7 +903,27 @@ export function PluginHtmlSandboxPane({
       if (ev.source !== iframeRef.current?.contentWindow) return
       const data = ev.data as Record<string, unknown> | null
       if (!data || typeof data !== 'object') return
-      if (data.__astmoraPluginBridge !== 1 || data.token !== channelToken) return
+      if (data.token !== channelToken) return
+
+      // Fast-path low-latency WebSocket frame send from sandboxed plugin
+      if (data.__astmoraPluginWsSend === 1) {
+        const sockId = typeof data.sockId === 'string' ? data.sockId : ''
+        const sock = sockId ? pluginSocketsRef.current.get(sockId) : undefined
+        if (sock && sock.readyState === WebSocket.OPEN) {
+          try {
+            if (data.data instanceof ArrayBuffer || ArrayBuffer.isView(data.data)) {
+              sock.send(data.data)
+            } else if (typeof data.data === 'string') {
+              sock.send(data.data)
+            }
+          } catch {
+            // ignore closed socket race
+          }
+        }
+        return
+      }
+
+      if (data.__astmoraPluginBridge !== 1) return
       const reqId = typeof data.id === 'string' ? data.id : ''
       const method = typeof data.method === 'string' ? data.method : ''
       const params =
@@ -832,6 +1048,35 @@ export function PluginHtmlSandboxPane({
                 <span className="hidden xl:inline">插件详情</span>
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Managed Runtime First-Time Provisioning Banner */}
+      {runtimePrep && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-sky-500/25 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-800 dark:text-sky-200"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <RotateCw size={12.5} className="shrink-0 animate-spin text-sky-500" />
+            <span className="truncate">{runtimePrep.message}</span>
+            <span className="hidden text-[11px] text-sky-700/75 dark:text-sky-300/75 sm:inline">
+              （仅首次下载，完成后自动连接）
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="h-1.5 w-24 overflow-hidden rounded-full bg-sky-500/20">
+              <div
+                className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                style={{ width: `${Math.max(6, Math.min(100, runtimePrep.percent ?? 10))}%` }}
+              />
+            </div>
+            {typeof runtimePrep.percent === 'number' ? (
+              <span className="w-8 text-right font-mono text-[10.5px] tabular-nums">
+                {runtimePrep.percent}%
+              </span>
+            ) : null}
           </div>
         </div>
       )}

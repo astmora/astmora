@@ -1111,6 +1111,7 @@ pub fn run() {
         .on_window_event(pet::on_window_event)
         .invoke_handler(tauri::generate_handler![
             pet::desktop_pet_control,
+            pet::desktop_pet_sync_layout,
             pet::get_desktop_pet_state,
             pet::set_desktop_pet_enabled,
             panel_browser::desktop_panel_browser,
@@ -1119,6 +1120,7 @@ pub fn run() {
             app_launcher::open_external_url,
             node_bridge::get_desktop_connection_state,
             node_bridge::switch_desktop_connection_mode,
+            node_bridge::set_desktop_device_name,
             hosts_store::list_shared_hosts,
             hosts_store::upsert_shared_host,
             hosts_store::remove_shared_host,

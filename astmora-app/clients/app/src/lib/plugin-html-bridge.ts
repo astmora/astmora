@@ -114,6 +114,7 @@ const ALWAYS_ALLOWED_METHODS = new Set([
   'ui.setPageContext',
   'ui.navigate',
   'ui.openPanel',
+  'ui.openExternal',
   'commands.execute',
 ])
 
@@ -133,6 +134,8 @@ const METHOD_SCOPE_MAP: Readonly<Record<string, PluginBridgeScope>> = {
   'board.get': 'board:read',
   'events.emit': 'events:emit',
   'rpc.call': 'rpc',
+  'ws.open': 'rpc',
+  'ws.close': 'rpc',
   'chat.insertContext': 'chat:compose',
   'chat.send': 'chat:compose',
   'statusBar.set': 'ui:statusbar',
@@ -313,6 +316,7 @@ export function buildSandboxedPluginHtml(
   var currentContext = CFG.context || { surface: 'page' };
   var seq = 0;
   var pending = Object.create(null);
+  var wsSockets = Object.create(null);
   var themeListeners = [];
   var contextListeners = [];
   var eventListeners = Object.create(null);
@@ -365,6 +369,32 @@ export function buildSandboxedPluginHtml(
         });
       }
       dispatchEvent(evName, msg.payload);
+      return;
+    }
+
+    if (msg.__astmoraPluginWs === 1) {
+      var wsSock = wsSockets[msg.sockId];
+      if (!wsSock) return;
+      if (msg.event === 'open') {
+        wsSock.readyState = 1;
+        if (typeof wsSock.onopen === 'function') {
+          try { wsSock.onopen({}); } catch (_) {}
+        }
+      } else if (msg.event === 'message') {
+        if (typeof wsSock.onmessage === 'function') {
+          try { wsSock.onmessage({ data: msg.data }); } catch (_) {}
+        }
+      } else if (msg.event === 'error') {
+        if (typeof wsSock.onerror === 'function') {
+          try { wsSock.onerror({ message: msg.error || 'WebSocket error' }); } catch (_) {}
+        }
+      } else if (msg.event === 'close') {
+        wsSock.readyState = 3;
+        delete wsSockets[msg.sockId];
+        if (typeof wsSock.onclose === 'function') {
+          try { wsSock.onclose({ code: msg.code || 1000, reason: msg.reason || '' }); } catch (_) {}
+        }
+      }
       return;
     }
 
@@ -433,6 +463,52 @@ export function buildSandboxedPluginHtml(
     rpc: Object.freeze({
       call: function (method, params) { return call('rpc.call', { method: method, params: params || {} }); }
     }),
+    ws: Object.freeze({
+      connect: function (subPath) {
+        var sockId = 'ws_' + (++seq);
+        var sock = {
+          readyState: 0,
+          binaryType: 'arraybuffer',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: function (data) {
+            if (sock.readyState !== 1) return;
+            if (data instanceof ArrayBuffer) {
+              window.parent.postMessage({ __astmoraPluginWsSend: 1, token: CFG.token, sockId: sockId, data: data }, '*', [data]);
+            } else if (ArrayBuffer.isView(data)) {
+              var copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+              window.parent.postMessage({ __astmoraPluginWsSend: 1, token: CFG.token, sockId: sockId, data: copy }, '*', [copy]);
+            } else {
+              window.parent.postMessage({ __astmoraPluginWsSend: 1, token: CFG.token, sockId: sockId, data: String(data) }, '*');
+            }
+          },
+          close: function () {
+            if (sock.readyState === 3) return;
+            sock.readyState = 3;
+            delete wsSockets[sockId];
+            call('ws.close', { sockId: sockId }).catch(function () {});
+            if (typeof sock.onclose === 'function') {
+              try { sock.onclose({ code: 1000, reason: 'closed by client' }); } catch (_) {}
+            }
+          }
+        };
+        wsSockets[sockId] = sock;
+        call('ws.open', { sockId: sockId, path: String(subPath || '') }).catch(function (err) {
+          if (wsSockets[sockId] !== sock) return;
+          sock.readyState = 3;
+          delete wsSockets[sockId];
+          if (typeof sock.onerror === 'function') {
+            try { sock.onerror({ message: (err && err.message) || 'WebSocket open failed' }); } catch (_) {}
+          }
+          if (typeof sock.onclose === 'function') {
+            try { sock.onclose({ code: 1006, reason: (err && err.message) || '' }); } catch (_) {}
+          }
+        });
+        return sock;
+      }
+    }),
     chat: Object.freeze({
       insertContext: function (text) { return call('chat.insertContext', { text: text }); },
       send: function (text) { return call('chat.send', { text: text }); }
@@ -491,7 +567,8 @@ export function buildSandboxedPluginHtml(
       toast: function (message, tone) { return call('ui.toast', { message: message, tone: tone || 'info' }); },
       setPageContext: function (ctx) { return call('ui.setPageContext', ctx || {}); },
       navigate: function (route, params) { return call('ui.navigate', { route: route, params: params || {} }); },
-      openPanel: function (panelId) { return call('ui.openPanel', { panelId: panelId || '' }); }
+      openPanel: function (panelId) { return call('ui.openPanel', { panelId: panelId || '' }); },
+      openExternal: function (url) { return call('ui.openExternal', { url: url || '' }); }
     })
   });
 })();

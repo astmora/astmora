@@ -9,25 +9,21 @@ use super::repo_map::render_compact_repo_map;
 use super::*;
 
 fn is_hub_decision_main_tool(name: &str) -> bool {
-    // Kernel-native tools allowed on the hub decision-main plane.
-    // Upper-layer `ToolProvider` tools opt in via `ToolProvider::hub_tool_scope`.
-    matches!(
-        name,
-        "session_open"
-            | "session_status"
-            | "session_close"
-            | "shared_memory"
-            | "hub_orchestrate"
-            | "schedule"
-            | "memory_recall"
-            | "memory_write"
-    )
+    // Single-Brain v5: Ultra-Thin Front Desk (`main` / `chat-*`).
+    // Only lightweight memory/shared-state kernel tools stay on the Front Desk alongside the
+    // 5 scoped host tools (`hub_briefing`, `hub_companion`, `decision_resolve`, `ask_choice`,
+    // `dispatch_work`). All deep code/web/KB/orchestration work routes to Single True Brain
+    // (`brain-ops`) via 0-Token P0 passthrough.
+    matches!(name, "shared_memory" | "memory_recall")
 }
 
 fn hub_brain_tool_allowed(role: crate::domain::HubBrainRole, name: &str) -> bool {
     use crate::domain::HubBrainRole;
-    // Kernel-native tools allowed on the hub ops back-brain plane.
-    // Upper-layer `ToolProvider` tools opt in via `ToolProvider::hub_tool_scope`.
+    // Single-Brain v5: `intelligence-hub:brain-ops` is the Single True Brain.
+    // Mounts fast parallel read-only inspection (`read`/`glob`/`grep`/`symbols`/read-only
+    // `codemode`), live web/KB/memory search, `schedule`, `mcp_call`, and `hub_patrol_sessions`,
+    // while removing `bash`, workspace writes, and redundant raw dispatch tools (`session_open`,
+    // `session_status`, `session_close`, `hub_orchestrate`) in favor of unified `dispatch_work`.
     match role {
         HubBrainRole::Ops => matches!(
             name,
@@ -35,22 +31,45 @@ fn hub_brain_tool_allowed(role: crate::domain::HubBrainRole, name: &str) -> bool
                 | "glob"
                 | "grep"
                 | "symbols"
-                | "bash"
+                | "codemode"
+                | "web_search"
+                | "web_fetch"
                 | "shared_memory"
                 | "memory_recall"
                 | "memory_write"
+                | "schedule"
                 | "kb_tree"
                 | "kb_search"
                 | "kb_read_section"
                 | "kb_deep_research"
                 | "mcp_call"
-                | "session_open"
-                | "session_status"
-                | "session_close"
-                | "hub_orchestrate"
                 | "hub_patrol_sessions"
         ),
     }
+}
+
+fn hub_ephemeral_bg_tool_allowed(name: &str) -> bool {
+    // Stateless ephemeral background workers (`bg-worker-*` with `SessionPlaneOverride::OpsBrain`)
+    // execute patrol, anomaly self-heal, feedback triage, and evolution loops off `brain-ops`.
+    // They retain read-only `bash` (enforced by `tool_security.rs`) alongside inspection/KB/memory
+    // tools and `OPS_BRAIN`-scoped host tools (`dispatch_work`, `directive_report`, `hub_evolve`).
+    matches!(
+        name,
+        "read"
+            | "glob"
+            | "grep"
+            | "symbols"
+            | "bash"
+            | "shared_memory"
+            | "memory_recall"
+            | "memory_write"
+            | "kb_tree"
+            | "kb_search"
+            | "kb_read_section"
+            | "kb_deep_research"
+            | "mcp_call"
+            | "hub_patrol_sessions"
+    )
 }
 
 fn hub_gatekeeper_tool_allowed(name: &str) -> bool {
@@ -73,6 +92,7 @@ fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> b
                 | "glob"
                 | "grep"
                 | "symbols"
+                | "codemode"
                 | "web_search"
                 | "web_fetch"
                 | "memory_recall"
@@ -282,15 +302,11 @@ impl ContextManager {
 
         let runtime_policy = self.current_runtime_policy();
         let split_planes = runtime_policy.split_front_back_planes;
-        let is_specialist_back_brain = !agent.is_hub
-            && crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
-        let is_specialist_front_brain = !agent.is_hub
-            && session.kind == SessionKind::Main
-            && session.id == crate::domain::MAIN_SESSION_ID
-            && split_planes;
+        let is_specialist_single_brain = !agent.is_hub
+            && (crate::domain::HubBrainRole::from_session_id(&session.id).is_some()
+                || crate::domain::is_live_branch_session_id(&session.id));
         let allow_direct_exec = !agent.is_hub
-            && !is_specialist_front_brain
-            && (is_specialist_back_brain
+            && (is_specialist_single_brain
                 || self
                     .capabilities
                     .agent_requires_exec_tools(agent, &disabled_plugins)
@@ -302,19 +318,29 @@ impl ContextManager {
         let capability_plugin_enabled = self.current_capability_plugin_enabled();
         let network_disabled = self.is_network_disabled();
         let hub_brain = if agent.is_hub {
-            crate::domain::HubBrainRole::from_session_id(&session.id)
+            crate::domain::HubBrainRole::from_session_id(&session.id).or_else(|| {
+                crate::domain::is_live_branch_session_id(&session.id)
+                    .then_some(crate::domain::HubBrainRole::Ops)
+            })
         } else {
             None
         };
-        let profile_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id);
+        let profile_back_brain =
+            crate::domain::HubBrainRole::from_session_id(&session.id).or_else(|| {
+                crate::domain::is_live_branch_session_id(&session.id)
+                    .then_some(crate::domain::HubBrainRole::Ops)
+            });
         let hub_fork_role = if agent.is_hub && session.kind == SessionKind::Fork {
             crate::domain::HubForkRole::from_capability(session.capability.as_deref())
         } else {
             None
         };
+        // Apply Hub Decision Main plane uniformly to ALL `SessionKind::Main` hub tabs
+        // (`main` AND user-created `chat-*` tabs) so `chat-*` sessions never dump all 56
+        // legacy governance/admin tools (~16.7K schema tokens) into Round 0.
         let is_hub_decision_main = agent.is_hub
             && session.kind == SessionKind::Main
-            && session.id == crate::domain::MAIN_SESSION_ID
+            && hub_brain.is_none()
             && split_planes;
         let plane_override = self.extensions.resolve_session_plane_override(agent, session);
         let is_hub_zero_tool_bg = agent.is_hub
@@ -367,7 +393,7 @@ impl ContextManager {
                 HubBrainRole::Ops => (
                     true,
                     true,
-                    false,
+                    !network_disabled,
                     false,
                     false,
                     false,
@@ -375,7 +401,7 @@ impl ContextManager {
                 ),
             }
         } else if is_hub_confined_bg {
-            (true, false, false, false, false, false, false)
+            (true, true, false, false, false, false, false)
         } else if let Some(fork_role) = hub_fork_role {
             use crate::domain::HubForkRole;
             match fork_role {
@@ -413,7 +439,7 @@ impl ContextManager {
         } else {
             (
                 agent.is_hub || (is_full_surface && !is_lean_task),
-                agent.is_hub || is_specialist_back_brain || (is_full_surface && !is_lean_task),
+                agent.is_hub || is_specialist_single_brain || (is_full_surface && !is_lean_task),
                 !network_disabled
                     && (agent.is_hub || (is_full_surface && !is_lean_task) || cap_wants_web),
                 !network_disabled && cap_wants_browser,
@@ -663,9 +689,11 @@ impl ContextManager {
                 });
             } else if is_hub_confined_bg {
                 tools.retain(|t| {
-                    allows_for_plane(HubToolScope::OPS_BRAIN, &t.name, &|n| {
-                        hub_brain_tool_allowed(crate::domain::HubBrainRole::Ops, n)
-                    })
+                    allows_for_plane(
+                        HubToolScope::OPS_BRAIN,
+                        &t.name,
+                        &hub_ephemeral_bg_tool_allowed,
+                    )
                 });
             } else if let Some(fork_role) = hub_fork_role {
                 let plane = match fork_role {
@@ -697,17 +725,6 @@ impl ContextManager {
                         )
                     });
                 }
-            } else if is_specialist_front_brain {
-                // In ConsumerApp mode, every specialist's front brain (`main`) is a fast,
-                // non-blocking human/external interface: keep read-only inspection, memory,
-                // collaboration, and `brain_dispatch`, while routing all mutating file/shell
-                // actions to the dynamically activated back brain (`brain-ops`) or background forks.
-                tools.retain(|t| {
-                    !matches!(
-                        t.name.as_str(),
-                        "write" | "edit" | "apply_patch" | "bash" | "pty"
-                    )
-                });
             }
         }
         SessionToolPlan {
@@ -748,7 +765,7 @@ impl ContextManager {
             capability_plugin_enabled,
             include_credential_tool,
         } = self.plan_session_tools(agent, session, opts.allow_fork, opts.tool_surface_override);
-        if opts.chat_fast_path {
+        if opts.chat_fast_path && session.entries.len() <= 2 {
             tools.clear();
         }
         let tools_tokens = estimate_tool_defs_tokens(&tools);
@@ -839,7 +856,19 @@ impl ContextManager {
                             }
                         }
                     }
+                    let hub_fork_wants_repo_map = agent.is_hub
+                        && session.kind == SessionKind::Fork
+                        && matches!(
+                            crate::domain::HubForkRole::from_capability(
+                                session.capability.as_deref()
+                            )
+                            .unwrap_or(crate::domain::HubForkRole::General),
+                            crate::domain::HubForkRole::Research
+                                | crate::domain::HubForkRole::Action
+                                | crate::domain::HubForkRole::General
+                        );
                     if (is_lean_task
+                        || hub_fork_wants_repo_map
                         || (effective_surface == ToolSurfaceMode::Lean && allow_direct_exec))
                         && include_host_paths
                     {
@@ -1027,9 +1056,7 @@ impl ContextManager {
                 fixed_and_dynamic,
             );
             let effective_trim_threshold = if session.kind == SessionKind::Fork {
-                soft_threshold
-                    .min(hard_threshold)
-                    .min(fork_hysteresis_cap_tokens())
+                hard_threshold.min(fork_hysteresis_cap_tokens_for(context_tokens))
             } else {
                 hard_threshold
             };
@@ -1172,23 +1199,38 @@ impl ContextManager {
 
 #[cfg(test)]
 mod decision_main_tool_tests {
-    use super::is_hub_decision_main_tool;
+    use super::{hub_brain_tool_allowed, hub_ephemeral_bg_tool_allowed, is_hub_decision_main_tool};
+    use crate::domain::HubBrainRole;
 
     #[test]
-    fn hub_decision_main_whitelist_accepts_kernel_decision_tools() {
-        for name in [
+    fn hub_decision_main_whitelist_accepts_only_ultra_thin_front_desk_kernel_tools() {
+        for name in ["shared_memory", "memory_recall"] {
+            assert!(
+                is_hub_decision_main_tool(name),
+                "`{name}` must be part of the ultra-thin front-desk kernel tool whitelist"
+            );
+        }
+        // Deep inspection & legacy raw dispatch tools are off Front Desk (routed to brain-ops).
+        for moved in [
             "session_open",
             "session_status",
             "session_close",
-            "shared_memory",
             "hub_orchestrate",
             "schedule",
-            "memory_recall",
             "memory_write",
+            "read",
+            "glob",
+            "grep",
+            "symbols",
+            "codemode",
+            "web_search",
+            "web_fetch",
+            "kb_search",
+            "kb_read_section",
         ] {
             assert!(
-                is_hub_decision_main_tool(name),
-                "`{name}` must be part of the kernel hub decision-main tool whitelist"
+                !is_hub_decision_main_tool(moved),
+                "`{moved}` must NOT be on the ultra-thin Front Desk"
             );
         }
     }
@@ -1196,13 +1238,11 @@ mod decision_main_tool_tests {
     #[test]
     fn hub_decision_main_whitelist_rejects_non_decision_tools() {
         for name in [
-            "read",
             "bash",
             "write",
             "edit",
             "apply_patch",
             "pty",
-            "web_search",
             "hub_overview",
             "hub_evolve",
             "hub_fitness",
@@ -1217,6 +1257,49 @@ mod decision_main_tool_tests {
                 "`{name}` must NOT be treated as a hub decision-main tool"
             );
         }
+    }
+
+    #[test]
+    fn single_true_brain_has_no_blocking_bash_while_ephemeral_bg_retains_readonly_bash() {
+        for allowed in [
+            "read",
+            "glob",
+            "grep",
+            "symbols",
+            "codemode",
+            "web_search",
+            "web_fetch",
+            "shared_memory",
+            "memory_recall",
+            "memory_write",
+            "schedule",
+            "kb_search",
+            "mcp_call",
+            "hub_patrol_sessions",
+        ] {
+            assert!(
+                hub_brain_tool_allowed(HubBrainRole::Ops, allowed),
+                "Single True Brain (`brain-ops`) must mount `{allowed}`"
+            );
+        }
+        for forbidden in [
+            "bash",
+            "write",
+            "edit",
+            "apply_patch",
+            "pty",
+            "session_open",
+            "session_status",
+            "session_close",
+            "hub_orchestrate",
+        ] {
+            assert!(
+                !hub_brain_tool_allowed(HubBrainRole::Ops, forbidden),
+                "Single True Brain (`brain-ops`) must NOT mount `{forbidden}`"
+            );
+        }
+        assert!(hub_ephemeral_bg_tool_allowed("bash"));
+        assert!(!hub_ephemeral_bg_tool_allowed("write"));
     }
 }
 

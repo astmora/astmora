@@ -288,7 +288,7 @@ impl DesktopNodeBridge {
         let mut profile = load_profile().unwrap_or_default();
         if let Ok(identity) = astmora_mesh::identity::load_or_create(None) {
             profile.device_id = identity.stable_device_id();
-            if profile.device_name.trim().is_empty() {
+            if !identity.name.trim().is_empty() {
                 profile.device_name = identity.name;
             }
         }
@@ -360,6 +360,41 @@ impl DesktopNodeBridge {
             .device_name
             .trim()
             .to_owned()
+    }
+
+    pub fn set_device_name(&self, raw_name: &str) -> Result<DesktopConnectionStateView, String> {
+        let clean = raw_name.trim();
+        if clean.is_empty() {
+            return Err("设备名称不能为空".into());
+        }
+        if clean.chars().count() > 64 {
+            return Err("设备名称长度不能超过 64 个字符".into());
+        }
+        if clean.chars().any(char::is_control) {
+            return Err("设备名称不能包含控制字符".into());
+        }
+        let clean_owned = clean.to_owned();
+        let should_restart_services = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = guard.profile.device_name != clean_owned;
+            guard.profile.device_name = clean_owned.clone();
+            save_profile(&guard.profile)?;
+            changed && guard.profile.mode == DesktopConnectionMode::Server
+        };
+        if let Ok(mut identity) = astmora_mesh::identity::load_or_create(None) {
+            if identity.name != clean_owned {
+                identity.name = clean_owned;
+                let home = astmora_mesh::identity::resolve_astmora_home(None);
+                let _ = astmora_mesh::identity::save_device_keypair(
+                    &astmora_mesh::identity::device_key_path(&home),
+                    &identity,
+                );
+            }
+        }
+        if should_restart_services {
+            self.apply_runtime_services_async();
+        }
+        Ok(self.state_view())
     }
 
     pub fn is_remote_server_mode(&self) -> bool {
@@ -495,13 +530,26 @@ impl DesktopNodeBridge {
                 guard.profile.mesh_node_id = None;
                 guard.profile.mesh_hub_url = None;
             } else {
+                let server_is_mesh_loopback = !guard.profile.server_url.is_empty()
+                    && is_loopback_endpoint("", &guard.profile.server_url)
+                    && !guard
+                        .profile
+                        .server_url
+                        .eq_ignore_ascii_case(&guard.profile.local_url);
                 if let Some(node_id) = input.mesh_node_id {
                     let clean = node_id.trim().to_owned();
                     guard.profile.mesh_node_id = if clean.is_empty() { None } else { Some(clean) };
+                } else if !server_is_mesh_loopback {
+                    // Switching to a direct LAN/VPN/WAN `server_url` without an explicit Mesh
+                    // node id must clear any stale `mesh_node_id` so UI & plugin sync never
+                    // misattribute a direct host (e.g. workstation) to an earlier Mesh peer.
+                    guard.profile.mesh_node_id = None;
                 }
                 if let Some(hub) = input.mesh_hub_url {
                     let clean = hub.trim().trim_end_matches('/').to_owned();
                     guard.profile.mesh_hub_url = if clean.is_empty() { None } else { Some(clean) };
+                } else if !server_is_mesh_loopback {
+                    guard.profile.mesh_hub_url = None;
                 }
             }
             save_profile(&guard.profile)?;
@@ -1566,6 +1614,14 @@ pub fn switch_desktop_connection_mode(
     input: SwitchDesktopModeInput,
 ) -> Result<DesktopConnectionStateView, String> {
     bridge.switch_mode(input)
+}
+
+#[tauri::command]
+pub fn set_desktop_device_name(
+    bridge: tauri::State<'_, DesktopNodeBridge>,
+    name: String,
+) -> Result<DesktopConnectionStateView, String> {
+    bridge.set_device_name(&name)
 }
 
 #[cfg(test)]

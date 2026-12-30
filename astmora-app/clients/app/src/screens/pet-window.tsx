@@ -143,6 +143,28 @@ export function PetWindowScreen() {
   const lastEscRef = useRef<number>(0)
   const textInputRef = useRef<HTMLInputElement | null>(null)
   const chatScrollRef = useRef<HTMLDivElement | null>(null)
+  const pillRef = useRef<HTMLDivElement | null>(null)
+  const sheetColumnRef = useRef<HTMLDivElement | null>(null)
+  const menuCardRef = useRef<HTMLDivElement | null>(null)
+  const confirmCardRef = useRef<HTMLDivElement | null>(null)
+  const chatCardRef = useRef<HTMLDivElement | null>(null)
+  const subtitleCardRef = useRef<HTMLDivElement | null>(null)
+  const attachmentCardRef = useRef<HTMLDivElement | null>(null)
+  const lastLayoutSyncKeyRef = useRef<string>('')
+  const subtitleDragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    startTime: number
+    moved: boolean
+    lastDx: number
+  } | null>(null)
+  const subtitleWheelRef = useRef<{ acc: number; resetTimer: number | null }>({
+    acc: 0,
+    resetTimer: null,
+  })
+  const subtitleExitTimerRef = useRef<number | null>(null)
+  const latestAssistantIdRef = useRef<string | null>(null)
 
   const [wsConnected, setWsConnected] = useState(false)
   const [controlState, setControlState] = useState<LiveControlState>({
@@ -170,6 +192,11 @@ export function PetWindowScreen() {
   const [reaction, setReaction] = useState<RobotReaction | null>(null)
   const [whisper, setWhisper] = useState<string>('')
   const [pendingNoticeOpen, setPendingNoticeOpen] = useState(false)
+  const [dismissedReplyId, setDismissedReplyId] = useState<string | null>(null)
+  const [subtitleHovered, setSubtitleHovered] = useState(false)
+  const [subtitleSwipeX, setSubtitleSwipeX] = useState(0)
+  const [subtitleSwiping, setSubtitleSwiping] = useState(false)
+  const [subtitleExitDir, setSubtitleExitDir] = useState<'left' | 'right' | 'fade' | null>(null)
   const [hovered, setHovered] = useState(false)
   const [clicked, setClicked] = useState(false)
   const [gaze, setGaze] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
@@ -228,6 +255,13 @@ export function PetWindowScreen() {
 
   const showWhisper = useCallback((text: string, ms = 2800, openOnClick = false) => {
     const clean = text.trim()
+    if (subtitleExitTimerRef.current !== null) {
+      window.clearTimeout(subtitleExitTimerRef.current)
+      subtitleExitTimerRef.current = null
+    }
+    setSubtitleExitDir(null)
+    setSubtitleSwipeX(0)
+    setSubtitleSwiping(false)
     setWhisper(clean)
     setPendingNoticeOpen(Boolean(clean && openOnClick))
     if (whisperTimerRef.current !== null) window.clearTimeout(whisperTimerRef.current)
@@ -236,6 +270,29 @@ export function PetWindowScreen() {
       setWhisper('')
       setPendingNoticeOpen(false)
     }, ms)
+  }, [])
+
+  const dismissSubtitleCard = useCallback((dir: 'left' | 'right' | 'fade' = 'fade') => {
+    if (subtitleExitTimerRef.current !== null) return
+    setSubtitleSwiping(false)
+    setSubtitleExitDir(dir)
+    if (dir === 'left') setSubtitleSwipeX(-260)
+    else if (dir === 'right') setSubtitleSwipeX(260)
+    if (whisperTimerRef.current !== null) {
+      window.clearTimeout(whisperTimerRef.current)
+      whisperTimerRef.current = null
+    }
+    subtitleExitTimerRef.current = window.setTimeout(() => {
+      subtitleExitTimerRef.current = null
+      if (latestAssistantIdRef.current) {
+        setDismissedReplyId(latestAssistantIdRef.current)
+      }
+      setWhisper('')
+      setPendingNoticeOpen(false)
+      setSubtitleExitDir(null)
+      setSubtitleSwipeX(0)
+      setSubtitleHovered(false)
+    }, 210)
   }, [])
 
   const disposeSession = useCallback(
@@ -817,6 +874,28 @@ export function PetWindowScreen() {
       if (disposed) unlisten()
       else unlisteners.push(unlisten)
     })
+    void listen('pet-cursor-hover', (ev) => {
+      const payload = ev.payload as { inside?: boolean; in_pill?: boolean } | null
+      if (!payload) return
+      if (payload.in_pill) {
+        if (leaveTimerRef.current !== null) {
+          window.clearTimeout(leaveTimerRef.current)
+          leaveTimerRef.current = null
+        }
+        setHovered(true)
+      } else if (!payload.inside) {
+        setHoverHint('')
+        setSubtitleHovered(false)
+        if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current)
+        leaveTimerRef.current = window.setTimeout(() => {
+          leaveTimerRef.current = null
+          setHovered(false)
+        }, 280)
+      }
+    }).then((unlisten) => {
+      if (disposed) unlisten()
+      else unlisteners.push(unlisten)
+    })
     void listen('pet-toggle-text-input', () => {
       setMenuOpen(false)
       setKeyboardMode((prev) => {
@@ -843,6 +922,7 @@ export function PetWindowScreen() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       if (keyboardMode || chatExpanded) {
+        if (latestAssistantIdRef.current) setDismissedReplyId(latestAssistantIdRef.current)
         setKeyboardMode(false)
         setChatExpanded(false)
         return
@@ -909,26 +989,66 @@ export function PetWindowScreen() {
 
   const lastUserTurn = [...transcript].reverse().find((t) => t.role === 'user')
   const lastAssistantTurn = [...transcript].reverse().find((t) => t.role === 'assistant')
+  latestAssistantIdRef.current = lastAssistantTurn?.id ?? null
+
   const subtitleUser = partialUserText || (isThinking || isSpeaking ? lastUserTurn?.text ?? '' : '')
-  const subtitleReply = lastAssistantTurn?.text ?? ''
+  const subtitleReply =
+    lastAssistantTurn && lastAssistantTurn.id !== dismissedReplyId ? lastAssistantTurn.text : ''
   const showSubtitleCard =
     !chatExpanded &&
     !menuOpen &&
     Boolean(activeToolLabel || subtitleUser || subtitleReply || whisper || isThinking)
 
-  const wingExpanded =
+  // Auto-dismiss finished reply card after 6.5s of idle (paused while hovering/swiping/speaking/thinking)
+  useEffect(() => {
+    if (
+      !showSubtitleCard ||
+      !subtitleReply ||
+      lastAssistantTurn?.streaming ||
+      isThinking ||
+      isSpeaking ||
+      Boolean(activeToolLabel) ||
+      Boolean(partialUserText) ||
+      subtitleHovered ||
+      subtitleSwiping ||
+      Boolean(subtitleExitDir)
+    ) {
+      return
+    }
+    const timer = window.setTimeout(() => {
+      dismissSubtitleCard('fade')
+    }, 6500)
+    return () => window.clearTimeout(timer)
+  }, [
+    activeToolLabel,
+    dismissSubtitleCard,
+    isSpeaking,
+    isThinking,
+    lastAssistantTurn?.id,
+    lastAssistantTurn?.streaming,
+    partialUserText,
+    showSubtitleCard,
+    subtitleExitDir,
+    subtitleHovered,
+    subtitleReply,
+    subtitleSwiping,
+  ])
+
+  useEffect(() => {
+    return () => {
+      if (subtitleExitTimerRef.current !== null) window.clearTimeout(subtitleExitTimerRef.current)
+      if (subtitleWheelRef.current.resetTimer !== null) {
+        window.clearTimeout(subtitleWheelRef.current.resetTimer)
+      }
+    }
+  }, [])
+
+  const hasAboveSheet =
     menuOpen ||
     chatExpanded ||
-    keyboardMode ||
     showSubtitleCard ||
     Boolean(topConfirm) ||
     pendingImages.length > 0
-
-  useEffect(() => {
-    if (!inTauri) return
-    void invokePetAction(wingExpanded ? 'expand_wing' : 'collapse_wing')
-  }, [inTauri, wingExpanded])
-
   const isInputMode = keyboardMode || chatExpanded || pendingImages.length > 0
   const dockVisible =
     hovered ||
@@ -937,6 +1057,144 @@ export function PetWindowScreen() {
     isVoiceBusy ||
     Boolean(topConfirm) ||
     Boolean(whisper)
+
+  // Synchronize exact visible interactive hit rects & tight window bounds to native Rust so
+  // empty space above/beside the floating pet & cards is ALWAYS 100% OS click-through.
+  const syncPetLayout = useCallback(() => {
+    if (!inTauri || typeof window === 'undefined') return
+    const rects: Array<{
+      x: number
+      y: number
+      width: number
+      height: number
+      kind: 'pill' | 'subtitle' | 'sheet'
+    }> = []
+
+    const targetPillW = isInputMode ? 380 : dockVisible ? 184 : 44
+    const pillEl = pillRef.current
+    if (pillEl) {
+      const r = pillEl.getBoundingClientRect()
+      if (r.width > 0.5 && r.height > 0.5) {
+        // Use the target width immediately on hover-expand (so sweeping onto newly revealed icons
+        // never hits a click-through gap mid-animation) and on idle-collapse (so space left of the
+        // avatar becomes click-through immediately).
+        const effW = targetPillW
+        const effX = wingSide === 'left' ? r.right - effW : r.left
+        rects.push({
+          x: Math.round(effX),
+          y: Math.round(r.top),
+          width: Math.round(effW),
+          height: Math.round(r.height),
+          kind: 'pill',
+        })
+      }
+    }
+
+    const pushElement = (el: HTMLDivElement | null, kind: 'subtitle' | 'sheet') => {
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      if (r.width > 0.5 && r.height > 0.5) {
+        rects.push({
+          x: Math.round(r.left),
+          y: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+          kind,
+        })
+      }
+    }
+
+    if (menuOpen) {
+      pushElement(menuCardRef.current, 'sheet')
+    } else {
+      if (topConfirm) pushElement(confirmCardRef.current, 'sheet')
+      if (chatExpanded) pushElement(chatCardRef.current, 'sheet')
+      if (showSubtitleCard && !subtitleExitDir) pushElement(subtitleCardRef.current, 'subtitle')
+      if (pendingImages.length > 0) pushElement(attachmentCardRef.current, 'sheet')
+    }
+
+    const sheetHeight = hasAboveSheet
+      ? Math.ceil(
+          sheetColumnRef.current?.offsetHeight ||
+            sheetColumnRef.current?.getBoundingClientRect().height ||
+            0,
+        )
+      : 0
+    const desiredWidth = isInputMode || hasAboveSheet ? 436 : 240
+    const desiredHeight = hasAboveSheet
+      ? Math.min(496, Math.max(112, sheetHeight + 8 + 44 + 48))
+      : 112
+    const viewportWidth = Math.max(1, window.innerWidth)
+    const viewportHeight = Math.max(1, window.innerHeight)
+
+    const key = [
+      desiredWidth,
+      desiredHeight,
+      viewportWidth,
+      viewportHeight,
+      ...rects.map((r) => `${r.kind}:${r.x},${r.y},${r.width},${r.height}`),
+    ].join('|')
+    if (key === lastLayoutSyncKeyRef.current) return
+    lastLayoutSyncKeyRef.current = key
+
+    void invokePetTauri('desktop_pet_sync_layout', {
+      layout: {
+        desired_width: desiredWidth,
+        desired_height: desiredHeight,
+        viewport_width: viewportWidth,
+        viewport_height: viewportHeight,
+        rects,
+      },
+    }).catch(() => {})
+  }, [
+    chatExpanded,
+    dockVisible,
+    hasAboveSheet,
+    inTauri,
+    isInputMode,
+    menuOpen,
+    pendingImages.length,
+    showSubtitleCard,
+    subtitleExitDir,
+    topConfirm,
+    wingSide,
+  ])
+
+  useEffect(() => {
+    if (!inTauri) return
+    const raf1 = window.requestAnimationFrame(() => syncPetLayout())
+    const t1 = window.setTimeout(() => syncPetLayout(), 90)
+    const t2 = window.setTimeout(() => syncPetLayout(), 280)
+    return () => {
+      window.cancelAnimationFrame(raf1)
+      window.clearTimeout(t1)
+      window.clearTimeout(t2)
+    }
+  }, [
+    inTauri,
+    syncPetLayout,
+    subtitleReply,
+    subtitleUser,
+    whisper,
+    activeToolLabel,
+    transcript.length,
+  ])
+
+  useEffect(() => {
+    if (!inTauri || typeof window === 'undefined') return
+    const onResize = () => syncPetLayout()
+    window.addEventListener('resize', onResize)
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => syncPetLayout())
+      if (pillRef.current) ro.observe(pillRef.current)
+      if (sheetColumnRef.current) ro.observe(sheetColumnRef.current)
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      ro?.disconnect()
+    }
+  }, [inTauri, hasAboveSheet, syncPetLayout])
 
   // Apple / Raycast Neutral Frosted Glass Tokens (rich solid-frosted opacity prevents unblurred OS bleed-through!)
   const surfaceClass = isDark
@@ -1057,26 +1315,13 @@ export function PetWindowScreen() {
             ? undefined
             : { transform: `translate(${browserOffset.x}px, ${browserOffset.y}px)` }
         }
-        onMouseEnter={() => {
-          if (leaveTimerRef.current !== null) {
-            window.clearTimeout(leaveTimerRef.current)
-            leaveTimerRef.current = null
-          }
-          setHovered(true)
-        }}
-        onMouseLeave={() => {
-          setHoverHint('')
-          if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current)
-          leaveTimerRef.current = window.setTimeout(() => {
-            setHovered(false)
-          }, 360)
-        }}
       >
         {/* Above-Capsule Floating Sheets — exact 380px width matches the 380px Command Pill flush! */}
-        {(menuOpen || chatExpanded || showSubtitleCard || Boolean(topConfirm) || pendingImages.length > 0) && (
-          <div className="flex w-[380px] flex-col gap-2">
+        {hasAboveSheet && (
+          <div ref={sheetColumnRef} className="flex w-[380px] flex-col gap-2">
             {menuOpen ? (
               <div
+                ref={menuCardRef}
                 onClick={(e) => e.stopPropagation()}
                 onContextMenu={(e) => e.preventDefault()}
                 className={`pet-sheet-in flex w-[304px] flex-col gap-2.5 rounded-[20px] p-3 ${sheetOriginClass} ${cardSurfaceClass} ${
@@ -1298,6 +1543,7 @@ export function PetWindowScreen() {
                 {/* High-Risk Inline Confirm Card */}
                 {topConfirm && (
                   <div
+                    ref={confirmCardRef}
                     className={`pet-sheet-in w-full rounded-[18px] border px-3.5 py-2.5 backdrop-blur-2xl ${sheetOriginClass} ${
                       isDark
                         ? 'border-amber-400/35 bg-[#1B1710]/[0.96] text-amber-50 shadow-[0_8px_20px_rgba(0,0,0,0.4)]'
@@ -1330,6 +1576,7 @@ export function PetWindowScreen() {
                 {/* Above-Capsule Multi-Turn Conversation Stream (exact 380px flush alignment!) */}
                 {chatExpanded && (
                   <div
+                    ref={chatCardRef}
                     className={`pet-sheet-in flex w-full flex-col rounded-[20px] transition-[height] duration-200 ${
                       pendingImages.length > 0 ? 'h-[246px]' : 'h-[288px]'
                     } ${sheetOriginClass} ${cardSurfaceClass}`}
@@ -1360,6 +1607,7 @@ export function PetWindowScreen() {
                           type="button"
                           aria-label="收起对话"
                           onClick={() => {
+                            if (lastAssistantTurn?.id) setDismissedReplyId(lastAssistantTurn.id)
                             setChatExpanded(false)
                             setKeyboardMode(false)
                           }}
@@ -1430,28 +1678,141 @@ export function PetWindowScreen() {
                   </div>
                 )}
 
-                {/* Above-Capsule Compact Speech Card */}
+                {/* Above-Capsule Compact Speech Card (auto-dismisses after 6.5s + left/right swipe to dismiss!) */}
                 {showSubtitleCard && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (pendingNoticeOpen) {
-                        setPendingNoticeOpen(false)
-                        setWhisper('')
-                        if (inTauri) {
-                          void invokePetAction('open_workbench')
-                        }
-                        return
+                  <div
+                    ref={subtitleCardRef}
+                    role="button"
+                    tabIndex={0}
+                    onMouseEnter={() => setSubtitleHovered(true)}
+                    onMouseLeave={() => setSubtitleHovered(false)}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0 || subtitleExitDir) return
+                      if ((e.target as HTMLElement).closest('button')) return
+                      try {
+                        e.currentTarget.setPointerCapture(e.pointerId)
+                      } catch {
+                        // ignore pointer capture failure
                       }
-                      if (transcript.length > 0) {
-                        setChatExpanded(true)
-                        setKeyboardMode(true)
-                      } else {
-                        setWhisper('')
+                      subtitleDragRef.current = {
+                        pointerId: e.pointerId,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        startTime: Date.now(),
+                        moved: false,
+                        lastDx: 0,
+                      }
+                      setSubtitleSwiping(true)
+                    }}
+                    onPointerMove={(e) => {
+                      const drag = subtitleDragRef.current
+                      if (!drag || drag.pointerId !== e.pointerId) return
+                      const dx = e.clientX - drag.startX
+                      const dy = e.clientY - drag.startY
+                      if (!drag.moved && Math.abs(dx) > 6 && Math.abs(dx) >= Math.abs(dy) * 0.7) {
+                        drag.moved = true
+                      }
+                      if (drag.moved) {
+                        drag.lastDx = dx
+                        setSubtitleSwipeX(dx)
                       }
                     }}
-                    className={`pet-sheet-in flex w-full cursor-pointer flex-col items-start gap-1 rounded-[18px] px-4 py-3 text-left transition-opacity hover:opacity-95 ${sheetOriginClass} ${cardSurfaceClass}`}
+                    onPointerUp={(e) => {
+                      const drag = subtitleDragRef.current
+                      if (!drag || drag.pointerId !== e.pointerId) return
+                      subtitleDragRef.current = null
+                      try {
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId)
+                        }
+                      } catch {
+                        // ignore
+                      }
+                      const dx = e.clientX - drag.startX
+                      const dt = Math.max(1, Date.now() - drag.startTime)
+                      const vx = Math.abs(dx) / dt
+                      if (drag.moved && (Math.abs(dx) >= 56 || (Math.abs(dx) >= 22 && vx >= 0.42))) {
+                        dismissSubtitleCard(dx < 0 ? 'left' : 'right')
+                        return
+                      }
+                      setSubtitleSwiping(false)
+                      setSubtitleSwipeX(0)
+                      if (!drag.moved) {
+                        if (pendingNoticeOpen) {
+                          setPendingNoticeOpen(false)
+                          setWhisper('')
+                          if (inTauri) {
+                            void invokePetAction('open_workbench')
+                          }
+                          return
+                        }
+                        if (transcript.length > 0) {
+                          setChatExpanded(true)
+                          setKeyboardMode(true)
+                        } else {
+                          dismissSubtitleCard('fade')
+                        }
+                      }
+                    }}
+                    onPointerCancel={() => {
+                      subtitleDragRef.current = null
+                      setSubtitleSwiping(false)
+                      setSubtitleSwipeX(0)
+                    }}
+                    onWheel={(e) => {
+                      if (subtitleExitDir) return
+                      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || Math.abs(e.deltaX) < 2) {
+                        return
+                      }
+                      e.preventDefault()
+                      const w = subtitleWheelRef.current
+                      w.acc = Math.max(-180, Math.min(180, w.acc - e.deltaX * 0.85))
+                      setSubtitleSwipeX(w.acc)
+                      if (w.resetTimer !== null) window.clearTimeout(w.resetTimer)
+                      if (Math.abs(w.acc) >= 58) {
+                        const dir = w.acc < 0 ? 'left' : 'right'
+                        w.acc = 0
+                        w.resetTimer = null
+                        dismissSubtitleCard(dir)
+                        return
+                      }
+                      w.resetTimer = window.setTimeout(() => {
+                        w.acc = 0
+                        w.resetTimer = null
+                        setSubtitleSwipeX(0)
+                      }, 170)
+                    }}
+                    style={{
+                      transform:
+                        subtitleExitDir === 'fade'
+                          ? 'translateY(6px) scale(0.97)'
+                          : subtitleSwipeX !== 0
+                            ? `translateX(${subtitleSwipeX.toFixed(1)}px) rotate(${(subtitleSwipeX * 0.015).toFixed(2)}deg)`
+                            : undefined,
+                      opacity:
+                        subtitleExitDir !== null
+                          ? 0
+                          : subtitleSwipeX !== 0
+                            ? Math.max(0.15, 1 - Math.abs(subtitleSwipeX) / 165)
+                            : undefined,
+                      transition: subtitleSwiping
+                        ? 'none'
+                        : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out',
+                    }}
+                    className={`pet-sheet-in group relative flex w-full cursor-grab flex-col items-start gap-1 rounded-[18px] px-4 py-3 pr-8 text-left touch-pan-y select-none active:cursor-grabbing ${sheetOriginClass} ${cardSurfaceClass}`}
                   >
+                    <button
+                      type="button"
+                      aria-label="收起提示卡片"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        dismissSubtitleCard('fade')
+                      }}
+                      className={`absolute top-2.5 right-2.5 flex size-5 cursor-pointer items-center justify-center rounded-full opacity-0 transition-all duration-150 group-hover:opacity-100 hover:scale-105 active:scale-90 ${ghostIconClass}`}
+                    >
+                      <X className="size-3" />
+                    </button>
+
                     {activeToolLabel ? (
                       <span className={`text-[11.5px] font-medium ${mutedTextClass}`}>
                         ⚙ {activeToolLabel}
@@ -1481,19 +1842,20 @@ export function PetWindowScreen() {
                     )}
                     {pendingNoticeOpen ? (
                       <span className={`mt-0.5 text-[10.5px] font-medium ${mutedTextClass}`}>
-                        轻点查看详情 ↗
+                        轻点查看详情 ↗ · 左右滑收起
                       </span>
                     ) : transcript.length >= 1 ? (
                       <span className={`mt-0.5 text-[10.5px] font-medium ${mutedTextClass}`}>
-                        轻点展开完整对话 ↗
+                        轻点展开完整对话 ↗ · 左右滑收起
                       </span>
                     ) : null}
-                  </button>
+                  </div>
                 )}
 
                 {/* Aligned 380px Screenshot Attachment Preview Tray (appears immediately after capture/paste!) */}
                 {pendingImages.length > 0 && (
                   <div
+                    ref={attachmentCardRef}
                     className={`pet-sheet-in flex w-full items-center gap-2.5 rounded-[16px] px-2.5 py-2 ${sheetOriginClass} ${cardSurfaceClass}`}
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
@@ -1549,6 +1911,22 @@ export function PetWindowScreen() {
           )}
 
           <div
+            ref={pillRef}
+            onMouseEnter={() => {
+              if (leaveTimerRef.current !== null) {
+                window.clearTimeout(leaveTimerRef.current)
+                leaveTimerRef.current = null
+              }
+              setHovered(true)
+            }}
+            onMouseLeave={() => {
+              setHoverHint('')
+              if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current)
+              leaveTimerRef.current = window.setTimeout(() => {
+                leaveTimerRef.current = null
+                setHovered(false)
+              }, 360)
+            }}
             className={`relative flex h-[44px] items-center overflow-hidden rounded-full transition-[width,background-color,border-color,box-shadow] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
               wingSide === 'left' ? 'flex-row justify-end' : 'flex-row-reverse justify-end'
             } ${
@@ -1573,6 +1951,7 @@ export function PetWindowScreen() {
                     type="button"
                     aria-label="收起文字对话"
                     onClick={() => {
+                      if (lastAssistantTurn?.id) setDismissedReplyId(lastAssistantTurn.id)
                       setKeyboardMode(false)
                       setChatExpanded(false)
                       setPendingImages([])
@@ -1594,6 +1973,9 @@ export function PetWindowScreen() {
                         handleSubmitText()
                       } else if (e.key === 'Escape') {
                         e.preventDefault()
+                        if (latestAssistantIdRef.current) {
+                          setDismissedReplyId(latestAssistantIdRef.current)
+                        }
                         setKeyboardMode(false)
                         setChatExpanded(false)
                       }

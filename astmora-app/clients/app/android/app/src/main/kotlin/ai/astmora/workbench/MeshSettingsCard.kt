@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -488,6 +489,33 @@ internal object LocalMeshClient {
     suspend fun removeMeshGroupMember(baseUrl: String, groupId: String, nodeId: String): Result<Unit> =
         requestJson(baseUrl, "DELETE", "/api/mesh/groups/$groupId/members/$nodeId", null).map { Unit }
 
+    suspend fun renameMeshNode(baseUrl: String, nodeId: String, name: String): Result<String> {
+        val clean = name.trim()
+        if (clean.isEmpty()) {
+            return Result.failure(IllegalArgumentException("设备名称不能为空"))
+        }
+        val encoded = URLEncoder.encode(nodeId.trim(), "UTF-8")
+        val body = buildJsonObject {
+            put("name", clean)
+        }.toString()
+        return requestJson(baseUrl, "PATCH", "/api/mesh/nodes/$encoded/name", body).map { obj ->
+            obj.str("name").ifBlank { clean }
+        }
+    }
+
+    suspend fun renameSelfDevice(baseUrl: String, name: String): Result<String> {
+        val clean = name.trim()
+        if (clean.isEmpty()) {
+            return Result.failure(IllegalArgumentException("设备名称不能为空"))
+        }
+        val body = buildJsonObject {
+            put("name", clean)
+        }.toString()
+        return requestJson(baseUrl, "PATCH", "/api/mesh/self/name", body).map { obj ->
+            obj.str("name").ifBlank { clean }
+        }
+    }
+
     suspend fun listNodes(baseUrl: String): Result<List<MeshNodeItem>> =
         requestJson(baseUrl, "GET", "/api/mesh/nodes", null).map { obj ->
             val arr = (obj["nodes"] as? JsonArray) ?: JsonArray(emptyList())
@@ -596,6 +624,7 @@ internal object LocalMeshClient {
             }
             when (method) {
                 "POST" -> reqBuilder.post((jsonBody ?: "{}").toRequestBody(jsonType))
+                "PATCH" -> reqBuilder.patch((jsonBody ?: "{}").toRequestBody(jsonType))
                 "DELETE" -> reqBuilder.delete((jsonBody ?: "").toRequestBody(jsonType))
                 else -> reqBuilder.get()
             }
@@ -737,6 +766,8 @@ internal fun MeshSettingsCard(
     var pingResults by remember { mutableStateOf<Map<String, MeshPingResult>>(emptyMap()) }
     var qrOpenGroupId by remember { mutableStateOf<String?>(null) }
     var voiceTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
+    var renameTarget by remember { mutableStateOf<Pair<String?, String>?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
 
     // Account Login / Register (required to enable Mesh; standalone local use needs no login)
     var authOpen by remember { mutableStateOf(true) }
@@ -939,6 +970,28 @@ internal fun MeshSettingsCard(
                         modifier = Modifier.padding(top = 2.dp),
                     )
                     if (reachable && curStatus != null && curStatus.nodeId.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 3.dp),
+                        ) {
+                            Text(
+                                text = "本机：${curStatus.deviceName.ifBlank { curStatus.nodeId.take(12) }}",
+                                color = colors.foreground,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            TextButton(
+                                label = "改名",
+                                enabled = busyAction.isEmpty(),
+                            ) {
+                                renameTarget = null to curStatus.deviceName
+                                renameDraft = curStatus.deviceName
+                            }
+                        }
                         val idLabel = buildString {
                             if (curStatus.meshIp.isNotBlank()) {
                                 append("组网 IP：${curStatus.meshIp} · ")
@@ -1407,6 +1460,10 @@ internal fun MeshSettingsCard(
                                 // Group Members with zero-auth Remote Control / Switch Host / Ping
                                 group.members.forEach { member ->
                                     val isSelf = member.nodeId == selfNodeId
+                                    val canRenameMember = isSelf || (
+                                        curStatus.accountId.isNotBlank() &&
+                                            member.accountId == curStatus.accountId
+                                        )
                                     val pingInfo = pingResults[member.nodeId]
                                     val isPhone = member.os.equals("android", ignoreCase = true) ||
                                         member.os.equals("harmonyos", ignoreCase = true)
@@ -1466,6 +1523,15 @@ internal fun MeshSettingsCard(
                                                             color = colors.brandBright,
                                                             fontSize = 10.sp,
                                                         )
+                                                    }
+                                                    if (canRenameMember) {
+                                                        TextButton(
+                                                            label = "改名",
+                                                            enabled = busyAction.isEmpty(),
+                                                        ) {
+                                                            renameTarget = member.nodeId to member.deviceName
+                                                            renameDraft = member.deviceName
+                                                        }
                                                     }
                                                 }
                                                 val ipSummary = summarizeAndroidMemberAddrs(member.directAddrs, member.relayUrl)
@@ -1611,6 +1677,69 @@ internal fun MeshSettingsCard(
                 }
             }
         }
+    }
+
+    renameTarget?.let { (targetNodeId, _) ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    text = if (targetNodeId == null || targetNodeId == selfNodeId) "修改本机设备名" else "修改设备名称",
+                    color = colors.foreground,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                BasicTextField(
+                    value = renameDraft,
+                    onValueChange = { if (it.length <= 64) renameDraft = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = colors.foreground, fontSize = 14.sp),
+                    cursorBrush = SolidColor(colors.brandBright),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .border(1.dp, colors.input, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                )
+            },
+            confirmButton = {
+                SmallButton(
+                    label = if (busyAction == "rename") "保存中…" else "保存",
+                    enabled = busyAction.isEmpty() && renameDraft.trim().isNotEmpty(),
+                ) {
+                    val nextName = renameDraft.trim()
+                    val nodeIdToRename = targetNodeId
+                    renameTarget = null
+                    scope.launch {
+                        busyAction = "rename"
+                        errorMsg = ""
+                        val res = if (nodeIdToRename == null) {
+                            LocalMeshClient.renameSelfDevice(localBaseUrl, nextName)
+                        } else {
+                            LocalMeshClient.renameMeshNode(localBaseUrl, nodeIdToRename, nextName)
+                        }
+                        res.fold(
+                            onSuccess = { savedName ->
+                                refreshMesh()
+                                onEndpointsChanged()
+                                Toast.makeText(context, "已改名为「$savedName」", Toast.LENGTH_SHORT).show()
+                            },
+                            onFailure = { err ->
+                                errorMsg = err.message ?: "修改设备名称失败"
+                            },
+                        )
+                        busyAction = ""
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton("取消") { renameTarget = null }
+            },
+        )
     }
 
     voiceTarget?.let { (devId, devName, isPhone) ->

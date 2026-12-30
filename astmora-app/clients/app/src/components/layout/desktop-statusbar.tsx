@@ -404,9 +404,6 @@ export function DesktopStatusBar() {
   }, [autonomyOverviewQuery.data])
 
   const evolutionActiveGenesCount = autonomyOverviewQuery.data?.active_genes?.length ?? 0
-  const evolutionPatrolSummary = autonomyOverviewQuery.data?.patrol
-    ? `今日巡检 ${autonomyOverviewQuery.data.patrol.today_count}/${autonomyOverviewQuery.data.patrol.daily_cap}`
-    : ''
 
   const decisionCount = useMemo(() => {
     const approvals = (approvalsQuery.data?.items ?? []).filter(
@@ -1085,8 +1082,8 @@ export function DesktopStatusBar() {
           type="button"
           title={
             evolutionAttentionCount > 0
-              ? `打开中枢控制台 · 后脑进化（${evolutionAttentionCount} 条建议待处理 · ${evolutionActiveGenesCount} 条活跃基因${evolutionPatrolSummary ? ` · ${evolutionPatrolSummary}` : ''}）`
-              : `打开中枢控制台 · 后脑进化（${evolutionActiveGenesCount} 条活跃基因${evolutionPatrolSummary ? ` · ${evolutionPatrolSummary}` : ''}）`
+              ? `打开智能中枢 · 自动优化（${evolutionAttentionCount} 条建议待确认）`
+              : `打开智能中枢 · 自动优化（已生效 ${evolutionActiveGenesCount} 条规则）`
           }
           onClick={() => openHubConsole('evolution')}
           className={`inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors ${
@@ -1096,7 +1093,7 @@ export function DesktopStatusBar() {
           }`}
         >
           <BrainCircuit size={11} strokeWidth={1.7} className="shrink-0" />
-          <span className="shrink-0">后脑进化</span>
+          <span className="shrink-0">自动优化</span>
           {evolutionAttentionCount > 0 ? (
             <span className="rounded bg-brand/20 px-1 py-0.5 font-mono text-[9.5px] tabular-nums text-brand dark:text-brand-bright">
               {evolutionAttentionCount}

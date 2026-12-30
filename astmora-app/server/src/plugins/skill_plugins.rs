@@ -48,7 +48,7 @@ const MAX_SKILL_BODY_BYTES: usize = 256 * 1024;
 const MAX_HTML_BODY_BYTES: usize = 1024 * 1024;
 const MAX_UI_ASSET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BUNDLED_HTML_BYTES: usize = 4 * 1024 * 1024;
-const MAX_NATIVE_MODULE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NATIVE_MODULE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NATIVE_CSS_BYTES: usize = 512 * 1024;
 const MAX_METADATA_FILE_BYTES: usize = 256 * 1024;
 const MAX_TOOLS: usize = 64;
@@ -2163,6 +2163,13 @@ impl SkillPluginManager {
                         rt.port.map(|p| format!(" (:{p})")).unwrap_or_default()
                     ),
                 )
+            } else if rt.state == "preparing" {
+                (
+                    PluginTone::Detected,
+                    rt.status_message
+                        .clone()
+                        .unwrap_or_else(|| "正在准备托管运行时…".to_owned()),
+                )
             } else if rt.state == "on_demand" {
                 (PluginTone::Online, "就绪 · 按需托管后端已就绪".to_owned())
             } else {
@@ -2467,6 +2474,41 @@ impl SkillPluginManager {
             .find(|p| p.id == id)
             .ok_or_else(|| format!("未找到插件 `{id}`"))?;
         Ok(self.build_record(&item, &disabled, &values_map, include_body, runtime_snap))
+    }
+
+    pub fn publish_metadata_for(
+        &self,
+        id: &str,
+    ) -> Option<super::app_gateway::PluginPublishMetadata> {
+        let disabled = self.load_disabled_set();
+        let item = self.discover_all().into_iter().find(|p| p.id == id)?;
+        let enabled = !disabled.contains(&item.id);
+        let runtime_kind = item.runtime_spec.as_ref().map(|r| r.kind.clone());
+        let ui_path = item.runtime_spec.as_ref().and_then(|r| r.ui_path.clone());
+        let ui_url = item
+            .nav_entry
+            .as_ref()
+            .map(|n| n.url.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let bridge_scopes = item
+            .nav_entry
+            .as_ref()
+            .map(|n| n.bridge_scopes.clone())
+            .unwrap_or_default();
+        Some(super::app_gateway::PluginPublishMetadata {
+            plugin_id: item.id,
+            name: item.name,
+            description: item.description,
+            category: item.category,
+            icon: item.icon,
+            enabled,
+            runtime_kind,
+            ui_path,
+            ui_url,
+            has_native_ui: item.has_native_ui,
+            has_bundled_ui: item.has_bundled_ui,
+            bridge_scopes,
+        })
     }
 
     pub fn managed_launch_for(&self, id: &str) -> Option<(ManagedPluginLaunch, bool)> {

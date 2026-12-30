@@ -203,10 +203,10 @@ export type SystemInjectedMessageMeta = {
 }
 
 const SYSTEM_INJECTED_RULES: ReadonlyArray<{ prefixes: readonly string[]; badge: string }> = [
-  { prefixes: ['[主脑调度指令'], badge: '主脑指令' },
-  { prefixes: ['[事件 · 执行脑回报汇总]'], badge: '执行脑汇报' },
-  { prefixes: ['[Delegation Completed]'], badge: '后台委派回调' },
-  { prefixes: ['[Background Fork Completed]'], badge: '后台子任务回调' },
+  { prefixes: ['[主脑调度指令'], badge: '任务派发' },
+  { prefixes: ['[事件 · 执行脑回报汇总]'], badge: '后台任务汇报' },
+  { prefixes: ['[Delegation Completed]'], badge: '协作任务完成' },
+  { prefixes: ['[Background Fork Completed]'], badge: '后台任务完成' },
   { prefixes: ['[Escalation from '], badge: '专家上报协商' },
   { prefixes: ['[Collab message from '], badge: '协作消息' },
   {

@@ -979,7 +979,7 @@ export function TasksScreen() {
               <ClipboardList size={28} className="mx-auto mb-2 opacity-35" />
               <p className="font-medium text-foreground/80">暂无符合条件的任务卡</p>
               <p className="mt-1">
-                在对话里下达多步任务、智能体上报故障、后脑巡检提案，或点击右上角「新建任务」都会统一出现在这里。
+                在对话里下达多步任务、智能体上报故障、后台巡检建议，或点击右上角「新建任务」都会统一出现在这里。
               </p>
             </div>
           ) : (
@@ -1635,7 +1635,7 @@ export function TasksScreen() {
                       value={retroDetail}
                       onChange={(e) => setRetroDetail(e.target.value)}
                       rows={2}
-                      placeholder="详细上下文或改进思路（供后续后脑进化吸收）"
+                      placeholder="详细上下文或改进思路（供后续自动优化参考）"
                       className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none"
                     />
                     <div className="flex justify-end gap-1.5">

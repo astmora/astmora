@@ -117,6 +117,8 @@ const KNOWN_LUCIDE_ICON_KEYS = new Set([
   'file-text',
   'film',
   'puzzle',
+  'newspaper',
+  'radar',
 ])
 
 export function isSafeHttpUrl(raw: unknown): raw is string {

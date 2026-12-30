@@ -606,7 +606,7 @@ internal fun HostSwitcherCard(
     var pairTarget by remember { mutableStateOf<DiscoveredHost?>(null) }
     var pairImportOpen by remember { mutableStateOf(false) }
     var secondaryExpanded by remember { mutableStateOf(false) }
-    var renameTarget by remember { mutableStateOf<RegisteredDevice?>(null) }
+    var renameTarget by remember { mutableStateOf<UnifiedDeviceEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var voiceControlTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
@@ -1508,9 +1508,9 @@ internal fun HostSwitcherCard(
                                 Toast.makeText(context, it.message ?: "至少保留一台主机", Toast.LENGTH_SHORT).show()
                             }
                     },
-                    onRenameReg = { reg ->
-                        renameTarget = reg
-                        renameDraft = reg.name
+                    onRenameEntry = { target ->
+                        renameTarget = target
+                        renameDraft = target.name
                     },
                     onForgetReg = { reg ->
                         scope.launch {
@@ -1572,9 +1572,9 @@ internal fun HostSwitcherCard(
                                 if (base.isNotBlank()) pingPeer(peer, base)
                             },
                             onRemoveSpace = {},
-                            onRenameReg = { reg ->
-                                renameTarget = reg
-                                renameDraft = reg.name
+                            onRenameEntry = { target ->
+                                renameTarget = target
+                                renameDraft = target.name
                             },
                             onForgetReg = { reg ->
                                 scope.launch {
@@ -1628,7 +1628,7 @@ internal fun HostSwitcherCard(
         )
     }
 
-    renameTarget?.let { reg ->
+    renameTarget?.let { entry ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
             containerColor = colors.card,
@@ -1636,7 +1636,7 @@ internal fun HostSwitcherCard(
             text = {
                 BasicTextField(
                     value = renameDraft,
-                    onValueChange = { renameDraft = it },
+                    onValueChange = { if (it.length <= 64) renameDraft = it },
                     singleLine = true,
                     textStyle = TextStyle(color = colors.foreground, fontSize = 14.sp),
                     cursorBrush = SolidColor(colors.brandBright),
@@ -1653,8 +1653,28 @@ internal fun HostSwitcherCard(
                     val nextName = renameDraft.trim()
                     renameTarget = null
                     scope.launch {
-                        WorkbenchApi.renameDevice(reg.id, nextName).fold(
-                            onSuccess = { refreshRemoteSources(forceRefresh = false) },
+                        val meshBase = entry.meshApiBase.ifBlank { localMeshBase }
+                        val meshNodeId = entry.meshPeer?.nodeId?.takeIf { it.isNotBlank() }
+                            ?: entry.registeredDevice?.id?.takeIf { it.startsWith("mesh:") }?.removePrefix("mesh:")
+                            ?: if (entry.isThisPhone && meshSelfNodeId.isNotBlank()) meshSelfNodeId else null
+                        val result: Result<Unit> = when {
+                            meshNodeId != null && meshBase.isNotBlank() -> {
+                                LocalMeshClient.renameMeshNode(meshBase, meshNodeId, nextName).map { Unit }
+                            }
+                            entry.registeredDevice != null -> {
+                                WorkbenchApi.renameDevice(entry.registeredDevice.id, nextName)
+                            }
+                            entry.isThisPhone && meshBase.isNotBlank() -> {
+                                LocalMeshClient.renameSelfDevice(meshBase, nextName).map { Unit }
+                            }
+                            else -> Result.failure(IllegalStateException("当前设备暂不支持改名"))
+                        }
+                        result.fold(
+                            onSuccess = {
+                                Toast.makeText(context, "已重命名为「$nextName」", Toast.LENGTH_SHORT).show()
+                                refreshRemoteSources(forceRefresh = true)
+                                onHostsChanged()
+                            },
                             onFailure = { Toast.makeText(context, it.message ?: "改名失败", Toast.LENGTH_SHORT).show() },
                         )
                     }
@@ -1691,7 +1711,7 @@ private fun UnifiedDeviceRowView(
     onSwitch: () -> Unit,
     onPing: (MeshNodeItem) -> Unit,
     onRemoveSpace: (ServerHostSpace) -> Unit,
-    onRenameReg: (RegisteredDevice) -> Unit,
+    onRenameEntry: (UnifiedDeviceEntry) -> Unit,
     onForgetReg: (RegisteredDevice) -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
@@ -1713,12 +1733,15 @@ private fun UnifiedDeviceRowView(
         !entry.isLocalRootHost &&
         !entry.isWeb &&
         (entry.online || entry.canRemoteControl)
+    val canRenameEntry = entry.registeredDevice != null ||
+        (entry.meshPeer != null && (entry.meshPeer.nodeId == meshSelfNodeId || entry.meshPeer.relation == "self")) ||
+        (entry.isThisPhone && entry.meshApiBase.isNotBlank())
     val hasOverflowMenu = isRemoteSessionActive ||
         canVoiceControl ||
         canRemoveSpace ||
         canSwitchDirectly ||
         pingablePeer != null ||
-        entry.registeredDevice != null
+        canRenameEntry
 
     val rowClick: (() -> Unit)? = when {
         isRemoteSessionActive -> onRemoteControl
@@ -1913,11 +1936,13 @@ private fun UnifiedDeviceRowView(
                                 onPing(peer)
                             }
                         }
-                        entry.registeredDevice?.let { reg ->
+                        if (canRenameEntry) {
                             ThemedMenuItem(label = "重命名") {
                                 menuOpen = false
-                                onRenameReg(reg)
+                                onRenameEntry(entry)
                             }
+                        }
+                        entry.registeredDevice?.let { reg ->
                             if (!reg.online) {
                                 ThemedMenuItem(label = "忘掉记录") {
                                     menuOpen = false

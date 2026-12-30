@@ -940,6 +940,29 @@ pub fn build_robot_input_region_ex(
     keyboard_mode: bool,
     chat_expanded: bool,
 ) -> Region {
+    build_robot_input_region_tight(
+        width,
+        height,
+        dock_on_left,
+        dock_active,
+        menu_open,
+        if bubble_visible { 168 } else { 0 },
+        keyboard_mode,
+        chat_expanded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_robot_input_region_tight(
+    width: i32,
+    height: i32,
+    dock_on_left: bool,
+    dock_active: bool,
+    menu_open: bool,
+    bubble_height: i32,
+    keyboard_mode: bool,
+    chat_expanded: bool,
+) -> Region {
     let layout = RobotLayout::for_canvas_with_confirm(width as f64, height as f64, dock_on_left, true);
     let mut rects = Vec::with_capacity(5);
 
@@ -967,7 +990,7 @@ pub fn build_robot_input_region_ex(
         rects.push(RectangleInt::new(dx, dy, dw, dh));
     }
 
-    // 3. Above-Capsule Floating Cards
+    // 3. Above-Capsule Floating Cards (tightly hugs actual card height so space above stays click-through!)
     if menu_open {
         let c = layout.menu.card;
         let mx = (c.x as i32 - 4).clamp(0, width);
@@ -982,13 +1005,14 @@ pub fn build_robot_input_region_ex(
         let ww = (w.w as i32 + 8).max(80).min(width - wx);
         let wh = (w.h as i32 + 8).max(120).min(height - wy);
         rects.push(RectangleInt::new(wx, wy, ww, wh));
-    } else if bubble_visible {
+    } else if bubble_height > 0 {
         let w = layout.wing_rect;
         let bx = (w.x as i32 - 4).clamp(0, width);
         let bw = (w.w as i32 + 8).max(80).min(width - bx);
         let bottom_y = (layout.dock_rect.y as i32 - 8).max(80);
-        let by = (bottom_y - 168).clamp(8, height);
-        let bh = (bottom_y - by + 8).clamp(52, 180).min(height - by);
+        let eff_h = bubble_height.clamp(48, 220);
+        let by = (bottom_y - eff_h).clamp(8, height);
+        let bh = (bottom_y - by + 6).clamp(48, 228).min(height - by);
         rects.push(RectangleInt::new(bx, by, bw, bh));
     }
 

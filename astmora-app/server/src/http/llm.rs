@@ -936,13 +936,24 @@ pub async fn test_provider(
 }
 
 pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let dr_cfg = state.runtime.decision_router_config();
+    let auto_routing = json!({
+        "model_id": astmora_core::llm::AUTO_MODEL_ID,
+        "enabled": true,
+        "jev_enabled": dr_cfg.is_endpoint_configured(),
+        "tiers": ["fast", "balanced", "strong"],
+    });
     let Some(store) = state.llm.api().store() else {
-        return Ok(Json(json!({ "models": [] })));
+        return Ok(Json(json!({
+            "models": [],
+            "auto_routing": auto_routing,
+        })));
     };
     let models = store.list_models()?;
     Ok(Json(json!({
         "default_model": state.llm.api().default_model(),
         "models": models,
+        "auto_routing": auto_routing,
     })))
 }
 

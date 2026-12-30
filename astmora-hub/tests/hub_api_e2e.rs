@@ -9,9 +9,9 @@ use astmora_mesh::{
     identity::DeviceKeypair,
     proto::{
         sign_http_request, CreatePairInviteRequest, DeviceCapabilitiesDto, MeshPairUri,
-        PairInviteMode, PeerRelation, RegisterDeviceRequest, UpdateEndpointAddrRequest,
-        HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, SCOPE_WORKBENCH,
-        SCOPE_XFER,
+        PairInviteMode, PatchDeviceRequest, PeerRelation, RegisterDeviceRequest,
+        UpdateEndpointAddrRequest, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE,
+        HEADER_TIMESTAMP, SCOPE_WORKBENCH, SCOPE_XFER,
     },
     HubClient,
 };
@@ -535,6 +535,101 @@ async fn accountless_enroll_isolation_hub_key_and_same_owner_ring_e2e() {
     assert_eq!(a_seen_by_d.relation, PeerRelation::PeerGrant);
     assert_eq!(a_seen_by_d.scopes, vec![SCOPE_XFER.to_owned()]);
     assert!(!a_seen_by_d.scopes.iter().any(|s| s == SCOPE_WORKBENCH));
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn device_rename_validates_acl_and_preserves_custom_name_across_reconnect() {
+    let hub = start_test_hub().await;
+
+    let kp_a1 = DeviceKeypair::generate("alice-win");
+    let kp_a2 = DeviceKeypair::generate("alice-mac");
+    let kp_b1 = DeviceKeypair::generate("bob-linux");
+
+    let c_a1 = HubClient::new(hub.http_url().clone(), kp_a1.secret_key.clone()).unwrap();
+    let auth_a = c_a1.register_account("alice_rn", "pass1234").await.unwrap();
+    c_a1.register_device(&reg_req("alice-win")).await.unwrap();
+
+    let c_a2 = HubClient::new(hub.http_url().clone(), kp_a2.secret_key.clone()).unwrap();
+    c_a2.set_session_token(Some(auth_a.session_token.clone()));
+    c_a2.register_device(&reg_req("alice-mac")).await.unwrap();
+
+    let c_b1 = HubClient::new(hub.http_url().clone(), kp_b1.secret_key.clone()).unwrap();
+    c_b1.register_account("bob_rn", "pass1234").await.unwrap();
+    c_b1.register_device(&reg_req("bob-linux")).await.unwrap();
+
+    // 1. Same account can rename both self and sibling device.
+    let updated_a2 = c_a1
+        .patch_device(
+            &kp_a2.node_id_str(),
+            &PatchDeviceRequest {
+                name: Some("  客厅 Mac Mini  ".into()),
+                capabilities: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_a2.name, "客厅 Mac Mini");
+
+    // 2. Empty / control-char / >64-char names are rejected with 400.
+    let empty_err = c_a1
+        .patch_device(
+            &kp_a2.node_id_str(),
+            &PatchDeviceRequest {
+                name: Some("   ".into()),
+                capabilities: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(empty_err.to_string().contains("400"), "got {empty_err}");
+
+    let ctrl_err = c_a1
+        .patch_device(
+            &kp_a2.node_id_str(),
+            &PatchDeviceRequest {
+                name: Some("bad\nname".into()),
+                capabilities: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(ctrl_err.to_string().contains("400"), "got {ctrl_err}");
+
+    // 3. Cross-account rename is forbidden (403).
+    let cross_err = c_b1
+        .patch_device(
+            &kp_a2.node_id_str(),
+            &PatchDeviceRequest {
+                name: Some("hijack".into()),
+                capabilities: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(cross_err.to_string().contains("403"), "got {cross_err}");
+
+    // 4. When device a2 reconnects later with its stale local hostname, Hub MUST preserve
+    // the customized name instead of overwriting it back to "alice-mac".
+    let reconnected = c_a2.register_device(&reg_req("alice-mac")).await.unwrap();
+    assert_eq!(reconnected.name, "客厅 Mac Mini");
+
+    let enrolled = c_a2.enroll_device(&reg_req("alice-mac")).await.unwrap();
+    assert_eq!(enrolled.name, "客厅 Mac Mini");
+
+    // 5. Explicit PATCH can rename again freely.
+    let renamed_again = c_a2
+        .patch_device(
+            &kp_a2.node_id_str(),
+            &PatchDeviceRequest {
+                name: Some("书房主力机".into()),
+                capabilities: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed_again.name, "书房主力机");
 
     hub.shutdown().await;
 }

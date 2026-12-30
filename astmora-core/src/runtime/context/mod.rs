@@ -68,18 +68,27 @@ pub(crate) fn is_lean_surface_window(
 }
 
 const DEFAULT_HARD_WATERMARK_RATIO: f32 = 0.90;
+/// Base Fork hysteresis cap for 128K-class windows; larger 200K/256K+ models scale up
+/// proportionally (~60% of `context_tokens`) so coding forks avoid premature thrashing.
 const DEFAULT_FORK_HYSTERESIS_CAP_TOKENS: usize = 56_000;
 /// Hysteresis recovery target when hard-watermark emergency trimming triggers: trim down to ~68%
 /// of the conversation hard budget so ~32% runway stays strictly append-only at 98%+ KV cache hit.
 const EMERGENCY_RECOVERY_RATIO_NUM: usize = 68;
 const EMERGENCY_RECOVERY_RATIO_DEN: usize = 100;
 
-pub(super) fn fork_hysteresis_cap_tokens() -> usize {
-    std::env::var("ASTMORA_FORK_TRIM_CAP_TOKENS")
+pub(super) fn fork_hysteresis_cap_tokens_for(context_tokens: usize) -> usize {
+    if let Some(explicit) = std::env::var("ASTMORA_FORK_TRIM_CAP_TOKENS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 2_000)
-        .unwrap_or(DEFAULT_FORK_HYSTERESIS_CAP_TOKENS)
+    {
+        return explicit;
+    }
+    if context_tokens > 128_000 {
+        (((context_tokens as f32) * 0.60) as usize).max(DEFAULT_FORK_HYSTERESIS_CAP_TOKENS)
+    } else {
+        DEFAULT_FORK_HYSTERESIS_CAP_TOKENS
+    }
 }
 const DEFAULT_HOT_MEMORY_MAX_RATIO: f32 = 0.15;
 const MIN_HOT_MEMORY_BUDGET_TOKENS: usize = 1024;
@@ -632,9 +641,13 @@ impl ContextManager {
             effective_prompt_workspace.hash(&mut h);
             has_extra = true;
         }
-        if !session.activated_tool_groups.is_empty() || include_credential_tool {
+        // NOTE: Intentionally do NOT hash `session.activated_tool_groups` here!
+        // `activate_tools` appends newly enabled tool schemas at the tail of `tools[]`,
+        // while `ResolvedCapabilitySnapshot` renders `messages[0]` (repo map + scoped skills).
+        // Hashing `activated_tool_groups` would invalidate the snapshot mid-session, re-run
+        // `render_compact_repo_map`, and silently mutate `messages[0]` (nuking KV cache).
+        if include_credential_tool {
             include_credential_tool.hash(&mut h);
-            session.activated_tool_groups.hash(&mut h);
             has_extra = true;
         }
         if has_extra {

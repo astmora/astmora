@@ -1,6 +1,6 @@
 ---
 name: astmora-studio
-description: "纯本地全流程产研项目管理工作台（PRD / 活原型画布 / 工作项 / Cycles / Modules / Intake / API & Mock / 4层 QA）。通过 `astmora app call astmora-studio <method>` CLI 操作 41 个产研协同方法。"
+description: "全流程多人协作产研项目管理工作台（PRD / 活原型画布 / 工作项 / Cycles / Modules / Intake / API & Mock / 4层 QA · Astmora 账号免登 SSO）。通过 Skill + CLI（`astmora app call astmora-studio <method>` 或远程 `/api/rpc`）操作 41 个产研协同命令。"
 tools:
   - read
   - bash
@@ -8,12 +8,12 @@ tools:
 
 # 项目管理 Studio (`astmora-studio` · Skill + CLI)
 
-本应用由 Astmora 本地自动托管运行（零外部依赖、纯本地 SQLite WAL + FTS5），提供 **41 个 `studio_*` 产研协同方法**，通过统一 CLI（`astmora app call astmora-studio <method>`）操作，并与工作台界面实时同步。
+本应用由 Astmora 自动托管运行（零外部依赖、SQLite WAL + FTS5），支持**本机独立运行**与**组网多人免登协作（Astmora SSO）**，对外统一采用 **Skill + CLI** 模式（不暴露 MCP），提供 **41 个 `studio_*` 产研协同命令**，调用后工作台界面实时同步。
 
-## 快速上手
+## 1. 本机 CLI 用法（推荐）
 
 ```bash
-# 查看全部 41 个方法及参数定义
+# 查看全部 41 个 CLI 命令及参数 schema
 astmora app methods astmora-studio
 
 # 列出全部项目
@@ -31,6 +31,25 @@ astmora app call astmora-studio studio_search --json '{"project_id":"<pid>","que
 
 > 提示：方法名支持省略 `studio_` 前缀（如 `list_projects` 与 `studio_list_projects` 等价），复杂参数建议用 `--json '{...}'` 传入。
 
+## 2. 在线协作 Skill + CLI 用法（跨设备免登直连）
+
+当宿主机将「项目管理 Studio」开放为在线应用（例如 `http://studio.workstation.mora`）时，组网内任意设备上的 AI Agent 无需本地安装即可直接拉取 Skill 文档并经由 Astmora 组网自动免登调用 CLI RPC（自动按成员角色鉴权）：
+
+```bash
+# 拉取在线 Skill 文档与全部 41 个命令定义
+curl -fsS http://studio.workstation.mora/api/skill
+curl -fsS http://studio.workstation.mora/api/cli/methods
+
+# 查看当前免登身份与协作成员
+curl -fsS http://studio.workstation.mora/api/v2/auth/me
+curl -fsS http://studio.workstation.mora/api/v2/members
+
+# 远程执行任意 CLI 协同命令（自动携带你的 Astmora 账号身份）
+curl -fsS -X POST http://studio.workstation.mora/api/rpc \
+  -H 'content-type: application/json' \
+  -d '{"method":"studio_list_projects","params":{}}'
+```
+
 ## 核心工作流
 
 1. **先确认项目与迭代上下文**：
@@ -47,5 +66,5 @@ astmora app call astmora-studio studio_search --json '{"project_id":"<pid>","que
    - `studio_create_intake` / `studio_triage_intake` 管理需求收件箱分诊；`studio_upsert_cycle` 与 `studio_upsert_module` 规划冲刺和模块。
 5. **QA 回归、全文检索与 AI 回滚**：
    - `studio_generate_test_cases_from_prd`、`studio_create_test_run`、`studio_record_test_result`、`studio_upsert_bug`、`studio_create_release` 完成测试与发布门禁。
-   - `studio_search` 做全库 FTS5 检索；如需撤销某次批量操作，调用 `studio_undo_agent_run`。
+   - `studio_search` 做全库 FTS5 检索；如需撤销某次批量操作（需管理员权限），调用 `studio_undo_agent_run`。
    - `studio_export_handoff_markdown` 一键导出完整研发交付 Spec。

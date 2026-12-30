@@ -6,7 +6,8 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use astmora_mesh::proto::{
-    BillingMode, BillingPublicInfo, HubEdition, DEFAULT_PUBLIC_DOMAIN_BASE, PLAN_FREE, PLAN_MAX,
+    validate_hubnet_domain_suffix, BillingMode, BillingPublicInfo, HubEdition, HubNetConfig,
+    DEFAULT_HUBNET_DOMAIN_SUFFIX, DEFAULT_PUBLIC_DOMAIN_BASE, PLAN_FREE, PLAN_MAX,
 };
 use url::Url;
 
@@ -58,6 +59,7 @@ pub struct HubRuntimeOptions {
     pub public_domain_base: String,
     pub require_email_register: bool,
     pub default_billing: BillingPublicInfo,
+    pub default_hubnet: HubNetConfig,
     pub default_gateway: GatewayBridgeConfig,
     /// Optional legacy standalone `astmora-router` `config.yaml` path for one-time auto-import
     /// when `hub_settings['gateway_engine_config']` has not been initialized yet.
@@ -93,6 +95,22 @@ impl HubRuntimeOptions {
             notice: billing_notice,
         };
 
+        let default_hubnet = HubNetConfig {
+            enabled: env_bool("ASTMORA_HUB_HUBNET_ENABLED"),
+            domain_suffix: env_non_empty("ASTMORA_HUB_HUBNET_SUFFIX")
+                .and_then(|s| validate_hubnet_domain_suffix(&s).ok())
+                .unwrap_or_else(|| DEFAULT_HUBNET_DOMAIN_SUFFIX.to_owned()),
+            allow_self_claim_domain: std::env::var("ASTMORA_HUB_HUBNET_ALLOW_SELF_CLAIM")
+                .ok()
+                .map(|s| {
+                    !matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                })
+                .unwrap_or(true),
+        };
+
         let public_domain_base = env_non_empty("ASTMORA_HUB_PUBLIC_DOMAIN")
             .map(|s| s.trim_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty())
@@ -110,6 +128,7 @@ impl HubRuntimeOptions {
             public_domain_base,
             require_email_register: env_bool("ASTMORA_HUB_REQUIRE_EMAIL_REGISTER"),
             default_billing,
+            default_hubnet,
             default_gateway: default_gateway_config_from_env(),
             legacy_router_config_path,
             default_admin_user,

@@ -103,14 +103,18 @@ impl Runtime {
             ) || session.id.starts_with("chat-"))
                 && session.kind == SessionKind::Main;
 
-            let has_explicit_model_override = model_override
+            let explicit_model_override = model_override
                 .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-                || session
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    session
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let has_explicit_model_override = explicit_model_override
+                .is_some_and(|m| !crate::llm::is_auto_model_id(m));
             let mut effective_model =
                 self.candidate_api_model_for_session(agent, &session, model_override);
             if effective_model.is_empty() && session.id != MAIN_SESSION_ID {
@@ -125,6 +129,13 @@ impl Runtime {
                     }
                 }
             }
+            let is_auto_model_turn = crate::llm::is_auto_model_id(&effective_model)
+                || (effective_model.trim().is_empty()
+                    && self
+                        .llm_client
+                        .configured_default_model()
+                        .as_deref()
+                        .is_some_and(crate::llm::is_auto_model_id));
 
             let base_cwd = self.resolve_session_cwd(agent, &session);
             let has_remote_device = crate::domain::agent::normalize_device_id(
@@ -263,6 +274,8 @@ impl Runtime {
                         "route": decision.route.as_str(),
                         "source": decision.source,
                         "confidence": decision.confidence,
+                        "model_tier": decision.model_tier.as_str(),
+                        "model_tier_confidence": decision.model_tier_confidence,
                         "needs_clarification": decision.needs_clarification,
                         "high_risk": decision.high_risk,
                         "high_risk_flagged": decision.high_risk_flagged,
@@ -270,6 +283,16 @@ impl Runtime {
                         "latency_ms": decision.latency_ms,
                     }),
                 );
+                if is_auto_model_turn {
+                    effective_model = format!(
+                        "auto:{}:{}",
+                        decision.source,
+                        decision.model_tier.as_str()
+                    );
+                    model_context_tokens = self
+                        .resolve_effective_context_tokens(agent, Some(&effective_model))
+                        .await;
+                }
                 if decision.high_risk_flagged {
                     let key = (agent.id.clone(), session.id.clone());
                     if let Ok(mut guard) = self.high_risk_turns.lock() {
@@ -284,7 +307,7 @@ impl Runtime {
                     crate::runtime::decision_router::IntentRoute::Chat => {
                         chat_fast_path = true;
                         skip_recall_for_fast_path = true;
-                        if !has_explicit_model_override {
+                        if !has_explicit_model_override && !is_auto_model_turn {
                             if let Some(fast_model) = router_cfg
                                 .chat_fast_model
                                 .as_deref()
@@ -302,16 +325,23 @@ impl Runtime {
                         }
                     }
                     crate::runtime::decision_router::IntentRoute::PlanMode => {
-                        let new_plan_state = crate::domain::SessionPlanState {
-                            agent_id: agent.id.clone(),
-                            session_id: session.id.clone(),
-                            phase: crate::domain::SessionPlanPhase::Drafting,
-                            active_dag_id: None,
-                            auto_execute: router_cfg.plan_auto_execute,
-                            max_parallel_windows: router_cfg.plan_max_parallel_windows,
-                            updated_at: Utc::now(),
-                        };
-                        let _ = self.board.set_plan_state(&new_plan_state);
+                        // Do not persist `Drafting` lock on hub split-plane main sessions where
+                        // `plan_mode` is not mounted (prevents permanent read-only deadlock).
+                        let hub_split_main = agent.is_hub
+                            && session.kind == SessionKind::Main
+                            && self.runtime_policy().split_front_back_planes;
+                        if !hub_split_main {
+                            let new_plan_state = crate::domain::SessionPlanState {
+                                agent_id: agent.id.clone(),
+                                session_id: session.id.clone(),
+                                phase: crate::domain::SessionPlanPhase::Drafting,
+                                active_dag_id: None,
+                                auto_execute: router_cfg.plan_auto_execute,
+                                max_parallel_windows: router_cfg.plan_max_parallel_windows,
+                                updated_at: Utc::now(),
+                            };
+                            let _ = self.board.set_plan_state(&new_plan_state);
+                        }
                     }
                     crate::runtime::decision_router::IntentRoute::QuickAction => {}
                 }
@@ -391,12 +421,91 @@ impl Runtime {
                 );
             }
 
+            // Zero-latency deterministic classification BEFORE pre-turn recall so trivial
+            // clock/date/greeting turns skip the 1-2s remote embed+rerank recall and Turn-0 tool
+            // schema overhead even when System One LLM routing is disabled.
+            let trimmed_msg = user_message.trim();
+            let lower_msg = trimmed_msg.to_ascii_lowercase();
+            let looks_deep_coding = trimmed_msg.chars().count() > 140
+                || lower_msg.contains("src/")
+                || lower_msg.contains("/home/")
+                || lower_msg.contains(".rs")
+                || lower_msg.contains(".ts")
+                || lower_msg.contains(".py")
+                || lower_msg.contains(".go")
+                || lower_msg.contains(".kt")
+                || lower_msg.contains(".java")
+                || lower_msg.contains("bug")
+                || lower_msg.contains("error")
+                || lower_msg.contains("fix")
+                || lower_msg.contains("refactor")
+                || lower_msg.contains("audit")
+                || lower_msg.contains("源码")
+                || lower_msg.contains("排查")
+                || lower_msg.contains("根因")
+                || lower_msg.contains("架构")
+                || lower_msg.contains("修复")
+                || lower_msg.contains("代码")
+                || lower_msg.contains("并发")
+                || lower_msg.contains("重构");
+            let needs_tool_cue = looks_deep_coding
+                || lower_msg.contains("查")
+                || lower_msg.contains("看")
+                || lower_msg.contains("状态")
+                || lower_msg.contains("运行")
+                || lower_msg.contains("体检")
+                || lower_msg.contains("天气")
+                || lower_msg.contains("设备")
+                || lower_msg.contains("手机")
+                || lower_msg.contains("桌面")
+                || lower_msg.contains("任务")
+                || lower_msg.contains("提醒")
+                || lower_msg.contains("定时")
+                || lower_msg.contains("记忆")
+                || lower_msg.contains("文件")
+                || lower_msg.contains("项目")
+                || lower_msg.contains("搜")
+                || lower_msg.contains("打开")
+                || lower_msg.contains("关闭")
+                || lower_msg.contains("执行")
+                || lower_msg.contains("派")
+                || lower_msg.contains("重启")
+                || lower_msg.contains("服务")
+                || lower_msg.contains("端口")
+                || lower_msg.contains("显卡")
+                || lower_msg.contains("mesh")
+                || lower_msg.contains("git")
+                || lower_msg.contains("bash");
+            let looks_trivial_qa = session.kind == SessionKind::Main
+                && !crate::domain::is_internal_background_session_id(&session.id)
+                && !needs_tool_cue
+                && !is_voice_turn
+                && trimmed_msg.chars().count() <= 60
+                && (chat_fast_path
+                    || lower_msg.contains("几点")
+                    || lower_msg.contains("今天几号")
+                    || lower_msg.contains("星期几")
+                    || lower_msg.contains("周几")
+                    || lower_msg.contains("日期")
+                    || lower_msg.contains("早安")
+                    || lower_msg.contains("晚安")
+                    || lower_msg.contains("what time")
+                    || lower_msg.contains("what date")
+                    || lower_msg.contains("good morning")
+                    || lower_msg.contains("good night"));
+            if looks_trivial_qa {
+                skip_recall_for_fast_path = true;
+                chat_fast_path = true;
+            }
+
             let mut mind_recall_ms: u64 = 0;
             let mut mind_hits: usize = 0;
             let mut pre_turn_recalled_mems: Vec<(String, String)> = Vec::new();
+            // Hub forks already inherit recent parent context and `<shared_memory>`, so skip
+            // redundant pre-turn semantic/KB recall on Hub forks to save 200-500ms latency.
             if !skip_recall_for_fast_path
                 && (matches!(session.kind, SessionKind::Main | SessionKind::Background)
-                    || (session.kind == SessionKind::Fork && has_kb_provider))
+                    || (session.kind == SessionKind::Fork && has_kb_provider && !agent.is_hub))
                 && (!is_lean_task
                     || has_memory_activated
                     || !turn_hot_memory.trim().is_empty()
@@ -440,6 +549,45 @@ impl Runtime {
                 }
             }
 
+            // Inject exact local wall-clock time on interactive Main turns when the message
+            // references time/date/schedule cues (pinned by `user_seq`, NEVER in `messages[0]`,
+            // so KV prefix stays 100% invariant and unrelated turns remain byte-identical).
+            if session.kind == SessionKind::Main
+                && !crate::domain::is_internal_background_session_id(&session.id)
+                && !user_message.trim().is_empty()
+            {
+                let lower_t = user_message.to_ascii_lowercase();
+                let needs_clock = lower_t.contains("几点")
+                    || lower_t.contains("时间")
+                    || lower_t.contains("日期")
+                    || lower_t.contains("今天")
+                    || lower_t.contains("明天")
+                    || lower_t.contains("昨天")
+                    || lower_t.contains("星期")
+                    || lower_t.contains("周几")
+                    || lower_t.contains("现在")
+                    || lower_t.contains("今晚")
+                    || lower_t.contains("昨晚")
+                    || lower_t.contains("what time")
+                    || lower_t.contains("today")
+                    || lower_t.contains("current time")
+                    || std::env::var("ASTMORA_INJECT_TURN_TIME").ok().as_deref() == Some("1");
+                if needs_clock {
+                    let local_now = chrono::Local::now();
+                    let time_note = format!(
+                        "[Current local time: {}]",
+                        local_now.format("%Y-%m-%d %H:%M:%S %:z (%a)")
+                    );
+                    turn_board_notes = self.append_session_turn_note(
+                        &agent.id,
+                        &session.id,
+                        session.watermark_seq,
+                        user_seq,
+                        &time_note,
+                    );
+                }
+            }
+
             if is_voice_turn {
                 turn_board_notes = self.append_session_turn_note(
                     &agent.id,
@@ -466,7 +614,34 @@ impl Runtime {
             } else if let Some(override_effort) = decision_reasoning_override {
                 Some(override_effort)
             } else {
-                agent.reasoning_effort.clone()
+                // Smart adaptive reasoning effort:
+                // - Trivial Q&A -> `low`
+                // - Routine non-coding Hub main status/dispatch turns -> `medium` (when base is `high`/`max`)
+                // - Hub forks with `max` -> `high` (deep coding) or `medium` (routine)
+                // - Deep coding, root-cause, and architecture turns keep full configured effort.
+                let base_effort = agent.reasoning_effort.as_deref().map(str::trim);
+                if looks_trivial_qa
+                    && matches!(base_effort, Some("max" | "high" | "medium"))
+                {
+                    Some("low".to_owned())
+                } else if agent.is_hub
+                    && session.kind == SessionKind::Main
+                    && !looks_deep_coding
+                    && matches!(base_effort, Some("max" | "high"))
+                {
+                    Some("medium".to_owned())
+                } else if agent.is_hub
+                    && session.kind == SessionKind::Fork
+                    && matches!(base_effort, Some("max"))
+                {
+                    Some(if looks_deep_coding {
+                        "high".to_owned()
+                    } else {
+                        "medium".to_owned()
+                    })
+                } else {
+                    agent.reasoning_effort.clone()
+                }
             };
 
             let mut final_content = String::new();
@@ -477,6 +652,28 @@ impl Runtime {
             let mut unverified_code_edits: Vec<String> = Vec::new();
             let mut unresolved_diag_files: Vec<String> = Vec::new();
             let mut round_budget_warned = false;
+            let mut wall_budget_warned = false;
+            let wall_budget_secs: Option<u64> = match session.kind {
+                SessionKind::Background => Some(
+                    std::env::var("ASTMORA_BG_WALL_BUDGET_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|&n| n >= 60)
+                        .unwrap_or(360),
+                ),
+                SessionKind::Fork => Some(if agent.is_hub {
+                    crate::domain::HubForkRole::from_capability(session.capability.as_deref())
+                        .unwrap_or(crate::domain::HubForkRole::General)
+                        .default_timeout_secs()
+                } else {
+                    std::env::var("ASTMORA_FORK_WALL_BUDGET_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|&n| n >= 60)
+                        .unwrap_or(360)
+                }),
+                _ => None,
+            };
             let mut overflow_retries: u8 = 0;
             let mut force_trim_ratio: Option<f32> = None;
             let mut loop_guard = DoomLoopDetector::from_env();
@@ -512,10 +709,10 @@ impl Runtime {
                     .find_running_dag_node_by_window(&agent.id, &session.id)
                 {
                     let wave_cap = match wave_node.exec_mode {
-                        crate::domain::DagNodeExecMode::WorktreeWrite
-                        | crate::domain::DagNodeExecMode::ReadOnly => 10,
-                        crate::domain::DagNodeExecMode::QaVerify => 14,
-                        crate::domain::DagNodeExecMode::MainWrite => 16,
+                        crate::domain::DagNodeExecMode::WorktreeWrite => 16,
+                        crate::domain::DagNodeExecMode::ReadOnly => 14,
+                        crate::domain::DagNodeExecMode::QaVerify => 18,
+                        crate::domain::DagNodeExecMode::MainWrite => 18,
                     };
                     max_tool_rounds = max_tool_rounds.min(wave_cap);
                 }
@@ -1136,6 +1333,9 @@ impl Runtime {
                         unverified_code_edits: &mut unverified_code_edits,
                         unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
+                        wall_budget_warned: &mut wall_budget_warned,
+                        turn_started_at,
+                        wall_budget_secs,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,
                         turn_tool_errors: &mut turn_tool_errors,
@@ -1180,6 +1380,9 @@ impl Runtime {
                         unverified_code_edits: &mut unverified_code_edits,
                         unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
+                        wall_budget_warned: &mut wall_budget_warned,
+                        turn_started_at,
+                        wall_budget_secs,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,
                         turn_tool_errors: &mut turn_tool_errors,

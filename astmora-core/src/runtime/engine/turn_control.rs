@@ -360,6 +360,126 @@ impl Runtime {
             .clone()
     }
 
+    /// Atomically appends a clean `(user_message, assistant_reply)` exchange to `(agent_id,
+    /// session_id)` while holding that session's `session_turn_lock`.
+    ///
+    /// Used by Single-Brain v5.2 to:
+    /// 1. Mirror P0 responses back into caller tabs (`main` / `chat-*`),
+    /// 2. Squash-Merge concurrent `bg-live-*` multi-window forks back into `brain-ops` without
+    ///    ever colliding with an in-flight turn's `sessions.save(&session)`, and
+    /// 3. Mirror `FrontDeskFast` exchanges into `brain-ops` for 100% zero-gap continuity.
+    pub async fn append_exchange_serialized(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        user_message: &str,
+        assistant_reply: &str,
+        origin: &str,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize, DomainError> {
+        let sid = session_id.trim();
+        if sid.is_empty() || (user_message.trim().is_empty() && assistant_reply.trim().is_empty()) {
+            return Ok(0);
+        }
+        let turn_lock = self.session_turn_lock(agent_id, sid);
+        let _turn_guard = turn_lock.lock().await;
+
+        let session = if sid == MAIN_SESSION_ID {
+            self.sessions.load_or_create_main(agent_id).await?
+        } else if crate::domain::is_hub_mind_session_id(sid) {
+            self.sessions.load_or_create_hub_mind(agent_id, sid).await?
+        } else {
+            match self.sessions.get(agent_id, sid).await {
+                Ok(s) => s,
+                Err(_) => {
+                    let mut fresh = HotSession::new_main(agent_id);
+                    fresh.id = sid.to_owned();
+                    self.sessions.create(&fresh).await?;
+                    fresh
+                }
+            }
+        };
+
+        let finished_at = chrono::Utc::now().max(started_at);
+        let mut new_entries = Vec::with_capacity(2);
+        if !user_message.trim().is_empty() {
+            let seq = self.archive.append_with_origin(
+                &crate::domain::NewHistoryEntry {
+                    agent_id,
+                    session_id: &session.id,
+                    session_kind: session.kind,
+                    role: crate::llm::MessageRole::User,
+                    content: user_message,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: started_at,
+                },
+                Some(origin),
+            )?;
+            new_entries.push(crate::domain::SessionEntry {
+                seq,
+                role: crate::llm::MessageRole::User,
+                content: user_message.to_owned(),
+                thinking: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: started_at,
+            });
+        }
+        if !assistant_reply.trim().is_empty() {
+            let seq = self.archive.append_with_origin(
+                &crate::domain::NewHistoryEntry {
+                    agent_id,
+                    session_id: &session.id,
+                    session_kind: session.kind,
+                    role: crate::llm::MessageRole::Assistant,
+                    content: assistant_reply,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: finished_at,
+                },
+                Some(origin),
+            )?;
+            new_entries.push(crate::domain::SessionEntry {
+                seq,
+                role: crate::llm::MessageRole::Assistant,
+                content: assistant_reply.to_owned(),
+                thinking: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: finished_at,
+            });
+        }
+        let appended = new_entries.len();
+        if !new_entries.is_empty() {
+            self.sessions
+                .append_entries(agent_id, &session.id, new_entries)
+                .await?;
+        }
+        drop(_turn_guard);
+
+        if sid == crate::domain::BRAIN_OPS_SESSION_ID {
+            let _ = self.maybe_trigger_host_compact(agent_id, sid, None).await;
+        }
+        Ok(appended)
+    }
+
     pub(in crate::runtime) fn cleanup_turn_lock_if_idle(
         &self,
         agent_id: &str,
@@ -527,17 +647,21 @@ impl Runtime {
                             self.clear_window_attention(&agent.id, &session_id, events.as_ref());
                     }
                 }
-                // Hard anti-recursion guard: Triad governance, hub fixed brains & Compact sessions
-                // NEVER fire turn-complete hooks.
+                // Hard anti-recursion guard: Triad governance, hub fixed brains, ephemeral
+                // background workers (`bg-*`), and Compact sessions NEVER fire turn-complete hooks.
                 let is_internal_session = crate::domain::is_triad_session_id(&session_id)
                     || crate::domain::is_hub_mind_session_id(&session_id)
+                    || session_id.starts_with("bg-")
                     || session_id.starts_with("compact-");
                 if !is_internal_session {
                     self.extensions.notify_turn_complete(&agent, outcome).await;
                 }
-                // Non-blocking host threshold check: if any main/chat session is now above soft
-                // watermark, spawn an asynchronous Hub compaction task without delaying the turn.
-                if session_id == MAIN_SESSION_ID || session_id.starts_with("chat-") {
+                // Non-blocking host threshold check: compact interactive tabs (`main`/`chat-*`)
+                // AND every agent's Single True Brain (`brain-ops`) when above soft watermark.
+                let compactable = session_id == MAIN_SESSION_ID
+                    || session_id.starts_with("chat-")
+                    || session_id == crate::domain::BRAIN_OPS_SESSION_ID;
+                if compactable {
                     let _ = self
                         .maybe_trigger_host_compact(&agent.id, &session_id, events.clone())
                         .await;

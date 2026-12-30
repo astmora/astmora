@@ -1,4 +1,9 @@
-import { apiUrl, getConnectionProfile, isConnectedToRemoteHost } from '@/server-base'
+import {
+  apiUrl,
+  appendActiveDeviceToken,
+  getConnectionProfile,
+  isConnectedToRemoteHost,
+} from '../server-base.ts'
 
 export type StateSyncRecord = {
   namespace: string
@@ -120,26 +125,246 @@ export async function upsertSyncKey(
   })
 }
 
+export type SyncChannelStatus = 'connected' | 'reconnecting' | 'unsupported'
+
+export type SubscribeSyncEventsOptions = {
+  /** Grace window before surfacing a transient SSE disconnect as `reconnecting`. Default: 1500ms. */
+  disconnectGraceMs?: number
+  /** Initial reconnect delay when `EventSource` enters `CLOSED` on transient failure. Default: 2000ms. */
+  reconnectBaseMs?: number
+  /** Maximum reconnect backoff delay. Default: 15000ms. */
+  reconnectMaxMs?: number
+  /** Optional rich status callback distinguishing `unsupported` (401/403/404) from `reconnecting`. */
+  onChannelStatus?: (status: SyncChannelStatus) => void
+}
+
+const TERMINAL_SYNC_UNSUPPORTED_STATUSES = new Set([401, 403, 404, 405, 501])
+const MAX_SILENT_SSE_RETRIES_WHEN_HOST_REACHABLE = 3
+
 export function subscribeSyncEvents(
   onDelta: (ev: SyncDeltaEvent) => void,
   onStatusChange?: (connected: boolean) => void,
+  options?: SubscribeSyncEventsOptions,
 ): () => void {
   if (typeof EventSource === 'undefined') return () => {}
-  const es = new EventSource(apiUrl('/api/sync/v1/events'))
-  const handle = (raw: MessageEvent) => {
-    try {
-      const parsed = JSON.parse(String(raw.data || '{}')) as SyncDeltaEvent
-      onDelta(parsed)
-    } catch {
-      // ignore malformed event frame
+
+  const disconnectGraceMs = Math.max(0, options?.disconnectGraceMs ?? 1500)
+  const reconnectBaseMs = Math.max(100, options?.reconnectBaseMs ?? 2000)
+  const reconnectMaxMs = Math.max(reconnectBaseMs, options?.reconnectMaxMs ?? 15000)
+
+  let disposed = false
+  let es: EventSource | null = null
+  let graceTimer: ReturnType<typeof setTimeout> | null = null
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let probeController: AbortController | null = null
+  let probeInFlight = false
+  let connectEpoch = 0
+  let retryAttempt = 0
+  let consecutiveHealthySseCloses = 0
+  let lastEmitted: SyncChannelStatus | null = null
+
+  const emitStatus = (status: SyncChannelStatus) => {
+    if (disposed || lastEmitted === status) return
+    lastEmitted = status
+    options?.onChannelStatus?.(status)
+    onStatusChange?.(status !== 'reconnecting')
+  }
+
+  const clearTimers = () => {
+    if (graceTimer != null) {
+      globalThis.clearTimeout(graceTimer)
+      graceTimer = null
+    }
+    if (retryTimer != null) {
+      globalThis.clearTimeout(retryTimer)
+      retryTimer = null
     }
   }
-  es.addEventListener('state.changed', handle as EventListener)
-  es.addEventListener('fs.changed', handle as EventListener)
-  es.onopen = () => onStatusChange?.(true)
-  es.onerror = () => onStatusChange?.(false)
+
+  const abortProbe = () => {
+    if (probeController) {
+      probeController.abort()
+      probeController = null
+    }
+    probeInFlight = false
+  }
+
+  const closeCurrent = () => {
+    if (es) {
+      es.onopen = null
+      es.onerror = null
+      es.close()
+      es = null
+    }
+  }
+
+  const scheduleReconnect = (delayMs?: number) => {
+    if (disposed || retryTimer != null) return
+    const backoff =
+      delayMs ?? Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** Math.min(retryAttempt, 4))
+    retryAttempt += 1
+    retryTimer = globalThis.setTimeout(() => {
+      retryTimer = null
+      if (!disposed) connect()
+    }, backoff)
+  }
+
+  const probeSyncAvailability = async (): Promise<'ok' | 'unsupported' | 'unreachable'> => {
+    if (typeof fetch !== 'function') return 'unreachable'
+    abortProbe()
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    probeController = controller
+    probeInFlight = true
+    const timeoutId =
+      controller && typeof globalThis.setTimeout === 'function'
+        ? globalThis.setTimeout(() => controller.abort(), 4000)
+        : null
+    try {
+      const res = await fetch(appendActiveDeviceToken(apiUrl('/api/sync/v1/state/ui_state')), {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+        signal: controller?.signal,
+      })
+      if (res.ok) return 'ok'
+      if (TERMINAL_SYNC_UNSUPPORTED_STATUSES.has(res.status)) return 'unsupported'
+      return 'unreachable'
+    } catch {
+      return 'unreachable'
+    } finally {
+      if (timeoutId != null) globalThis.clearTimeout(timeoutId)
+      if (probeController === controller) probeController = null
+      probeInFlight = false
+    }
+  }
+
+  const markConnected = () => {
+    if (disposed) return
+    connectEpoch += 1
+    clearTimers()
+    abortProbe()
+    retryAttempt = 0
+    consecutiveHealthySseCloses = 0
+    emitStatus('connected')
+  }
+
+  const handleError = (source: EventSource) => {
+    if (disposed || source !== es) return
+    const closedByBrowser = source.readyState === EventSource.CLOSED
+    if (closedByBrowser) {
+      closeCurrent()
+    }
+    if (probeInFlight) return
+
+    const epoch = connectEpoch
+    void probeSyncAvailability().then((result) => {
+      if (disposed || epoch !== connectEpoch) return
+      if (!closedByBrowser && es === source && source.readyState === EventSource.OPEN) {
+        return
+      }
+      if (result === 'unsupported') {
+        clearTimers()
+        closeCurrent()
+        emitStatus('unsupported')
+        return
+      }
+      if (result === 'ok') {
+        emitStatus('connected')
+        if (closedByBrowser) {
+          consecutiveHealthySseCloses += 1
+          if (consecutiveHealthySseCloses <= MAX_SILENT_SSE_RETRIES_WHEN_HOST_REACHABLE) {
+            scheduleReconnect()
+          }
+        }
+        return
+      }
+      if (graceTimer == null && lastEmitted !== 'reconnecting') {
+        graceTimer = globalThis.setTimeout(() => {
+          graceTimer = null
+          if (!disposed && epoch === connectEpoch && (!es || es.readyState !== EventSource.OPEN)) {
+            emitStatus('reconnecting')
+          }
+        }, disconnectGraceMs)
+      }
+      if (closedByBrowser || !es) {
+        scheduleReconnect()
+      }
+    })
+  }
+
+  const connect = () => {
+    if (disposed) return
+    connectEpoch += 1
+    closeCurrent()
+    const url = appendActiveDeviceToken(apiUrl('/api/sync/v1/events'))
+    const source = new EventSource(url)
+    es = source
+
+    const handleDelta = (raw: MessageEvent) => {
+      if (disposed || source !== es) return
+      markConnected()
+      try {
+        const parsed = JSON.parse(String(raw.data || '{}')) as SyncDeltaEvent
+        onDelta(parsed)
+      } catch {
+        // ignore malformed event frame
+      }
+    }
+
+    source.addEventListener('ready', () => {
+      if (disposed || source !== es) return
+      markConnected()
+    })
+    source.addEventListener('state.changed', handleDelta as EventListener)
+    source.addEventListener('fs.changed', handleDelta as EventListener)
+    source.onopen = () => {
+      if (disposed || source !== es) return
+      markConnected()
+    }
+    source.onerror = () => {
+      handleError(source)
+    }
+  }
+
+  const onWake = () => {
+    if (disposed || lastEmitted === 'unsupported') return
+    if (!es || es.readyState === EventSource.CLOSED) {
+      if (retryTimer != null) {
+        globalThis.clearTimeout(retryTimer)
+        retryTimer = null
+      }
+      retryAttempt = 0
+      connect()
+    }
+  }
+
+  const onVisibility = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      onWake()
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', onWake)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibility)
+  }
+
+  connect()
+
   return () => {
-    es.close()
+    disposed = true
+    connectEpoch += 1
+    clearTimers()
+    abortProbe()
+    closeCurrent()
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', onWake)
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }
 }
 

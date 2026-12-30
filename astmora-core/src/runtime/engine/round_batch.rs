@@ -25,6 +25,9 @@ pub(super) struct RoundLoopState<'a> {
     pub(super) unverified_code_edits: &'a mut Vec<String>,
     pub(super) unresolved_diag_files: &'a mut Vec<String>,
     pub(super) round_budget_warned: &'a mut bool,
+    pub(super) wall_budget_warned: &'a mut bool,
+    pub(super) turn_started_at: std::time::Instant,
+    pub(super) wall_budget_secs: Option<u64>,
     pub(super) turn_retries: &'a mut usize,
     pub(super) turn_tool_calls: &'a mut usize,
     pub(super) turn_tool_errors: &'a mut usize,
@@ -44,6 +47,29 @@ pub(super) struct RoundLoopState<'a> {
 pub(super) enum WrapUpLevel {
     Soft85Percent,
     FinalCritical,
+}
+
+/// Pure predicate for the 78% wall-clock budget wrap-up warning on Background / Fork turns
+/// so long-running tasks persist work and submit `directive_report` / `branch_merge` cleanly
+/// instead of getting hard-killed with `timed_out` mid-flight.
+pub(super) fn should_inject_wall_budget_warning(
+    elapsed_secs: u64,
+    wall_budget_secs: Option<u64>,
+    already_warned: bool,
+) -> Option<u64> {
+    if already_warned {
+        return None;
+    }
+    let budget = wall_budget_secs?;
+    if budget < 60 {
+        return None;
+    }
+    let threshold = (budget * 78) / 100;
+    if elapsed_secs >= threshold {
+        Some(budget.saturating_sub(elapsed_secs))
+    } else {
+        None
+    }
 }
 
 /// Pure predicate for the 85% soft round budget convergence warning.
@@ -296,10 +322,14 @@ impl Runtime {
         let hit_output_ceiling = resp
             .usage
             .as_ref()
-            .is_some_and(|u| u.completion_tokens >= state.max_output_tokens.saturating_sub(16));
+            .is_some_and(|u| u.completion_tokens >= state.max_output_tokens.saturating_sub(16))
+            && resp.content.trim().len() < 256;
+        let completely_empty_stub =
+            resp.content.trim().is_empty() && resp.thinking.trim().is_empty();
         let truncated_thinking_stub = (resp.content.trim().is_empty()
             && !resp.thinking.trim().is_empty())
-            || hit_output_ceiling;
+            || hit_output_ceiling
+            || (completely_empty_stub && *state.empty_thinking_retries == 0);
         if truncated_thinking_stub && *state.empty_thinking_retries < 2 {
             *state.empty_thinking_retries += 1;
             *state.turn_retries += 1;
@@ -416,7 +446,7 @@ impl Runtime {
         }
         if verify_before_done_guard_enabled()
             && !*state.verify_before_done_nudged
-            && !state.agent.is_hub
+            && (!state.agent.is_hub || state.session.kind == SessionKind::Fork)
             && !state.has_remote_device
             && matches!(state.session.kind, SessionKind::Main | SessionKind::Fork)
             && state.round + 2 < state.max_tool_rounds
@@ -589,13 +619,20 @@ impl Runtime {
                     vec![(call, out, tool_started_ms, tool_elapsed_ms)]
                 }
                 ToolSafetyClass::ReadOnlySpeculative | ToolSafetyClass::ParallelBatch => {
+                    // Merge adjacent `ReadOnlySpeculative` and `ParallelBatch` calls (e.g.
+                    // interleaved `[read, bash(git diff), grep, bash(git log)]`) into a single
+                    // concurrent `join_all` batch; only `ExclusiveSerial` acts as a barrier.
                     let start = idx;
-                    while idx < resp.tool_calls.len()
-                        && self.classify_call_safety(
+                    let mut batch_classes: Vec<ToolSafetyClass> = Vec::new();
+                    while idx < resp.tool_calls.len() {
+                        let c = self.classify_call_safety(
                             &resp.tool_calls[idx].name,
                             &resp.tool_calls[idx].arguments,
-                        ) == class
-                    {
+                        );
+                        if c == ToolSafetyClass::ExclusiveSerial {
+                            break;
+                        }
+                        batch_classes.push(c);
                         idx += 1;
                     }
                     let slice = &resp.tool_calls[start..idx];
@@ -615,8 +652,9 @@ impl Runtime {
                     let mut spawn_slot = 0usize;
                     let stagger_delays: Vec<Duration> = slice
                         .iter()
-                        .map(|call| {
-                            if class == ToolSafetyClass::ParallelBatch
+                        .zip(batch_classes.iter())
+                        .map(|(call, call_class)| {
+                            if *call_class == ToolSafetyClass::ParallelBatch
                                 && matches!(call.name.as_str(), "session_open" | "hub_orchestrate")
                             {
                                 let delay = fork_fanout_stagger_delay(spawn_slot);
@@ -637,7 +675,9 @@ impl Runtime {
                     let fork_depth = state.fork_depth;
                     let allowed_ref = state.allowed_tools;
                     let futs = slice.iter().enumerate().map(|(batch_pos, call)| {
-                        let pre_exec = if class == ToolSafetyClass::ReadOnlySpeculative {
+                        let pre_exec = if batch_classes[batch_pos]
+                            == ToolSafetyClass::ReadOnlySpeculative
+                        {
                             take_matching_speculative(&speculative_map, call)
                         } else {
                             None
@@ -1005,6 +1045,52 @@ impl Runtime {
                         seq: nudge_seq,
                         role: MessageRole::User,
                         content: wrap_nudge,
+                        thinking: None,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_path: None,
+                        tool_paths: Vec::new(),
+                        responses_output: Vec::new(),
+                        created_at: nudge_time,
+                    }],
+                )
+                .await?;
+        }
+
+        if let Some(remaining_secs) = should_inject_wall_budget_warning(
+            state.turn_started_at.elapsed().as_secs(),
+            state.wall_budget_secs,
+            *state.wall_budget_warned,
+        ) {
+            *state.wall_budget_warned = true;
+            let wall_nudge = format!(
+                "[System wrap-up] Wall-clock time budget is ~78% elapsed (~{remaining_secs}s left before timeout). STOP new exploratory work immediately, persist finished artifacts/findings, and submit your final `directive_report` / `branch_merge` / concise verified summary NOW so completed progress is not lost to timeout."
+            );
+            let nudge_time = Utc::now();
+            let nudge_seq = self.archive.append(&NewHistoryEntry {
+                agent_id: &state.agent.id,
+                session_id: &state.session.id,
+                session_kind: state.session.kind,
+                role: MessageRole::User,
+                content: &wall_nudge,
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: nudge_time,
+            })?;
+            *state.session = self
+                .sessions
+                .append_entries(
+                    &state.agent.id,
+                    &state.session.id,
+                    vec![SessionEntry {
+                        seq: nudge_seq,
+                        role: MessageRole::User,
+                        content: wall_nudge,
                         thinking: None,
                         images: Vec::new(),
                         tool_calls: Vec::new(),
@@ -1409,5 +1495,21 @@ mod tests {
         // Over 160 chars -> not treated as short transitional fragment
         let long_text = format!("现在我来检查{}：", "a".repeat(165));
         assert!(!is_premature_transition_fragment(&long_text));
+    }
+
+    #[test]
+    fn wall_budget_warning_fires_once_at_78_percent_threshold() {
+        use super::should_inject_wall_budget_warning;
+        assert_eq!(should_inject_wall_budget_warning(200, Some(300), false), None);
+        // 78% of 300s = 234s -> fires with 66s remaining
+        assert_eq!(
+            should_inject_wall_budget_warning(234, Some(300), false),
+            Some(66)
+        );
+        // Never fires a second time
+        assert_eq!(should_inject_wall_budget_warning(250, Some(300), true), None);
+        // Main turns (None) or tiny budgets (<60s) never fire
+        assert_eq!(should_inject_wall_budget_warning(500, None, false), None);
+        assert_eq!(should_inject_wall_budget_warning(40, Some(45), false), None);
     }
 }

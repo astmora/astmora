@@ -1498,8 +1498,28 @@ async fn hub_ops_brain_and_fork_roles_acp_enforce_workspace_read_only_appropriat
         panic!("expected Ok envelope for brain-ops schedule");
     };
     assert_eq!(
-        ops_sched_resp["result"]["isError"], true,
-        "`schedule` must remain denied over MCP bridge in `brain-ops`: {ops_sched_resp}"
+        ops_sched_resp["result"]["isError"], false,
+        "Single-Brain v5: `schedule` must be allowed over MCP bridge in `brain-ops`: {ops_sched_resp}"
+    );
+    let McpBridgeResponse::Ok(ops_bash_resp) = runtime
+        .handle_mcp_bridge_request_with_context(
+            HUB_AGENT_ID,
+            Some("bridge-secret"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 303,
+                "method": "tools/call",
+                "params": {"name": "bash", "arguments": {"command": "echo hi"}}
+            }),
+            &ops_ctx,
+        )
+        .await
+    else {
+        panic!("expected Ok envelope for brain-ops bash denial");
+    };
+    assert_eq!(
+        ops_bash_resp["result"]["isError"], true,
+        "Single-Brain v5: blocking `bash` must be denied in `brain-ops`: {ops_bash_resp}"
     );
 
     // Zero-tool hub background sessions declared via `RuntimeHook::session_plane_override`

@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Save,
   Sparkles,
+  Store,
   Sun,
   Users,
   X,
@@ -32,9 +33,11 @@ import {
   type AdminDevice,
   type AdminDomainRoute,
   type AdminGatewayStatus,
+  type AdminMarketApp,
   type AdminMeshGroup,
   type AdminOverview,
   type AdminRelay,
+  type AdminStorePackage,
   type BillingConfig,
   type BillingPlan,
   type EnterpriseLicenseStatus,
@@ -49,6 +52,7 @@ import { BillingPanel } from './components/BillingPanel'
 import { DevicesPanel, GroupsPanel } from './components/DevicesAndGroups'
 import { GatewayPanel } from './components/GatewayPanel'
 import { LoginGate } from './components/LoginGate'
+import { MarketAppsReviewPanel } from './components/MarketAppsReview'
 import { OverviewPanel, RelaysPanel } from './components/OverviewAndRelays'
 import { AstmoraLogo, ConfirmDialog, InputDialog } from './components/ui'
 
@@ -62,6 +66,7 @@ type TabId =
   | 'relays'
   | 'devices'
   | 'groups'
+  | 'market_apps'
   | 'domains'
   | 'accounts'
   | 'sessions'
@@ -117,6 +122,8 @@ export function App() {
   const [sessions, setSessions] = useState<AdminControlSession[]>([])
   const [logs, setLogs] = useState<AdminAuditLog[]>([])
   const [domainRoutes, setDomainRoutes] = useState<AdminDomainRoute[]>([])
+  const [marketApps, setMarketApps] = useState<AdminMarketApp[]>([])
+  const [storePackages, setStorePackages] = useState<AdminStorePackage[]>([])
   const [domainBase, setDomainBase] = useState('astmora.ai')
   const [billingConfig, setBillingConfig] = useState<BillingConfig | null>(null)
   const [billingPlans, setBillingPlans] = useState<BillingPlan[]>([])
@@ -168,7 +175,7 @@ export function App() {
       if (!keyToUse) return
       if (!silent) setRefreshing(true)
       try {
-        const [ov, rl, dv, gr, ac, cs, au, dr, bl, el, gw, me] = await Promise.all([
+        const [ov, rl, dv, gr, ac, cs, au, dr, bl, el, gw, me, ma, sp] = await Promise.all([
           adminApi<AdminOverview>(keyToUse, '/api/v1/admin/overview'),
           adminApi<{ relays: AdminRelay[] }>(keyToUse, '/api/v1/admin/relays'),
           adminApi<{ devices: AdminDevice[] }>(keyToUse, '/api/v1/admin/devices'),
@@ -196,6 +203,13 @@ export function App() {
           ).catch(() => null),
           adminApi<AdminGatewayStatus>(keyToUse, '/api/v1/admin/gateway').catch(() => null),
           adminApi<AdminAuthProfile>(keyToUse, '/api/v1/admin/auth/me').catch(() => null),
+          adminApi<{ apps: AdminMarketApp[] }>(keyToUse, '/api/v1/admin/market-apps').catch(
+            () => ({ apps: [] }),
+          ),
+          adminApi<{ packages: AdminStorePackage[] }>(
+            keyToUse,
+            '/api/v1/admin/store-packages',
+          ).catch(() => ({ packages: [] })),
         ])
         setOverview(ov)
         setRelays(rl.relays || [])
@@ -205,6 +219,8 @@ export function App() {
         setSessions(cs.sessions || [])
         setLogs(au.logs || [])
         setDomainRoutes(dr.routes || [])
+        setMarketApps(ma.apps || [])
+        setStorePackages(sp.packages || [])
         if (dr.public_domain_base) setDomainBase(dr.public_domain_base)
         if (bl.billing) setBillingConfig(bl.billing)
         if (bl.plans) setBillingPlans(bl.plans)
@@ -417,6 +433,15 @@ export function App() {
     { id: 'relays', label: '中继与出口池', icon: Radio, count: relays.length },
     { id: 'devices', label: '设备与虚拟 IP', icon: Cpu, count: devices.length },
     { id: 'groups', label: 'Mesh 分组', icon: Network, count: groups.length },
+    {
+      id: 'market_apps',
+      label: '应用审核',
+      icon: Store,
+      count:
+        storePackages.filter((p) => p.review_status === 'pending').length +
+          marketApps.filter((a) => a.review_status === 'pending').length ||
+        storePackages.length + marketApps.length,
+    },
     { id: 'domains', label: '公网域名路由', icon: Globe, count: domainRoutes.length },
     {
       id: 'accounts',
@@ -636,6 +661,42 @@ export function App() {
               relaysCount={relays.length}
               domainRoutesCount={domainRoutes.length}
               onNavigate={(next) => setTab(next as TabId)}
+              onUpdateHubNet={(nextCfg) =>
+                void runAction(async () => {
+                  const res = await adminApi<{
+                    hubnet?: { enabled: boolean; domain_suffix: string }
+                  }>(adminKey, '/api/v1/admin/hubnet', {
+                    method: 'PUT',
+                    body: JSON.stringify(nextCfg),
+                  })
+                  showToast(
+                    res.hubnet?.enabled
+                      ? `全局私网已开启（后缀 .${res.hubnet.domain_suffix}）`
+                      : '全局私网配置已更新',
+                  )
+                })
+              }
+              onEditHubNetSuffix={(cur) =>
+                setInputState({
+                  title: '修改全局私网域名后缀',
+                  description:
+                    '仅支持单段小写私网后缀（如 mora、mesh、internal、lan），禁止使用 astmora / local / 公网顶级域。',
+                  placeholder: '例如 mora 或 mesh',
+                  initialValue: cur.domain_suffix || 'mora',
+                  confirmLabel: '保存后缀',
+                  run: async (val) => {
+                    const res = await adminApi<{ hubnet?: { domain_suffix: string } }>(
+                      adminKey,
+                      '/api/v1/admin/hubnet',
+                      {
+                        method: 'PUT',
+                        body: JSON.stringify({ ...cur, domain_suffix: val }),
+                      },
+                    )
+                    showToast(`全局私网域名后缀已更新为 .${res.hubnet?.domain_suffix || val}`)
+                  },
+                })
+              }
             />
           )}
 
@@ -666,7 +727,25 @@ export function App() {
           {tab === 'devices' && (
             <DevicesPanel
               devices={devices}
+              hubnetSuffix={overview?.hub?.hubnet?.domain_suffix || 'mora'}
               onCopy={(label, v) => showToast(`已复制 ${label}：${v}`)}
+              onRename={(d) =>
+                setInputState({
+                  title: `修改设备「${d.name}」名称`,
+                  description: '请输入新的设备显示名称（1-64 个字符），保存后将实时同步至全网节点。',
+                  placeholder: '例如 客厅工作站',
+                  initialValue: d.name || '',
+                  confirmLabel: '保存名称',
+                  run: async (val) => {
+                    const res = await adminApi<{ name: string }>(
+                      adminKey,
+                      `/api/v1/admin/devices/${encodeURIComponent(d.node_id)}/name`,
+                      { method: 'PATCH', body: JSON.stringify({ name: val }) },
+                    )
+                    showToast(`已将设备改名为「${res.name || val}」`)
+                  },
+                })
+              }
               onEditIp={(d) =>
                 setInputState({
                   title: `修改「${d.name}」虚拟 Mesh IP`,
@@ -689,6 +768,32 @@ export function App() {
                   },
                 })
               }
+              onEditDomain={(d) => {
+                const suffix = overview?.hub?.hubnet?.domain_suffix || 'mora'
+                setInputState({
+                  title: `设置「${d.name}」私网域名`,
+                  description: `输入 2~63 位小写字母/数字/连字符（例如 las-test → las-test.${suffix} 与 *.las-test.${suffix}）；留空或填 "-" 可释放当前域名。`,
+                  placeholder: '例如 las-test（留空释放）',
+                  initialValue: d.mesh_domain || '',
+                  confirmLabel: '保存域名',
+                  run: async (val) => {
+                    const clean = val.trim() === '-' ? '' : val.trim()
+                    const res = await adminApi<{ mesh_domain?: string | null }>(
+                      adminKey,
+                      `/api/v1/admin/devices/${encodeURIComponent(d.node_id)}/domain`,
+                      {
+                        method: 'PATCH',
+                        body: JSON.stringify({ mesh_domain: clean || null }),
+                      },
+                    )
+                    showToast(
+                      res.mesh_domain
+                        ? `已绑定私网域名 ${res.mesh_domain}.${suffix}`
+                        : `已释放设备 ${d.name} 的私网域名`,
+                    )
+                  },
+                })
+              }}
               onCompactIps={() =>
                 setConfirmState({
                   title: '一键连号整理虚拟 Mesh IP',
@@ -828,6 +933,172 @@ export function App() {
                       { method: 'DELETE' },
                     )
                     showToast(`已解散分组 ${g.name}`)
+                  },
+                })
+              }
+            />
+          )}
+
+          {tab === 'market_apps' && (
+            <MarketAppsReviewPanel
+              packages={storePackages}
+              apps={marketApps}
+              onApprovePackage={(pkg) =>
+                void runAction(async () => {
+                  await adminApi(
+                    adminKey,
+                    `/api/v1/admin/store-packages/${encodeURIComponent(pkg.id)}/review`,
+                    {
+                      method: 'PATCH',
+                      body: JSON.stringify({ status: 'approved', review_note: null }),
+                    },
+                  )
+                  showToast(`已审核通过并上架本地应用「${pkg.name}」v${pkg.version}`)
+                })
+              }
+              onRejectPackage={(pkg) =>
+                setInputState({
+                  title: `驳回「${pkg.name}」v${pkg.version} 上架申请`,
+                  description: '请输入驳回原因（开发者修正打包后可重新提交审核）。',
+                  placeholder: '例如：权限说明不完整 / 存在多余调试文件',
+                  confirmLabel: '确认驳回',
+                  run: async (note) => {
+                    await adminApi(
+                      adminKey,
+                      `/api/v1/admin/store-packages/${encodeURIComponent(pkg.id)}/review`,
+                      {
+                        method: 'PATCH',
+                        body: JSON.stringify({ status: 'rejected', review_note: note }),
+                      },
+                    )
+                    showToast(`已驳回「${pkg.name}」v${pkg.version}`)
+                  },
+                })
+              }
+              onSuspendPackage={(pkg) =>
+                setInputState({
+                  title: `下架封禁「${pkg.name}」v${pkg.version}`,
+                  description: '封禁后该版本将立即从全网应用商店下架，且开发者无法覆盖重传。',
+                  placeholder: '请输入下架原因',
+                  confirmLabel: '确认封禁下架',
+                  run: async (note) => {
+                    await adminApi(
+                      adminKey,
+                      `/api/v1/admin/store-packages/${encodeURIComponent(pkg.id)}/review`,
+                      {
+                        method: 'PATCH',
+                        body: JSON.stringify({ status: 'suspended', review_note: note }),
+                      },
+                    )
+                    showToast(`已封禁下架「${pkg.name}」v${pkg.version}`)
+                  },
+                })
+              }
+              onDeletePackage={(pkg) =>
+                setConfirmState({
+                  title: `删除应用包「${pkg.name}」v${pkg.version}`,
+                  description: '删除后该版本的数据库记录和服务器上的 .tar.gz 原包将被永久清除。',
+                  confirmLabel: '确认删除',
+                  danger: true,
+                  run: async () => {
+                    await adminApi(
+                      adminKey,
+                      `/api/v1/admin/store-packages/${encodeURIComponent(pkg.id)}`,
+                      { method: 'DELETE' },
+                    )
+                    showToast(`已删除应用包「${pkg.name}」v${pkg.version}`)
+                  },
+                })
+              }
+              onDownloadPackage={(pkg) => {
+                void (async () => {
+                  try {
+                    const res = await fetch(
+                      `/api/v1/admin/store-packages/${encodeURIComponent(pkg.id)}/download`,
+                      { headers: { 'X-Astmora-Hub-Key': adminKey }, cache: 'no-store' },
+                    )
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+                    const blob = await res.blob()
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = `${pkg.app_id}-${pkg.version}.tar.gz`
+                    document.body.appendChild(a)
+                    a.click()
+                    a.remove()
+                    URL.revokeObjectURL(url)
+                  } catch (e) {
+                    showToast(
+                      `下载失败：${e instanceof Error ? e.message : String(e)}`,
+                      true,
+                    )
+                  }
+                })()
+              }}
+              onApprove={(app) =>
+                void runAction(async () => {
+                  await adminApi(
+                    adminKey,
+                    `/api/v1/admin/market-apps/${encodeURIComponent(app.id)}/review`,
+                    {
+                      method: 'PATCH',
+                      body: JSON.stringify({ status: 'approved', review_note: null }),
+                    },
+                  )
+                  showToast(`已审核通过并上架在线应用「${app.name}」`)
+                })
+              }
+              onReject={(app) =>
+                setInputState({
+                  title: `驳回「${app.name}」上架申请`,
+                  description: '请输入驳回原因（将展示给发布者，修改后可重新提交审核）。',
+                  placeholder: '例如：简介不清晰 / 访问链接或体验账号不可用',
+                  confirmLabel: '确认驳回',
+                  run: async (note) => {
+                    await adminApi(
+                      adminKey,
+                      `/api/v1/admin/market-apps/${encodeURIComponent(app.id)}/review`,
+                      {
+                        method: 'PATCH',
+                        body: JSON.stringify({ status: 'rejected', review_note: note }),
+                      },
+                    )
+                    showToast(`已驳回「${app.name}」`)
+                  },
+                })
+              }
+              onSuspend={(app) =>
+                setInputState({
+                  title: `下架封禁「${app.name}」`,
+                  description: '封禁后该应用将立即从全网「在线应用」中消失，且发布者无法自行重新提交。',
+                  placeholder: '请输入下架原因',
+                  confirmLabel: '确认封禁下架',
+                  run: async (note) => {
+                    await adminApi(
+                      adminKey,
+                      `/api/v1/admin/market-apps/${encodeURIComponent(app.id)}/review`,
+                      {
+                        method: 'PATCH',
+                        body: JSON.stringify({ status: 'suspended', review_note: note }),
+                      },
+                    )
+                    showToast(`已封禁下架「${app.name}」`)
+                  },
+                })
+              }
+              onDelete={(app) =>
+                setConfirmState({
+                  title: `删除在线应用记录「${app.name}」`,
+                  description: '删除后该在线应用的审核与上架记录将永久移除。',
+                  confirmLabel: '确认删除',
+                  danger: true,
+                  run: async () => {
+                    await adminApi(
+                      adminKey,
+                      `/api/v1/admin/market-apps/${encodeURIComponent(app.id)}`,
+                      { method: 'DELETE' },
+                    )
+                    showToast(`已删除在线应用记录「${app.name}」`)
                   },
                 })
               }

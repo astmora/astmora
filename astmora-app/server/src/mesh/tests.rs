@@ -23,8 +23,12 @@ fn node_summary(node_id: &str, workspace: Option<&str>) -> NodeSummary {
     NodeSummary {
         node_id: node_id.to_owned(),
         account_id: "acct".to_owned(),
+        account_handle: None,
+        account_display_name: None,
+        account_avatar_url: None,
         name: node_id.to_owned(),
         mesh_ip: None,
+        mesh_domain: None,
         direct_addrs: Vec::new(),
         relay_url: None,
         os: "linux".to_owned(),
@@ -732,4 +736,48 @@ async fn start_if_configured_retries_after_transient_failure_and_stops_on_shutdo
         .await
         .expect("retry loop should exit promptly on shutdown")
         .expect("retry task should not panic");
+}
+
+#[tokio::test]
+async fn rename_self_device_offline_persists_keypair_and_sets_pending_sync() {
+    let (manager, _dir) = test_manager();
+
+    // Validation rejects empty, control chars, and >64 chars.
+    assert!(manager.rename_device(None, "   ").await.is_err());
+    assert!(manager.rename_device(None, "bad\nname").await.is_err());
+    assert!(manager
+        .rename_device(None, &"a".repeat(65))
+        .await
+        .is_err());
+
+    // Offline self rename succeeds, saves keypair on disk, and marks pending_name_sync.
+    let res = manager
+        .rename_device(None, "  工作站 4090  ")
+        .await
+        .expect("offline self rename should succeed");
+    assert!(res.is_self);
+    assert!(!res.synced_to_hub);
+    assert_eq!(res.name, "工作站 4090");
+    assert_eq!(manager.device_name().await, "工作站 4090");
+    assert_eq!(manager.status_view().await.device_name, "工作站 4090");
+
+    // Keypair on disk must also reflect the updated name.
+    let reloaded = astmora_mesh::identity::load_or_create_at(&manager.home)
+        .expect("reload saved device keypair");
+    assert_eq!(reloaded.name, "工作站 4090");
+
+    // While pending_name_sync is true, a stale Hub name does NOT overwrite the local rename.
+    manager.sync_self_name_from_hub("old-hostname").await;
+    assert_eq!(manager.device_name().await, "工作站 4090");
+
+    // Once pending_name_sync is cleared, Hub-pushed renames sync cleanly to local identity.
+    {
+        let mut guard = manager.inner.lock().await;
+        guard.persisted.pending_name_sync = false;
+    }
+    manager.sync_self_name_from_hub("客厅主机").await;
+    assert_eq!(manager.device_name().await, "客厅主机");
+    let reloaded2 = astmora_mesh::identity::load_or_create_at(&manager.home)
+        .expect("reload hub-synced device keypair");
+    assert_eq!(reloaded2.name, "客厅主机");
 }

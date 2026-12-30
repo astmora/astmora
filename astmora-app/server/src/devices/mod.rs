@@ -36,7 +36,7 @@ pub use locks::{
     DeviceLockError, DeviceLockInfo, DeviceLockRegistry, DEFAULT_DEVICE_LOCK_TTL_SECS,
 };
 
-const MAX_DEVICE_NAME_CHARS: usize = 40;
+const MAX_DEVICE_NAME_CHARS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceSummary {
@@ -1214,7 +1214,10 @@ impl DeviceHub {
 
     pub fn rename(&self, id: &str, raw_name: &str) -> Result<DeviceSummary, DeviceError> {
         let trimmed = raw_name.trim();
-        if trimmed.is_empty() || trimmed.chars().count() > MAX_DEVICE_NAME_CHARS {
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_DEVICE_NAME_CHARS
+            || trimmed.chars().any(char::is_control)
+        {
             return Err(DeviceError::InvalidName);
         }
         let changed = {
@@ -1228,6 +1231,46 @@ impl DeviceHub {
             return Err(DeviceError::NotFound);
         }
         self.get(id)?.ok_or(DeviceError::NotFound)
+    }
+
+    pub fn rename_by_mesh_node_id(&self, mesh_node_id: &str, raw_name: &str) -> usize {
+        let trimmed = raw_name.trim();
+        let target_node = mesh_node_id.trim();
+        if target_node.is_empty()
+            || trimmed.is_empty()
+            || trimmed.chars().count() > MAX_DEVICE_NAME_CHARS
+            || trimmed.chars().any(char::is_control)
+        {
+            return 0;
+        }
+        let matched_ids: Vec<String> = {
+            let live = self.live.lock().expect("device live mutex poisoned");
+            live.connections
+                .iter()
+                .filter_map(|(dev_id, conns)| {
+                    let hit = conns.iter().any(|c| {
+                        c.mesh_node_id
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(target_node))
+                    });
+                    hit.then(|| dev_id.clone())
+                })
+                .collect()
+        };
+        if matched_ids.is_empty() {
+            return 0;
+        }
+        let conn = self.db.lock().expect("device sqlite mutex poisoned");
+        let mut updated = 0usize;
+        for id in matched_ids {
+            if let Ok(n) = conn.execute(
+                "UPDATE devices SET name = ?2 WHERE id = ?1",
+                params![id, trimmed],
+            ) {
+                updated += n;
+            }
+        }
+        updated
     }
 
     pub fn forget(&self, id: &str) -> Result<(), DeviceError> {

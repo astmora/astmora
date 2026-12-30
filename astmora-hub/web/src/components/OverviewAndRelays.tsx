@@ -11,7 +11,14 @@ import {
   Users,
 } from 'lucide-react'
 
-import { fmtTime, relTime, shortId, type AdminOverview, type AdminRelay } from '../api'
+import {
+  fmtTime,
+  relTime,
+  shortId,
+  type AdminOverview,
+  type AdminRelay,
+  type HubNetConfig,
+} from '../api'
 import { Badge, CopyPill, EmptyState } from './ui'
 
 export function OverviewPanel({
@@ -19,15 +26,24 @@ export function OverviewPanel({
   relaysCount,
   domainRoutesCount,
   onNavigate,
+  onUpdateHubNet,
+  onEditHubNetSuffix,
 }: {
   overview: AdminOverview | null
   relaysCount: number
   domainRoutesCount: number
   onNavigate: (tab: string) => void
+  onUpdateHubNet: (next: HubNetConfig) => void
+  onEditHubNetSuffix: (current: HubNetConfig) => void
 }) {
   const s = overview?.stats
   const h = overview?.hub
   const providers = h?.auth_providers
+  const hubnet: HubNetConfig = h?.hubnet ?? {
+    enabled: false,
+    domain_suffix: 'mora',
+    allow_self_claim_domain: true,
+  }
 
   const metrics = [
     {
@@ -204,6 +220,62 @@ export function OverviewPanel({
             </div>
           </dl>
         </div>
+      </div>
+
+      {/* HubNet (Global Private Network) Card */}
+      <div className="rounded-2xl border border-line bg-elevated p-5 shadow-[var(--shadow-card)]">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Network className="size-4 text-brand" />
+            <h2 className="text-sm font-semibold text-fg">全局私网（HubNet）与私网泛域名</h2>
+            <Badge tone={hubnet.enabled ? 'jade' : 'neutral'} dot={hubnet.enabled ? 'on' : 'off'}>
+              {hubnet.enabled ? '已开启' : '未开启'}
+            </Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onEditHubNetSuffix(hubnet)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-line bg-subtle px-3 text-xs font-medium text-fg hover:border-line-strong"
+            >
+              <span>修改私网后缀（.{hubnet.domain_suffix}）</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateHubNet({
+                  ...hubnet,
+                  allow_self_claim_domain: !hubnet.allow_self_claim_domain,
+                })
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-line bg-subtle px-3 text-xs font-medium text-fg hover:border-line-strong"
+            >
+              <span>
+                设备自助申域名：{hubnet.allow_self_claim_domain ? '允许' : '仅管理员'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateHubNet({
+                  ...hubnet,
+                  enabled: !hubnet.enabled,
+                })
+              }
+              className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-colors ${
+                hubnet.enabled
+                  ? 'border border-amber-500/30 bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300'
+                  : 'bg-brand text-white hover:opacity-95'
+              }`}
+            >
+              <span>{hubnet.enabled ? '关闭全局私网' : '开启全局私网'}</span>
+            </button>
+          </div>
+        </div>
+        <p className="mt-2 text-xs text-fg-secondary">
+          开启后，本 Hub 下所有入网设备组成统一全局私网（设备即 IP，仅开放 L3 网络层穿透，严禁跨账号访问工作台、远程桌控与个人跳板）。
+          设备申请的唯一域名支持真泛解析：全局私网 <code className="font-mono">*.&lt;设备&gt;.{hubnet.domain_suffix}</code>，个人私网（同账号） <code className="font-mono">*.&lt;设备&gt;.astmora</code>。
+        </p>
       </div>
     </div>
   )

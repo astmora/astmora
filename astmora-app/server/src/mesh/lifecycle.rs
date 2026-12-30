@@ -51,7 +51,12 @@ impl MeshManager {
     }
 
 
-    pub(super) fn build_status_view(guard: &MeshInner, tun: TunStatusSnapshot) -> MeshStatusView {
+    pub(super) fn build_status_view(
+        guard: &MeshInner,
+        tun: TunStatusSnapshot,
+        hubnet: astmora_mesh::HubNetConfig,
+        hubnet_allow_inbound: bool,
+    ) -> MeshStatusView {
         let active_tunnels = guard
             .tunnels
             .iter()
@@ -88,6 +93,9 @@ impl MeshManager {
             status: guard.status.clone(),
             relay_url: guard.relay_url.clone(),
             mesh_ip: guard.mesh_ip.clone(),
+            mesh_domain: guard.mesh_domain.clone(),
+            hubnet,
+            hubnet_allow_inbound,
             web_remote_url: (!guard.persisted.hub_url.trim().is_empty()).then(|| {
                 format!(
                     "{}/remote",
@@ -422,7 +430,7 @@ impl MeshManager {
         hub_url: Url,
         session_token: Option<String>,
         access_key: Option<String>,
-        identity: DeviceKeypair,
+        mut identity: DeviceKeypair,
         mut capabilities: DeviceCapabilitiesDto,
         allow_device_key_reconnect: bool,
         is_legacy_migration: bool,
@@ -447,11 +455,12 @@ impl MeshManager {
             capabilities: capabilities.clone(),
         };
 
-        let (prev_account_id, prev_account_handle) = {
+        let (prev_account_id, prev_account_handle, pending_name_sync) = {
             let guard = self.inner.lock().await;
             (
                 guard.persisted.account_id.clone(),
                 guard.persisted.account_handle.clone(),
+                guard.persisted.pending_name_sync,
             )
         };
 
@@ -520,8 +529,34 @@ impl MeshManager {
             (dev, None, handle)
         };
 
+        let mut synced_name_to_hub = false;
+        if pending_name_sync && dev.name.trim() != identity.name.trim() {
+            let patch = PatchDeviceRequest {
+                name: Some(identity.name.clone()),
+                capabilities: None,
+            };
+            match hub_client.patch_device(&dev.node_id, &patch).await {
+                Ok(_) => {
+                    synced_name_to_hub = true;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to sync pending local device name to Hub on boot");
+                }
+            }
+        } else if !pending_name_sync
+            && !dev.name.trim().is_empty()
+            && dev.name.trim() != identity.name.trim()
+        {
+            identity.name = dev.name.trim().chars().take(64).collect();
+            let _ = astmora_mesh::identity::save_device_keypair(
+                &astmora_mesh::identity::device_key_path(&self.home),
+                &identity,
+            );
+        }
+
         {
             let mut guard = self.inner.lock().await;
+            guard.identity.name = identity.name.clone();
             guard.persisted.account_id = Some(dev.account_id);
             if let Some(handle) = resolved_handle {
                 guard.persisted.account_handle = Some(handle);
@@ -529,6 +564,9 @@ impl MeshManager {
             guard.persisted.session_token = effective_session_token.clone();
             guard.persisted.anonymous = false;
             guard.persisted.enabled = true;
+            if pending_name_sync && (synced_name_to_hub || dev.name.trim() == identity.name.trim()) {
+                guard.persisted.pending_name_sync = false;
+            }
             guard.mesh_ip = dev.mesh_ip;
             self.save_persisted(&guard.persisted);
         }
@@ -668,6 +706,7 @@ impl MeshManager {
                         tun_started_early = true;
                     }
                 }
+                let _ = this.sync_hubnet_from_hub().await;
                 let _ = this.list_nodes().await;
                 let _ = this.network_status().await;
                 if should_auto_start_tun && !tun_started_early {
@@ -763,10 +802,12 @@ impl MeshManager {
                 .filter(|s| !s.is_empty())
             {
                 guard.identity.name = name.chars().take(64).collect();
+                guard.persisted.pending_name_sync = true;
                 let _ = astmora_mesh::identity::save_device_keypair(
                     &astmora_mesh::identity::device_key_path(&self.home),
                     &guard.identity,
                 );
+                self.save_persisted(&guard.persisted);
             }
             let hub = hub_url
                 .as_deref()
@@ -817,6 +858,7 @@ impl MeshManager {
                 tun_enabled_by_exit: prev.tun_enabled_by_exit,
                 tun_name: prev.tun_name.clone(),
                 last_mesh_ip: prev.last_mesh_ip.clone(),
+                pending_name_sync: prev.pending_name_sync,
             };
             self.save_persisted(&guard.persisted);
             prev
@@ -1084,6 +1126,7 @@ impl MeshManager {
             guard.status = "disabled".to_owned();
             guard.relay_url = None;
             guard.mesh_ip = None;
+            guard.mesh_domain = None;
             guard.tun_last_error = None;
             guard.tun_exit_last_error = None;
             guard.last_error = None;

@@ -29,6 +29,114 @@ pub const DEFAULT_NODE_QUIC_PORT: u16 = 16880;
 pub const DEFAULT_RELAY_PORT: u16 = 16881;
 pub const DEFAULT_RELAY_QUIC_PORT: u16 = 16882;
 pub const HEADER_FILE_META: &str = "x-astmora-file-meta";
+pub const HEADER_PACKAGE_META: &str = "x-astmora-package-meta";
+
+/// Default private DNS suffix for Personal Mesh (same-account / same-Mesh-group devices).
+pub const DEFAULT_PERSONAL_MESH_DOMAIN_SUFFIX: &str = "astmora";
+/// Default private DNS suffix for HubNet (Hub-wide unified private network).
+pub const DEFAULT_HUBNET_DOMAIN_SUFFIX: &str = "mora";
+
+/// Reserved or hazardous TLDs that must not be configured as the HubNet private DNS suffix
+/// (`.local` collides with mDNS/Avahi, `.astmora` is reserved for Personal Mesh, `.dev`/`.app`
+/// enforce browser HSTS, and common public TLDs would hijack internet traffic).
+pub const FORBIDDEN_HUBNET_SUFFIXES: &[&str] = &[
+    "astmora", "local", "localhost", "dev", "app", "com", "net", "org", "io", "ai", "cn", "gov",
+    "edu", "mil", "int", "arpa",
+];
+
+fn default_hubnet_domain_suffix() -> String {
+    DEFAULT_HUBNET_DOMAIN_SUFFIX.to_owned()
+}
+
+fn default_hubnet_allow_self_claim() -> bool {
+    true
+}
+
+/// Validates and normalizes a single-label private DNS suffix for HubNet (e.g. `"mora"`, `"mesh"`,
+/// `"internal"`, `"lan"`).
+pub fn validate_hubnet_domain_suffix(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().trim_matches('.').to_ascii_lowercase();
+    if clean.len() < 2 || clean.len() > 32 {
+        return Err("全局私网域名后缀长度必须为 2~32 个字符".to_owned());
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("全局私网域名后缀只能包含小写字母、数字和连字符 '-'（不能包含 '.'）".to_owned());
+    }
+    if clean.starts_with('-') || clean.ends_with('-') {
+        return Err("全局私网域名后缀不能以 '-' 开头或结尾".to_owned());
+    }
+    if clean.starts_with("xn--") {
+        return Err("全局私网域名后缀不能使用 Punycode 前缀 'xn--'".to_owned());
+    }
+    if FORBIDDEN_HUBNET_SUFFIXES.contains(&clean.as_str()) {
+        return Err(format!(
+            "后缀 '.{clean}' 为保留或公网冲突后缀，请改用如 'mora'、'mesh'、'internal' 或 'lan'"
+        ));
+    }
+    Ok(clean)
+}
+
+/// Extracts the device label from an exact or wildcard private domain query:
+/// - `("las-test.mora", "mora")` -> `Some("las-test")`
+/// - `("api.las-test.mora", "mora")` -> `Some("las-test")`
+/// - `("a.b.las-test.mora", "mora")` -> `Some("las-test")`
+/// - `("mora", "mora")` / `(".las-test.mora", "mora")` -> `None`
+///
+/// Both `qname_lc` and `suffix_lc` should be lowercase with no trailing dot.
+pub fn extract_wildcard_device_label<'a>(qname_lc: &'a str, suffix_lc: &str) -> Option<&'a str> {
+    let qname = qname_lc.trim_end_matches('.');
+    let suffix = suffix_lc.trim_matches('.');
+    if suffix.is_empty() || qname.len() <= suffix.len() + 1 {
+        return None;
+    }
+    let split_at = qname.len() - suffix.len() - 1;
+    if qname.as_bytes()[split_at] != b'.' || &qname[split_at + 1..] != suffix {
+        return None;
+    }
+    let prefix = &qname[..split_at];
+    if prefix.is_empty() || prefix.split('.').any(|seg| seg.is_empty()) {
+        return None;
+    }
+    prefix.rsplit('.').next().filter(|s| !s.is_empty())
+}
+
+/// Hub-managed global private network (`HubNet`) configuration persisted in `hub_settings`.
+///
+/// When `enabled` is true, every unrevoked device enrolled on this Hub lives on the same L3
+/// private network (`10.123.x.y`), may claim a globally unique private domain
+/// (`<slug>.<domain_suffix>` + wildcard `*.<slug>.<domain_suffix>`), and communicates peer-to-peer
+/// strictly at L3 (`ALPN_TUN`) without granting Personal Mesh Workbench/Control/Jump privileges.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubNetConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_hubnet_domain_suffix")]
+    pub domain_suffix: String,
+    #[serde(default = "default_hubnet_allow_self_claim")]
+    pub allow_self_claim_domain: bool,
+}
+
+impl Default for HubNetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            domain_suffix: default_hubnet_domain_suffix(),
+            allow_self_claim_domain: default_hubnet_allow_self_claim(),
+        }
+    }
+}
+
+/// Returns `true` if the device advertises willingness to accept unsolicited cross-account HubNet
+/// inbound L3 (`ALPN_TUN`) connections.
+pub fn capabilities_hubnet_allow_inbound(caps: &DeviceCapabilitiesDto) -> bool {
+    caps.extra
+        .get("hubnet_allow_inbound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
 
 /// Virtual Mesh IPv4 CIDR managed by `astmora-hub` (`10.123.45.0/24`, RFC 1918 private).
 pub const ASTMORA_MESH_VIRTUAL_NET_CIDR: &str = "10.123.45.0/24";
@@ -290,6 +398,9 @@ pub struct HubInfoResponse {
     /// Public Web Remote Control entry page URL served by this Hub (e.g. `https://hub.example.com/remote`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_remote_url: Option<String>,
+    /// Hub-managed global private network (`HubNet`) configuration (disabled by default on SaaS).
+    #[serde(default)]
+    pub hubnet: HubNetConfig,
 }
 
 // ============================================================================
@@ -873,6 +984,8 @@ pub struct DeviceView {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_domain: Option<String>,
     #[serde(default)]
     pub legacy_device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -904,9 +1017,17 @@ pub enum PeerRelation {
 pub struct NodeSummary {
     pub node_id: String,
     pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_avatar_url: Option<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_domain: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_addrs: Vec<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -969,6 +1090,220 @@ pub struct SetDeviceMeshIpRequest {
     pub mesh_ip: String,
     #[serde(default)]
     pub swap: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SetDeviceMeshDomainRequest {
+    /// Desired globally unique private domain slug (e.g. `"las-test"` -> `las-test.mora` &
+    /// `*.las-test.mora`). Pass `None` or empty string to release the current domain.
+    #[serde(default)]
+    pub mesh_domain: Option<String>,
+}
+
+/// On-demand HubNet peer resolution response returned by `GET /api/v1/hubnet/resolve`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubNetResolveResponse {
+    pub node_id: String,
+    pub name: String,
+    pub mesh_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_avatar_url: Option<String>,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub hubnet_allow_inbound: bool,
+}
+
+/// Online app listing hosted on a member's own device and published to the HubNet Market
+/// (subject to Hub admin review before appearing publicly to all HubNet users).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubMarketAppView {
+    pub id: String,
+    pub plugin_id: String,
+    pub owner_account_id: String,
+    pub owner_handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar_url: Option<String>,
+    pub host_node_id: String,
+    pub host_device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_mesh_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_mesh_ip: Option<String>,
+    #[serde(default)]
+    pub host_online: bool,
+    #[serde(default)]
+    pub host_hubnet_allow_inbound: bool,
+    pub subdomain: String,
+    #[serde(default = "default_hub_market_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_url: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// `"open"` | `"passcode"` | `"allowlist"`
+    #[serde(default)]
+    pub access_mode: String,
+    /// `"member"` | `"viewer"`
+    #[serde(default)]
+    pub default_role: String,
+    /// Admin-only review test account / passcode (stripped for non-admin non-owner viewers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_account: Option<String>,
+    /// Admin-only review instructions / testing notes (stripped for non-admin non-owner viewers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_instructions: Option<String>,
+    /// `"pending"` | `"approved"` | `"rejected"` | `"suspended"`
+    pub review_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_hub_market_port() -> u16 {
+    80
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitHubMarketAppRequest {
+    pub plugin_id: String,
+    pub subdomain: String,
+    #[serde(default = "default_hub_market_port")]
+    pub port: u16,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub access_mode: String,
+    #[serde(default)]
+    pub default_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_instructions: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReviewHubMarketAppRequest {
+    /// `"approved"` | `"rejected"` | `"suspended"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubMarketAppsResponse {
+    pub apps: Vec<HubMarketAppView>,
+    #[serde(default)]
+    pub hubnet: HubNetConfig,
+}
+
+/// Authoritative permission summary extracted server-side from a local app package's `APP.yaml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubStorePackagePermissions {
+    #[serde(default)]
+    pub network_domains: Vec<String>,
+    #[serde(default)]
+    pub filesystem_write: bool,
+    #[serde(default)]
+    pub exec_scripts: bool,
+    #[serde(default)]
+    pub credential_kinds: Vec<String>,
+    #[serde(default)]
+    pub bridge_scopes: Vec<String>,
+}
+
+/// Optional upload metadata encoded in `HEADER_PACKAGE_META` when uploading a `.tar.gz` app bundle.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UploadHubStorePackageMeta {
+    #[serde(default)]
+    pub changelog: String,
+}
+
+/// Local installable app package submitted to Hub App Store (`.tar.gz` bundle with `APP.yaml`),
+/// reviewed by Hub administrators, and downloadable by users to run locally on their own machine.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubStorePackageView {
+    pub id: String,
+    pub app_id: String,
+    pub version: String,
+    pub owner_account_id: String,
+    pub owner_handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_node_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub runtime_kind: String,
+    #[serde(default)]
+    pub has_native_ui: bool,
+    #[serde(default)]
+    pub permissions: HubStorePackagePermissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_core_version: Option<String>,
+    pub package_sha256: String,
+    pub package_size_bytes: i64,
+    #[serde(default)]
+    pub changelog: String,
+    /// `"pending"` | `"approved"` | `"rejected"` | `"suspended"`
+    pub review_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HubStorePackagesResponse {
+    pub packages: Vec<HubStorePackageView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReviewHubStorePackageRequest {
+    /// `"approved"` | `"rejected"` | `"suspended"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2795,5 +3130,41 @@ mod tests {
         verify_artifact_digest(&issuer_sk.public(), "astmora-app-store", "astmora-pm@1.0.0", "DEADBEEF", &sig).unwrap();
         assert!(verify_artifact_digest(&issuer_sk.public(), "astmora-app-store", "astmora-pm@1.0.1", "deadbeef", &sig).is_err());
         assert!(verify_artifact_digest(&other_sk.public(), "astmora-app-store", "astmora-pm@1.0.0", "deadbeef", &sig).is_err());
+    }
+
+    #[test]
+    fn hubnet_suffix_validation_and_wildcard_label_extraction() {
+        assert_eq!(validate_hubnet_domain_suffix("mora").unwrap(), "mora");
+        assert_eq!(validate_hubnet_domain_suffix(" .Mesh. ").unwrap(), "mesh");
+        assert_eq!(validate_hubnet_domain_suffix("internal").unwrap(), "internal");
+        assert!(validate_hubnet_domain_suffix("astmora").is_err());
+        assert!(validate_hubnet_domain_suffix("local").is_err());
+        assert!(validate_hubnet_domain_suffix("dev").is_err());
+        assert!(validate_hubnet_domain_suffix("app").is_err());
+        assert!(validate_hubnet_domain_suffix("com").is_err());
+        assert!(validate_hubnet_domain_suffix("a.b").is_err());
+        assert!(validate_hubnet_domain_suffix("xn--test").is_err());
+        assert!(validate_hubnet_domain_suffix("a").is_err());
+
+        assert_eq!(
+            extract_wildcard_device_label("las-test.mora", "mora"),
+            Some("las-test")
+        );
+        assert_eq!(
+            extract_wildcard_device_label("api.las-test.mora", "mora"),
+            Some("las-test")
+        );
+        assert_eq!(
+            extract_wildcard_device_label("a.b.las-test.mora.", "mora"),
+            Some("las-test")
+        );
+        assert_eq!(extract_wildcard_device_label("mora", "mora"), None);
+        assert_eq!(extract_wildcard_device_label(".las-test.mora", "mora"), None);
+        assert_eq!(extract_wildcard_device_label("api..las-test.mora", "mora"), None);
+        assert_eq!(extract_wildcard_device_label("las-test.astmora", "mora"), None);
+        assert_eq!(
+            extract_wildcard_device_label("grafana.home-server.astmora", "astmora"),
+            Some("home-server")
+        );
     }
 }

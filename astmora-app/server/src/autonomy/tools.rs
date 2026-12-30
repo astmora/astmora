@@ -92,9 +92,7 @@ impl ToolProvider for AutonomyToolProvider {
             "hub_companion" => {
                 Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_ACTION | HubToolScope::OPS_BRAIN)
             }
-            "hub_queue" => {
-                Some(HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER)
-            }
+            "hub_queue" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
             "hub_evolve" | "hub_fitness" => Some(HubToolScope::OPS_BRAIN),
             "queue_suggest_long_term" => Some(HubToolScope::NONE),
             _ => None,
@@ -799,11 +797,14 @@ impl AutonomyToolProvider {
                 }))
             }
             "authorize" => {
-                if ctx.session_id != astmora_core::domain::MAIN_SESSION_ID
-                    || ctx.session_kind != SessionKind::Main
-                {
+                let allowed_principal = (ctx.session_id == astmora_core::domain::MAIN_SESSION_ID
+                    && ctx.session_kind == SessionKind::Main)
+                    || ((ctx.session_id == astmora_core::domain::BRAIN_OPS_SESSION_ID
+                        || astmora_core::domain::is_live_branch_session_id(&ctx.session_id))
+                        && ctx.session_kind == SessionKind::Background);
+                if !allowed_principal {
                     return ToolExecutionOutput::err(
-                        "hub_companion(action=\"authorize\") is restricted to intelligence-hub main session",
+                        "hub_companion(action=\"authorize\") is restricted to intelligence-hub main or brain-ops session",
                     );
                 }
                 let job_id = args
@@ -865,11 +866,14 @@ impl AutonomyToolProvider {
                 }
             }
             "approve_evolution_proposal" => {
-                if ctx.session_id != astmora_core::domain::MAIN_SESSION_ID
-                    || ctx.session_kind != SessionKind::Main
-                {
+                let allowed_principal = (ctx.session_id == astmora_core::domain::MAIN_SESSION_ID
+                    && ctx.session_kind == SessionKind::Main)
+                    || ((ctx.session_id == astmora_core::domain::BRAIN_OPS_SESSION_ID
+                        || astmora_core::domain::is_live_branch_session_id(&ctx.session_id))
+                        && ctx.session_kind == SessionKind::Background);
+                if !allowed_principal {
                     return ToolExecutionOutput::err(
-                        "hub_companion(action=\"approve_evolution_proposal\") is restricted to intelligence-hub main session",
+                        "hub_companion(action=\"approve_evolution_proposal\") is restricted to intelligence-hub main or brain-ops session",
                     );
                 }
                 let proposal_id = args
@@ -984,33 +988,27 @@ impl AutonomyToolProvider {
 fn def_hub_companion() -> ToolDefinition {
     ToolDefinition {
         name: "hub_companion".into(),
-        description: "Shaniu (傻妞) companion toolkit for intelligence-hub: fetch real-time live weather (`weather`), read/update warm companion memory (`memory_read`, `memory_update`), save/list/authorize boss-approval job proposals (`propose`, `list_proposals`, `authorize`), and review/approve/dismiss back-brain construction proposals (`list_evolution_proposals`, `approve_evolution_proposal`, `dismiss_evolution_proposal`).".into(),
+        description: "Companion toolkit: live weather, COMPANION_MEMORY read/update, owner job proposals (`propose`/`list_proposals`/`authorize`), and back-brain evolution proposals (`list/approve/dismiss_evolution_proposal`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "weather",
-                        "memory_read",
-                        "memory_update",
-                        "propose",
-                        "list_proposals",
-                        "authorize",
-                        "list_evolution_proposals",
-                        "approve_evolution_proposal",
-                        "dismiss_evolution_proposal"
+                        "weather", "memory_read", "memory_update",
+                        "propose", "list_proposals", "authorize",
+                        "list_evolution_proposals", "approve_evolution_proposal", "dismiss_evolution_proposal"
                     ]
                 },
-                "city": { "type": "string", "description": "City name for weather (defaults to boss's city in COMPANION_MEMORY.md, e.g. 深圳)" },
-                "note": { "type": "string", "description": "Short dated note to append into COMPANION_MEMORY.md or owner decision note for proposal approval/dismissal" },
-                "content": { "type": "string", "description": "Full updated markdown content for COMPANION_MEMORY.md" },
-                "job_id": { "type": "string", "description": "Proposal job_id to authorize for immediate execution" },
-                "proposal_id": { "type": "string", "description": "Back-brain evolution proposal ID (`prop-...`) to approve or dismiss" },
-                "status": { "type": "string", "description": "Optional status filter for `list_evolution_proposals` (pending|approved|dismissed|deferred|all)" },
-                "defer": { "type": "boolean", "description": "When true on `dismiss_evolution_proposal`, marks status `deferred` instead of `dismissed`" },
+                "city": { "type": "string" },
+                "note": { "type": "string" },
+                "content": { "type": "string" },
+                "job_id": { "type": "string" },
+                "proposal_id": { "type": "string" },
+                "status": { "type": "string" },
+                "defer": { "type": "boolean" },
                 "limit": { "type": "integer" },
-                "agent_id": { "type": "string", "description": "Target specialist agent_id for `propose`" },
+                "agent_id": { "type": "string" },
                 "title": { "type": "string" },
                 "prompt": { "type": "string" },
                 "priority": { "type": "integer" },
@@ -1026,14 +1024,11 @@ fn def_hub_companion() -> ToolDefinition {
 fn def_hub_queue() -> ToolDefinition {
     ToolDefinition {
         name: "hub_queue".into(),
-        description: "Manage the unified 3-lane agent job queues (immediate | scheduled | long_term): enqueue (auto-fills work_dir from target agent workspace/owned_projects and boosts main-originated tasks to priority >= 75; verify_spec when non-empty must set valid `type`: shell_cmd|http_check|file_exists|peer_verify|all|none), list, get, stats, promote (long_term -> immediate/scheduled), requeue_with_hint (L2 self-heal suspended jobs), reprioritize, or cancel.".into(),
+        description: "Manage 3-lane agent job queues (`immediate`|`scheduled`|`long_term`): enqueue/list/get/stats/promote/requeue_with_hint/reprioritize/cancel. `verify_spec` must be tagged enum with `type`: shell_cmd|http_check|file_exists|peer_verify|all|none.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["stats", "list", "get", "enqueue", "promote", "requeue_with_hint", "reprioritize", "cancel"]
-                },
+                "action": { "type": "string", "enum": ["stats", "list", "get", "enqueue", "promote", "requeue_with_hint", "reprioritize", "cancel"] },
                 "job_id": { "type": "string" },
                 "agent_id": { "type": "string" },
                 "lane": { "type": "string", "enum": ["immediate", "scheduled", "long_term"] },
@@ -1043,13 +1038,13 @@ fn def_hub_queue() -> ToolDefinition {
                 "title": { "type": "string" },
                 "prompt": { "type": "string" },
                 "priority": { "type": "integer" },
-                "work_dir": { "type": "string", "description": "Working directory for execution & verification; auto-resolved from target agent workspace/owned_projects when omitted." },
+                "work_dir": { "type": "string" },
                 "concurrency_key": { "type": "string" },
                 "dedup_key": { "type": "string" },
                 "run_at": { "type": "string" },
                 "delay_secs": { "type": "integer" },
                 "cron_expr": { "type": "string" },
-                "verify_spec": { "type": "object", "description": "Optional verifier JSON object (`{\"type\":\"shell_cmd\",\"cmd\":\"...\"}` | `http_check` | `file_exists` | `peer_verify` | `all` | `none`); validated on enqueue/promote." },
+                "verify_spec": { "type": "object", "description": "Tagged enum `{type: shell_cmd|http_check|file_exists|peer_verify|all|none, ...}`." },
                 "ops_hint": { "type": "string" },
                 "model_override": { "type": "string" },
                 "reset_attempts": { "type": "boolean" },

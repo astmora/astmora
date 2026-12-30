@@ -1891,9 +1891,17 @@ impl RuntimeHook for ExperienceRuntimeHook {
         "astmora-library-experience-recall"
     }
 
-    fn extra_system_prompt(&self, _agent: &AgentConfig, kind: SessionKind) -> Option<String> {
+    fn extra_system_prompt(&self, agent: &AgentConfig, kind: SessionKind) -> Option<String> {
         if kind != SessionKind::Main {
             return None;
+        }
+        if agent.is_hub {
+            return Some(
+                "## 记忆与经验协作分工\n\
+                 - `memory_write`: 长期用户偏好、项目事实、架构决策与规则（Core Memory）。\n\
+                 - 若前置召回 `<kb-hints>` 中出现 `doc:exp_*` / `doc:sop-*` 且附带路径（`_ai/experiences/...`），可直接用 `read` 查看原文，或直接调用 `kb_read_section` / `kb_search` / `experience_recall` 检索。"
+                    .to_owned(),
+            );
         }
         Some(
             "## 记忆与经验协作分工\n\
@@ -2137,9 +2145,11 @@ impl ToolProvider for ExperienceToolProvider {
     fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
         use astmora_core::runtime::HubToolScope;
         match name {
-            "experience_recall" => {
-                Some(HubToolScope::OPS_BRAIN | HubToolScope::FORK_RESEARCH | HubToolScope::FORK_GENERAL)
-            }
+            "experience_recall" => Some(
+                HubToolScope::OPS_BRAIN
+                    | HubToolScope::FORK_RESEARCH
+                    | HubToolScope::FORK_GENERAL,
+            ),
             "experience_write" => Some(HubToolScope::OPS_BRAIN | HubToolScope::FORK_GENERAL),
             _ => None,
         }

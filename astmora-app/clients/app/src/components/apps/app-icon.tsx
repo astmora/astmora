@@ -22,6 +22,8 @@ import {
   MessageSquare,
   MonitorSmartphone,
   Music,
+  Newspaper,
+  Radar,
   Send,
   Server,
   Shield,
@@ -74,6 +76,8 @@ export const LUCIDE_ICON_MAP: Record<string, LucideIcon> = {
   briefcase: Briefcase,
   flame: Flame,
   zap: Zap,
+  newspaper: Newspaper,
+  radar: Radar,
 }
 
 export const PICKABLE_LUCIDE_ICONS: Array<{ id: string; label: string }> = [
@@ -99,6 +103,8 @@ export const PICKABLE_LUCIDE_ICONS: Array<{ id: string; label: string }> = [
   { id: 'monitor-smartphone', label: '设备' },
   { id: 'star', label: '收藏' },
   { id: 'zap', label: '效率' },
+  { id: 'newspaper', label: '资讯' },
+  { id: 'radar', label: '雷达' },
 ]
 
 function fallbackAccent(seed: string): string {

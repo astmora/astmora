@@ -397,6 +397,7 @@ fn peer_ctx_to_auth_info(ctx: &MeshPeerContext) -> PeerAuthInfo {
         is_same_mesh_group: ctx.is_same_mesh_group,
         is_control_ticket_pending: false,
         is_group_voice_pending: false,
+        is_hubnet_pending: false,
         scopes: ctx.scopes.clone(),
     }
 }

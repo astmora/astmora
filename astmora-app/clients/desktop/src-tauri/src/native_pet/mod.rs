@@ -270,7 +270,8 @@ use live_client::{
 use overlay_draw::{draw_live_overlays, ActiveOverlay, AiOperatorState};
 use robot_sfx::{RobotSfxKind, RobotSfxPlayer};
 use robot_draw::{
-    build_robot_input_region_ex, draw_astmora_robot, RobotHit, RobotLayout, RobotMood,
+    build_robot_input_region_ex, build_robot_input_region_tight, draw_astmora_robot, RobotHit,
+    RobotLayout, RobotMood,
     RobotRenderState, CAPSULE_BOTTOM_CLEARANCE, INPUT_BAR_EDGE_PAD, INPUT_BAR_W, ROBOT_CANVAS_H,
     ROBOT_CANVAS_W, ROBOT_COL_W, WING_EDGE_PAD, WING_SHIFT_X, WING_W,
 };
@@ -841,7 +842,7 @@ fn move_pet_to_monitor(
     }
 
     sync_whisper_alignment(state, refs);
-    state.last_input_shape = (!state.dock_on_left, false, false, false, false, false);
+    state.last_input_shape = (!state.dock_on_left, false, false, -1, false, false);
     sync_input_shape_if_needed(state, refs);
     let mon_name = mon
         .model()
@@ -928,6 +929,9 @@ struct PetUiState {
     pending_confirms: Vec<ConfirmRequest>,
     reaction: Option<(ReactionKind, Option<Instant>)>,
     whisper_until: Option<Instant>,
+    whisper_hovered: bool,
+    whisper_drag_start: Option<(f64, f64)>,
+    whisper_drag_swiped: bool,
     phase: f64,
     gaze_x: f64,
     gaze_y: f64,
@@ -970,7 +974,7 @@ struct PetUiState {
     chat_turns: Vec<(bool, String, Option<PathBuf>)>,
     streaming_reply: String,
     last_user_subtitle: String,
-    last_input_shape: (bool, bool, bool, bool, bool, bool),
+    last_input_shape: (bool, bool, bool, i32, bool, bool),
 }
 
 impl PetUiState {
@@ -1039,17 +1043,36 @@ fn sync_input_shape_if_needed(state: &mut PetUiState, refs: &UiRefs) {
         || state.chat_expanded
         || has_attachment
         || voice_active;
+    let bubble_height = if (state.bubble_visible || has_attachment) && !state.chat_expanded {
+        let whisper_h = if state.bubble_visible && refs.whisper_box.is_visible() {
+            let alloc = refs.whisper_box.allocated_height();
+            let pref = refs.whisper_box.preferred_height().1;
+            if alloc > 16 { alloc } else { pref.max(64) }
+        } else {
+            0
+        };
+        let attach_h = if has_attachment && refs.attachment_bar.is_visible() {
+            refs.attachment_bar.allocated_height().max(64)
+        } else {
+            0
+        };
+        let gap = if whisper_h > 0 && attach_h > 0 { 8 } else { 0 };
+        let total = (whisper_h + attach_h + gap + 6).clamp(56, 220);
+        ((total + 3) / 4) * 4
+    } else {
+        0
+    };
     let next = (
         state.dock_on_left,
         dock_active,
         state.menu_open,
-        (state.bubble_visible || has_attachment) && !state.chat_expanded,
+        bubble_height,
         state.keyboard_mode || has_attachment,
         state.chat_expanded,
     );
     if next != state.last_input_shape {
         state.last_input_shape = next;
-        let region = build_robot_input_region_ex(
+        let region = build_robot_input_region_tight(
             PET_W, PET_H, next.0, next.1, next.2, next.3, next.4, next.5,
         );
         refs.pet_win.input_shape_combine_region(Some(&region));
@@ -1622,11 +1645,11 @@ fn set_whisper_styled(
             refs.whisper_user_lbl.set_text(user_line);
         }
         let hint = if state.pending_screenshot_path.is_some() {
-            "轻点发给 AI 工作台 ↗"
+            "轻点发给 AI 工作台 ↗ · 左右滑收起"
         } else if state.pending_notice_open {
-            "轻点打开工作台查看 ↗"
+            "轻点打开工作台查看 ↗ · 左右滑收起"
         } else if !state.chat_turns.is_empty() || !state.streaming_reply.is_empty() {
-            "轻点展开完整对话 ↗"
+            "轻点展开完整对话 ↗ · 左右滑收起"
         } else {
             ""
         };
@@ -2042,7 +2065,7 @@ fn show_controller(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
     }
     {
         let mut s = state.borrow_mut();
-        s.last_input_shape = (!s.dock_on_left, true, true, !show_whisper, false, false);
+        s.last_input_shape = (!s.dock_on_left, true, true, -1, false, false);
         sync_input_shape_if_needed(&mut s, refs);
     }
     refs.drawing.queue_draw();
@@ -2152,9 +2175,18 @@ fn build_controller_inner(
     pet_overlay.add(&drawing);
     pet_overlay.show();
 
-    // Clickable Above-Capsule Speech Card (aligned flush above the single-row capsule!)
+    // Clickable & Swipeable Above-Capsule Speech Card (aligned flush above the single-row capsule!)
     let whisper_box = EventBox::new();
     whisper_box.set_visible_window(false);
+    whisper_box.add_events(
+        EventMask::BUTTON_PRESS_MASK
+            | EventMask::BUTTON_RELEASE_MASK
+            | EventMask::POINTER_MOTION_MASK
+            | EventMask::SCROLL_MASK
+            | EventMask::SMOOTH_SCROLL_MASK
+            | EventMask::ENTER_NOTIFY_MASK
+            | EventMask::LEAVE_NOTIFY_MASK,
+    );
     whisper_box.set_halign(Align::End);
     whisper_box.set_valign(Align::End);
     whisper_box.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
@@ -2413,6 +2445,9 @@ fn build_controller_inner(
         pending_confirms: Vec::new(),
         reaction: None,
         whisper_until: None,
+        whisper_hovered: false,
+        whisper_drag_start: None,
+        whisper_drag_swiped: false,
         phase: 0.0,
         gaze_x: 0.0,
         gaze_y: 0.0,
@@ -2460,7 +2495,7 @@ fn build_controller_inner(
         chat_turns: Vec::new(),
         streaming_reply: String::new(),
         last_user_subtitle: String::new(),
-        last_input_shape: (true, false, false, false, false, false),
+        last_input_shape: (true, false, false, 0, false, false),
     }));
 
     let refs = Rc::new(UiRefs {
@@ -2560,7 +2595,79 @@ fn build_controller_inner(
         });
     }
 
-    // Clicking the floating subtitle/reply card opens contextual action or expands conversation drawer
+    // Clicking or swiping left/right on the floating subtitle/reply card (hover pauses auto-dismiss!)
+    {
+        let st = state.clone();
+        whisper_box.connect_enter_notify_event(move |_, _| {
+            st.borrow_mut().whisper_hovered = true;
+            Propagation::Proceed
+        });
+    }
+    {
+        let st = state.clone();
+        whisper_box.connect_leave_notify_event(move |_, ev| {
+            if ev.detail() != NotifyType::Inferior {
+                st.borrow_mut().whisper_hovered = false;
+            }
+            Propagation::Proceed
+        });
+    }
+    {
+        let st = state.clone();
+        whisper_box.connect_button_press_event(move |_, ev| {
+            if ev.button() != 1 {
+                return Propagation::Proceed;
+            }
+            let mut s = st.borrow_mut();
+            s.whisper_drag_start = Some(ev.root());
+            s.whisper_drag_swiped = false;
+            Propagation::Stop
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        whisper_box.connect_motion_notify_event(move |_, ev| {
+            let mut s = st.borrow_mut();
+            let Some((sx, sy)) = s.whisper_drag_start else {
+                return Propagation::Proceed;
+            };
+            let (rx, ry) = ev.root();
+            let dx = rx - sx;
+            let dy = ry - sy;
+            if dx.abs() >= 48.0 && dx.abs() >= dy.abs() * 1.1 {
+                s.whisper_drag_start = None;
+                s.whisper_drag_swiped = true;
+                s.whisper_hovered = false;
+                s.pending_notice_open = false;
+                set_whisper_text(&mut s, &rf, "", 0);
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        whisper_box.connect_scroll_event(move |_, ev| {
+            let swipe = match ev.direction() {
+                gdk::ScrollDirection::Left | gdk::ScrollDirection::Right => true,
+                gdk::ScrollDirection::Smooth => {
+                    let (dx, dy) = ev.delta();
+                    dx.abs() >= 0.45 && dx.abs() >= dy.abs() * 1.15
+                }
+                _ => false,
+            };
+            if swipe {
+                let mut s = st.borrow_mut();
+                s.whisper_hovered = false;
+                s.pending_notice_open = false;
+                set_whisper_text(&mut s, &rf, "", 0);
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+    }
     {
         let st = state.clone();
         let rf = refs.clone();
@@ -2569,6 +2676,25 @@ fn build_controller_inner(
                 return Propagation::Proceed;
             }
             let mut s = st.borrow_mut();
+            let start = s.whisper_drag_start.take();
+            if s.whisper_drag_swiped {
+                s.whisper_drag_swiped = false;
+                return Propagation::Stop;
+            }
+            if let Some((sx, sy)) = start {
+                let (rx, ry) = ev.root();
+                let dx = rx - sx;
+                let dy = ry - sy;
+                if dx.abs() >= 42.0 && dx.abs() >= dy.abs() {
+                    s.whisper_hovered = false;
+                    s.pending_notice_open = false;
+                    set_whisper_text(&mut s, &rf, "", 0);
+                    return Propagation::Stop;
+                }
+                if dx.abs() >= 10.0 {
+                    return Propagation::Stop;
+                }
+            }
             if s.pending_screenshot_path.is_some() {
                 send_pending_screenshot_to_workbench(&mut s, &rf);
             } else if !s.pending_confirms.is_empty() || s.pending_notice_open {
@@ -3304,10 +3430,16 @@ fn build_controller_inner(
                     }
                 }
                 if let Some(until) = s.whisper_until {
-                    if Instant::now() >= until {
+                    if s.whisper_hovered {
+                        // Pause auto-dismiss while reading with cursor hovered over the speech card
+                        s.whisper_until = Some(until + Duration::from_millis(35));
+                    } else if Instant::now() >= until {
                         s.whisper_until = None;
                         s.bubble_visible = false;
-                        s.pending_screenshot_path = None;
+                        s.whisper_hovered = false;
+                        if !rf.attachment_bar.is_visible() {
+                            s.pending_screenshot_path = None;
+                        }
                         rf.whisper_box.hide();
                     }
                 }

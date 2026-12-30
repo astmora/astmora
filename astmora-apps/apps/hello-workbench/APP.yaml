@@ -1,7 +1,7 @@
 schema_version: 1
 id: hello-workbench
 name: 灵感便签（原生零 iframe 示例）
-version: 1.1.0
+version: 1.2.0
 category: engineering
 tags:
 - example
@@ -16,7 +16,6 @@ description: 开发者入门示例
 ui:
   url: ''
   ui_module: ui/entry.mjs
-  html_entry: ui/index.html
   title: 灵感便签
   icon: sparkles
   open_mode: embed
@@ -58,7 +57,6 @@ contributes:
     title: 便签
     icon: sparkles
     ui_module: ui/panel.mjs
-    html_entry: ui/panel.html
     default_width: 380
     bridge_scopes:
     - storage

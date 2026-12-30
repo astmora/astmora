@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,7 +20,7 @@ use super::{
     error::{is_network_connect_text, is_quota_billing_text, is_router_error_text, transport_message, LlmError},
     oauth::{OpenAiOAuthEndpoints, OpenAiOAuthManager},
     protocol::{build_upstream_payload_with_format, SseDecoder},
-    store::LlmStore,
+    store::{is_vendor_auth_rejected_text, AutoModelHealthSnapshot, LlmStore},
     transport::{
         is_cancelled, is_retryable_http_body, llm_max_retries, llm_stream_retries, llm_timeout,
         parse_retry_after_secs, probe_gateway_reachable, retry_backoff_delay_with_jitter,
@@ -41,6 +42,7 @@ const UPSTREAM_MODEL_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 const PROVIDER_PROBE_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TRANSIENT_HTTP_BODY_RETRIES: usize = 3;
+const AUTO_MODEL_HARD_FAILURE_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProviderScanReport {
@@ -148,7 +150,7 @@ impl ProviderHealth {
 
     fn record_failure(&mut self) {
         self.consecutive_failures += 1;
-        if self.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD && self.opened_at.is_none() {
+        if self.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD && !self.is_open() {
             self.opened_at = Some(Utc::now());
         }
     }
@@ -164,6 +166,222 @@ impl ProviderHealth {
     }
 }
 
+/// Reserved virtual model ID enabling automatic model selection (JEV tier decision when
+/// System One is active + real-time health / quota-aware routing across enabled providers).
+pub const AUTO_MODEL_ID: &str = "auto";
+
+/// Complexity tier targeted by `model = "auto"` (either from System One / JEV or explicit
+/// `auto:<tier>` shorthand).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoModelTier {
+    Fast,
+    #[default]
+    Balanced,
+    Strong,
+}
+
+impl AutoModelTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Strong => "strong",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" | "flash" | "light" | "lite" | "mini" => Some(Self::Fast),
+            "balanced" | "standard" | "normal" | "default" | "medium" => Some(Self::Balanced),
+            "strong" | "heavy" | "pro" | "reasoning" | "flagship" | "deep" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+
+    fn distance(self, other: Self) -> u8 {
+        let idx = |t: Self| -> i8 {
+            match t {
+                Self::Fast => 0,
+                Self::Balanced => 1,
+                Self::Strong => 2,
+            }
+        };
+        idx(self).abs_diff(idx(other))
+    }
+}
+
+/// Parsed representation of `"auto"`, `"auto:<tier>"`, or `"auto:<source>:<tier>"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoModelSpec {
+    pub tier: AutoModelTier,
+    pub source: String,
+    pub explicit_tier: bool,
+}
+
+pub fn is_auto_model_id(raw: &str) -> bool {
+    parse_auto_model_spec(raw).is_some()
+}
+
+pub fn parse_auto_model_spec(raw: &str) -> Option<AutoModelSpec> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case(AUTO_MODEL_ID) {
+        return Some(AutoModelSpec {
+            tier: AutoModelTier::Balanced,
+            source: "health".to_owned(),
+            explicit_tier: false,
+        });
+    }
+    let rest = trimmed
+        .strip_prefix("auto:")
+        .or_else(|| trimmed.strip_prefix("AUTO:"))?;
+    let parts: Vec<&str> = rest
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [tier_str] => {
+            let tier = AutoModelTier::parse(tier_str)?;
+            Some(AutoModelSpec {
+                tier,
+                source: "explicit".to_owned(),
+                explicit_tier: true,
+            })
+        }
+        [src, tier_str] => {
+            let tier = AutoModelTier::parse(tier_str)?;
+            Some(AutoModelSpec {
+                tier,
+                source: (*src).to_ascii_lowercase(),
+                explicit_tier: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_auto_chat_eligible_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_auto_model_id(&lower) {
+        return false;
+    }
+    const EXCLUDED_KEYWORDS: &[&str] = &[
+        "embed",
+        "rerank",
+        "bge-",
+        "whisper",
+        "-asr",
+        "_asr",
+        "-tts",
+        "_tts",
+        "speech",
+        "transcri",
+        "seedream",
+        "seedance",
+        "dall-e",
+        "imagen",
+        "flux",
+        "midjourney",
+        "stable-diffusion",
+        "moderation",
+        "-legal",
+        "-image",
+        "gui-owl",
+        "ui-tars",
+        "omniparser",
+    ];
+    !EXCLUDED_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn is_official_provider_id(provider_id: &str) -> bool {
+    let lower = provider_id.trim().to_ascii_lowercase();
+    lower == "astmora-official" || lower.starts_with("astmora-official")
+}
+
+fn infer_route_model_tier(route: &ModelRoute, groups: &[ModelGroupConfig]) -> AutoModelTier {
+    if let Some(group) = find_group_of_model(groups, &route.model_id) {
+        let mut hay = format!("{} {}", group.id, group.name).to_ascii_lowercase();
+        for tag in &group.capability_tags {
+            hay.push(' ');
+            hay.push_str(&tag.to_ascii_lowercase());
+        }
+        if hay.contains("fast")
+            || hay.contains("flash")
+            || hay.contains("lite")
+            || hay.contains("mini")
+            || hay.contains("cheap")
+        {
+            return AutoModelTier::Fast;
+        }
+        if hay.contains("strong")
+            || hay.contains("flagship")
+            || hay.contains("reasoning")
+            || hay.contains("coding")
+            || hay.contains("heavy")
+            || hay.contains("pro")
+        {
+            return AutoModelTier::Strong;
+        }
+        if hay.contains("balanced") || hay.contains("standard") || hay.contains("general") {
+            return AutoModelTier::Balanced;
+        }
+    }
+
+    let leaf = route
+        .upstream_model
+        .trim()
+        .rsplit(['/', '~', ':'])
+        .next()
+        .unwrap_or(&route.model_id)
+        .to_ascii_lowercase();
+
+    // High-reasoning Grok build / flagship models (`grok-4.7-build-fast`, `grok-4.7`, `grok-build-*`)
+    // belong to the Strong tier even when their slug carries a `-fast` latency suffix.
+    if leaf.starts_with("grok-4.7")
+        || leaf.starts_with("grok-4.6")
+        || leaf.starts_with("grok-build")
+        || (leaf.starts_with("grok-") && leaf.contains("reasoning") && !leaf.contains("non-reasoning"))
+    {
+        return AutoModelTier::Strong;
+    }
+
+    if leaf.contains("flash")
+        || leaf.contains("turbo")
+        || leaf.contains("highspeed")
+        || leaf.contains("lite")
+        || leaf.contains("-mini")
+        || leaf.contains(".mini")
+        || leaf.contains("haiku")
+        || leaf.contains("nano")
+        || leaf.contains("-fast")
+        || leaf.contains("-small")
+        || leaf.ends_with("-free")
+    {
+        return AutoModelTier::Fast;
+    }
+
+    if leaf.starts_with("gpt-6")
+        || leaf.starts_with("gpt-5")
+        || leaf == "o1"
+        || leaf.starts_with("o1-")
+        || leaf == "o3"
+        || leaf.starts_with("o3-")
+        || leaf == "o4"
+        || leaf.starts_with("o4-")
+        || leaf.contains("opus")
+        || leaf.contains("sonnet")
+        || leaf.contains("reasoner")
+        || leaf.contains("deepseek-r1")
+        || leaf.contains("codex")
+        || leaf.contains("-pro")
+        || leaf.contains("-max")
+    {
+        return AutoModelTier::Strong;
+    }
+
+    AutoModelTier::Balanced
+}
+
 // ---------------------------------------------------------------------------
 // Task #81: model capability groups & same-group-first failover (pure helpers)
 // ---------------------------------------------------------------------------
@@ -176,6 +394,7 @@ pub struct GroupedCandidatePlan {
     pub candidates: Vec<ModelRoute>,
     pub group_of: HashMap<String, String>,
     pub primary_group_id: Option<String>,
+    pub auto_route_reason: Option<String>,
 }
 
 /// Find the first enabled group containing `model_id` as a member.
@@ -290,6 +509,7 @@ fn route_quota_billing_family(route: &ModelRoute) -> String {
         Vendor::Kimi => "kimi",
         Vendor::DeepSeek => "deepseek",
         Vendor::VolcArk => "volcark",
+        Vendor::Grok => "grok",
         Vendor::Anthropic => "anthropic",
         Vendor::OpenAi => {
             if leaf.contains("minimax") {
@@ -306,6 +526,12 @@ fn route_quota_billing_family(route: &ModelRoute) -> String {
                 "anthropic"
             } else if leaf.contains("gemini") {
                 "google"
+            } else if leaf.starts_with("grok") {
+                "grok"
+            } else if leaf.starts_with("hy") || leaf.contains("hunyuan") {
+                "hunyuan"
+            } else if leaf.starts_with("swe-") {
+                "swe"
             } else if leaf.starts_with("qwen") || leaf.starts_with("qwq") {
                 "qwen"
             } else if is_openai_family_leaf(&leaf) {
@@ -375,6 +601,14 @@ pub struct ApiLlmClient {
     http: reqwest::Client,
     oauth: OpenAiOAuthManager,
     health: ArcSwap<HashMap<String, ProviderHealth>>,
+    auto_hard_failed: std::sync::Mutex<HashMap<String, Instant>>,
+    auto_failed_families: std::sync::Mutex<HashMap<String, Instant>>,
+    auto_verified_ok: std::sync::Mutex<HashSet<String>>,
+    /// Per-model & per-billing-family short-term cooldowns (expires_at) populated on
+    /// deterministic quota exhaustion (429/402/2056) and transient rate-limit 429s so
+    /// subsequent rounds immediately fail over instead of repeatedly burning primary calls.
+    model_cooldowns: std::sync::Mutex<HashMap<String, Instant>>,
+    family_cooldowns: std::sync::Mutex<HashMap<String, Instant>>,
     log_tx: Option<mpsc::Sender<CallLogEntry>>,
     stall_timeout: Duration,
 }
@@ -418,6 +652,11 @@ impl ApiLlmClient {
             http,
             oauth: OpenAiOAuthManager::default(),
             health: ArcSwap::from_pointee(HashMap::new()),
+            auto_hard_failed: std::sync::Mutex::new(HashMap::new()),
+            auto_failed_families: std::sync::Mutex::new(HashMap::new()),
+            auto_verified_ok: std::sync::Mutex::new(HashSet::new()),
+            model_cooldowns: std::sync::Mutex::new(HashMap::new()),
+            family_cooldowns: std::sync::Mutex::new(HashMap::new()),
             log_tx,
             stall_timeout: stream_stall_timeout(),
         })
@@ -1285,6 +1524,7 @@ impl ApiLlmClient {
                 .json(&payload),
             &route,
             protocol,
+            None,
         )
         .send()
         .await
@@ -1320,6 +1560,7 @@ impl ApiLlmClient {
                         .json(&payload),
                     &route,
                     protocol,
+                    None,
                 )
                 .send()
                 .await
@@ -1540,6 +1781,15 @@ impl ApiLlmClient {
         } else {
             req_trimmed
         };
+        if let Some(auto_spec) = parse_auto_model_spec(model_id) {
+            let candidates = self
+                .resolve_auto_candidates(&auto_spec, false, false)
+                .await?;
+            return candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| LlmError::ModelNotFound(AUTO_MODEL_ID.into()));
+        }
         if model_id.is_empty() {
             if let Some(route) = self.first_enabled_route_sync() {
                 return Ok(route);
@@ -1707,25 +1957,396 @@ impl ApiLlmClient {
         Ok(candidates)
     }
 
+    /// Resolve an ordered, health-aware candidate list for `model = "auto"` (or
+    /// `"auto:<source>:<tier>"`).
+    ///
+    /// Ranking order (lower tuple wins):
+    /// 1. Live health bucket: `0` healthy, `1` provider circuit open, `2` quota-exhausted (1h)
+    ///    or same exhausted billing family (last resort only).
+    /// 2. Tier match distance to target `AutoModelTier` (`fast` / `balanced` / `strong`),
+    ///    typically supplied by System One / JEV pre-flight classification.
+    /// 3. Channel preference: `astmora-official` (`0`) ahead of custom/third-party channels (`1`).
+    /// 4. Member of an enabled capability group / configured default tie-break.
+    ///
+    /// After ranking, distinct quota-billing families are interleaved so an unexpected 429/502
+    /// immediately fails over to another vendor instead of retrying siblings on the same quota.
+    async fn resolve_auto_candidates(
+        &self,
+        spec: &AutoModelSpec,
+        requires_vision: bool,
+        requires_tools: bool,
+    ) -> Result<Vec<ModelRoute>, LlmError> {
+        let mut pool: Vec<ModelRoute> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        fn push_unique(
+            pool: &mut Vec<ModelRoute>,
+            seen_ids: &mut HashSet<String>,
+            route: ModelRoute,
+        ) {
+            if is_auto_chat_eligible_model(&route.model_id)
+                && seen_ids.insert(route.model_id.clone())
+            {
+                pool.push(route);
+            }
+        }
+
+        if let Some(ref store) = self.store {
+            if let Ok(routes) = store.list_enabled_routes() {
+                for r in routes {
+                    push_unique(&mut pool, &mut seen_ids, r);
+                }
+            }
+        }
+        for r in self.memory_routes.load().values() {
+            push_unique(&mut pool, &mut seen_ids, r.clone());
+        }
+        for r in self.discovered_routes.load().values() {
+            push_unique(&mut pool, &mut seen_ids, r.clone());
+        }
+
+        if pool.is_empty() {
+            let never_scanned = self
+                .discovered_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none();
+            if never_scanned {
+                let scanned = self.scan_upstream_models(false).await;
+                for r in scanned.into_values() {
+                    push_unique(&mut pool, &mut seen_ids, r);
+                }
+            }
+        }
+
+        if pool.is_empty() {
+            return Err(LlmError::ModelNotFound(AUTO_MODEL_ID.into()));
+        }
+
+        let groups: Vec<ModelGroupConfig> = self
+            .store
+            .as_ref()
+            .and_then(|s| s.list_model_groups().ok())
+            .unwrap_or_default();
+
+        // Capability filtering (fail-open only if zero routes survive vision filter).
+        let capable: Vec<ModelRoute> = pool
+            .iter()
+            .filter(|r| {
+                let gid = find_group_of_model(&groups, &r.model_id)
+                    .map(|g| g.id.as_str())
+                    .unwrap_or("");
+                route_supports_request(&groups, gid, &r.model_id, requires_vision, requires_tools)
+            })
+            .cloned()
+            .collect();
+        let mut filtered = if capable.is_empty() { pool } else { capable };
+
+        let quota_exhausted = self.quota_exhausted_models_1h();
+        let db_health = self
+            .store
+            .as_ref()
+            .and_then(|s| s.auto_model_health_snapshot().ok())
+            .unwrap_or_else(AutoModelHealthSnapshot::default);
+        let (mem_hard_failed, mem_failed_families, mem_verified_ok) = self.auto_memory_health_snapshot();
+        let (cooldown_models, cooldown_families) = self.active_cooldown_snapshot();
+
+        let mut hard_failed_models: HashSet<String> = quota_exhausted.clone();
+        hard_failed_models.extend(db_health.hard_failed_1h);
+        hard_failed_models.extend(mem_hard_failed);
+        hard_failed_models.extend(cooldown_models);
+
+        let mut failed_families: HashSet<String> = filtered
+            .iter()
+            .filter(|r| {
+                hard_failed_models.contains(&r.model_id)
+                    && (db_health.vendor_auth_failed_1h.contains(&r.model_id)
+                        || quota_exhausted.contains(&r.model_id))
+            })
+            .map(route_quota_billing_family)
+            .collect();
+        failed_families.extend(mem_failed_families);
+        failed_families.extend(cooldown_families);
+
+        let fallback_hints: HashSet<String> = first_env(&[
+            "ASTMORA_NEXT_LLM_FALLBACK_MODELS",
+            "ASTMORA_LLM_FALLBACK_MODELS",
+        ])
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+        let default_model = self.default_model();
+        let default_trimmed = default_model.trim();
+        let target_tier = if requires_vision && spec.tier == AutoModelTier::Fast {
+            AutoModelTier::Balanced
+        } else {
+            spec.tier
+        };
+
+        filtered.sort_by(|a, b| {
+            let score = |r: &ModelRoute| {
+                let fam = route_quota_billing_family(r);
+                let is_failed = hard_failed_models.contains(&r.model_id)
+                    || failed_families.contains(&fam);
+                let health_bucket: u8 = if is_failed {
+                    2
+                } else if self.check_circuit(&r.provider_id).is_err() {
+                    1
+                } else {
+                    0
+                };
+                let tier_dist = infer_route_model_tier(r, &groups).distance(target_tier);
+                let verified_ok = !is_failed
+                    && (mem_verified_ok.contains(&r.model_id)
+                        || db_health.verified_ok_7d.contains_key(&r.model_id));
+                let verified_rank: u8 = if verified_ok { 0 } else { 1 };
+                let verified_hits: i64 = if verified_ok {
+                    db_health
+                        .verified_ok_7d
+                        .get(&r.model_id)
+                        .copied()
+                        .unwrap_or(1)
+                } else {
+                    0
+                };
+                let official_rank: u8 = if is_official_provider_id(&r.provider_id) {
+                    0
+                } else {
+                    1
+                };
+                let group_rank: u8 = if find_group_of_model(&groups, &r.model_id).is_some() {
+                    0
+                } else {
+                    1
+                };
+                let default_rank: u8 = if (!default_trimmed.is_empty()
+                    && r.model_id == default_trimmed)
+                    || fallback_hints.contains(&r.model_id)
+                {
+                    0
+                } else {
+                    1
+                };
+                (
+                    health_bucket,
+                    tier_dist,
+                    verified_rank,
+                    Reverse(verified_hits),
+                    official_rank,
+                    group_rank,
+                    default_rank,
+                    Reverse(r.model_id.to_ascii_lowercase()),
+                )
+            };
+            score(a).cmp(&score(b))
+        });
+
+        // Interleave distinct billing families first so a 429/401/404/502 immediately jumps
+        // across vendors (e.g. minimax -> deepseek -> openai -> anthropic -> google -> glm),
+        // then pad with at most 2 routes per billing family so one broken vendor cannot monopolize.
+        const MAX_AUTO_CANDIDATES: usize = 12;
+        const MAX_PER_FAMILY: usize = 2;
+        let mut ordered: Vec<ModelRoute> = Vec::with_capacity(filtered.len().min(MAX_AUTO_CANDIDATES));
+        let mut used_models: HashSet<String> = HashSet::new();
+        let mut family_counts: HashMap<String, usize> = HashMap::new();
+
+        for r in &filtered {
+            if ordered.len() >= MAX_AUTO_CANDIDATES {
+                break;
+            }
+            let fam = route_quota_billing_family(r);
+            if !family_counts.contains_key(&fam) && used_models.insert(r.model_id.clone()) {
+                family_counts.insert(fam, 1);
+                ordered.push(r.clone());
+            }
+        }
+        for r in filtered {
+            if ordered.len() >= MAX_AUTO_CANDIDATES {
+                break;
+            }
+            let fam = route_quota_billing_family(&r);
+            let cnt = family_counts.get(&fam).copied().unwrap_or(0);
+            if cnt < MAX_PER_FAMILY && used_models.insert(r.model_id.clone()) {
+                family_counts.insert(fam, cnt + 1);
+                ordered.push(r);
+            }
+        }
+
+        Ok(ordered)
+    }
+
+    fn auto_memory_health_snapshot(&self) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+        let now = Instant::now();
+        let failed_models = {
+            let mut map = self
+                .auto_hard_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_MODEL_HARD_FAILURE_TTL);
+            map.keys().cloned().collect()
+        };
+        let failed_families = {
+            let mut map = self
+                .auto_failed_families
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_MODEL_HARD_FAILURE_TTL);
+            map.keys().cloned().collect()
+        };
+        let verified_ok = self
+            .auto_verified_ok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (failed_models, failed_families, verified_ok)
+    }
+
+    fn record_auto_model_hard_failure(
+        &self,
+        model_id: &str,
+        billing_family: &str,
+        poison_family: bool,
+    ) {
+        let now = Instant::now();
+        self.auto_hard_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model_id.to_owned(), now);
+        self.auto_verified_ok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model_id);
+        if poison_family {
+            self.auto_failed_families
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(billing_family.to_owned(), now);
+        }
+    }
+
+    fn active_cooldown_snapshot(&self) -> (HashSet<String>, HashSet<String>) {
+        let now = Instant::now();
+        let models = {
+            let mut map = self
+                .model_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, exp| *exp > now);
+            map.keys().cloned().collect()
+        };
+        let families = {
+            let mut map = self
+                .family_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, exp| *exp > now);
+            map.keys().cloned().collect()
+        };
+        (models, families)
+    }
+
+    fn record_model_cooldown(
+        &self,
+        model_id: &str,
+        billing_family: &str,
+        duration: Duration,
+        include_family: bool,
+    ) {
+        let expires_at = Instant::now() + duration;
+        self.model_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model_id.to_owned(), expires_at);
+        if include_family {
+            self.family_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(billing_family.to_owned(), expires_at);
+        }
+    }
+
+    fn record_auto_model_success(&self, model_id: &str, billing_family: &str) {
+        self.auto_hard_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model_id);
+        self.auto_failed_families
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(billing_family);
+        self.model_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model_id);
+        self.family_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(billing_family);
+        self.auto_verified_ok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model_id.to_owned());
+    }
+
     /// Task #81: ordered failover plan for `requested_model` under capability
     /// groups. Returns candidate routes plus per-candidate group attribution.
     ///
     /// Ordering (same-group-first):
-    /// 1. The primary route itself.
-    /// 2. Remaining members of the primary's capability group, in stored order
-    ///    (in-group priority), skipping candidates that cannot satisfy the
-    ///    request's required capabilities (vision / tools guard).
-    /// 3. Only when the group's policy opts in: the explicitly chained
-    ///    `fallback_group` members, then the legacy env
-    ///    `ASTMORA_LLM_FALLBACK_MODELS` list (untouched default policy
-    ///    `same_group_only` stops after step 2 — no silent cross-tier drop).
-    /// 4. When the primary is NOT in any group, legacy behavior is preserved
-    ///    exactly (env fallbacks + auto-discovered distinct-host routes).
+    /// 1. If `requested_model` is `"auto"` (or `"auto:<source>:<tier>"`), resolves
+    ///    healthy candidates via [`Self::resolve_auto_candidates`].
+    /// 2. Otherwise: the primary route itself, followed by remaining members of the
+    ///    primary's capability group, optional chained fallback group, or legacy fallbacks.
     async fn resolve_grouped_candidates(
         &self,
         requested_model: &str,
         req: &CompletionRequest,
     ) -> Result<GroupedCandidatePlan, LlmError> {
+        let requires_vision = req.messages.iter().any(|m| !m.images.is_empty());
+        let requires_tools = !req.tools.is_empty();
+
+        let effective_lookup = if requested_model.trim().is_empty() {
+            self.default_model()
+        } else {
+            requested_model.trim().to_owned()
+        };
+        if let Some(auto_spec) = parse_auto_model_spec(&effective_lookup) {
+            let candidates = self
+                .resolve_auto_candidates(&auto_spec, requires_vision, requires_tools)
+                .await?;
+            let groups: Vec<ModelGroupConfig> = self
+                .store
+                .as_ref()
+                .and_then(|s| s.list_model_groups().ok())
+                .unwrap_or_default();
+            let mut group_of: HashMap<String, String> = HashMap::new();
+            for c in &candidates {
+                if let Some(g) = find_group_of_model(&groups, &c.model_id) {
+                    group_of.insert(c.model_id.clone(), g.id.clone());
+                }
+            }
+            let primary_group_id = candidates
+                .first()
+                .and_then(|c| group_of.get(&c.model_id).cloned());
+            let source_tag = if auto_spec.source == "systemone" {
+                "jev"
+            } else {
+                auto_spec.source.as_str()
+            };
+            let reason = format!("auto:{source_tag}:{}", auto_spec.tier.as_str());
+            return Ok(GroupedCandidatePlan {
+                candidates,
+                group_of,
+                primary_group_id,
+                auto_route_reason: Some(reason),
+            });
+        }
+
         let primary = self.resolve(requested_model).await?;
         let groups: Vec<ModelGroupConfig> = self
             .store
@@ -1734,9 +2355,6 @@ impl ApiLlmClient {
             .unwrap_or_default();
         let primary_group = find_group_of_model(&groups, &primary.model_id);
 
-        let requires_vision = req.messages.iter().any(|m| !m.images.is_empty());
-        let requires_tools = !req.tools.is_empty();
-
         // Un-grouped primary: preserve legacy ordering & zero group semantics.
         let Some(group) = primary_group else {
             let legacy = self.resolve_candidates(requested_model).await?;
@@ -1744,6 +2362,7 @@ impl ApiLlmClient {
                 candidates: legacy,
                 group_of: HashMap::new(),
                 primary_group_id: None,
+                auto_route_reason: None,
             });
         };
 
@@ -1834,6 +2453,7 @@ impl ApiLlmClient {
             candidates,
             group_of,
             primary_group_id: Some(group.id.clone()),
+            auto_route_reason: None,
         })
     }
 
@@ -1908,6 +2528,19 @@ impl ApiLlmClient {
             );
             return;
         }
+        if is_official_provider_id(provider_id)
+            && matches!(error, LlmError::UpstreamHttp(401 | 403 | 404, _))
+        {
+            // Multi-model router gateway (`astmora-official`): per-model 404
+            // or per-upstream-vendor 401/403 must NOT trip the shared gateway
+            // circuit breaker for unrelated healthy models on the same router.
+            tracing::warn!(
+                provider_id = provider_id,
+                error = %error,
+                "per-model/per-vendor HTTP 401/403/404 on official aggregator; exempting gateway circuit-breaker count"
+            );
+            return;
+        }
         self.mark_failure(provider_id);
     }
 
@@ -1939,6 +2572,7 @@ impl ApiLlmClient {
         payload: &Value,
         header_timeout: Duration,
         window_id: Option<&str>,
+        max_transport_retries_override: Option<usize>,
         cancel: &mut Option<&mut watch::Receiver<bool>>,
     ) -> Result<Result<reqwest::Response, (u16, String)>, LlmError> {
         let mut effective_route = route.clone();
@@ -1962,7 +2596,15 @@ impl ApiLlmClient {
         };
         let mut responses_replay_stripped = false;
 
+        let effective_transport_retries = max_transport_retries_override
+            .map(|cap| llm_max_retries().min(cap))
+            .unwrap_or_else(llm_max_retries);
         let max_body_retries = llm_max_retries().min(MAX_TRANSIENT_HTTP_BODY_RETRIES);
+        let grok_conv_id = if effective_route.vendor == Vendor::Grok {
+            window_id.and_then(format_grok_conv_id)
+        } else {
+            None
+        };
         let mut body_attempt = 0usize;
         loop {
             let http_req = apply_route_auth_and_headers(
@@ -1973,16 +2615,24 @@ impl ApiLlmClient {
                     .json(&effective_payload),
                 &effective_route,
                 protocol,
+                grok_conv_id.as_deref(),
             );
-            let response = send_for_stream_with_timeouts(
+            let response = match send_for_stream_with_timeouts(
                 http_req,
                 cancel.as_deref_mut(),
-                llm_max_retries(),
+                effective_transport_retries,
                 Duration::from_secs(1),
                 header_timeout,
                 MAX_HEADER_STALL_RETRIES,
             )
-            .await?;
+            .await
+            {
+                Ok(resp) => resp,
+                Err(LlmError::UpstreamHttp(code, snippet)) => {
+                    return Ok(Err((code, snippet)));
+                }
+                Err(err) => return Err(err),
+            };
             if response.status().is_success() {
                 return Ok(Ok(response));
             }
@@ -2014,10 +2664,12 @@ impl ApiLlmClient {
                 );
                 continue;
             }
-            // Only body-retry HTTP 400/500 here; 408/429/502/503/504/529 already completed
-            // their full transport retry budget inside `send_for_stream_with_timeouts`.
+            // Body-retry HTTP 400/429/500 here so deterministic quota/billing exhaustion
+            // (e.g. 429 `upstream stopped after quota exhaustion` or 500 code `2056`) is
+            // rejected by `is_retryable_http_body` and fails over immediately in 0 retries,
+            // while transient rate limits still get bounded jittered backoff.
             let body_retry_eligible =
-                matches!(code, 400 | 500) && is_retryable_http_body(code, &snippet);
+                matches!(code, 400 | 429 | 500) && is_retryable_http_body(code, &snippet);
             if body_retry_eligible && body_attempt < max_body_retries {
                 let delay = retry_backoff_delay_with_jitter(
                     body_attempt,
@@ -2109,11 +2761,26 @@ impl ApiLlmClient {
         // models keep the exact legacy ordering.
         let plan = self.resolve_grouped_candidates(&req.model, &req).await?;
         let candidates = plan.candidates;
+        let is_auto_mode = plan.auto_route_reason.is_some();
+        if let (Some(reason), Some(first)) = (plan.auto_route_reason.as_deref(), candidates.first())
+        {
+            tracing::info!(
+                auto_reason = %reason,
+                selected_model = %first.model_id,
+                provider_id = %first.provider_id,
+                candidate_count = candidates.len(),
+                "auto model router selected healthy candidate"
+            );
+        }
         let mut failover_ctx = FailoverLogContext {
-            requested_model: req.model.trim().to_owned(),
+            requested_model: if is_auto_mode {
+                AUTO_MODEL_ID.to_owned()
+            } else {
+                req.model.trim().to_owned()
+            },
             group_of: plan.group_of,
             primary_group_id: plan.primary_group_id,
-            failover_reason: None,
+            failover_reason: plan.auto_route_reason,
         };
         let mut last_error: Option<LlmError> = None;
         let mut connected: Option<(ModelRoute, Protocol, Value, Instant, reqwest::Response)> = None;
@@ -2125,31 +2792,38 @@ impl ApiLlmClient {
         // MiniMax Token Plan) as failover candidates, while still attempting
         // the *requested* model itself (`idx == 0`) so a fresh quota top-up is
         // honored.
-        let quota_exhausted = self.quota_exhausted_models_1h();
+        let mut quota_exhausted = self.quota_exhausted_models_1h();
+        let (cooldown_models, cooldown_families) = self.active_cooldown_snapshot();
+        quota_exhausted.extend(cooldown_models);
         let mut quota_exhausted_families: HashSet<String> = candidates
             .iter()
             .filter(|c| quota_exhausted.contains(&c.model_id))
             .map(route_quota_billing_family)
             .collect();
+        quota_exhausted_families.extend(cooldown_families);
 
         for (idx, route) in candidates.iter().enumerate() {
             let route_family = route_quota_billing_family(route);
-            if idx > 0
-                && (quota_exhausted.contains(&route.model_id)
-                    || quota_exhausted_families.contains(&route_family))
-            {
-                let next_viable = next_viable_candidate(
-                    &candidates[idx + 1..],
-                    &quota_exhausted,
-                    &quota_exhausted_families,
-                );
+            let next_viable_before_call = next_viable_candidate(
+                &candidates[idx + 1..],
+                &quota_exhausted,
+                &quota_exhausted_families,
+            );
+            let is_exhausted_or_cooled = quota_exhausted.contains(&route.model_id)
+                || quota_exhausted_families.contains(&route_family);
+            // Skip exhausted/cooled candidates — INCLUDING `idx == 0` — whenever a viable
+            // backup exists, eliminating per-round wasted 429 round-trips across multi-round turns.
+            // When `idx == 0` is the sole viable candidate, still attempt it to allow recovery.
+            if is_exhausted_or_cooled && (idx > 0 || next_viable_before_call.is_some()) {
+                let next_viable = next_viable_before_call;
                 let same_family_skip = !quota_exhausted.contains(&route.model_id);
                 tracing::warn!(
                     skip_model = %route.model_id,
                     billing_family = %route_family,
                     same_family_skip,
+                    is_primary_cooldown_skip = idx == 0,
                     next_model = next_viable.map(|c| c.model_id.as_str()).unwrap_or_default(),
-                    "LLM candidate skipped: quota/billing family exhausted (same-group failover)"
+                    "LLM candidate skipped: quota/billing cooldown active (fast failover)"
                 );
                 if failover_ctx.primary_group_id.is_some() {
                     failover_ctx.failover_reason = Some(if same_family_skip {
@@ -2166,11 +2840,6 @@ impl ApiLlmClient {
                 }
                 continue;
             }
-            let next_viable_before_call = next_viable_candidate(
-                &candidates[idx + 1..],
-                &quota_exhausted,
-                &quota_exhausted_families,
-            );
             if let Err(err) = self.check_circuit(&route.provider_id) {
                 if let Some(next) = next_viable_before_call {
                     if failover_ctx.primary_group_id.is_some() {
@@ -2268,6 +2937,9 @@ impl ApiLlmClient {
             }
 
             let header_timeout = self.stall_timeout.min(HEADER_TIMEOUT);
+            // When a viable backup candidate exists, cap in-route transport retries to 1 (~2s)
+            // so transient 429/502/503 fail over promptly instead of sleeping 63s on a sick route.
+            let transport_retry_cap = next_viable_before_call.map(|_| 1usize);
             let response = match self
                 .send_route_stream_request(
                     route,
@@ -2276,6 +2948,7 @@ impl ApiLlmClient {
                     &payload,
                     header_timeout,
                     req.window_id.as_deref(),
+                    transport_retry_cap,
                     &mut cancel,
                 )
                 .await
@@ -2296,24 +2969,61 @@ impl ApiLlmClient {
                         response_body: Some(json!({ "raw": snippet })),
                         ..Default::default()
                     }, &failover_ctx, &route.model_id);
-                    if classified.is_quota_billing_class() {
+                    let vendor_auth_rejected =
+                        matches!(code, 401 | 403) && is_vendor_auth_rejected_text(&snippet);
+                    if classified.is_quota_billing_class() || vendor_auth_rejected {
                         quota_exhausted_families.insert(route_family.clone());
+                        self.record_auto_model_hard_failure(&route.model_id, &route_family, true);
+                        self.record_model_cooldown(
+                            &route.model_id,
+                            &route_family,
+                            Duration::from_secs(600),
+                            true,
+                        );
+                    } else if matches!(code, 429 | 502 | 503 | 504) {
+                        // Transient rate-limit 429 or upstream gateway 502/503/504 ("all upstreams
+                        // failed" / router_error): cool down this model briefly (30s) so parallel
+                        // sessions and subsequent rounds jump straight to a healthy backup in 0ms
+                        // (still skipped only when a viable backup exists; never trips provider CB).
+                        self.record_model_cooldown(
+                            &route.model_id,
+                            &route_family,
+                            Duration::from_secs(30),
+                            false,
+                        );
+                    } else if matches!(code, 401 | 403 | 404) {
+                        self.record_auto_model_hard_failure(&route.model_id, &route_family, false);
+                        self.record_model_cooldown(
+                            &route.model_id,
+                            &route_family,
+                            Duration::from_secs(300),
+                            false,
+                        );
                     }
                     // Task #81: quota/billing (2056/402), 429 and 5xx are
                     // transferable conditions — when the route sits in a
                     // capability group, the next in-group healthy member is
-                    // tried before anything weaker.
+                    // tried before anything weaker. In `auto` mode, per-model
+                    // 401..=404 also immediately fail over even on candidate 0.
                     let failover_eligible = is_failover_eligible_error(&classified)
                         || is_retryable_http_body(code, &snippet)
                         || (500..=599).contains(&code)
-                        || (idx > 0 && matches!(code, 401..=404));
+                        || ((is_auto_mode || idx > 0) && matches!(code, 401..=404));
                     let next_viable = next_viable_candidate(
                         &candidates[idx + 1..],
                         &quota_exhausted,
                         &quota_exhausted_families,
                     );
                     if let Some(next) = next_viable.filter(|_| failover_eligible) {
-                        if failover_ctx.primary_group_id.is_some() {
+                        if is_auto_mode {
+                            let base = failover_ctx
+                                .failover_reason
+                                .clone()
+                                .unwrap_or_else(|| "auto".to_owned());
+                            let prefix = base.split("+failover:").next().unwrap_or(&base);
+                            failover_ctx.failover_reason =
+                                Some(format!("{prefix}+failover:http_{code}"));
+                        } else if failover_ctx.primary_group_id.is_some() {
                             failover_ctx.failover_reason = Some(format!(
                                 "same_group_failover:http_{code}"
                             ));
@@ -2538,6 +3248,7 @@ impl ApiLlmClient {
                             &payload,
                             header_timeout,
                             req.window_id.as_deref(),
+                            Some(1),
                             &mut cancel,
                         )
                         .await
@@ -2632,6 +3343,8 @@ impl ApiLlmClient {
         }
 
         self.mark_success(&route.provider_id);
+        let route_family = route_quota_billing_family(&route);
+        self.record_auto_model_success(&route.model_id, &route_family);
         let logged_resp = serde_json::to_value(&completion)
             .ok()
             .map(|v| sanitize_log_payload(&v));
@@ -2658,10 +3371,56 @@ impl ApiLlmClient {
     }
 }
 
+/// Derive a deterministic UUID-shaped sticky conversation ID (`x-grok-conv-id`)
+/// from a session window ID so xAI/Grok routes pin multi-round turns onto the same
+/// KV prefix cache shard.
+fn format_grok_conv_id(window_id: &str) -> Option<String> {
+    let trimmed = window_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (i, b) in trimmed.as_bytes().iter().enumerate() {
+        h1 ^= (*b as u64).wrapping_add(i as u64);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (*b as u64).wrapping_mul(31).wrapping_add((i as u64) << 3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    // Stamp RFC-4122 v4/variant nibbles so strict UUID validators accept it.
+    let bytes = [
+        ((h1 >> 56) & 0xff) as u8,
+        ((h1 >> 48) & 0xff) as u8,
+        ((h1 >> 40) & 0xff) as u8,
+        ((h1 >> 32) & 0xff) as u8,
+        ((h1 >> 24) & 0xff) as u8,
+        ((h1 >> 16) & 0xff) as u8,
+        ((((h1 >> 8) & 0x0f) as u8) | 0x40),
+        (h1 & 0xff) as u8,
+        ((((h2 >> 56) & 0x3f) as u8) | 0x80),
+        ((h2 >> 48) & 0xff) as u8,
+        ((h2 >> 40) & 0xff) as u8,
+        ((h2 >> 32) & 0xff) as u8,
+        ((h2 >> 24) & 0xff) as u8,
+        ((h2 >> 16) & 0xff) as u8,
+        ((h2 >> 8) & 0xff) as u8,
+        (h2 & 0xff) as u8,
+    ];
+    Some(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
+}
+
 fn apply_route_auth_and_headers(
     mut req: reqwest::RequestBuilder,
     route: &ModelRoute,
     protocol: Protocol,
+    grok_conv_id: Option<&str>,
 ) -> reqwest::RequestBuilder {
     let key = route.api_key.trim();
     if !key.is_empty() {
@@ -2672,10 +3431,14 @@ fn apply_route_auth_and_headers(
         }
     }
     let mut has_anthropic_version = false;
+    let mut has_grok_conv_id = false;
     if let Some(headers) = route.extra_headers.as_object() {
         for (k, v) in headers {
             if k.eq_ignore_ascii_case("anthropic-version") {
                 has_anthropic_version = true;
+            }
+            if k.eq_ignore_ascii_case("x-grok-conv-id") {
+                has_grok_conv_id = true;
             }
             if let Some(val) = v.as_str() {
                 req = req.header(k, val);
@@ -2684,6 +3447,11 @@ fn apply_route_auth_and_headers(
     }
     if protocol == Protocol::AnthropicMessages && !has_anthropic_version {
         req = req.header("anthropic-version", "2023-06-01");
+    }
+    if route.vendor == Vendor::Grok && !has_grok_conv_id {
+        if let Some(conv_id) = grok_conv_id {
+            req = req.header("x-grok-conv-id", conv_id);
+        }
     }
     req
 }
@@ -5602,5 +6370,420 @@ mod tests {
             explicit_err,
             LlmError::ModelNotFound(ref id) if id == "explicitly-nonexistent"
         ));
+    }
+
+    #[tokio::test]
+    async fn auto_model_selects_tier_skips_quota_exhausted_and_prefers_official() {
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "astmora-official".into(),
+                vendor: "openai".into(),
+                base_url: "http://127.0.0.1:18081/v1".into(),
+                api_key: "sk-official".into(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "custom-third-party".into(),
+                vendor: "openai".into(),
+                base_url: "http://127.0.0.1:18082/v1".into(),
+                api_key: "sk-custom".into(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+
+        for (id, provider) in [
+            ("glm-5-turbo", "astmora-official"),
+            ("glm-5.4", "astmora-official"),
+            ("MiniMax-M3.1-Flash", "astmora-official"),
+            ("MiniMax-M4", "astmora-official"),
+            ("gpt-6-sol", "astmora-official"),
+            ("custom-fast-turbo", "custom-third-party"),
+            ("qwen3-embedding-4b", "astmora-official"),
+        ] {
+            store
+                .upsert_model(&ModelConfig {
+                    id: id.into(),
+                    provider_id: provider.into(),
+                    upstream_model: id.into(),
+                    protocol: Protocol::OpenAiChat,
+                    endpoint_path: None,
+                    context_tokens: 128_000,
+                    enabled: true,
+                })
+                .unwrap();
+        }
+
+        // Simulate glm-5.4 hitting quota exhaustion in the last hour (marks the
+        // `astmora-official::glm` billing family exhausted, including sibling `glm-5-turbo`).
+        store
+            .insert_call_log(&CallLogEntry {
+                model_id: "glm-5.4".into(),
+                provider_id: "astmora-official".into(),
+                status: "error".into(),
+                error_message: Some(
+                    r#"HTTP 429: {"error":{"message":"upstream stopped after quota exhaustion"}}"#
+                        .into(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let client = ApiLlmClient::new(Some(store), "glm-5.4").unwrap();
+        assert!(client.can_resolve_model("auto").await);
+
+        // Balanced auto skips exhausted glm-5.4 and picks healthy official MiniMax-M4.
+        let bal = client
+            .resolve_grouped_candidates(
+                "auto:systemone:balanced",
+                &CompletionRequest {
+                    model: "auto:systemone:balanced".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(bal.candidates[0].model_id, "MiniMax-M4");
+        assert_eq!(bal.auto_route_reason.as_deref(), Some("auto:jev:balanced"));
+
+        // Fast JEV tier skips exhausted-family `glm-5-turbo`, picks healthy official
+        // `MiniMax-M3.1-Flash` ahead of third-party `custom-fast-turbo`, and never picks embeddings.
+        let fast = client
+            .resolve_grouped_candidates(
+                "auto:systemone:fast",
+                &CompletionRequest {
+                    model: "auto:systemone:fast".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fast.candidates[0].model_id, "MiniMax-M3.1-Flash");
+        assert!(!fast.candidates.iter().any(|c| c.model_id.contains("embedding")));
+
+        // Strong JEV tier picks flagship gpt-6-sol.
+        let strong = client
+            .resolve_grouped_candidates(
+                "auto:systemone:strong",
+                &CompletionRequest {
+                    model: "auto:systemone:strong".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(strong.candidates[0].model_id, "gpt-6-sol");
+    }
+
+    #[tokio::test]
+    async fn http_429_quota_exhaustion_fails_over_immediately_without_backoff() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let glm_hits = Arc::new(AtomicUsize::new(0));
+        let mm_hits = Arc::new(AtomicUsize::new(0));
+        let glm_c = glm_hits.clone();
+        let mm_c = mm_hits.clone();
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let glm_c = glm_c.clone();
+                let mm_c = mm_c.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap_or("");
+                    if model == "glm-5.4" {
+                        glm_c.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"error":{"message":"upstream stopped after quota exhaustion","type":"router_error"}}"#,
+                        )
+                            .into_response();
+                    }
+                    mm_c.fetch_add(1, Ordering::SeqCst);
+                    let sse = "data: {\"id\":\"cmpl-1\",\"choices\":[{\"delta\":{\"content\":\"秒切成功\"}}]}\n\ndata: [DONE]\n\n";
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "astmora-official".into(),
+                vendor: "openai".into(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "sk-test".into(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        for m in ["glm-5.4", "MiniMax-M4"] {
+            store
+                .upsert_model(&ModelConfig {
+                    id: m.into(),
+                    provider_id: "astmora-official".into(),
+                    upstream_model: m.into(),
+                    protocol: Protocol::OpenAiChat,
+                    endpoint_path: None,
+                    context_tokens: 128_000,
+                    enabled: true,
+                })
+                .unwrap();
+        }
+
+        let client = ApiLlmClient::new(Some(store), "glm-5.4").unwrap();
+        let started = Instant::now();
+        let resp = client
+            .complete(
+                CompletionRequest {
+                    model: "glm-5.4".into(),
+                    messages: vec![LlmMessage::user("hi")],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("429 quota exhaustion should immediately fail over to MiniMax-M4");
+
+        assert_eq!(resp.content, "秒切成功");
+        assert_eq!(resp.model, "MiniMax-M4");
+        assert_eq!(
+            glm_hits.load(Ordering::SeqCst),
+            1,
+            "429 quota exhaustion must NOT retry primary 6 times"
+        );
+        assert_eq!(mm_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "failover must complete quickly without 63s backoff, took {:?}",
+            started.elapsed()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_model_prefers_verified_ok_skips_404_401_and_protects_official_circuit() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mm4_hits = Arc::new(AtomicUsize::new(0));
+        let grok_hits = Arc::new(AtomicUsize::new(0));
+        let mm4_c = mm4_hits.clone();
+        let grok_c = grok_hits.clone();
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let mm4_c = mm4_c.clone();
+                let grok_c = grok_c.clone();
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if model.starts_with("grok-") {
+                        grok_c.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({
+                                "error": {
+                                    "message": "upstream stopped after the vendor rejected the credential",
+                                    "type": "router_error"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if model == "MiniMax-M2" {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(json!({
+                                "error": {
+                                    "type": "not_found_error",
+                                    "message": "The model MiniMax-M2 does not exist"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    mm4_c.fetch_add(1, Ordering::SeqCst);
+                    let sse = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "id": "chatcmpl-auto-ok",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "OK" },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                    );
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "astmora-official".into(),
+                vendor: "openai".into(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "sk-test".into(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        for m in [
+            "MiniMax-M2",
+            "MiniMax-M4",
+            "grok-4.20-0309-non-reasoning",
+            "grok-4.20-0309-reasoning",
+            "grok-4.7",
+            "gui-owl-1.5-8b",
+            "gemini-3-pro-image",
+        ] {
+            store
+                .upsert_model(&ModelConfig {
+                    id: m.into(),
+                    provider_id: "astmora-official".into(),
+                    upstream_model: m.into(),
+                    protocol: Protocol::OpenAiChat,
+                    endpoint_path: None,
+                    context_tokens: 128_000,
+                    enabled: true,
+                })
+                .unwrap();
+        }
+
+        // First call: zero history, reverse-version puts `grok-4.7` ahead of `MiniMax-M4` on
+        // the very first try; grok returns 401 credential rejection, which must:
+        // 1) poison `astmora-official::grok` family immediately (only 1 grok hit, not 3),
+        // 2) NOT trip `astmora-official`'s circuit breaker,
+        // 3) fail over on candidate 0 and succeed on `MiniMax-M4`.
+        let client = ApiLlmClient::new(Some(store), "MiniMax-M2").unwrap();
+        let first = client
+            .complete(
+                CompletionRequest {
+                    model: "auto".into(),
+                    messages: vec![LlmMessage::user("hi")],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("auto should fail over from 401/404 to healthy MiniMax-M4");
+        assert_eq!(first.model, "MiniMax-M4");
+        assert_eq!(first.content, "OK");
+        assert!(
+            grok_hits.load(Ordering::SeqCst) <= 1,
+            "vendor auth rejection must poison grok family after first 401"
+        );
+        assert!(
+            client.check_circuit("astmora-official").is_ok(),
+            "per-model 401/404 on astmora-official must not open gateway circuit breaker"
+        );
+
+        // Second call: `MiniMax-M4` is now verified_ok in memory, and `grok` family is poisoned;
+        // `auto` must hit `MiniMax-M4` directly on attempt #1 with zero extra grok/image/gui-owl hits.
+        let plan = client
+            .resolve_grouped_candidates(
+                "auto",
+                &CompletionRequest {
+                    model: "auto".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.candidates[0].model_id, "MiniMax-M4");
+        assert!(!plan.candidates.iter().any(|c| c.model_id == "gui-owl-1.5-8b"));
+        assert!(!plan.candidates.iter().any(|c| c.model_id == "gemini-3-pro-image"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn provider_health_reopens_circuit_after_cooldown_on_continued_failure() {
+        let mut h = ProviderHealth::default();
+        for _ in 0..CIRCUIT_FAILURE_THRESHOLD {
+            h.record_failure();
+        }
+        assert!(h.is_open(), "breaker must open after threshold failures");
+        // Simulate cooldown expiration (half-open state).
+        h.opened_at = Some(Utc::now() - chrono::Duration::seconds(60));
+        assert!(!h.is_open(), "expired cooldown must enter half-open");
+        // Continued failure after half-open MUST re-open the breaker instead of staying closed forever.
+        h.record_failure();
+        assert!(
+            h.is_open(),
+            "failed half-open probe must re-open circuit breaker"
+        );
+    }
+
+    #[test]
+    fn grok_47_build_fast_classified_as_strong_tier() {
+        let r = ModelRoute {
+            model_id: "grok-4.7-build-fast".into(),
+            provider_id: "astmora-official".into(),
+            vendor: Vendor::Grok,
+            base_url: "https://hub.astmora.ai/v1".into(),
+            api_key: String::new(),
+            upstream_model: "grok-4.7-build-fast".into(),
+            protocol: Protocol::OpenAiChat,
+            endpoint_path: None,
+            extra_headers: json!({}),
+            context_tokens: 256_000,
+            strict_protocol: false,
+        };
+        assert_eq!(infer_route_model_tier(&r, &[]), AutoModelTier::Strong);
+    }
+
+    #[test]
+    fn format_grok_conv_id_produces_stable_uuid_per_window() {
+        let a = format_grok_conv_id("chat-abc123").expect("uuid");
+        let b = format_grok_conv_id("chat-abc123").expect("uuid");
+        let c = format_grok_conv_id("chat-def456").expect("uuid");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 36);
+        assert_eq!(a.chars().filter(|&ch| ch == '-').count(), 4);
+        assert!(format_grok_conv_id("   ").is_none());
     }
 }

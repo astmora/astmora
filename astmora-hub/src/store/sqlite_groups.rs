@@ -840,7 +840,8 @@ impl SqliteHubStore {
                                      d.os, d.arch, d.app_version, d.capabilities_json,
                                      d.revoked_at, d.created_at, d.last_seen_at, d.machine_id,
                                      d.mesh_ip,
-                                     CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online
+                                     CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online,
+                                     d.mesh_domain
                      FROM group_members gm_self
                      JOIN group_members gm_peer ON gm_peer.group_id = gm_self.group_id
                      JOIN devices d ON d.node_id = gm_peer.node_id

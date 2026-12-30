@@ -629,6 +629,70 @@ pub async fn list_mesh_nodes(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct RenameMeshDeviceBody {
+    pub name: String,
+}
+
+fn map_rename_mesh_error(msg: String) -> ApiError {
+    let code = if msg.contains("403") || msg.contains("another account") {
+        StatusCode::FORBIDDEN
+    } else if msg.contains("404") || msg.contains("not found") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("不能为空") || msg.contains("长度") || msg.contains("控制字符") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    ApiError::new(code, msg)
+}
+
+pub async fn rename_mesh_self(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端或可信 Web 会话修改本机设备名称",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: RenameMeshDeviceBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let res = mesh
+        .rename_device(None, &body.name)
+        .await
+        .map_err(map_rename_mesh_error)?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+pub async fn rename_mesh_node(
+    Extension(mesh): Extension<MeshManager>,
+    Path(node_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端或可信 Web 会话修改设备名称",
+        ));
+    }
+    let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: RenameMeshDeviceBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let res = mesh
+        .rename_device(Some(&node_id), &body.name)
+        .await
+        .map_err(map_rename_mesh_error)?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SetMeshNodeIpBody {
     pub mesh_ip: String,
     #[serde(default = "default_true")]
@@ -663,6 +727,47 @@ pub async fn set_mesh_node_ip(
             let code = if msg.contains("占用") || msg.contains("409") {
                 StatusCode::CONFLICT
             } else if msg.contains("无效") || msg.contains("400") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            ApiError::new(code, msg)
+        })?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct SetMeshNodeDomainBody {
+    #[serde(default)]
+    mesh_domain: Option<String>,
+}
+
+pub async fn set_mesh_node_domain(
+    Extension(mesh): Extension<MeshManager>,
+    Path(node_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端或可信 Web 会话修改设备私网域名",
+        ));
+    }
+    let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: SetMeshNodeDomainBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let res = mesh
+        .set_device_mesh_domain(&node_id, body.mesh_domain.as_deref())
+        .await
+        .map_err(|msg| {
+            let code = if msg.contains("占用") || msg.contains("409") {
+                StatusCode::CONFLICT
+            } else if msg.contains("403") || msg.contains("无权") || msg.contains("关闭") {
+                StatusCode::FORBIDDEN
+            } else if msg.contains("必须") || msg.contains("只能") || msg.contains("400") {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::BAD_GATEWAY

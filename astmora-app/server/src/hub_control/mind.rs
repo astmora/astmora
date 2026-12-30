@@ -82,9 +82,10 @@ fn extract_vision_charter_section(raw: &str) -> String {
 }
 
 /// Scoped Hub living constitution loader (`_ai/hub-mind/`):
-/// - `main` (`SessionKind::Main`): loads `COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter.
-/// - `brain-ops`: loads ONLY `VISION_ROADMAP.md` Charter (keeps companion persona out of ops).
-/// - All other hub sessions (`Fork`, `bg-*`, `Compact`, `Review`): returns `None`.
+/// - `brain-ops` (Single True Brain) and `main` (`SessionKind::Main`): load BOTH
+///   `COMPANION_MEMORY.md` and `VISION_ROADMAP.md` Charter so the Single True Brain carries
+///   the owner's full relationship memory, preferences, and strategic constitution.
+/// - All other hub sessions (`Fork`, `bg-*`, `Compact`, `Review`): return `None`.
 pub fn load_hub_constitution_for_session(
     workspace_root: &Path,
     session_id: &str,
@@ -92,18 +93,17 @@ pub fn load_hub_constitution_for_session(
 ) -> Option<astmora_core::runtime::SessionConstitution> {
     let is_main = session_kind == astmora_core::domain::SessionKind::Main
         && session_id == astmora_core::domain::MAIN_SESSION_ID;
-    let is_ops_brain = astmora_core::domain::is_hub_mind_session_id(session_id);
+    let is_ops_brain = astmora_core::domain::is_hub_mind_session_id(session_id)
+        || astmora_core::domain::is_live_branch_session_id(session_id);
     if !is_main && !is_ops_brain {
         return None;
     }
     let dir = mind_dir(workspace_root);
     let mut sections = Vec::new();
-    if is_main {
-        if let Ok(raw) = std::fs::read_to_string(dir.join(COMPANION_MEMORY_FILE)) {
-            let t = raw.trim();
-            if !t.is_empty() {
-                sections.push(truncate_constitution_chars(t, MAX_COMPANION_MEMORY_CHARS));
-            }
+    if let Ok(raw) = std::fs::read_to_string(dir.join(COMPANION_MEMORY_FILE)) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            sections.push(truncate_constitution_chars(t, MAX_COMPANION_MEMORY_CHARS));
         }
     }
     if let Ok(raw) = std::fs::read_to_string(dir.join("VISION_ROADMAP.md")) {
@@ -115,11 +115,7 @@ pub fn load_hub_constitution_for_session(
     if sections.is_empty() {
         return None;
     }
-    let heading = if is_main {
-        "## Companion Memory & Charter (陪伴记忆与宪章)"
-    } else {
-        "## Hub Strategic Charter (战略宪章)"
-    };
+    let heading = "## Companion Memory & Charter (陪伴记忆与战略宪章)";
     Some(astmora_core::runtime::SessionConstitution {
         heading: heading.to_owned(),
         content: sections.join("\n\n---\n\n"),
@@ -494,11 +490,21 @@ mod tests {
             BRAIN_OPS_SESSION_ID,
             SessionKind::Background,
         )
-        .expect("ops brain constitution");
-        assert!(ops_c.heading.contains("Hub Strategic Charter"));
-        assert!(!ops_c.content.contains("称呼老板：老板~"));
+        .expect("Single True Brain (brain-ops) constitution");
+        assert!(ops_c.heading.contains("Companion Memory & Charter"));
+        assert!(
+            ops_c.content.contains("称呼老板：老板~"),
+            "Single-Brain v5: brain-ops must carry owner companion memory"
+        );
         assert!(ops_c.content.contains("Astmora 内核稳定性"));
+        assert!(!ops_c.content.contains("OLD_ARCHIVE_SHOULD_NOT_LOAD"));
 
+        assert!(load_hub_constitution_for_session(
+            dir.path(),
+            "bg-worker-patrol-1234abcd",
+            SessionKind::Background,
+        )
+        .is_none());
         assert!(load_hub_constitution_for_session(
             dir.path(),
             "bg-evolve-proposer-1234",

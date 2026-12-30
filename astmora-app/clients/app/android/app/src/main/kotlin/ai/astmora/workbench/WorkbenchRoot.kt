@@ -3842,7 +3842,7 @@ private fun ChatScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     val boardActiveCount = boardSnapshot?.counts?.let {
-                        it.activeDags + it.suspendedTotal + it.busyWindows
+                        it.suspendedTotal + it.busyWindows
                     } ?: 0
                     WorkbenchBarIconButton(
                         iconRes = R.drawable.ic_lucide_list_tree,
@@ -6649,7 +6649,11 @@ private fun ChatComposer(
             val hostTag = formatBrainHandsSplitTag(acpDevice, agentDeviceId, workClients)
             if (hostTag.isNotEmpty()) "$activeModelText · $hostTag" else activeModelText
         } else {
-            model.ifBlank { "默认模型" }
+            when {
+                model.equals("auto", ignoreCase = true) || model.startsWith("auto:", ignoreCase = true) -> "自动"
+                model.isBlank() -> "默认模型"
+                else -> model
+            }
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -8194,16 +8198,76 @@ private fun EngineModelDialog(
                                     }
                                 }
                             }
-                        } else if (apiMatchedCount == 0) {
-                            Text(
-                                text = "没有匹配的模型",
-                                color = colors.mutedForeground,
-                                fontSize = 12.sp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 14.dp),
-                            )
                         } else {
+                            val isAutoSelected = model.equals("auto", ignoreCase = true) ||
+                                model.startsWith("auto:", ignoreCase = true)
+                            val showAutoRow = needle.isEmpty() ||
+                                "auto 自动 智能选路 jev 推荐".contains(needle) ||
+                                needle.contains("auto") ||
+                                needle.contains("自动")
+                            if (showAutoRow) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 4.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(
+                                            if (isAutoSelected) colors.brand.copy(alpha = 0.14f)
+                                            else colors.muted.copy(alpha = 0.45f),
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (isAutoSelected) colors.brand.copy(alpha = 0.45f) else colors.border,
+                                            RoundedCornerShape(8.dp),
+                                        )
+                                        .clickable(enabled = !busy) {
+                                            onModel("auto")
+                                            onDismiss()
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            text = "自动（Auto · 推荐）",
+                                            color = if (isAutoSelected) colors.brandBright else colors.foreground,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "有 JEV 时智能决策档位，自动避开额度耗尽与异常模型",
+                                            color = colors.mutedForeground,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (isAutoSelected) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = null,
+                                            tint = colors.brandBright,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            if (apiMatchedCount == 0 && !showAutoRow) {
+                                Text(
+                                    text = "没有匹配的模型",
+                                    color = colors.mutedForeground,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 14.dp),
+                                )
+                            } else {
                             val showApiHeaders = allApiPrefixGroups.size > 1
                             filteredApiGroups.forEach { group ->
                                 val expanded = when {
@@ -8266,6 +8330,7 @@ private fun EngineModelDialog(
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     }

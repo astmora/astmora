@@ -38,6 +38,8 @@ use crate::{
 
 pub const CONFIG_KEY_APP_STORE_SOURCES_JSON: &str = "ASTMORA_APP_STORE_SOURCES_JSON";
 pub const APP_STORE_META_FILENAME: &str = ".app-store-meta.json";
+pub const HUB_STORE_SOURCE_ID: &str = "hub-store";
+pub const HUB_STORE_SOURCE_NAME: &str = "Astmora 开放平台商店";
 const DEFAULT_OFFICIAL_APP_STORE_URL: &str = "https://hub.astmora.ai/store/astmora-apps.git";
 const FALLBACK_OFFICIAL_APP_STORE_URL: &str = "https://github.com/astmora/astmora-apps";
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
@@ -79,6 +81,9 @@ pub struct AppStoreItem {
     pub description: String,
     #[serde(default)]
     pub license: String,
+    /// Canonical binary app kind: `"native"` (`ui.ui_module`) or `"service"` (`ui.url` / `runtime.ui_path`).
+    #[serde(default)]
+    pub app_type: String,
     #[serde(default)]
     pub has_native_ui: bool,
     #[serde(default)]
@@ -186,6 +191,8 @@ struct AppRegistryEntry {
     description: String,
     #[serde(default = "default_license")]
     license: String,
+    #[serde(default)]
+    app_type: Option<String>,
     #[serde(default)]
     has_native_ui: bool,
     #[serde(default)]
@@ -753,6 +760,200 @@ impl AppStoreManager {
         self.build_store_response(loaded)
     }
 
+    /// Merges Hub-approved local app packages (`source_id = "hub-store"`) into an `AppStoreResponse`.
+    /// When the Hub hosts a newer or equal approved version of an app already listed in a Git/local
+    /// store source, that card is upgraded in-place so users see the newest version without duplicates.
+    pub fn merge_hub_store_packages(
+        &self,
+        resp: &mut AppStoreResponse,
+        hub_packages: Vec<astmora_mesh::HubStorePackageView>,
+    ) {
+        let approved: Vec<astmora_mesh::HubStorePackageView> = hub_packages
+            .into_iter()
+            .filter(|p| p.review_status == "approved")
+            .collect();
+        if approved.is_empty() {
+            return;
+        }
+
+        if !resp.sources.iter().any(|s| s.id == HUB_STORE_SOURCE_ID) {
+            resp.sources.push(PluginMarketSource {
+                id: HUB_STORE_SOURCE_ID.to_owned(),
+                name: HUB_STORE_SOURCE_NAME.to_owned(),
+                location: "hub://store-packages".to_owned(),
+                branch: "approved".to_owned(),
+                builtin: true,
+                writable: false,
+                last_synced_at: Some(Utc::now().to_rfc3339()),
+                last_error: None,
+                last_error_code: None,
+            });
+        }
+
+        // Group approved versions by app_id and pick the highest version.
+        let mut grouped: BTreeMap<String, Vec<astmora_mesh::HubStorePackageView>> = BTreeMap::new();
+        for pkg in approved {
+            grouped.entry(pkg.app_id.clone()).or_default().push(pkg);
+        }
+
+        for (app_id, mut versions) in grouped {
+            versions.sort_by(|a, b| compare_version_keys(&a.version, &b.version));
+            let available_versions: Vec<String> =
+                versions.iter().map(|p| p.version.clone()).collect();
+            let Some(latest) = versions.pop() else {
+                continue;
+            };
+            let installed_info = self.detect_installed_app_info(&app_id);
+
+            if let Some(existing) = resp.apps.iter_mut().find(|a| a.id == app_id) {
+                if compare_version_keys(&latest.version, &existing.version)
+                    != std::cmp::Ordering::Less
+                {
+                    existing.source_id = HUB_STORE_SOURCE_ID.to_owned();
+                    existing.source_name = HUB_STORE_SOURCE_NAME.to_owned();
+                    existing.name = latest.name;
+                    existing.version = latest.version;
+                    if !latest.icon.trim().is_empty() {
+                        existing.icon = Some(latest.icon);
+                    }
+                    if !latest.category.trim().is_empty() {
+                        existing.category = latest.category;
+                    }
+                    if !latest.tags.is_empty() {
+                        existing.tags = latest.tags;
+                    }
+                    if !latest.description.trim().is_empty() {
+                        existing.description = latest.description;
+                    }
+                    existing.has_native_ui = latest.has_native_ui || existing.has_native_ui;
+                    existing.app_type = if existing.has_native_ui {
+                        "native".to_owned()
+                    } else {
+                        "service".to_owned()
+                    };
+                    existing.runtime_kind = latest.runtime_kind;
+                    existing.tree_sha256 = Some(latest.package_sha256);
+                    existing.installed = installed_info.is_some();
+                    existing.installed_version =
+                        installed_info.as_ref().and_then(|(v, _)| v.clone());
+                    existing.installed_root = installed_info.map(|(_, r)| r);
+                    for v in available_versions {
+                        if !existing.available_versions.contains(&v) {
+                            existing.available_versions.push(v);
+                        }
+                    }
+                    existing
+                        .available_versions
+                        .sort_by(|a, b| compare_version_keys(a, b));
+                }
+            } else {
+                resp.apps.push(AppStoreItem {
+                    id: app_id,
+                    source_id: HUB_STORE_SOURCE_ID.to_owned(),
+                    source_name: HUB_STORE_SOURCE_NAME.to_owned(),
+                    name: latest.name,
+                    version: latest.version,
+                    icon: if latest.icon.trim().is_empty() {
+                        None
+                    } else {
+                        Some(latest.icon)
+                    },
+                    icon_url: None,
+                    accent_color: None,
+                    category: if latest.category.trim().is_empty() {
+                        "general".to_owned()
+                    } else {
+                        latest.category
+                    },
+                    tags: latest.tags,
+                    description: latest.description,
+                    license: "Apache-2.0".to_owned(),
+                    app_type: if latest.has_native_ui {
+                        "native".to_owned()
+                    } else {
+                        "service".to_owned()
+                    },
+                    has_native_ui: latest.has_native_ui,
+                    has_agent_bridge: !latest.permissions.bridge_scopes.is_empty()
+                        || latest.runtime_kind == "http_service",
+                    has_config_schema: false,
+                    runtime_kind: latest.runtime_kind,
+                    tree_sha256: Some(latest.package_sha256),
+                    installed: installed_info.is_some(),
+                    installed_version: installed_info.as_ref().and_then(|(v, _)| v.clone()),
+                    installed_root: installed_info.map(|(_, r)| r),
+                    available_versions,
+                });
+            }
+        }
+        resp.apps.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    /// Safely verifies SHA-256, extracts a Hub-downloaded `.tar.gz` local app archive, runs
+    /// Zero-Trust `static_scan_pack`, and installs/upgrades it atomically into `_ai/apps/<id>/`.
+    pub async fn install_hub_package_archive(
+        &self,
+        app_id: &str,
+        version: &str,
+        expected_sha256: Option<&str>,
+        archive_bytes: &[u8],
+    ) -> Result<String, String> {
+        validate_id(app_id).map_err(|e| format!("无效应用 ID: {e}"))?;
+        if archive_bytes.is_empty() {
+            return Err("下载的应用包为空".to_owned());
+        }
+        let actual_archive_sha = sha256_hex_lower(archive_bytes);
+        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            if !actual_archive_sha.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "应用 `{app_id}` v{version} 压缩包 SHA-256 校验失败: 期望 {expected}, 实际 {actual_archive_sha}"
+                ));
+            }
+        }
+
+        let stage = tempfile::tempdir().map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+        let stage_path = stage.path().to_path_buf();
+        let bytes_owned = archive_bytes.to_vec();
+        let content_root = tokio::task::spawn_blocking(move || {
+            extract_tar_gz_safely(&bytes_owned, &stage_path)
+        })
+        .await
+        .map_err(|e| format!("解压应用包任务异常: {e}"))??;
+
+        let tree_sha = compute_tree_sha256(&content_root)
+            .map_err(|e| format!("计算应用文件树 SHA-256 失败: {e}"))?;
+        let scan = static_scan_pack(&content_root)
+            .map_err(|e| format!("执行应用安全扫描失败: {e}"))?;
+        if scan.blocked || !scan.passed {
+            let reasons: Vec<String> = scan
+                .findings
+                .into_iter()
+                .map(|f| format!("[{}] {}", f.rule, f.detail))
+                .collect();
+            return Err(format!(
+                "应用 `{app_id}` 未通过零信任安全检查: {}",
+                reasons.join("; ")
+            ));
+        }
+
+        let dest_dir = self.runtime.capabilities().apps_dir().join(app_id);
+        let meta = MarketInstalledMeta {
+            source_id: HUB_STORE_SOURCE_ID.to_owned(),
+            source_name: HUB_STORE_SOURCE_NAME.to_owned(),
+            version: version.to_owned(),
+            tree_sha256: Some(tree_sha),
+            installed_at: Utc::now().to_rfc3339(),
+        };
+        replace_app_dir_atomically(&content_root, &dest_dir, &meta)?;
+
+        let legacy_dir = self.runtime.capabilities().plugins_dir().join(app_id);
+        if legacy_dir.is_dir() && legacy_dir.join(".market-meta.json").is_file() {
+            let _ = remove_dir_transactionally(&legacy_dir);
+        }
+
+        Ok(version.to_owned())
+    }
+
     fn detect_installed_app_info(&self, app_id: &str) -> Option<(Option<String>, String)> {
         let caps = self.runtime.capabilities();
         // 1. Primary: `<root>/apps/<id>/APP.yaml`
@@ -820,6 +1021,19 @@ impl AppStoreManager {
                     tags: entry.tags,
                     description: entry.description,
                     license: entry.license,
+                    app_type: entry
+                        .app_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| *s == "native" || *s == "service")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if entry.has_native_ui {
+                                "native".to_owned()
+                            } else {
+                                "service".to_owned()
+                            }
+                        }),
                     has_native_ui: entry.has_native_ui,
                     has_agent_bridge: entry.has_agent_bridge,
                     has_config_schema: entry.has_config_schema,
@@ -1194,17 +1408,77 @@ impl AppStoreManager {
             .or_else(|| yaml_obj.get("nav_entry"))
             .and_then(|v| v.as_object());
         let runtime_block = yaml_obj.get("runtime").and_then(|v| v.as_object());
-        let has_ui = ui_block.is_some()
-            || runtime_block
-                .and_then(|r| r.get("ui_path"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty())
-            || stage_dir.join("ui").is_dir();
-        if !has_ui {
+        let contributes_block = yaml_obj.get("contributes").and_then(|v| v.as_object());
+        let ui_module = ui_block
+            .and_then(|u| u.get("ui_module"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let html_entry = ui_block
+            .and_then(|u| u.get("html_entry"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ui_url = ui_block
+            .and_then(|u| u.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let runtime_ui_path = runtime_block
+            .and_then(|r| r.get("ui_path"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(legacy) = html_entry {
             return Err(format!(
-                "`{app_id}` 未声明工作台界面入口（ui / runtime.ui_path），请发布到能力市场而非应用商店"
+                "`{app_id}` 使用了已废弃的 `ui.html_entry: {legacy}`；工作台应用仅支持两种标准形态：原生应用（`ui.ui_module: ui/entry.mjs`）或服务应用（`ui.url` / `runtime.ui_path`）"
             ));
         }
+        if let Some(panels) = contributes_block
+            .and_then(|c| c.get("workbench_panels"))
+            .and_then(|v| v.as_array())
+        {
+            for panel in panels {
+                if panel
+                    .get("html_entry")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    let pid = panel
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("panel");
+                    return Err(format!(
+                        "`{app_id}` 的面板 `{pid}` 使用了已废弃的 `html_entry`；请改用 `ui_module`（原生应用）或 `url`（服务应用）"
+                    ));
+                }
+            }
+        }
+        if ui_module.is_some() && ui_url.is_some() {
+            return Err(format!(
+                "`{app_id}` 不能同时声明 `ui.ui_module`（原生应用）与 `ui.url`（服务应用），请二选一"
+            ));
+        }
+        let app_type = if let Some(mod_path) = ui_module {
+            let norm = if mod_path.starts_with("ui/") {
+                mod_path.to_owned()
+            } else {
+                format!("ui/{mod_path}")
+            };
+            if !stage_dir.join(&norm).is_file() {
+                return Err(format!(
+                    "`{app_id}` 声明的原生应用入口文件 `{norm}` 不存在"
+                ));
+            }
+            "native"
+        } else if ui_url.is_some() || runtime_ui_path.is_some() {
+            "service"
+        } else {
+            return Err(format!(
+                "`{app_id}` 必须明确归类为「原生应用 (`ui.ui_module`)」或「服务应用 (`ui.url` / `runtime.ui_path`)」，无界面能力请发布到能力市场"
+            ));
+        };
 
         // Zero-Trust static security scan before publishing into App Store tree.
         let scan = static_scan_pack(&stage_dir)
@@ -1279,11 +1553,7 @@ impl AppStoreManager {
                     .collect()
             })
             .unwrap_or_default();
-        let has_native_ui = ui_block
-            .and_then(|u| u.get("ui_module"))
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-            || stage_dir.join("ui/entry.mjs").is_file();
+        let has_native_ui = app_type == "native";
         let has_agent_bridge = has_skill_md
             || yaml_obj.get("agent").is_some_and(|v| !v.is_null())
             || runtime_block
@@ -1385,6 +1655,7 @@ impl AppStoreManager {
         entry_obj.insert("tags".to_owned(), json!(tags));
         entry_obj.insert("description".to_owned(), json!(description));
         entry_obj.insert("license".to_owned(), json!(license));
+        entry_obj.insert("app_type".to_owned(), json!(app_type));
         entry_obj.insert("has_native_ui".to_owned(), json!(has_native_ui));
         entry_obj.insert("has_agent_bridge".to_owned(), json!(has_agent_bridge));
         entry_obj.insert("has_config_schema".to_owned(), json!(has_config_schema));
@@ -1883,4 +2154,241 @@ pub(crate) fn verify_store_package_signature_with_key(
     let subject = format!("{pkg_id}@{version}");
     astmora_mesh::proto::verify_artifact_digest(&vk, domain, &subject, tree_sha256, sig)
         .map_err(|_| format!("包 `{pkg_id}@{version}` Ed25519 签名校验失败"))
+}
+
+fn sha256_hex_lower(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest.iter() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn should_skip_pack_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "__pycache__"
+            | ".DS_Store"
+            | "Thumbs.db"
+            | ".app-store-meta.json"
+            | ".market-meta.json"
+    ) || name.starts_with(".tmp-")
+        || name.starts_with(".bak-")
+        || name.ends_with(".pyc")
+        || name.ends_with(".pyo")
+}
+
+/// Packs a local app directory (`_ai/apps/<id>/`) into a clean `.tar.gz` bundle ready for
+/// uploading to Hub App Store review, rejecting symlinks and failing Zero-Trust static scan.
+pub fn pack_app_dir_to_tar_gz(src_dir: &Path) -> Result<Vec<u8>, String> {
+    if !src_dir.is_dir() {
+        return Err(format!("应用目录不存在: {}", src_dir.display()));
+    }
+    let has_app_yaml = src_dir.join(astmora_app_spec::APP_MANIFEST_FILENAME).is_file();
+    if !has_app_yaml {
+        return Err("应用目录根目录缺少 APP.yaml，无法打包上传到应用商店".to_owned());
+    }
+    let scan =
+        static_scan_pack(src_dir).map_err(|e| format!("打包前安全扫描失败: {e}"))?;
+    if scan.blocked || !scan.passed {
+        let reasons: Vec<String> = scan
+            .findings
+            .into_iter()
+            .map(|f| format!("[{}] {}", f.rule, f.detail))
+            .collect();
+        return Err(format!(
+            "应用未通过打包前零信任安全扫描: {}",
+            reasons.join("; ")
+        ));
+    }
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(src_dir.to_path_buf(), String::new())];
+    let mut total_bytes: u64 = 0;
+    const MAX_PACK_UNCOMPRESSED: u64 = 180 * 1024 * 1024;
+    const MAX_PACK_FILES: usize = 1_800;
+
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| format!("读取应用目录 `{}` 失败: {e}", dir.display()))?
+            .filter_map(|r| r.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let fname_os = entry.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            if should_skip_pack_entry(fname) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("读取文件元数据失败 `{}`: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                fname.to_owned()
+            } else {
+                format!("{prefix}/{fname}")
+            };
+            if meta.is_dir() {
+                stack.push((path, rel));
+            } else if meta.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_PACK_UNCOMPRESSED {
+                    return Err("应用目录文件总大小超过 180 MiB 限制".to_owned());
+                }
+                if files.len() >= MAX_PACK_FILES {
+                    return Err("应用目录文件数量超过 1800 个上限".to_owned());
+                }
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let gz_buf = Vec::new();
+    let encoder = flate2::write::GzEncoder::new(gz_buf, flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (rel, path) in files {
+        builder
+            .append_path_with_name(&path, &rel)
+            .map_err(|e| format!("写入压缩包条目 `{rel}` 失败: {e}"))?;
+    }
+    let encoder = builder
+        .into_inner()
+        .map_err(|e| format!("封包 tar 失败: {e}"))?;
+    let archive = encoder
+        .finish()
+        .map_err(|e| format!("gzip 压缩完成失败: {e}"))?;
+    if archive.len() > 50 * 1024 * 1024 {
+        return Err("打包后的 .tar.gz 体积超过 50 MiB 上限".to_owned());
+    }
+    Ok(archive)
+}
+
+/// Safely extracts a `.tar.gz` app archive into `dest_root`, rejecting path traversal,
+/// symlinks/hardlinks, and tar bombs. Returns the directory containing `APP.yaml`.
+fn extract_tar_gz_safely(bytes: &[u8], dest_root: &Path) -> Result<PathBuf, String> {
+    use std::io::Read;
+    use std::path::Component;
+    use tar::EntryType;
+
+    const MAX_ENTRIES: usize = 2_000;
+    const MAX_UNCOMPRESSED: u64 = 200 * 1024 * 1024;
+
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("解析 .tar.gz 压缩包失败: {e}"))?;
+
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for entry_res in entries {
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err("压缩包文件数量超过安全上限".to_owned());
+        }
+        let mut entry = entry_res.map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+        let et = entry.header().entry_type();
+        match et {
+            EntryType::Regular
+            | EntryType::Continuous
+            | EntryType::Directory
+            | EntryType::GNULongName
+            | EntryType::GNULongLink
+            | EntryType::XHeader
+            | EntryType::XGlobalHeader => {}
+            EntryType::Symlink | EntryType::Link => {
+                return Err("安全策略拒绝包含软链接/硬链接的应用包".to_owned());
+            }
+            other => {
+                return Err(format!("拒绝包含特殊文件类型 ({other:?}) 的应用包"));
+            }
+        }
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("读取压缩包路径失败: {e}"))?
+            .into_owned();
+        let mut rel = PathBuf::new();
+        for comp in raw_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    let s = seg
+                        .to_str()
+                        .ok_or_else(|| "压缩包内包含非 UTF-8 文件名".to_owned())?;
+                    if s.is_empty() || s.contains('\0') || s.contains('\\') {
+                        return Err(format!("压缩包内包含非法路径分量 `{s}`"));
+                    }
+                    rel.push(s);
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "压缩包包含越界路径 `{}`",
+                        raw_path.display()
+                    ));
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = dest_root.join(&rel);
+        if et.is_dir() {
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| format!("创建目录失败 `{}`: {e}", out_path.display()))?;
+        } else if et.is_file() {
+            let size = entry.header().size().unwrap_or(0);
+            total = total.saturating_add(size);
+            if total > MAX_UNCOMPRESSED {
+                return Err("解压后文件总大小超过 200 MiB 安全上限".to_owned());
+            }
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建父目录失败 `{}`: {e}", parent.display()))?;
+            }
+            let mut buf = Vec::with_capacity(size.min(16 * 1024 * 1024) as usize);
+            entry
+                .by_ref()
+                .take(MAX_UNCOMPRESSED.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("读取压缩包文件 `{}` 失败: {e}", rel.display()))?;
+            std::fs::write(&out_path, &buf)
+                .map_err(|e| format!("写入解压文件 `{}` 失败: {e}", out_path.display()))?;
+        }
+    }
+
+    if dest_root
+        .join(astmora_app_spec::APP_MANIFEST_FILENAME)
+        .is_file()
+    {
+        return Ok(dest_root.to_path_buf());
+    }
+    // Fallback: single top-level directory containing APP.yaml
+    let mut dirs = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dest_root) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    if dirs.len() == 1
+        && dirs[0]
+            .join(astmora_app_spec::APP_MANIFEST_FILENAME)
+            .is_file()
+    {
+        return Ok(dirs.remove(0));
+    }
+    Err("解压后的应用包缺少 APP.yaml 清单文件".to_owned())
 }

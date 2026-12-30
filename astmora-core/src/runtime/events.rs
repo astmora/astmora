@@ -392,4 +392,87 @@ impl RuntimeEvent {
             _ => None,
         }
     }
+
+    /// Rewrite `session_id` (and child-fork `parent_session_id`) when bridging a P0 OwnerLive
+    /// turn executed on `intelligence-hub:brain-ops` directly into an active Front Desk tab SSE
+    /// stream (`main` / `chat-*`) so existing UI tabs render every delta/tool card transparently.
+    pub fn with_rewritten_session_id(mut self, from_sid: &str, to_sid: &str) -> Self {
+        if from_sid == to_sid {
+            return self;
+        }
+        let swap = |sid: &mut String| {
+            if sid == from_sid {
+                *sid = to_sid.to_owned();
+            }
+        };
+        match &mut self {
+            Self::TurnStart { session_id, .. }
+            | Self::ThinkingDelta { session_id, .. }
+            | Self::ContentDelta { session_id, .. }
+            | Self::ToolStart { session_id, .. }
+            | Self::ToolOutputDelta { session_id, .. }
+            | Self::ToolResult { session_id, .. }
+            | Self::SteerQueued { session_id, .. }
+            | Self::SteerApplied { session_id, .. }
+            | Self::LoopWarning { session_id, .. }
+            | Self::ApprovalRequired { session_id, .. }
+            | Self::ApprovalResolved { session_id, .. }
+            | Self::CredentialRequired { session_id, .. }
+            | Self::CredentialResolved { session_id, .. }
+            | Self::SecurityBlocked { session_id, .. }
+            | Self::AttentionUpdated { session_id, .. }
+            | Self::BrowserOpen { session_id, .. }
+            | Self::Usage { session_id, .. }
+            | Self::TraceSpan { session_id, .. }
+            | Self::Done { session_id, .. }
+            | Self::Error { session_id, .. }
+            | Self::ScheduleFired { session_id, .. }
+            | Self::TriggerFired { session_id, .. }
+            | Self::HubDelegationFinished { session_id, .. }
+            | Self::CollabReply { session_id, .. } => swap(session_id),
+            Self::SessionForked {
+                parent_session_id,
+                session_id,
+                ..
+            }
+            | Self::SessionFinished {
+                parent_session_id,
+                session_id,
+                ..
+            } => {
+                swap(parent_session_id);
+                swap(session_id);
+            }
+            Self::BranchMerged {
+                parent_session_id,
+                branch_session_id,
+                ..
+            } => {
+                swap(parent_session_id);
+                swap(branch_session_id);
+            }
+            Self::ForkCallbackDelivered {
+                parent_session_id, ..
+            } => swap(parent_session_id),
+            Self::CompactScheduled {
+                target_session_id, ..
+            }
+            | Self::CompactCompleted {
+                target_session_id, ..
+            }
+            | Self::CompactCooldown {
+                target_session_id, ..
+            } => swap(target_session_id),
+            Self::ScheduleCreated { .. }
+            | Self::ScheduleCancelled { .. }
+            | Self::CapabilityMutated { .. }
+            | Self::AgentMutated { .. }
+            | Self::HubDelegated { .. }
+            | Self::DirectLinkChanged { .. }
+            | Self::CollabMessage { .. }
+            | Self::SoulTakeoverRecovered { .. }
+            | Self::BoardUpdated { .. } => {}
+        }
+        self
+    }
 }

@@ -111,6 +111,8 @@ pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
                     | "code_actions"
                     | "quickfix"
                     | "fixes"
+                    | "diagnostics"
+                    | "diag"
             ) =>
         {
             ToolSafetyClass::ReadOnlySpeculative

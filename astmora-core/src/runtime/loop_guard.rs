@@ -28,6 +28,7 @@ pub struct DoomLoopDetector {
     error_streak_threshold: usize,
     window: VecDeque<Vec<(String, u64)>>,
     consecutive_error_rounds: usize,
+    clean_rounds_since_nudge: usize,
     nudges: u8,
 }
 
@@ -51,6 +52,7 @@ impl DoomLoopDetector {
             error_streak_threshold,
             window: VecDeque::with_capacity(WINDOW_ROUNDS + 1),
             consecutive_error_rounds: 0,
+            clean_rounds_since_nudge: 0,
             nudges: 0,
         }
     }
@@ -97,8 +99,18 @@ impl DoomLoopDetector {
 
         if all_failed {
             self.consecutive_error_rounds += 1;
+            self.clean_rounds_since_nudge = 0;
         } else {
             self.consecutive_error_rounds = 0;
+            if self.nudges > 0 {
+                self.clean_rounds_since_nudge += 1;
+                // After 10 consecutive clean rounds, forgive an earlier recovered nudge so a
+                // long marathon coding session doesn't hard-break on an unrelated issue later.
+                if self.clean_rounds_since_nudge >= 10 {
+                    self.nudges = 0;
+                    self.clean_rounds_since_nudge = 0;
+                }
+            }
         }
 
         self.window.push_back(unique_round_sigs);
@@ -163,8 +175,31 @@ impl DoomLoopDetector {
 }
 
 pub fn hash_output_text(text: &str) -> u64 {
+    // Normalize only volatile ISO-like timestamps (`2026-12-30T02:19:16`) and sub-second
+    // float timings (`0.14s` / `123ms`), while keeping plain integers (`line 1` vs `line 2`)
+    // distinct so genuine incremental output changes never false-positive loop guard.
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    for tok in text.split_whitespace() {
+        let is_iso_ts = tok.len() >= 19
+            && tok.as_bytes().get(4) == Some(&b'-')
+            && tok.as_bytes().get(7) == Some(&b'-')
+            && matches!(tok.as_bytes().get(10), Some(b'T' | b' '));
+        let is_float_dur = (tok.ends_with('s') || tok.ends_with("ms"))
+            && tok.contains('.')
+            && tok
+                .trim_end_matches("ms")
+                .trim_end_matches('s')
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.');
+        if is_iso_ts {
+            "<TS>".hash(&mut hasher);
+        } else if is_float_dur {
+            "<DUR>".hash(&mut hasher);
+        } else {
+            tok.hash(&mut hasher);
+        }
+        ' '.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -311,6 +346,45 @@ mod tests {
                 repeat_count: 3,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn hash_output_normalizes_timestamps_and_durations_only() {
+        assert_eq!(
+            hash_output_text("2026-12-30T02:19:16Z test failed in 0.14s"),
+            hash_output_text("2026-12-30T02:20:01Z test failed in 0.89s")
+        );
+        assert_ne!(hash_output_text("v1"), hash_output_text("v2"));
+        assert_ne!(hash_output_text("line 1"), hash_output_text("line 2"));
+    }
+
+    #[test]
+    fn clean_rounds_decay_recovered_nudge_budget() {
+        let mut guard = DoomLoopDetector::new(3, 4);
+        let a1 = json!({ "path": "a.rs" });
+        let h = hash_output_text("same");
+        assert_eq!(guard.observe_round_with_outputs([("read", &a1, true, h)]), LoopGuardAction::Continue);
+        assert_eq!(guard.observe_round_with_outputs([("read", &a1, true, h)]), LoopGuardAction::Continue);
+        assert!(matches!(
+            guard.observe_round_with_outputs([("read", &a1, true, h)]),
+            LoopGuardAction::WarnAndNudge { .. }
+        ));
+        // 10 distinct clean rounds reset the nudge counter.
+        for i in 0..10 {
+            let arg = json!({ "path": format!("file_{i}.rs") });
+            assert_eq!(
+                guard.observe_round_with_outputs([("read", &arg, true, hash_output_text(&format!("ok_{i}")))]),
+                LoopGuardAction::Continue
+            );
+        }
+        // A fresh loop much later should warn again instead of immediately hard-breaking.
+        let a2 = json!({ "path": "b.rs" });
+        assert_eq!(guard.observe_round_with_outputs([("read", &a2, true, h)]), LoopGuardAction::Continue);
+        assert_eq!(guard.observe_round_with_outputs([("read", &a2, true, h)]), LoopGuardAction::Continue);
+        assert!(matches!(
+            guard.observe_round_with_outputs([("read", &a2, true, h)]),
+            LoopGuardAction::WarnAndNudge { .. }
         ));
     }
 }

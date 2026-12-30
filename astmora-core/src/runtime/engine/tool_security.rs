@@ -66,7 +66,13 @@ impl Runtime {
         events: &Option<mpsc::UnboundedSender<RuntimeEvent>>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<Option<SandboxConfig>, String> {
+        // Never activate Plan Mode read-only lock on hub decision-main planes in split-plane mode
+        // where `plan_mode` is not mounted (otherwise `session_open` would deadlock permanently).
+        let is_hub_split_main = agent.is_hub
+            && session.kind == SessionKind::Main
+            && self.runtime_policy().split_front_back_planes;
         let plan_read_only_locked = session.kind == SessionKind::Main
+            && !is_hub_split_main
             && self
                 .board
                 .get_plan_state(&agent.id, &session.id)

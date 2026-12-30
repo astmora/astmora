@@ -1607,59 +1607,22 @@ struct MeshAgentToolProvider {
 fn def_mesh_agent_tool() -> ToolDefinition {
     ToolDefinition {
         name: MESH_AGENT_TOOL_NAME.to_owned(),
-        description: "发现并与同账号 Astmora Mesh 组网内其他在线设备上的智能体直接互通协作（不同账号仍走 E2EE 协作群）。支持 list（列出所有同账号在线设备及共享智能体）、ask（同步轻量向对端智能体提问，不污染对端主窗口）、delegate（将耗时/复杂任务异步委派到对端目标智能体的后脑队列 brain-ops）、status（查询委派进度与结果）、stop（取消委派）。内置调用链跳数与防环熔断。".to_owned(),
+        description: "与同账号 Astmora Mesh 在线设备上的智能体直连协作：`list` 发现设备/智能体，`ask` 同步轻提问，`delegate` 异步委派至对端后脑，`status`/`stop` 查停。".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "ask", "delegate", "status", "stop"],
-                    "description": "操作类型：list | ask | delegate | status | stop"
-                },
-                "refresh": {
-                    "type": "boolean",
-                    "description": "action=list 时是否跳过 15s 缓存强制刷新"
-                },
-                "node_id": {
-                    "type": "string",
-                    "description": "目标同账号设备的 node_id（action=ask|delegate|status|stop 时均必填，可先通过 action=list 获取）"
-                },
-                "agent_id": {
-                    "type": "string",
-                    "description": "目标设备上的智能体 ID，如 intelligence-hub 或专职专家 ID（action=ask|delegate|status|stop 时均必填，可先通过 action=list 查看对端共享智能体）"
-                },
-                "message": {
-                    "type": "string",
-                    "description": "action=ask 时发送给对端智能体的问题或请求"
-                },
-                "title": {
-                    "type": "string",
-                    "description": "action=delegate 时的简短任务标题"
-                },
-                "goal": {
-                    "type": "string",
-                    "description": "action=delegate 时明确自包含的执行目标"
-                },
-                "context": {
-                    "type": "object",
-                    "description": "action=delegate 时的可选补充上下文 JSON"
-                },
-                "priority": {
-                    "type": "integer",
-                    "description": "action=delegate 时的优先级 0..=100（默认 50）"
-                },
-                "timeout_secs": {
-                    "type": "integer",
-                    "description": "action=ask 时的超时秒数（5..=180，默认 90）"
-                },
-                "directive_id": {
-                    "type": "string",
-                    "description": "action=status|stop 时的远端委派指令 ID（与 node_id、agent_id 一起必填，三者缺一即拒）"
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "action=stop 时的取消原因"
-                }
+                "action": { "type": "string", "enum": ["list", "ask", "delegate", "status", "stop"] },
+                "refresh": { "type": "boolean" },
+                "node_id": { "type": "string" },
+                "agent_id": { "type": "string" },
+                "message": { "type": "string" },
+                "title": { "type": "string" },
+                "goal": { "type": "string" },
+                "context": { "type": "object" },
+                "priority": { "type": "integer" },
+                "timeout_secs": { "type": "integer" },
+                "directive_id": { "type": "string" },
+                "reason": { "type": "string" }
             },
             "required": ["action"]
         }),
@@ -1684,8 +1647,7 @@ impl ToolProvider for MeshAgentToolProvider {
     fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
         if name == MESH_AGENT_TOOL_NAME {
             Some(
-                HubToolScope::MAIN_DECISION
-                    | HubToolScope::OPS_BRAIN
+                HubToolScope::OPS_BRAIN
                     | HubToolScope::FORK_RESEARCH
                     | HubToolScope::FORK_ACTION
                     | HubToolScope::FORK_GENERAL,

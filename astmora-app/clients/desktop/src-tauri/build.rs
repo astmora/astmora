@@ -55,6 +55,7 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "desktop_pet_control",
+            "desktop_pet_sync_layout",
             "get_desktop_pet_state",
             "set_desktop_pet_enabled",
             "desktop_panel_browser",

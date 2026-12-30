@@ -173,7 +173,11 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
     let mut defs = vec![def_read(), def_glob(), def_grep(), def_symbols()];
     match p.kind {
         SessionKind::Main => {
-            if !p.is_hub && p.allow_direct_exec {
+            if p.is_hub {
+                // Single-Brain v5: Hub Front Desk (`main`/`chat-*`) is an ultra-thin reception
+                // plane (zero filesystem/shell/codemode tools); deep code inspection runs in the
+                // Single True Brain (`brain-ops`).
+            } else if p.allow_direct_exec {
                 defs.push(def_write());
                 defs.push(def_edit());
                 defs.push(def_apply_patch());
@@ -193,6 +197,8 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
                 defs.push(def_apply_patch());
                 defs.push(def_bash_with_credentials(p.bash_include_credentials));
                 defs.push(def_codemode());
+            } else if p.hub_fork_role == Some(HubForkRole::Research) {
+                defs.push(def_codemode_readonly());
             }
             defs.push(def_session_done());
             if p.is_hub {
@@ -203,7 +209,15 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
             }
         }
         SessionKind::Background => match (p.is_hub, p.hub_brain) {
-            (true, Some(HubBrainRole::Ops)) | (true, None) => {
+            (true, Some(HubBrainRole::Ops)) => {
+                // Single-Brain v5: Hub `brain-ops` is the Single True Brain — strictly non-blocking
+                // read-only inspection (`read`/`glob`/`grep`/`symbols`/read-only `codemode`); NO
+                // shell (`bash`) so it never blocks itself. Shell/write work dispatches to workers.
+                defs.push(def_codemode_readonly());
+            }
+            (true, None) => {
+                // Ephemeral Hub background workers (`bg-worker-*`, `bg-gatekeeper-*`) retain
+                // read-only `bash` (enforced downward by `tool_security.rs`) for diagnostics.
                 defs.push(def_bash_with_credentials(p.bash_include_credentials));
             }
             (false, _) => {
@@ -945,6 +959,21 @@ fn def_codemode() -> ToolDefinition {
     }
 }
 
+fn def_codemode_readonly() -> ToolDefinition {
+    ToolDefinition {
+        name: "codemode".into(),
+        description: "PREFERRED for 2+ file/anchor code audits: run read-only QuickJS with `tools.batch([{tool:'grep',args:{...}}])` then `tools.read({path,start_line,end_line})` to finish multi-hop lookups in 1 round (write/edit/bash forbidden). Example: `const [g1,g2]=tools.batch([{tool:'grep',args:{pattern:'foo',path:'src'}},{tool:'grep',args:{pattern:'bar',path:'src'}}]); return {g1,g2};`".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "code": { "type": "string", "description": "JS body using `tools.batch`/`tools.grep`/`tools.read`/`tools.symbols`/`tools.glob` and `return`." },
+                "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 120000 }
+            },
+            "required": ["code"]
+        }),
+    }
+}
+
 fn def_pty() -> ToolDefinition {
     ToolDefinition {
         name: "pty".into(),
@@ -1217,28 +1246,29 @@ fn def_schedule() -> ToolDefinition {
 pub(crate) fn def_session_open() -> ToolDefinition {
     ToolDefinition {
         name: "session_open".into(),
-        description: "Open an isolated Context Fork sub-session (inherits bounded parent context + shared working memory; merges back cleanly via `branch_merge`). Background forks auto-merge/callback on finish.".into(),
+        description: "Open isolated Context Fork (inherits bounded parent context + shared memory; returns `summary` + kernel `verified_evidence` when sync, or auto-merges/callbacks when `background=true`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "role": { "type": "string", "enum": ["research", "action", "forge", "general"], "description": "Optional Hub execution role profile (`research`: read-only 120s; `action`: workspace edit/bash/test 240s; `forge`: capability/MCP forge 180s; `general`: balanced 180s)." },
-                "capability": { "type": "string", "description": "Pack or subset (e.g. 'coding[webapp-qa]')." },
-                "goal": { "type": "string", "description": "Self-contained task spec with artifact paths." },
-                "engine": { "type": "string", "description": "'api' (default; MUST remain 'api' for parallel sub-windows and API error retries — only use 'acp:<agent_id>' when the user explicitly requests that external CLI engine)." },
-                "acp_mode": { "type": "string", "description": "ACP mode override." },
-                "read_only": { "type": "boolean", "description": "ACP read-only mode." },
+                "role": { "type": "string", "enum": ["research", "action", "forge", "general"], "description": "Hub role (`research`: RO; `action`: edit/bash/test; `forge`: skills/MCP; `general`)." },
+                "capability": { "type": "string", "description": "Capability pack or subset." },
+                "goal": { "type": "string", "description": "Self-contained task spec with target paths." },
+                "engine": { "type": "string", "description": "Default 'api'; only use 'acp:<id>' if user explicitly asked." },
+                "acp_mode": { "type": "string" },
+                "read_only": { "type": "boolean" },
                 "cwd": { "type": "string" },
                 "model": { "type": "string" },
-                "background": { "type": "boolean", "description": "Run async in background (default false)." },
-                "callback": { "type": "boolean", "description": "Auto-callback / auto-merge parent on finish (default true)." },
+                "background": { "type": "boolean", "description": "Async background run (default false)." },
+                "callback": { "type": "boolean", "description": "Auto-merge/callback parent on finish (default true)." },
                 "keep_open": { "type": "boolean" },
-                "worktree": { "type": "boolean", "description": "Isolate this Fork inside its own git worktree branch (OS sandbox locked to worktree; auto-cleaned if unchanged)." },
-                "inherit_context": { "type": "boolean", "description": "Inherit parent bounded recent conversation turns, summary, and task shared memory facts into the Fork context (default true)." },
-                "merge_mode": { "type": "string", "enum": ["silent", "report"], "description": "How branch results merge back on completion: 'silent' folds into parent context + shared memory without interrupting idle chat; 'report' wakes parent only if an idle briefing is needed (default 'silent' for Hub background forks)." },
-                "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 600, "description": "Execution budget in seconds before graceful timeout (defaults by role: research=120s, forge/general=180s, action=240s; max 600s)." },
-                "dag_id": { "type": "string", "description": "Optional Main-Session DAG ID to bind this execution window to." },
-                "dag_node_id": { "type": "string", "description": "Optional DAG node ID inside `dag_id` executed by this window." },
-                "reuse_session_id": { "type": "string", "description": "Optional archived/closed Fork `session_id` (discovered via `session_status`) to reopen and continue a recent related subtask. Enforces entry-count & TTL bounds and falls back cleanly to a fresh Fork if ineligible." }
+                "worktree": { "type": "boolean", "description": "Isolate in dedicated git worktree branch." },
+                "critic": { "type": "boolean", "description": "Run independent 1-shot diff critic & up to 1 repair cycle before returning (auto-on for `worktree=true` coding forks)." },
+                "inherit_context": { "type": "boolean", "description": "Inherit parent turns + shared memory (default true)." },
+                "merge_mode": { "type": "string", "enum": ["silent", "report"], "description": "'silent' or 'report' (use 'report' for user-requested async tasks)." },
+                "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 600 },
+                "dag_id": { "type": "string" },
+                "dag_node_id": { "type": "string" },
+                "reuse_session_id": { "type": "string", "description": "Optional archived Fork ID to continue." }
             },
             "required": ["goal"]
         }),
@@ -1576,34 +1606,30 @@ fn def_agent_foundry() -> ToolDefinition {
 fn def_hub_orchestrate() -> ToolDefinition {
     ToolDefinition {
         name: "hub_orchestrate".into(),
-        description: "Hub meta-tool: star-topology orchestration across derived specialists — delegate tasks synchronously or asynchronously (`delegate`), and manage task-scoped temporary direct collaboration links (`open_direct_link` / `close_direct_link` / `list_direct_links`).".into(),
+        description: "Hub specialist orchestration: delegate sync/async tasks (`delegate`) or manage task-scoped direct links (`open_direct_link`/`close_direct_link`/`list_direct_links`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["delegate", "open_direct_link", "close_direct_link", "list_direct_links"],
-                    "description": "Orchestration operation."
-                },
-                "target_agent_id": { "type": "string", "description": "Derived specialist agent ID for `delegate`." },
-                "task": { "type": "string", "description": "Self-contained delegation objective and context for `delegate`." },
-                "session_mode": { "type": "string", "enum": ["main", "back_brain", "isolated"], "description": "Run delegation on target's `back_brain` (`brain-ops`, direct-to-back-brain work execution without blocking front-brain human chat), `main` session (default), or an ephemeral `isolated` background session." },
-                "background": { "type": "boolean", "description": "Run delegation asynchronously and route completion callback to `callback_session` (default false)." },
-                "callback_session": { "type": "string", "enum": ["main", "brain-ops"], "description": "Target hub session to receive async delegation callback. Defaults to the caller session (`main` or `brain-ops`); specify `brain-ops` for silent ops telemetry." },
-                "inherit_context": { "type": "boolean", "description": "Prepend bounded Hub parent context and shared working memory facts to the delegated task (default true when called from Hub main)." },
-                "capability": { "type": "string", "description": "Optional single capability mounted when `session_mode='isolated'`." },
-                "model": { "type": "string", "description": "Optional model override for the delegated turn." },
-                "dag_id": { "type": "string", "description": "Optional Main-Session DAG ID to bind this delegated window to." },
-                "dag_node_id": { "type": "string", "description": "Optional DAG node ID inside `dag_id` executed by this delegation." },
-                "agent_a": { "type": "string", "description": "First agent ID for `open_direct_link`." },
-                "agent_b": { "type": "string", "description": "Second agent ID for `open_direct_link`." },
-                "task_id": { "type": "string", "description": "Shared task ID for `delegate`, `open_direct_link`, `close_direct_link`, or `list_direct_links`. When re-using a `del_*` delegation ID that is still running, the dispatcher rejects the twin dispatch unless `force` is set." },
-                "force": { "type": "boolean", "default": false, "description": "For `delegate` only: explicitly take over a task_id that already has an active in-flight delegation (relay/merge semantics). Without this, an active delegation with the same task_id is rejected to prevent twin workers double-writing the same file domain." },
-                "link_id": { "type": "string", "description": "Direct link ID for `close_direct_link`." },
-                "reason": { "type": "string", "description": "Purpose of the direct collaboration link." },
-                "ttl_minutes": { "type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional expiry TTL in minutes for `open_direct_link`." },
-                "agent_id": { "type": "string", "description": "Optional agent filter for `list_direct_links`." },
-                "include_closed": { "type": "boolean", "description": "Include closed direct links in `list_direct_links` (default false)." }
+                "action": { "type": "string", "enum": ["delegate", "open_direct_link", "close_direct_link", "list_direct_links"] },
+                "target_agent_id": { "type": "string" },
+                "task": { "type": "string", "description": "Self-contained objective for `delegate`." },
+                "session_mode": { "type": "string", "enum": ["main", "back_brain", "isolated"], "description": "`back_brain` (non-blocking), `main` (default), or `isolated`." },
+                "background": { "type": "boolean", "description": "Async delegation with callback (default false)." },
+                "callback_session": { "type": "string", "enum": ["main", "brain-ops"] },
+                "inherit_context": { "type": "boolean" },
+                "capability": { "type": "string" },
+                "model": { "type": "string" },
+                "dag_id": { "type": "string" },
+                "dag_node_id": { "type": "string" },
+                "agent_a": { "type": "string" },
+                "agent_b": { "type": "string" },
+                "task_id": { "type": "string", "description": "Shared task ID; active `del_*` rejects duplicates unless `force=true`." },
+                "force": { "type": "boolean", "default": false, "description": "Take over an active `task_id`." },
+                "link_id": { "type": "string" },
+                "reason": { "type": "string" },
+                "ttl_minutes": { "type": "integer", "minimum": 1, "maximum": 43200 },
+                "agent_id": { "type": "string" },
+                "include_closed": { "type": "boolean" }
             },
             "required": ["action"]
         }),

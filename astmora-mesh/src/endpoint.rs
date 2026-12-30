@@ -954,6 +954,16 @@ impl MeshNode {
         self.connect(peer, ALPN_TUN).await
     }
 
+    /// Connects a dedicated `/astmora/tun/1` QUIC session to a HubNet peer verified on-demand
+    /// by [`crate::tun::MeshTunRouter`]. Does NOT insert into `active_conns` so periodic Personal
+    /// Mesh authorization syncs never terminate active HubNet L3 TUN sessions.
+    pub async fn connect_hubnet_tun(&self, peer: EndpointId) -> Result<Connection, MeshError> {
+        self.endpoint
+            .connect(peer, ALPN_TUN)
+            .await
+            .map_err(|e| MeshError::Connect(format!("{e:#}")))
+    }
+
     /// Drops `conn` from the pooled connection list WITHOUT closing it: it may still be
     /// multiplexing live Exit or control flows, and quinn keeps a connection alive until its last
     /// stream (and last handle) is dropped, closing it implicitly at that point.
@@ -2501,13 +2511,21 @@ async fn run_accept_loop(
                     let remote_id = conn.remote_id();
                     let alpn = conn.alpn().to_vec();
 
-                    // Reject `ALPN_CONTROL` immediately if no control handler is enabled, before
-                    // touching Hub or allocating pending ticket slots.
+                    // Reject `ALPN_CONTROL` / `ALPN_TUN` immediately if their handlers are disabled,
+                    // before touching Hub or allocating pending slots.
                     if alpn.as_slice() == ALPN_CONTROL {
                         let has_ctrl = ctrl_c.read().unwrap_or_else(|e| e.into_inner()).is_some();
                         if !has_ctrl {
                             debug!(remote = %remote_id, "rejected incoming ALPN_CONTROL: control disabled");
                             conn.close(503u32.into(), b"control disabled");
+                            return;
+                        }
+                    }
+                    if alpn.as_slice() == ALPN_TUN {
+                        let has_tun = tun_c.read().unwrap_or_else(|e| e.into_inner()).is_some();
+                        if !has_tun {
+                            debug!(remote = %remote_id, "rejected incoming ALPN_TUN: tun disabled");
+                            conn.close(503u32.into(), b"tun disabled");
                             return;
                         }
                     }
@@ -2530,8 +2548,8 @@ async fn run_accept_loop(
                             }
                         }
                     }
-                    let (peer_auth, is_ticket_conn, is_gvoice_pending) = match auth_info {
-                        Some(info) => (info, false, false),
+                    let (peer_auth, is_ticket_conn, is_gvoice_pending, is_hubnet_pending) = match auth_info {
+                        Some(info) => (info, false, false, false),
                         None if alpn.as_slice() == ALPN_CONTROL => {
                             // Standalone remote-control invite path: allow external peers to open
                             // `/astmora/control/1` ONLY into strict ticket-auth handshake mode.
@@ -2544,9 +2562,11 @@ async fn run_accept_loop(
                                     is_same_mesh_group: false,
                                     is_control_ticket_pending: true,
                                     is_group_voice_pending: false,
+                                    is_hubnet_pending: false,
                                     scopes: Vec::new(),
                                 },
                                 true,
+                                false,
                                 false,
                             )
                         }
@@ -2562,8 +2582,31 @@ async fn run_accept_loop(
                                     is_same_mesh_group: false,
                                     is_control_ticket_pending: false,
                                     is_group_voice_pending: true,
+                                    is_hubnet_pending: false,
                                     scopes: Vec::new(),
                                 },
+                                false,
+                                true,
+                                false,
+                            )
+                        }
+                        None if alpn.as_slice() == ALPN_TUN => {
+                            // Cross-account HubNet peer dialing `/astmora/tun/1`: handed off to
+                            // `MeshTunRouter`, which enforces HubNet policy (inbound gate + Hub
+                            // official `mesh_ip` anti-spoofing) fail-closed. Never opens any
+                            // higher-layer ALPN (Workbench/Control/Forward/Xfer).
+                            (
+                                PeerAuthInfo {
+                                    remote_node_id: remote_id_str.clone(),
+                                    account_id: String::new(),
+                                    is_same_account: false,
+                                    is_same_mesh_group: false,
+                                    is_control_ticket_pending: false,
+                                    is_group_voice_pending: false,
+                                    is_hubnet_pending: true,
+                                    scopes: Vec::new(),
+                                },
+                                false,
                                 false,
                                 true,
                             )
@@ -2608,6 +2651,10 @@ async fn run_accept_loop(
                         let entry = guard.entry(remote_id).or_default();
                         entry.retain(|c| c.close_reason().is_none());
                         entry.push(conn.clone());
+                    } else if is_hubnet_pending {
+                        // Managed exclusively by `MeshTunRouter` (TTL + policy revocation);
+                        // intentionally excluded from `active_conns` so Personal Mesh auth syncs
+                        // never kill live HubNet L3 tunnels.
                     } else {
                         let mut guard = conns_c.write().unwrap_or_else(|e| e.into_inner());
                         let entry = guard.entry(remote_id).or_default();
@@ -2648,6 +2695,8 @@ async fn run_accept_loop(
                                 guard.remove(&remote_id);
                             }
                         }
+                    } else if is_hubnet_pending {
+                        // Lifecycle owned by `MeshTunRouter`.
                     } else {
                         let mut guard = conns_c.write().unwrap_or_else(|e| e.into_inner());
                         if let Some(list) = guard.get_mut(&remote_id) {
@@ -3086,6 +3135,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![
                 crate::proto::SCOPE_WORKBENCH.into(),
                 crate::proto::SCOPE_XFER.into(),

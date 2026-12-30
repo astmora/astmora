@@ -1959,7 +1959,7 @@ export function WorldScreen() {
             <div className="flex items-center gap-2">
               <Sprout size={14} className={isLight ? 'text-amber-600' : 'text-amber-400'} />
               <div>
-                <div className="font-semibold">后脑进化温室</div>
+                <div className="font-semibold">成长温室</div>
                 <div className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
                   金色光叶随系统自进化规则晋升实时生长
                 </div>
@@ -2154,7 +2154,7 @@ export function WorldScreen() {
               {bossNearby.kind === 'worker'
                 ? `和 ${bossNearby.name} 原地交谈`
                 : bossNearby.kind === 'bonsai'
-                  ? '查看后脑进化温室'
+                  ? '查看成长温室'
                   : bossNearby.kind === 'wallscreen'
                     ? '打开任务派单台'
                     : '在手冲咖啡角小憩'}

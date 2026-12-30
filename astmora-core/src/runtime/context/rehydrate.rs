@@ -69,7 +69,8 @@ impl ContextManager {
             }
         }
         let disabled = self.current_disabled_plugins();
-        let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
+        let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some()
+            || crate::domain::is_live_branch_session_id(&session.id);
         let scoped = self.capabilities.render_scoped_skills_for_session(
             self.memory.paths(),
             agent,
@@ -401,7 +402,8 @@ impl ContextManager {
         };
 
         let disabled = self.current_disabled_plugins();
-        let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
+        let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some()
+            || crate::domain::is_live_branch_session_id(&session.id);
         let include_agent_plugins =
             session.kind == SessionKind::Main || is_back_brain || effective_cap.is_none();
         let scoped = self.capabilities.render_scoped_skills_for_session(

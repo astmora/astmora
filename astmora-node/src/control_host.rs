@@ -568,6 +568,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: true,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: Vec::new(),
         }
     }

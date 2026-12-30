@@ -2433,8 +2433,12 @@ mod tests {
         let base_node = |online: bool, extra: &[(&str, Value)]| NodeSummary {
             node_id: "node_test".into(),
             account_id: "acc_test".into(),
+            account_handle: None,
+            account_display_name: None,
+            account_avatar_url: None,
             name: "test".into(),
             mesh_ip: None,
+            mesh_domain: None,
             direct_addrs: Vec::new(),
             relay_url: None,
             os: "linux".into(),

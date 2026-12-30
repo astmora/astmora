@@ -28,29 +28,35 @@ function isHubBrainsPayload(value: unknown): value is HubBrainsStatusResponse {
 }
 
 function summarizePillLabel(
+  runningLiveBranchesCount: number,
   runningForksCount: number,
+  runningWorkersCount: number,
   runningBrainsCount: number,
   activeCount: number,
   queuedTotal: number,
   pendingEventsCount: number,
 ): string {
-  const queueSuffix = queuedTotal > 0 ? ` · 排队 ${queuedTotal}` : ''
-  if (runningForksCount > 0 && runningBrainsCount > 0) {
-    return `${runningForksCount} 分支 + 后台运行中${queueSuffix}`
+  const queueSuffix = queuedTotal > 0 ? ` · ${queuedTotal} 项排队` : ''
+  const foregroundTasks = runningBrainsCount + runningLiveBranchesCount + runningForksCount
+  if (foregroundTasks > 1) {
+    return `正在处理 ${foregroundTasks} 项任务${queueSuffix}`
   }
-  if (runningForksCount > 0) {
-    return `${runningForksCount} 个上下文分支后台执行中${queueSuffix}`
+  if (foregroundTasks === 1 && runningWorkersCount > 0) {
+    return `正在处理中 · 后台巡检 ${runningWorkersCount} 项`
   }
-  if (runningBrainsCount > 0) {
-    return `后台正在处理${queueSuffix}`
+  if (foregroundTasks === 1) {
+    return `正在处理中${queueSuffix}`
+  }
+  if (runningWorkersCount > 0) {
+    return runningWorkersCount === 1 ? '后台巡检中' : `后台巡检 ${runningWorkersCount} 项`
   }
   if (activeCount > 0) {
-    return `${activeCount} 项后台处理中${queueSuffix}`
+    return `正在处理 ${activeCount} 项任务${queueSuffix}`
   }
   if (queuedTotal > 0) {
-    return `后台 ${queuedTotal} 项指令排队中`
+    return `${queuedTotal} 项任务排队中`
   }
-  return `${pendingEventsCount} 条后台汇报待整理`
+  return `${pendingEventsCount} 条结果待回复`
 }
 
 function sortBrainsForPopover(brains: HubBrainStatus[]): HubBrainStatus[] {
@@ -172,43 +178,54 @@ export function HubBrainsFloatingPill({
       void queryClient.invalidateQueries({ queryKey: ['hub-autonomy'] })
     },
     onError: (err) => {
-      setActionError(err instanceof Error ? err.message : '停止执行脑失败')
+      setActionError(err instanceof Error ? err.message : '停止运行失败')
     },
   })
 
   const data = brainsQuery.data
   const allBrains = data?.brains ?? []
   const allForks = data?.forks ?? []
-  const allRecentMerges = data?.recent_merges ?? []
-  const allSharedFacts = data?.shared_facts ?? []
-  const allUnconsolidatedMerges = data?.unconsolidated_merges ?? 0
+  const allLiveBranches = data?.live_branches ?? []
+  const allEphemeralWorkers = data?.ephemeral_workers ?? []
 
   const normalizedSession = (activeSessionId ?? '').trim()
   const isMainSession =
     !normalizedSession ||
     normalizedSession === 'main' ||
     normalizedSession === `user:${effectiveAgentId}`
-  const isBackBrainSession = normalizedSession === 'brain-ops'
+  const isPrimaryBrainSession = normalizedSession === 'brain-ops'
+  const isChatWindow =
+    isMainSession || isPrimaryBrainSession || normalizedSession.startsWith('chat-')
   const forkParentMap = new Map(
     allForks.map((f) => [f.session_id, (f.parent_session_id ?? '').trim()]),
   )
 
-  const scopedForks = allForks.filter((f) =>
-    forkBelongsToSession(f, isMainSession, isBackBrainSession, normalizedSession, forkParentMap),
-  )
-  const scopedBrains = isMainSession || isBackBrainSession ? allBrains : []
-  const isHubScope = isMainSession || isBackBrainSession
-  const recentMerges = isHubScope
-    ? allRecentMerges
-    : allRecentMerges.filter((m) => m.parent_session_id.trim() === normalizedSession)
-  const sharedFacts = isHubScope ? allSharedFacts : []
-  const unconsolidatedMerges = isHubScope ? allUnconsolidatedMerges : 0
+  const scopedForks = isChatWindow
+    ? allForks
+    : allForks.filter((f) =>
+        forkBelongsToSession(
+          f,
+          isMainSession,
+          isPrimaryBrainSession,
+          normalizedSession,
+          forkParentMap,
+        ),
+      )
+  const scopedBrains = isChatWindow ? allBrains : []
+  const scopedLiveBranches = isChatWindow ? allLiveBranches : []
+  const scopedWorkers = isChatWindow ? allEphemeralWorkers : []
 
   const runningForks = scopedForks.filter((f) => f.running)
   const runningBrains = scopedBrains.filter((b) => b.running)
-  const activeCount = runningBrains.length + runningForks.length
+  const runningLiveBranches = scopedLiveBranches.filter((b) => b.running)
+  const runningWorkers = scopedWorkers.filter((w) => w.running)
+  const activeCount =
+    runningBrains.length +
+    runningForks.length +
+    runningLiveBranches.length +
+    runningWorkers.length
   const queuedTotal = scopedBrains.reduce((acc, b) => acc + (b.queued_count ?? 0), 0)
-  const pendingEventsCount = isMainSession ? (data?.pending_events_count ?? 0) : 0
+  const pendingEventsCount = isChatWindow ? (data?.pending_events_count ?? 0) : 0
 
   if (!enabled || (activeCount === 0 && queuedTotal === 0 && pendingEventsCount === 0)) {
     return null
@@ -217,15 +234,14 @@ export function HubBrainsFloatingPill({
   const visibleForks = selectForksForPopover(scopedForks)
   const sortedBrains = sortBrainsForPopover(scopedBrains)
   const pillLabel = summarizePillLabel(
+    runningLiveBranches.length,
     runningForks.length,
+    runningWorkers.length,
     runningBrains.length,
     activeCount,
     queuedTotal,
     pendingEventsCount,
   )
-
-  const hasSharedTelemetry =
-    sharedFacts.length > 0 || recentMerges.length > 0 || unconsolidatedMerges > 0
 
   return (
     <div className="shrink-0 px-4 pb-1.5">
@@ -234,26 +250,20 @@ export function HubBrainsFloatingPill({
           <div
             role="dialog"
             data-native-overlay="menu"
-            aria-label="中枢后台分支与后台队列状态"
+            aria-label="正在进行的任务"
             className="absolute bottom-full left-1/2 z-30 mb-2 w-[min(94vw,480px)] -translate-x-1/2 overflow-hidden rounded-xl border border-border-accent bg-popover text-popover-foreground shadow-[var(--shadow-popover)]"
           >
             <div className="flex items-center justify-between border-b border-border/70 px-3.5 py-2 text-xs">
               <div className="flex items-center gap-2 font-medium text-foreground">
                 <BrainCircuit size={14} className="text-amber-500" />
-                <span>
-                  {isBackBrainSession
-                    ? '后台并发分支与队列'
-                    : isMainSession
-                      ? '主窗口分支与后台队列'
-                      : '当前窗口后台分支'}
-                </span>
+                <span>正在进行的任务</span>
                 <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground tabular-nums">
-                  {scopedBrains.length > 0 ? `${activeCount} 运行 · ${queuedTotal} 排队` : `${activeCount} 运行`}
+                  {queuedTotal > 0 ? `${activeCount} 进行中 · ${queuedTotal} 排队` : `${activeCount} 进行中`}
                 </span>
               </div>
               <button
                 type="button"
-                aria-label="收起后台分支与队列状态面板"
+                aria-label="收起任务面板"
                 onClick={() => setOpen(false)}
                 className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-accent hover:text-foreground"
               >
@@ -268,6 +278,62 @@ export function HubBrainsFloatingPill({
             ) : null}
 
             <div className="max-h-72 divide-y divide-border/50 overflow-y-auto">
+              {runningLiveBranches.map((branch) => (
+                <div
+                  key={branch.session_id}
+                  className="flex items-center gap-2.5 bg-accent/25 px-3.5 py-2.5 text-xs"
+                >
+                  <span className="flex size-4 shrink-0 items-center justify-center">
+                    <Loader2 size={13} strokeWidth={1.9} className="animate-spin text-amber-500" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 rounded bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-600 dark:text-violet-400">
+                        <GitBranch size={11} strokeWidth={1.85} />
+                        <span>并行对话</span>
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                      正在同步回复，完成后自动同步上下文
+                    </p>
+                  </div>
+                </div>
+              ))}
+
+              {runningWorkers.map((worker) => {
+                const isStoppingThis =
+                  stopMutation.isPending && stopMutation.variables === worker.session_id
+                return (
+                  <div
+                    key={worker.session_id}
+                    className="flex items-center gap-2.5 bg-accent/20 px-3.5 py-2.5 text-xs"
+                  >
+                    <span className="flex size-4 shrink-0 items-center justify-center">
+                      <Loader2 size={13} strokeWidth={1.9} className="animate-spin text-emerald-500" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                          后台巡检
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={worker.title}>
+                        {worker.title}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isStoppingThis}
+                      onClick={() => stopMutation.mutate(worker.session_id)}
+                      className="inline-flex h-6.5 items-center gap-1 rounded-md border border-destructive/35 bg-destructive/10 px-2 text-[11px] font-medium text-destructive transition hover:bg-destructive/20 disabled:opacity-50"
+                    >
+                      <Square size={10} strokeWidth={2} />
+                      <span>{isStoppingThis ? '停止中' : '停止'}</span>
+                    </button>
+                  </div>
+                )
+              })}
+
               {visibleForks.map((fork) => {
                 const isCurrent = activeSessionId === fork.session_id
                 const subtitle = fork.running
@@ -428,17 +494,9 @@ export function HubBrainsFloatingPill({
               })}
             </div>
 
-            {pendingEventsCount > 0 || hasSharedTelemetry ? (
-              <div className="space-y-0.5 border-t border-border/60 bg-muted/30 px-3.5 py-1.5 text-[11px] text-muted-foreground">
-                {pendingEventsCount > 0 ? (
-                  <div>{pendingEventsCount} 条回报待主脑空闲时自动汇总</div>
-                ) : null}
-                {hasSharedTelemetry ? (
-                  <div className="tabular-nums">
-                    共享记忆 {sharedFacts.length} 条 · 最近合并 {recentMerges.length} 次 · 待整理{' '}
-                    {unconsolidatedMerges}/5
-                  </div>
-                ) : null}
+            {pendingEventsCount > 0 ? (
+              <div className="border-t border-border/60 bg-muted/30 px-3.5 py-1.5 text-[11px] text-muted-foreground">
+                <div>{pendingEventsCount} 条后台结果待回复</div>
               </div>
             ) : null}
           </div>

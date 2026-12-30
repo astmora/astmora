@@ -160,6 +160,20 @@ pub fn classify_turn_intent(user_text: &str) -> TurnIntent {
     if has_implement && has_investigate {
         // Look at whether an explicit action/fix request dominates (e.g., "排查并修复" / "investigate and fix")
         // vs pure analysis of a bug (e.g., "查一下为什么报错，怎么回事").
+        const READ_ONLY_GUARDS: &[&str] = &[
+            "只读",
+            "不要改",
+            "不改代码",
+            "别改",
+            "不要修改",
+            "read-only",
+            "read only",
+            "do not modify",
+            "don't modify",
+        ];
+        if READ_ONLY_GUARDS.iter().any(|k| lower.contains(k)) {
+            return TurnIntent::InvestigateOrQuery;
+        }
         const ACTION_CONJUNCTIONS: &[&str] = &[
             "并修复",
             "并修改",
@@ -168,11 +182,16 @@ pub fn classify_turn_intent(user_text: &str) -> TurnIntent {
             "直接改",
             "修好",
             "改好",
+            "要改代码就改",
+            "改代码",
+            "调教",
             "and fix",
             "and patch",
             "and implement",
             "then fix",
             "then edit",
+            "fix the",
+            "fix this",
         ];
         if ACTION_CONJUNCTIONS.iter().any(|k| lower.contains(k)) {
             return TurnIntent::ImplementOrFix;

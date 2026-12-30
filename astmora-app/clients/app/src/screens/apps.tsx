@@ -101,6 +101,7 @@ import { apiUrl } from '@/server-base'
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { AppItemModal } from '@/components/apps/app-item-modal'
 import { AppStorePane } from '@/components/apps/app-store-pane'
+import { HubNetMarketPane } from '@/components/apps/hubnet-market-pane'
 import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import { AppWebviewPane, type OpenWebAppTab } from '@/components/apps/app-webview-pane'
 import { BookmarkImportModal } from '@/components/apps/bookmark-import-modal'
@@ -115,7 +116,7 @@ import {
   updateWorkbenchAppConfig,
   type AppStoreItem,
 } from '@/components/apps/workbench-api'
-import type { PluginRecord } from '@/components/plugins/api'
+import { fetchHubMarketApps, type PluginRecord } from '@/components/plugins/api'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import { PluginDetailPane } from '@/components/plugins/plugin-detail-pane'
 import { DomainIconBadge, statusDotClass } from '@/components/plugins/plugin-visuals'
@@ -215,9 +216,29 @@ export function AppsScreen() {
   const [checkingAppUpdates, setCheckingAppUpdates] = useState(false)
   const [upgradingAppId, setUpgradingAppId] = useState('')
 
+  const hubMarketQuery = useQuery({
+    queryKey: ['hub-market-apps'],
+    queryFn: fetchHubMarketApps,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const hubMarketApprovedCount = useMemo(
+    () => (hubMarketQuery.data?.apps ?? []).filter((a) => a.review_status === 'approved').length,
+    [hubMarketQuery.data?.apps],
+  )
+  const pinnedWebUrls = useMemo(
+    () =>
+      new Set(
+        items
+          .flatMap((it) => [it.target?.trim(), it.lan_url?.trim()])
+          .filter(Boolean) as string[],
+      ),
+    [items],
+  )
+
   const [now, setNow] = useState(() => new Date())
   const [search, setSearch] = useState('')
-  const [activeView, setActiveView] = useState<'launchpad' | 'store'>(() =>
+  const [activeView, setActiveView] = useState<'launchpad' | 'store' | 'hubnet'>(() =>
     routeSearch?.view === 'store' ? 'store' : 'launchpad',
   )
   const [storeCategoryFilter, setStoreCategoryFilter] = useState('all')
@@ -1049,6 +1070,27 @@ export function AppsScreen() {
             ) : null}
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTabId('launchpad')
+              setActiveView('hubnet')
+            }}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium transition-colors ${
+              activeTabId === 'launchpad' && activeView === 'hubnet'
+                ? 'bg-accent text-foreground'
+                : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+            }`}
+          >
+            <Globe size={13.5} strokeWidth={1.75} />
+            <span>在线应用</span>
+            {hubMarketApprovedCount > 0 && (
+              <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
+                {hubMarketApprovedCount}
+              </span>
+            )}
+          </button>
+
           {openTabs.length > 0 && <div className="mx-1 h-4 w-px shrink-0 bg-border" />}
 
           {openTabs.map((tab) => {
@@ -1364,6 +1406,38 @@ export function AppsScreen() {
           onJumpToInstalled={(id) => {
             setActiveView('launchpad')
             setInspectingAppId(id)
+          }}
+        />
+      ) : activeView === 'hubnet' ? (
+        <HubNetMarketPane
+          pinnedUrls={pinnedWebUrls}
+          onOpenApp={(app) => {
+            if (!app.access_url) return
+            openWebTab({
+              itemId: `hubnet:${app.id}`,
+              title: app.name,
+              url: app.access_url,
+              viaLan: false,
+            })
+          }}
+          onPinApp={async (app) => {
+            if (!app.access_url) return
+            const defaultGroupId = groups[0]?.id ?? 'default'
+            await createAppItem({
+              group_id: defaultGroupId,
+              kind: 'web',
+              title: app.name,
+              subtitle: `组网共享 · @${app.owner_handle}`,
+              target: app.access_url,
+              lan_url: app.access_url,
+              open_mode: 'embed',
+              pinned: true,
+              pin_to_sidebar: true,
+              icon_kind: 'lucide',
+              icon_value: app.icon || 'globe',
+            })
+            await queryClient.invalidateQueries({ queryKey: APPS_QUERY_KEY })
+            showToast(`已将「${app.name}」固定到应用页与侧边栏`)
           }}
         />
       ) : (

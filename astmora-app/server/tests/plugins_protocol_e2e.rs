@@ -2498,3 +2498,89 @@ print(json.dumps({
 
     server_a.abort();
 }
+
+#[tokio::test]
+async fn managed_runtime_status_and_ensure_endpoints_e2e() {
+    let tmp = tempdir().unwrap();
+    let workspace_root = tmp.path().join("workspace");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let paths = DataPaths::new(data_dir.clone(), data_dir.join("astmora.db"));
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+    let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
+    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
+    let llm = LlmHub::from_env(Some(LlmStore::from_shared(shared_db.clone()).unwrap())).unwrap();
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+    let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let schedules = ScheduleStore::from_shared(shared_db.clone()).unwrap();
+    let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
+    let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+    let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
+    let capabilities = CapabilityRegistry::discover(&workspace_root);
+
+    let runtime = Runtime::from_llm_hub(
+        &llm,
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        schedules,
+        collab,
+        capabilities,
+        CompactPolicy::default(),
+        &workspace_root,
+    )
+    .with_credentials(credentials)
+    .with_runtime_mode(RuntimeMode::ConsumerApp);
+
+    let app = router_with_extensions(
+        AppState {
+            llm,
+            runtime,
+            workspace_root,
+            bus,
+            devices,
+            shared_db,
+            config,
+        },
+        BrowserManager::new(data_dir),
+    );
+
+    // 1. List managed runtimes (`node` and `python3`)
+    let (code, resp) = json_request(&app, "GET", "/api/plugins/runtimes", None).await;
+    assert_eq!(code, StatusCode::OK, "GET /api/plugins/runtimes failed: {resp}");
+    assert_eq!(resp["ok"], json!(true));
+    let runtimes = resp["runtimes"].as_array().expect("runtimes array");
+    assert!(
+        runtimes.iter().any(|r| r["name"] == "node"),
+        "expected node entry in {resp}"
+    );
+    assert!(
+        runtimes.iter().any(|r| r["name"] == "python3"),
+        "expected python3 entry in {resp}"
+    );
+
+    // 2. Ensure `node` succeeds (resolves system >= 22.13 or provisions managed runtime)
+    let (ensure_code, ensure_resp) =
+        json_request(&app, "POST", "/api/plugins/runtimes/node/ensure", None).await;
+    assert_eq!(
+        ensure_code,
+        StatusCode::OK,
+        "POST /api/plugins/runtimes/node/ensure failed: {ensure_resp}"
+    );
+    assert_eq!(ensure_resp["runtime"]["name"], json!("node"));
+    assert_eq!(ensure_resp["runtime"]["available"], json!(true));
+    assert_eq!(ensure_resp["runtime"]["state"], json!("ready"));
+
+    // 3. Reject unknown runtime names cleanly with 400
+    let (bad_code, _) =
+        json_request(&app, "POST", "/api/plugins/runtimes/ruby/ensure", None).await;
+    assert_eq!(bad_code, StatusCode::BAD_REQUEST);
+}

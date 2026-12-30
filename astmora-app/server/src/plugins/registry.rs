@@ -35,6 +35,7 @@ use super::{
         PluginSummaryStats, PluginTone, PluginUpsertCredentialRequest, PublishMarketPluginRequest,
         PublishMarketPluginResult, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
     },
+    runtime_manager::ManagedRuntimeStatus,
     skill_plugins::{
         BundledPluginUi, NativePluginModule, SkillPluginManager, SyncNativeModuleRequest,
     },
@@ -96,6 +97,17 @@ impl PluginRegistry {
             net_http,
             sync,
         }
+    }
+
+    pub fn sso_secret(&self) -> &str {
+        self.supervisor.sso_secret()
+    }
+
+    pub fn publish_metadata_for(
+        &self,
+        id: &str,
+    ) -> Option<super::app_gateway::PluginPublishMetadata> {
+        self.skill.publish_metadata_for(id)
     }
 
     pub fn event_bus(&self) -> PluginEventBus {
@@ -218,19 +230,13 @@ impl PluginRegistry {
             let pid = launch.plugin_id.clone();
             let kind = launch.spec.kind.trim().to_ascii_lowercase();
             let snap = if enabled && kind == "http_service" && launch.spec.auto_start {
-                match self.supervisor.ensure_started(&launch).await {
+                match self.supervisor.ensure_started_nonblocking(&launch).await {
                     Ok(s) => s,
                     Err(err) => PluginRuntimeSnapshot {
                         kind,
                         state: "error".to_owned(),
-                        pid: None,
-                        port: None,
-                        base_url: None,
-                        rpc_available: false,
-                        mcp_url: None,
                         error: Some(err),
-                        restarts: 0,
-                        started_at: None,
+                        ..Default::default()
                     },
                 }
             } else {
@@ -262,19 +268,13 @@ impl PluginRegistry {
         };
         let kind = launch.spec.kind.trim().to_ascii_lowercase();
         let snap = if enabled && kind == "http_service" && launch.spec.auto_start {
-            match self.supervisor.ensure_started(&launch).await {
+            match self.supervisor.ensure_started_nonblocking(&launch).await {
                 Ok(s) => s,
                 Err(err) => PluginRuntimeSnapshot {
                     kind,
                     state: "error".to_owned(),
-                    pid: None,
-                    port: None,
-                    base_url: None,
-                    rpc_available: false,
-                    mcp_url: None,
                     error: Some(err),
-                    restarts: 0,
-                    started_at: None,
+                    ..Default::default()
                 },
             }
         } else {
@@ -702,6 +702,21 @@ impl PluginRegistry {
         self.supervisor.run_cli_script(&launch, &entry, args).await
     }
 
+    pub async fn list_managed_runtimes(&self) -> Vec<ManagedRuntimeStatus> {
+        self.supervisor.runtime_manager().list_runtimes_status().await
+    }
+
+    pub async fn ensure_managed_runtime(&self, name: &str) -> Result<ManagedRuntimeStatus, String> {
+        let status = self
+            .supervisor
+            .runtime_manager()
+            .ensure_named_runtime(name)
+            .await?;
+        self.supervisor.clear_failed_starts().await;
+        let _ = self.reconcile_runtimes().await;
+        Ok(status)
+    }
+
     pub async fn runtime_status(&self, id: &str) -> Result<PluginRuntimeSnapshot, String> {
         let Some((launch, enabled)) = self.skill.managed_launch_for(id) else {
             return Err(format!("插件 `{id}` 未声明托管运行时"));
@@ -1053,6 +1068,31 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Authorizes a managed Workbench App runtime process to inspect or toggle this host's local
+    /// Mesh Exit capture-sink hook (`POST/GET /api/plugins/{id}/runtime/mesh/capture-sink`).
+    pub async fn verify_runtime_mesh_capture_sink(
+        &self,
+        plugin_id: &str,
+        host_token: &str,
+    ) -> Result<(), String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        if !self.supervisor.verify_host_token(plugin_id, host_token).await {
+            return Err("无效的托管插件进程授权令牌".to_owned());
+        }
+        let Some((perms, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+        if perms.network_domains.is_empty() {
+            return Err(format!(
+                "插件 `{plugin_id}` 未声明 `permissions.network_domains`，无法接管本机 Mesh 抓包流"
+            ));
+        }
+        Ok(())
+    }
+
     /// Zero-trust server-side HTTP proxy (`window.astmora.net.fetch`) for sandboxed HTML plugins:
     /// enforces `permissions.network_domains` allowlist and injects Astmora Vault secrets
     /// server-side (`{{secret:<field>}}` or credential `auth_spec`) so plaintext keys never touch the iframe.
@@ -1376,7 +1416,7 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
     fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
         use astmora_core::runtime::HubToolScope;
         if name == "app_call" || name == "plugin_restart" {
-            Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_GENERAL)
+            Some(HubToolScope::OPS_BRAIN | HubToolScope::FORK_GENERAL)
         } else {
             None
         }

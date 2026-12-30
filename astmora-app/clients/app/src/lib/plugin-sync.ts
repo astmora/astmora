@@ -4,7 +4,9 @@ import {
   getConnectionProfile,
   hasLocalDaemonEndpoint,
   isConnectedToRemoteHost,
+  isLoopbackUrl,
   localApiUrl,
+  localRuntimeBaseUrl,
 } from '../server-base.ts'
 
 export type PeerSyncStatusSnapshot = {
@@ -46,7 +48,9 @@ export async function syncPluginPeerWithActiveHost(options?: {
   const activeBase = activeRuntimeBaseUrl()
   const peerToken = remote ? activeDeviceToken(activeBase) : ''
   const profile = getConnectionProfile()
-  const peerHostId = remote ? profile?.meshNodeId || activeBase : ''
+  const isMeshLoopback =
+    remote && isLoopbackUrl(activeBase) && activeBase !== localRuntimeBaseUrl()
+  const peerHostId = remote ? (isMeshLoopback ? profile?.meshNodeId : '') || activeBase : ''
   const peerKey = remote ? `${activeBase}::${peerToken}` : 'local'
 
   // In pure local mode, skip redundant detach calls once already detached.

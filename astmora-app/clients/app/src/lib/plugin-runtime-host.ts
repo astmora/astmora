@@ -78,6 +78,7 @@ function connectSseIfNeeded() {
       'plugin.updated',
       'plugin.removed',
       'plugin.runtime_changed',
+      'plugin.runtime_progress',
       'plugin.data_changed',
       'plugin.credentials_changed',
       'plugin.event',

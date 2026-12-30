@@ -53,9 +53,13 @@ import {
   type PluginRecord,
 } from '@/components/plugins/api'
 import { dispatchOpenPluginPanel, dispatchPluginToast } from '@/lib/plugin-contributions'
-import { executePluginAction } from '@/lib/plugin-runtime-host'
+import {
+  executePluginAction,
+  subscribePluginRealtimeEvents,
+} from '@/lib/plugin-runtime-host'
 import { MarkdownDocSection } from '@/components/markdown-doc'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
+import { PluginPrivatePublishCard } from '@/components/plugins/plugin-private-publish-card'
 import { PublishPluginModal } from '@/components/plugins/publish-plugin-modal'
 import {
   DomainIconBadge,
@@ -122,6 +126,33 @@ export function PluginDetailPane({
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [confirmingRemove, setConfirmingRemove] = useState(false)
+  const [liveRuntimeProgress, setLiveRuntimeProgress] = useState<{
+    message?: string
+    percent?: number
+  } | null>(null)
+
+  useEffect(() => {
+    if (status.runtime?.state !== 'preparing') {
+      setLiveRuntimeProgress(null)
+    }
+  }, [status.runtime?.state])
+
+  useEffect(() => {
+    return subscribePluginRealtimeEvents((ev) => {
+      if (ev.event_type === 'plugin.runtime_progress') {
+        const message =
+          typeof ev.payload?.message === 'string' ? ev.payload.message : undefined
+        const percent =
+          typeof ev.payload?.percent === 'number' ? ev.payload.percent : undefined
+        setLiveRuntimeProgress({ message, percent })
+      } else if (ev.event_type === 'plugin.runtime_changed') {
+        const nextState = typeof ev.payload?.state === 'string' ? ev.payload.state : ''
+        if (nextState && nextState !== 'preparing') {
+          setLiveRuntimeProgress(null)
+        }
+      }
+    })
+  }, [])
   const [confirmingUninstall, setConfirmingUninstall] = useState(false)
   const [editingNavModal, setEditingNavModal] = useState(false)
   const [publishingModal, setPublishingModal] = useState(false)
@@ -978,19 +1009,17 @@ export function PluginDetailPane({
                     <span>应用入口与侧栏固定</span>
                     {navEntry.ui_module ? (
                       <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                        原生模块（零 iframe · P2P 自动同步）
+                        原生应用（零 iframe · P2P 缓存）
                       </span>
                     ) : navEntry.html_entry ? (
-                      <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                        HTML 沙箱应用
+                      <span className="rounded bg-amber-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                        旧版沙箱（待迁移为原生应用）
                       </span>
                     ) : (
-                      <span className="rounded bg-background px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground ring-1 ring-border">
+                      <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
                         {navEntry.open_mode === 'external'
-                          ? '外部浏览器'
-                          : navEntry.app_chrome
-                            ? '内嵌纯净应用'
-                            : '内嵌浏览器'}
+                          ? '服务应用（外部打开）'
+                          : '服务应用'}
                       </span>
                     )}
                     {navEntry.lan_url && (
@@ -1084,22 +1113,45 @@ export function PluginDetailPane({
 
             {status.runtime && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2 text-xs">
-                <div className="min-w-0 space-y-0.5">
+                <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-medium text-foreground">
                       托管运行时 ({status.runtime.kind})
                     </span>
                     <span
-                      className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
+                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
                         status.runtime.state === 'running' || status.runtime.state === 'on_demand'
                           ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : status.runtime.state === 'error'
-                            ? 'bg-destructive/15 text-destructive'
-                            : 'bg-muted text-muted-foreground'
+                          : status.runtime.state === 'preparing'
+                            ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                            : status.runtime.state === 'error'
+                              ? 'bg-destructive/15 text-destructive'
+                              : 'bg-muted text-muted-foreground'
                       }`}
                     >
-                      {status.runtime.state}
+                      {status.runtime.state === 'preparing' ? (
+                        <RefreshCw size={10} className="animate-spin" />
+                      ) : null}
+                      <span>
+                        {status.runtime.state === 'preparing'
+                          ? '准备运行时'
+                          : status.runtime.state}
+                      </span>
                     </span>
+                    {status.runtime.runtime_version ? (
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        v{status.runtime.runtime_version}
+                        {status.runtime.runtime_source === 'managed'
+                          ? ' · 托管'
+                          : status.runtime.runtime_source === 'bundled'
+                            ? ' · 内置'
+                            : status.runtime.runtime_source === 'system_legacy'
+                              ? ' · 系统兼容'
+                              : status.runtime.runtime_source === 'system'
+                                ? ' · 系统'
+                                : ''}
+                      </span>
+                    ) : null}
                     {status.runtime.port ? (
                       <span className="font-mono text-[10.5px] text-muted-foreground">
                         127.0.0.1:{status.runtime.port}
@@ -1111,6 +1163,31 @@ export function PluginDetailPane({
                       </span>
                     ) : null}
                   </div>
+                  {status.runtime.state === 'preparing' ? (
+                    <div className="space-y-1">
+                      <p className="text-[11px] text-sky-700 dark:text-sky-300">
+                        {liveRuntimeProgress?.message ||
+                          status.runtime.status_message ||
+                          '正在首次准备托管运行时，完成后将自动启动服务…'}
+                      </p>
+                      <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                          style={{
+                            width: `${Math.max(
+                              6,
+                              Math.min(
+                                100,
+                                liveRuntimeProgress?.percent ??
+                                  status.runtime.progress_percent ??
+                                  10,
+                              ),
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
                   {status.runtime.error ? (
                     <p className="text-[11px] text-destructive">{status.runtime.error}</p>
                   ) : null}
@@ -1118,7 +1195,9 @@ export function PluginDetailPane({
                 {status.enabled && status.runtime.kind === 'http_service' && (
                   <button
                     type="button"
-                    disabled={restartRuntimeMutation.isPending}
+                    disabled={
+                      restartRuntimeMutation.isPending || status.runtime.state === 'preparing'
+                    }
                     onClick={() => restartRuntimeMutation.mutate()}
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
                   >
@@ -1126,10 +1205,14 @@ export function PluginDetailPane({
                       size={11.5}
                       className={restartRuntimeMutation.isPending ? 'animate-spin' : ''}
                     />
-                    <span>重启服务</span>
+                    <span>{status.runtime.state === 'error' ? '重试启动' : '重启服务'}</span>
                   </button>
                 )}
               </div>
+            )}
+
+            {manifest.origin !== 'external' && (
+              <PluginPrivatePublishCard pluginId={manifest.id} pluginEnabled={status.enabled} />
             )}
 
             {manifest.contributes &&

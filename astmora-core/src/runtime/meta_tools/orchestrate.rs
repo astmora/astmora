@@ -85,6 +85,34 @@ pub(crate) fn find_active_delegation_conflict(
 }
 
 impl Runtime {
+    /// Host `ToolProvider` bridge (used by Hub's unified `dispatch_work` tool) that invokes the
+    /// exact same `exec_hub_orchestrate` pipeline (specialist delegation, #93 dedupe ledger,
+    /// hop guards, callbacks, and temporary direct links).
+    pub async fn run_hub_orchestrate_from_provider(
+        &self,
+        ctx: &crate::runtime::extensions::ToolContext,
+        args: &Value,
+    ) -> ToolExecutionOutput {
+        let caller_session = match self.sessions.get(&ctx.agent.id, &ctx.session_id).await {
+            Ok(s) => s,
+            Err(_) => match self.sessions.load_or_create_main(&ctx.agent.id).await {
+                Ok(s) => s,
+                Err(e) => return ToolExecutionOutput::err(format!("load caller session: {e}")),
+            },
+        };
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let collab_trace = CollabTrace::default();
+        self.exec_hub_orchestrate(
+            &ctx.agent,
+            &caller_session,
+            args,
+            None,
+            &mut cancel_rx,
+            &collab_trace,
+        )
+        .await
+    }
+
     /// Meta-Tool 4: `hub_orchestrate`
     /// Star-routing delegation to derived specialist agents (sync or detached async with callback)
     /// plus task-scoped temporary direct collaboration links between derived agents.

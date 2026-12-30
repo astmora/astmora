@@ -8,6 +8,8 @@ import {
   ChevronRight,
   Filter,
   Lock,
+  MessageSquare,
+  PanelLeftClose,
   Plus,
   Search,
   Sparkles,
@@ -26,12 +28,14 @@ import {
   listGroups,
   listPendingApprovals,
   listServiceNotices,
+  makeGroupAgentParam,
   openWindow,
   type GroupKind,
   type GroupView,
 } from '@/api'
 import { CreateGroupDialog, JoinGroupDialog } from '@/components/group-chat-pane'
 import { GROUP_MENTIONS_EVENT, getMentionedGroupIds } from '@/components/group-notifier'
+import { ensureMessagesRoster } from '@/components/layout/app-sidebar'
 import { Face, GroupAvatar } from '@/face'
 import {
   buildAgentDirectoryEntries,
@@ -271,15 +275,17 @@ export function HomeConversationRail() {
       const updated = await openWindow(agentId, '')
       const created = updated.windows.filter((w) => !w.closedAt).at(-1)
       void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      ensureMessagesRoster()
       void navigate({
-        to: '/home',
+        to: '/',
         search: {
           agent: agentId,
-          window: created?.id || 'main',
+          window: created?.id && created.id !== 'main' ? created.id : '',
         },
       })
     } catch {
-      void navigate({ to: '/home', search: { agent: agentId, window: 'main' } })
+      ensureMessagesRoster()
+      void navigate({ to: '/', search: { agent: agentId, window: '' } })
     } finally {
       setCreatingForAgent('')
     }
@@ -325,15 +331,16 @@ export function HomeConversationRail() {
             type="button"
             title={entry.roleName ? `${entry.label} · ${entry.roleName}` : entry.label}
             aria-current={isAgentSelected ? 'page' : undefined}
-            onClick={() =>
+            onClick={() => {
+              ensureMessagesRoster()
               void navigate({
-                to: '/home',
+                to: '/',
                 search: {
                   agent: entry.agentId,
-                  window: isAgentSelected && normalizedRouteWindow ? normalizedRouteWindow : 'main',
+                  window: isAgentSelected && normalizedRouteWindow ? normalizedRouteWindow : '',
                 },
               })
-            }
+            }}
             className="flex h-full min-w-0 flex-1 items-center gap-2 pl-2 pr-1 text-left text-[12.5px] tracking-[-0.008em]"
           >
             <span className="relative shrink-0">
@@ -424,15 +431,16 @@ export function HomeConversationRail() {
                     type="button"
                     title={win.title}
                     aria-current={winSelected ? 'page' : undefined}
-                    onClick={() =>
+                    onClick={() => {
+                      ensureMessagesRoster()
                       void navigate({
-                        to: '/home',
+                        to: '/',
                         search: {
                           agent: win.agentId,
-                          window: win.windowId || 'main',
+                          window: win.windowId && win.windowId !== 'main' ? win.windowId : '',
                         },
                       })
-                    }
+                    }}
                     className="flex h-full min-w-0 flex-1 items-center justify-between gap-1.5 px-2 text-left text-[12px]"
                   >
                     <span className="flex min-w-0 items-center gap-1.5">
@@ -484,28 +492,43 @@ export function HomeConversationRail() {
       aria-label="智能体与协作群聊"
       className="hidden h-full w-[240px] shrink-0 flex-col bg-sidebar pt-1 pr-3 pb-2.5 pl-1.5 select-none md:flex"
     >
-      {/* Top CTA: Quick Command Launcher */}
-      <button
-        type="button"
-        aria-current={isLauncherActive ? 'page' : undefined}
-        onClick={() => {
-          setActiveTab('agents')
-          void navigate({ to: '/home', search: {} })
-        }}
-        className={`mb-2.5 flex h-[34px] w-full shrink-0 items-center justify-between rounded-[10px] px-2.5 text-[13px] font-medium tracking-[-0.01em] transition-all ${
-          isLauncherActive
-            ? 'border border-border/80 bg-card text-foreground shadow-[0_1px_3px_rgba(15,23,42,0.06)] dark:bg-card'
-            : 'bg-sidebar-accent/70 text-foreground/90 hover:bg-sidebar-accent'
-        }`}
-      >
-        <span className="inline-flex items-center gap-1.5">
-          <Sparkles size={13.5} strokeWidth={1.9} className="text-brand dark:text-brand-bright" />
-          <span>指挥台 · 新发起</span>
-        </span>
-        <span className="font-mono text-[10.5px] font-normal text-muted-foreground/60">
-          {isMac ? '⌘N' : '^N'}
-        </span>
-      </button>
+      {/* Top CTA: Quick Command Launcher + Collapse Rail */}
+      <div className="mb-2.5 flex shrink-0 items-center gap-1">
+        <button
+          type="button"
+          aria-current={isLauncherActive ? 'page' : undefined}
+          onClick={() => {
+            setActiveTab('agents')
+            void navigate({ to: '/home', search: {} })
+          }}
+          className={`flex h-[34px] min-w-0 flex-1 items-center justify-between rounded-[10px] px-2.5 text-[13px] font-medium tracking-[-0.01em] transition-all ${
+            isLauncherActive
+              ? 'border border-border/80 bg-card text-foreground shadow-[0_1px_3px_rgba(15,23,42,0.06)] dark:bg-card'
+              : 'bg-sidebar-accent/70 text-foreground/90 hover:bg-sidebar-accent'
+          }`}
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Sparkles
+              size={13.5}
+              strokeWidth={1.9}
+              className="shrink-0 text-brand dark:text-brand-bright"
+            />
+            <span className="truncate">指挥台 · 新发起</span>
+          </span>
+          <span className="shrink-0 font-mono text-[10.5px] font-normal text-muted-foreground/60">
+            {isMac ? '⌘N' : '^N'}
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-label="收起会话栏"
+          title="收起会话栏"
+          onClick={() => window.dispatchEvent(new CustomEvent('astmora:close-home-rail'))}
+          className="inline-flex size-[34px] shrink-0 items-center justify-center rounded-[10px] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+        >
+          <PanelLeftClose size={14.5} strokeWidth={1.65} />
+        </button>
+      </div>
 
       {/* Borderless Tonal Segmented Switcher: 智能体 | 群聊 */}
       <div
@@ -742,9 +765,13 @@ export function HomeConversationRail() {
                       key={group.id}
                       type="button"
                       aria-current={selected ? 'page' : undefined}
-                      onClick={() =>
-                        void navigate({ to: '/home', search: { group: group.id } })
-                      }
+                      onClick={() => {
+                        ensureMessagesRoster()
+                        void navigate({
+                          to: '/',
+                          search: { agent: makeGroupAgentParam(group.id), window: '' },
+                        })
+                      }}
                       className={`flex h-9 w-full items-center justify-between gap-1.5 rounded-[8.5px] px-2 text-left text-[12.5px] transition-colors ${
                         selected
                           ? 'bg-sidebar-accent font-medium text-foreground'
@@ -824,9 +851,13 @@ export function HomeConversationRail() {
                       key={group.id}
                       type="button"
                       aria-current={selected ? 'page' : undefined}
-                      onClick={() =>
-                        void navigate({ to: '/home', search: { group: group.id } })
-                      }
+                      onClick={() => {
+                        ensureMessagesRoster()
+                        void navigate({
+                          to: '/',
+                          search: { agent: makeGroupAgentParam(group.id), window: '' },
+                        })
+                      }}
                       className={`flex h-9 w-full items-center justify-between gap-1.5 rounded-[8.5px] px-2 text-left text-[12.5px] transition-colors ${
                         selected
                           ? 'bg-sidebar-accent font-medium text-foreground'
@@ -889,43 +920,55 @@ export function HomeConversationRail() {
         </div>
       )}
 
-      {/* Subtle Footer Link */}
-      <div className="mt-auto pt-2">
-        {activeTab === 'agents' ? (
-          <button
-            type="button"
-            onClick={() => void navigate({ to: '/contacts', search: { agent: '' } })}
-            className="flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] text-muted-foreground/75 transition-colors hover:bg-sidebar-accent/65 hover:text-foreground"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Users size={12.5} strokeWidth={1.7} />
-              <span>通讯录 · 管理智能体</span>
-            </span>
-            <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() =>
-              void navigate({
-                to: '/',
-                search: { agent: '__service_notices__', window: '' },
-              })
-            }
-            className="flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] text-muted-foreground/75 transition-colors hover:bg-sidebar-accent/65 hover:text-foreground"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Bell size={12.5} strokeWidth={1.7} />
-              <span>服务通知</span>
-              {noticeUnread > 0 && (
-                <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-brand/12 px-1 text-[10px] font-semibold text-brand dark:bg-brand/18 dark:text-brand-bright">
-                  {noticeUnread > 99 ? '99+' : noticeUnread}
-                </span>
-              )}
-            </span>
-            <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
-          </button>
-        )}
+      {/* Consistent Footer Links: Service Notices + Full Messages Workbench + Contacts */}
+      <div className="mt-auto space-y-0.5 border-t border-sidebar-border/60 pt-2">
+        <button
+          type="button"
+          onClick={() => {
+            ensureMessagesRoster()
+            void navigate({
+              to: '/',
+              search: { agent: '__service_notices__', window: '' },
+            })
+          }}
+          className="flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] text-muted-foreground/85 transition-colors hover:bg-sidebar-accent/65 hover:text-foreground"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Bell size={12.5} strokeWidth={1.7} />
+            <span>服务通知</span>
+            {noticeUnread > 0 && (
+              <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-destructive/90 px-1 text-[10px] font-semibold text-white tabular-nums">
+                {noticeUnread > 99 ? '99+' : noticeUnread}
+              </span>
+            )}
+          </span>
+          <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            ensureMessagesRoster()
+            void navigate({ to: '/', search: { agent: '', window: '' } })
+          }}
+          className="flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] text-muted-foreground/75 transition-colors hover:bg-sidebar-accent/65 hover:text-foreground"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <MessageSquare size={12.5} strokeWidth={1.7} />
+            <span>消息工作台</span>
+          </span>
+          <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
+        </button>
+        <button
+          type="button"
+          onClick={() => void navigate({ to: '/contacts', search: { agent: '' } })}
+          className="flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] text-muted-foreground/75 transition-colors hover:bg-sidebar-accent/65 hover:text-foreground"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Users size={12.5} strokeWidth={1.7} />
+            <span>通讯录 · 管理智能体</span>
+          </span>
+          <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
+        </button>
       </div>
 
       <CreateGroupDialog
@@ -934,7 +977,11 @@ export function HomeConversationRail() {
         initialKind={createGroupKind}
         onCreated={(group) => {
           void queryClient.invalidateQueries({ queryKey: ['groups'] })
-          void navigate({ to: '/home', search: { group: group.id } })
+          ensureMessagesRoster()
+          void navigate({
+            to: '/',
+            search: { agent: makeGroupAgentParam(group.id), window: '' },
+          })
         }}
       />
       <JoinGroupDialog
@@ -942,7 +989,11 @@ export function HomeConversationRail() {
         onOpenChange={setJoinGroupOpen}
         onJoined={(groupId) => {
           void queryClient.invalidateQueries({ queryKey: ['groups'] })
-          void navigate({ to: '/home', search: { group: groupId } })
+          ensureMessagesRoster()
+          void navigate({
+            to: '/',
+            search: { agent: makeGroupAgentParam(groupId), window: '' },
+          })
         }}
       />
     </aside>

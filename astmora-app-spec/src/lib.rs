@@ -3,9 +3,12 @@
 //! Astmora cleanly separates two product ecosystems while sharing only pure low-level
 //! security/runtime primitives (Zero-Trust scanner, `tree_sha256`, Vault credentials, MCP):
 //! - **Astmora Apps (`APP.yaml`, `_ai/apps/<id>/`, `astmora-apps`)**: Full human-facing
-//!   software with native zero-iframe UI (`ui/entry.mjs`), optional managed backend
-//!   (`http_service` / `script_rpc`), isolated data storage, and optional Agent Bridge
-//!   (MCP tools + `SKILL.md` guide) for human-AI collaboration.
+//!   software strictly standardized into two canonical kinds (`AppType`):
+//!   1. **Native App (`native`)**: Zero-iframe ESM UI (`ui.ui_module: ui/entry.mjs`) mounted
+//!      directly into the host workbench with optional `script_rpc` / `http_service` backend.
+//!   2. **Service App (`service`)**: Independent full-stack Web service (`ui.url: ${runtime.proxy_url}/...`
+//!      or external URL) embedded via host HTTP/WS proxy.
+//!   Legacy `html_entry` (sandbox iframe HTML) is deprecated and forbidden for new/store apps.
 //! - **Astmora Capabilities (`SKILL.md` / `PLUGIN.yaml`, `_ai/plugins/<id>/`, `astmora-plugins`)**:
 //!   Headless agent skills, SOPs, role blueprints, security guard hooks, and channel connectors.
 
@@ -30,6 +33,27 @@ pub use astmora_plugin_spec::{
 pub const APP_MANIFEST_FILENAME: &str = "APP.yaml";
 pub const APP_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Canonical binary classification for Astmora Workbench Apps.
+///
+/// Astmora standardizes all workbench apps into exactly two types:
+/// - `Native` (`"native"`): Zero-iframe ESM UI (`ui.ui_module: ui/entry.mjs`).
+/// - `Service` (`"service"`): Independent Web service (`ui.url` or `runtime.ui_path`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppType {
+    Native,
+    Service,
+}
+
+impl AppType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Service => "service",
+        }
+    }
+}
+
 fn default_app_schema_version() -> u32 {
     APP_MANIFEST_SCHEMA_VERSION
 }
@@ -42,13 +66,19 @@ fn default_true() -> bool {
     true
 }
 
-/// Primary UI entry point for a Workbench App (native zero-iframe ESM, legacy HTML sandbox, or external URL).
+/// Primary UI entry point for a Workbench App.
+///
+/// Canonical `APP.yaml` supports exactly two app entry modes:
+/// - **Native App (`native`)**: declare `ui_module: ui/entry.mjs` (zero-iframe ESM).
+/// - **Service App (`service`)**: declare `url: ${runtime.proxy_url}/...` (or external `http(s)://` URL).
+/// `html_entry` is retained solely for legacy deserialization compatibility and is rejected by strict validation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUiEntrySpec {
     #[serde(default)]
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_module: Option<String>,
+    /// Deprecated legacy HTML sandbox entry; forbidden by strict `APP.yaml` v1 validation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_entry: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -198,6 +228,88 @@ impl AppManifestSpec {
             })
     }
 
+    /// Classifies this manifest into the canonical binary `AppType` (`Native` or `Service`).
+    pub fn app_type(&self) -> Option<AppType> {
+        let has_ui_module = self
+            .ui
+            .as_ref()
+            .and_then(|u| u.ui_module.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_ui_module {
+            return Some(AppType::Native);
+        }
+        let has_url = self
+            .ui
+            .as_ref()
+            .is_some_and(|u| !u.url.trim().is_empty());
+        let has_runtime_ui_path = self
+            .runtime
+            .as_ref()
+            .and_then(|r| r.ui_path.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_url || has_runtime_ui_path {
+            return Some(AppType::Service);
+        }
+        None
+    }
+
+    /// Validates that this manifest strictly conforms to the binary `Native` / `Service` app spec.
+    pub fn validate_app_type(&self) -> Result<AppType, String> {
+        let has_legacy_html_ui = self
+            .ui
+            .as_ref()
+            .and_then(|u| u.html_entry.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_legacy_html_ui {
+            return Err(
+                "APP.yaml 仅支持「原生应用 (`ui.ui_module`)」与「服务应用 (`ui.url` / `runtime.ui_path`)」，禁止使用已废弃的 `ui.html_entry`".to_owned(),
+            );
+        }
+        for panel in &self.contributes.workbench_panels {
+            if panel
+                .html_entry
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(format!(
+                    "workbench_panels[{}] 禁止使用已废弃的 `html_entry`，请改用 `ui_module`（原生应用）或 `url`（服务应用）",
+                    panel.id
+                ));
+            }
+        }
+        let has_ui_module = self
+            .ui
+            .as_ref()
+            .and_then(|u| u.ui_module.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_url = self
+            .ui
+            .as_ref()
+            .is_some_and(|u| !u.url.trim().is_empty());
+        let has_runtime_ui_path = self
+            .runtime
+            .as_ref()
+            .and_then(|r| r.ui_path.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+
+        if has_ui_module && has_url {
+            return Err(
+                "APP.yaml 不能同时声明 `ui.ui_module`（原生应用）与 `ui.url`（服务应用），请二选一"
+                    .to_owned(),
+            );
+        }
+        if has_ui_module {
+            return Ok(AppType::Native);
+        }
+        if has_url || has_runtime_ui_path {
+            return Ok(AppType::Service);
+        }
+        Err(
+            "APP.yaml 必须明确归类为「原生应用 (`ui.ui_module`)」或「服务应用 (`ui.url` / `runtime.ui_path`)」"
+                .to_owned(),
+        )
+    }
+
     /// True if this app exposes an agent guide, CLI bridge, or legacy MCP tools.
     pub fn has_agent_bridge(&self, has_skill_file: bool) -> bool {
         has_skill_file
@@ -261,5 +373,40 @@ mod tests {
         assert_eq!(spec.effective_required_tools(), vec!["read", "bash"]);
         assert!(spec.has_cli_bridge());
         assert!(spec.has_agent_bridge(true));
+        assert_eq!(spec.validate_app_type(), Ok(AppType::Native));
+    }
+
+    #[test]
+    fn validates_strict_binary_native_and_service_app_types() {
+        let service: AppManifestSpec = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": "astmora-pm",
+            "name": "PM",
+            "version": "1.0.0",
+            "ui": { "url": "${runtime.proxy_url}/ui" },
+            "runtime": { "kind": "http_service" }
+        }))
+        .unwrap();
+        assert_eq!(service.validate_app_type(), Ok(AppType::Service));
+
+        let legacy_html: AppManifestSpec = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": "legacy",
+            "name": "Legacy",
+            "version": "1.0.0",
+            "ui": { "html_entry": "ui/index.html" }
+        }))
+        .unwrap();
+        assert!(legacy_html.validate_app_type().is_err());
+
+        let ambiguous: AppManifestSpec = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": "both",
+            "name": "Both",
+            "version": "1.0.0",
+            "ui": { "ui_module": "ui/entry.mjs", "url": "${runtime.proxy_url}/" }
+        }))
+        .unwrap();
+        assert!(ambiguous.validate_app_type().is_err());
     }
 }

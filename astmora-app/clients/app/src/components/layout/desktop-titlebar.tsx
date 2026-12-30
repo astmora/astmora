@@ -606,20 +606,24 @@ export function DesktopTitlebar({
           title={
             location.pathname.startsWith('/home')
               ? sidebarOpen
-                ? '收起智能体栏'
-                : '展开智能体栏'
-              : sidebarOpen
-                ? '收起侧栏'
-                : '展开侧栏'
+                ? '收起会话栏'
+                : '展开会话栏'
+              : location.pathname === '/' || location.pathname === ''
+                ? sidebarOpen
+                  ? '收起消息列表'
+                  : '展开消息列表'
+                : '打开消息工作台'
           }
           aria-label={
             location.pathname.startsWith('/home')
               ? sidebarOpen
-                ? '收起智能体栏'
-                : '展开智能体栏'
-              : sidebarOpen
-                ? '收起侧栏'
-                : '展开侧栏'
+                ? '收起会话栏'
+                : '展开会话栏'
+              : location.pathname === '/' || location.pathname === ''
+                ? sidebarOpen
+                  ? '收起消息列表'
+                  : '展开消息列表'
+                : '打开消息工作台'
           }
           onClick={onToggleSidebar}
           className={`inline-flex size-7 items-center justify-center rounded-md transition-colors ${

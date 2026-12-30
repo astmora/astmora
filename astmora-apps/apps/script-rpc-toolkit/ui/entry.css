@@ -1,0 +1,92 @@
+.a-script-rpc-root {
+  box-sizing: border-box;
+  height: 100%;
+  width: 100%;
+  overflow-y: auto;
+  padding: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--astmora-bg);
+  color: var(--astmora-fg);
+  font-size: 13px;
+}
+.a-script-rpc-root *,
+.a-script-rpc-root *::before,
+.a-script-rpc-root *::after {
+  box-sizing: border-box;
+}
+.a-script-rpc-grid {
+  max-width: 780px;
+  margin: 0 auto;
+  display: grid;
+  gap: 14px;
+}
+.a-script-rpc-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--astmora-card);
+  border: 1px solid var(--astmora-border);
+  display: grid;
+  gap: 10px;
+}
+.a-script-rpc-card h2 {
+  margin: 0;
+  font-size: 14.5px;
+}
+.a-script-rpc-muted {
+  color: var(--astmora-muted-fg);
+  font-size: 12px;
+}
+.a-script-rpc-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.a-script-rpc-root input,
+.a-script-rpc-root textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--astmora-border-accent);
+  background: var(--astmora-bg);
+  color: var(--astmora-fg);
+  font-size: 12.5px;
+  font-family: inherit;
+}
+.a-script-rpc-root textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+.a-script-rpc-root button {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--astmora-border-accent);
+  background: var(--astmora-panel);
+  color: var(--astmora-fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+.a-script-rpc-root button.primary {
+  border: 0;
+  background: var(--astmora-brand);
+  color: #fff;
+  font-weight: 500;
+}
+.a-script-rpc-root pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--astmora-code-bg, var(--astmora-muted));
+  font-size: 11.5px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.a-script-rpc-snip {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  display: grid;
+  gap: 6px;
+}

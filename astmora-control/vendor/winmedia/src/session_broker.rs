@@ -376,15 +376,15 @@ fn run_session0_broker_loop() -> Result<()> {
                 std::thread::sleep(Duration::from_secs(2));
             }
             Err(e) => {
-                eprintln!(
-                    "[session-broker] failed to spawn worker in session {target_sid}: {e:#}; retrying in 3s"
-                );
-                // If launching in console session fails persistently (e.g. non-SYSTEM user in Session 0),
-                // fall back to running directly rather than looping forever with no connectivity.
+                // If launching in console session fails due to missing privilege (e.g. non-SYSTEM
+                // user in Session 0 such as OpenSSH), fall back directly without noisy retry logs.
                 let msg = format!("{e:#}");
                 if msg.contains("0x80070522") || msg.contains("1314") {
                     return Err(anyhow!("insufficient privilege for Session-0 broker: {e:#}"));
                 }
+                eprintln!(
+                    "[session-broker] failed to spawn worker in session {target_sid}: {e:#}; retrying in 3s"
+                );
                 std::thread::sleep(Duration::from_secs(3));
             }
         }

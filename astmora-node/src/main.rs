@@ -100,6 +100,20 @@ enum Commands {
         /// Allow trusted Mesh peers to use this node as a LAN/localhost jump host (`ForwardPurpose::Jump`)
         #[arg(long, env = "ASTMORA_ALLOW_JUMP_LAN", default_value_t = false)]
         allow_jump_lan: bool,
+        /// Optional globally unique private HubNet domain slug to claim on Hub (e.g. `las-test` -> `las-test.mora` & `*.las-test.mora`)
+        #[arg(long = "domain", env = "ASTMORA_MESH_DOMAIN")]
+        mesh_domain: Option<String>,
+        /// Allow cross-account HubNet peers to initiate inbound L3 `ALPN_TUN` connections to this node's open ports (default `true` for server nodes)
+        #[arg(
+            long = "hubnet-allow-inbound",
+            env = "ASTMORA_HUBNET_ALLOW_INBOUND",
+            default_value_t = true,
+            action = clap::ArgAction::Set
+        )]
+        hubnet_allow_inbound: bool,
+        /// Optional explicit UDP+TCP bind address for built-in private wildcard DNS server (e.g. `127.0.0.54:53`)
+        #[arg(long = "dns-bind", env = "ASTMORA_DNS_BIND")]
+        dns_bind: Option<String>,
         /// Expose local TCP service(s) over encrypted P2P `/astmora/fwd/1` to trusted Mesh peers only.
         /// Format: `22`, `127.0.0.1:5432`, or `ssh=127.0.0.1:22`. Default: expose nothing.
         #[cfg(feature = "port-forward")]
@@ -297,11 +311,42 @@ enum Commands {
         /// Emit --allow-jump-lan in the generated systemd unit
         #[arg(long, default_value_t = false)]
         allow_jump_lan: bool,
+        /// Optional private HubNet domain slug to claim (`--domain`) in the generated systemd unit
+        #[arg(long = "domain")]
+        mesh_domain: Option<String>,
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn resolve_worker_threads() -> usize {
+    if let Ok(raw) = std::env::var("ASTMORA_WORKER_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n >= 1 {
+                return n.min(64);
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let workers = resolve_worker_threads();
+    let rt = if workers == 1 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()?
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "remote-control")]
     {
         if let Some(res) = astmora_control::maybe_run_vdd_maintenance_from_env() {
@@ -347,6 +392,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             advertise_exit,
             advertise_routes,
             allow_jump_lan,
+            mesh_domain,
+            hubnet_allow_inbound,
+            dns_bind,
             #[cfg(feature = "port-forward")]
             expose,
             #[cfg(feature = "relay")]
@@ -417,6 +465,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 advertise_exit,
                 advertise_routes,
                 allow_jump_lan,
+                mesh_domain,
+                hubnet_allow_inbound,
+                dns_bind,
                 #[cfg(feature = "port-forward")]
                 expose: parsed_expose,
                 #[cfg(feature = "ingress")]
@@ -471,6 +522,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             if let Some(ref ip) = running.mesh_ip {
                 println!("  [Mesh IP] {ip} (10.123.45.0/24)");
+            }
+            if let Some(ref dom) = running.mesh_domain {
+                println!(
+                    "  [Domain]  {dom}.{} & *.{dom}.{} (personal: {dom}.astmora)",
+                    running.hubnet.domain_suffix, running.hubnet.domain_suffix
+                );
+            }
+            if running.hubnet.enabled {
+                println!(
+                    "  [HubNet]  enabled (suffix=.{}, inbound={})",
+                    running.hubnet.domain_suffix, running.hubnet_allow_inbound
+                );
             }
             if let Some(ref tun) = running.tun {
                 println!(
@@ -747,9 +810,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             advertise_exit,
             advertise_routes,
             allow_jump_lan,
+            mesh_domain,
         } => {
             let codes = parse_join_codes(&join_codes);
             let mut extra_args = vec!["--quic-port".to_owned(), quic_port.to_string()];
+            if let Some(dom) = mesh_domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                extra_args.push("--domain".to_owned());
+                extra_args.push(dom.to_owned());
+            }
             if enable_tun {
                 extra_args.push("--enable-tun".to_owned());
             }

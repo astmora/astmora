@@ -35,6 +35,7 @@ import {
   isDeviceControlAllowedInContext,
   pingMeshNode,
   probeMeshNetworkTarget,
+  setMeshNodeDomain,
   setMeshTunEnabled,
   updateMeshExitNetwork,
   updateMeshJumpRule,
@@ -121,6 +122,11 @@ export function NetworkManagementPanel() {
   const [proxyPortDraft, setProxyPortDraft] = useState('10890')
   const [proxyLanShare, setProxyLanShare] = useState(false)
   const proxyDirtyRef = useRef(false)
+
+  // HubNet private domain draft
+  const [domainDraft, setDomainDraft] = useState('')
+  const domainDirtyRef = useRef(false)
+  const [domainSaving, setDomainSaving] = useState(false)
 
   // Advertised subnet input
   const [manualSubnetInput, setManualSubnetInput] = useState('')
@@ -220,7 +226,12 @@ export function NetworkManagementPanel() {
         setPollError('')
         if (!silent) setError('')
         syncFormFromStatus(next)
-        if (nextMesh) setMeshStatus(nextMesh)
+        if (nextMesh) {
+          setMeshStatus(nextMesh)
+          if (!domainDirtyRef.current) {
+            setDomainDraft(nextMesh.mesh_domain ?? '')
+          }
+        }
       } catch (caught) {
         if (seq !== reqSeqRef.current) return
         if (caught instanceof ApiHttpError && caught.status === 403) {
@@ -294,6 +305,39 @@ export function NetworkManagementPanel() {
     } finally {
       mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
       setTunBusy(false)
+    }
+    if (ok) {
+      void refreshStatus(true)
+    }
+  }
+
+  const handleSaveMeshDomain = async (clear = false) => {
+    const selfId = (meshStatus?.node_id || status?.self_node_id || '').trim()
+    if (!selfId) return
+    const value = clear ? null : domainDraft.trim().toLowerCase() || null
+    setDomainSaving(true)
+    setError('')
+    mutationInFlightRef.current += 1
+    let ok = false
+    try {
+      const updated = await setMeshNodeDomain(selfId, value)
+      reqSeqRef.current += 1
+      const saved = updated.mesh_domain ?? ''
+      domainDirtyRef.current = false
+      setDomainDraft(saved)
+      setMeshStatus((prev) => (prev ? { ...prev, mesh_domain: updated.mesh_domain ?? null } : prev))
+      const suffix = (meshStatus?.hubnet?.domain_suffix || 'mora').trim()
+      showNotice(
+        saved
+          ? `已绑定私网域名 ${saved}.${suffix}（支持 *.${saved}.${suffix} 泛解析）`
+          : '已解绑本机全局私网域名',
+      )
+      ok = true
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
+      setDomainSaving(false)
     }
     if (ok) {
       void refreshStatus(true)
@@ -535,6 +579,17 @@ export function NetworkManagementPanel() {
   const tun = meshStatus?.tun ?? null
   const tunRunning = Boolean(tun?.running)
   const selfMeshIp = (tun?.mesh_ip || meshStatus?.mesh_ip || '').trim()
+  const hubnet = meshStatus?.hubnet
+  const hubnetEnabled = Boolean(hubnet?.enabled)
+  const hubnetSuffix = (hubnet?.domain_suffix || 'mora').trim()
+  const hubnetAllowSelfClaim = Boolean(hubnet?.allow_self_claim_domain)
+  const selfMeshDomain = (meshStatus?.mesh_domain || '').trim()
+  const selfDeviceSlug = (meshStatus?.device_name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  const hubnetInboundAllowed = Boolean(cfg?.hubnet_allow_inbound ?? meshStatus?.hubnet_allow_inbound)
   const bannerActive = Boolean(status?.proxy_active || status?.tun_exit_active || tunRunning)
   const errorMessages = Array.from(
     new Set(
@@ -817,6 +872,174 @@ export function NetworkManagementPanel() {
               <span>{tunRunning ? '关闭虚拟网卡' : '开启虚拟网卡'}</span>
             </button>
           </div>
+        </div>
+      </section>
+
+      {/* Card 0.5: HubNet & Private Wildcard Domains */}
+      <section className="space-y-3 rounded-xl border border-border bg-card p-4" aria-label="全局私网与私网泛域名">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <Globe size={15} className="text-brand" />
+                组网域名与访问权限
+              </h3>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                  hubnetEnabled
+                    ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-muted text-muted-foreground'
+                }`}
+              >
+                {hubnetEnabled ? `已启用 · *.${hubnetSuffix}` : 'Hub 未启用'}
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              开启虚拟网卡或本地 Split-DNS 后，全系统浏览器/SSH/服务均可直连个人私网（<code className="font-mono">*.astmora</code>）与全局私网（<code className="font-mono">*.{hubnetSuffix}</code>）多级泛域名，永不泄露到公网 DNS。
+            </p>
+          </div>
+
+          {selfDeviceSlug && (
+            <button
+              type="button"
+              onClick={() =>
+                void copyValue('personal-domain', `${selfDeviceSlug}.astmora`, '个人私网域名')
+              }
+              title="点击复制个人私网域名（同账号/同组支持 *.多级泛解析）"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-muted/40 px-2 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <span>*.{selfDeviceSlug}.astmora</span>
+              {copiedKey === 'personal-domain' ? (
+                <Check size={11} className="text-emerald-500" />
+              ) : (
+                <Copy size={11} />
+              )}
+            </button>
+          )}
+        </div>
+
+        {/* My HubNet Private Domain */}
+        <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-medium text-foreground">本机全局私网域名</div>
+            {selfMeshDomain && (
+              <button
+                type="button"
+                onClick={() =>
+                  void copyValue(
+                    'hubnet-domain',
+                    `${selfMeshDomain}.${hubnetSuffix}`,
+                    '全局私网域名',
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded bg-brand/12 px-2 py-0.5 font-mono text-[11px] font-medium text-brand hover:bg-brand/20 dark:text-brand-bright"
+              >
+                <span>
+                  {selfMeshDomain}.{hubnetSuffix} · *.{selfMeshDomain}.{hubnetSuffix}
+                </span>
+                {copiedKey === 'hubnet-domain' ? <Check size={10} /> : <Copy size={10} />}
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-[200px] flex-1 items-center overflow-hidden rounded-lg border border-border bg-background focus-within:border-brand">
+              <input
+                type="text"
+                value={domainDraft}
+                disabled={domainSaving || !meshReady || !hubnetEnabled || !hubnetAllowSelfClaim}
+                onChange={(e) => {
+                  domainDirtyRef.current = true
+                  setDomainDraft(e.target.value)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void handleSaveMeshDomain(false)
+                  }
+                }}
+                placeholder="例如：home-server（3~32 位小写字母/数字/-）"
+                className="h-8 w-full bg-transparent px-2.5 font-mono text-xs text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground/70 disabled:opacity-50"
+              />
+              <span className="shrink-0 border-l border-border bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
+                .{hubnetSuffix}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={
+                domainSaving ||
+                !meshReady ||
+                !hubnetEnabled ||
+                !hubnetAllowSelfClaim ||
+                domainDraft.trim().toLowerCase() === selfMeshDomain
+              }
+              onClick={() => void handleSaveMeshDomain(false)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-brand-foreground transition-colors hover:bg-brand/90 disabled:opacity-50"
+            >
+              {domainSaving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+              保存域名
+            </button>
+
+            {selfMeshDomain && hubnetAllowSelfClaim && (
+              <button
+                type="button"
+                disabled={domainSaving || !meshReady || !hubnetEnabled}
+                onClick={() => void handleSaveMeshDomain(true)}
+                className="inline-flex h-8 items-center rounded-lg border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+              >
+                解绑
+              </button>
+            )}
+          </div>
+
+          {!hubnetEnabled ? (
+            <p className="text-[11px] text-muted-foreground">
+              当前 Hub 尚未启用全局私网（HubNet），仅支持同账号/同组的个人私网 <code className="font-mono">*.astmora</code>。
+            </p>
+          ) : !hubnetAllowSelfClaim ? (
+            <p className="text-[11px] text-muted-foreground">
+              当前 Hub 已关闭设备自助认领域名，请由管理员在 Hub 控制台统一分配。
+            </p>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">
+              全 Hub 唯一，支持任意级子域名（如 <code className="font-mono">api.v2.{selfMeshDomain || 'my-node'}.{hubnetSuffix}</code>）均指向本机虚拟 IP。
+            </p>
+          )}
+        </div>
+
+        {/* HubNet Inbound Privacy Toggle */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs">
+          <div className="min-w-0 flex-1">
+            <div className="font-medium text-foreground">
+              允许组网成员访问本机开放的应用
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              {hubnetInboundAllowed
+                ? '已开启：其他组网成员可通过本机域名访问你主动开放的在线应用（工作台、AI、本地文件与凭证库全程隔离）。'
+                : '默认关闭（推荐个人设备）：本机可自由访问其他成员开放的在线应用；其他账号无法主动连入本机。'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={saving || !cfg}
+            onClick={() =>
+              void applyExitPatch(
+                { hubnet_allow_inbound: !hubnetInboundAllowed },
+                !hubnetInboundAllowed
+                  ? '已开启「允许组网成员访问本机开放的应用」'
+                  : '已关闭其他成员入站访问（仅允许本机向外访问）',
+              )
+            }
+            className={`h-7 shrink-0 rounded-lg px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+              hubnetInboundAllowed
+                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                : 'border border-border bg-background text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {hubnetInboundAllowed ? '已允许访问' : '仅访问外部（已隐藏）'}
+          </button>
         </div>
       </section>
 

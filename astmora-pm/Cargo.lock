@@ -90,6 +90,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "futures-core",
  "reqwest",
  "rusqlite",
  "serde",

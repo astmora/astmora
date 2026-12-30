@@ -671,7 +671,7 @@ impl SqliteHubStore {
                 .query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
                             capabilities_json, revoked_at, created_at, last_seen_at, machine_id,
-                            mesh_ip
+                            mesh_ip, mesh_domain
                      FROM devices WHERE node_id = ?1",
                     params![node_id],
                     read_device_row,
@@ -857,7 +857,7 @@ impl SqliteHubStore {
                 .query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
                             capabilities_json, revoked_at, created_at, last_seen_at, machine_id,
-                            mesh_ip
+                            mesh_ip, mesh_domain
                      FROM devices WHERE node_id = ?1",
                     params![node_id],
                     read_device_row,
@@ -915,7 +915,7 @@ impl SqliteHubStore {
                             d.os, d.arch, d.app_version, d.capabilities_json,
                             d.revoked_at, d.created_at, d.last_seen_at, d.machine_id, d.mesh_ip,
                             CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online,
-                            mg.id AS mesh_group_id, e.direct_addrs_json, e.relay_url
+                            mg.id AS mesh_group_id, e.direct_addrs_json, e.relay_url, d.mesh_domain
                      FROM mesh_group_members ms
                      JOIN mesh_groups mg ON mg.id = ms.group_id
                      JOIN mesh_group_members mp ON mp.group_id = mg.id
@@ -2322,7 +2322,7 @@ impl SqliteHubStore {
                 .query_row(
                     "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
                             capabilities_json, revoked_at, created_at, last_seen_at, machine_id,
-                            mesh_ip
+                            mesh_ip, mesh_domain
                      FROM devices WHERE node_id = ?1",
                     params![host_node_id],
                     read_device_row,

@@ -549,6 +549,12 @@ fn build_router_with_evolution_mode(
     tokio::spawn(async move {
         let _ = entitlement_boot.status(true).await;
     });
+    let app_gateway = crate::plugins::AppGatewayManager::new(
+        state.config.clone(),
+        plugin_registry.clone(),
+        mesh.clone(),
+    );
+    app_gateway.spawn_reconciler();
     Router::new()
         .merge(system_and_browser_routes())
         .merge(mesh_and_compute_routes())
@@ -577,6 +583,7 @@ fn build_router_with_evolution_mode(
         .layer(Extension(state.bus.clone()))
         .layer(Extension(replay_hub))
         .layer(Extension(plugin_registry))
+        .layer(Extension(app_gateway))
         .layer(Extension(app_store_manager))
         .layer(Extension(plugin_data_store))
         .layer(Extension(sync_service))
@@ -753,9 +760,12 @@ fn mesh_and_compute_routes() -> Router<AppState> {
         .route("/api/mesh/hub/oauth/poll", post(mesh::hub_oauth_poll))
         .route("/api/mesh/hub/logout", post(mesh::hub_logout))
         .route("/api/mesh/hub/unbind", post(mesh::hub_unbind))
+        .route("/api/mesh/self/name", patch(mesh::rename_mesh_self))
         .route("/api/mesh/nodes", get(mesh::list_mesh_nodes))
         .route("/api/mesh/nodes/compact-ips", post(mesh::compact_mesh_ips))
+        .route("/api/mesh/nodes/{node_id}/name", patch(mesh::rename_mesh_node))
         .route("/api/mesh/nodes/{node_id}/ip", patch(mesh::set_mesh_node_ip))
+        .route("/api/mesh/nodes/{node_id}/domain", patch(mesh::set_mesh_node_domain))
         // Multi-Group Device Mesh Management
         .route(
             "/api/mesh/groups",
@@ -1375,6 +1385,11 @@ fn plugin_and_sync_routes() -> Router<AppState> {
             "/api/plugins/market/publish",
             post(plugins::publish_market_plugin),
         )
+        .route("/api/plugins/runtimes", get(plugins::list_plugin_runtimes))
+        .route(
+            "/api/plugins/runtimes/{name}/ensure",
+            post(plugins::ensure_plugin_runtime),
+        )
         .route(
             "/api/plugins/{id}",
             get(plugins::get_plugin).delete(plugins::remove_plugin),
@@ -1410,6 +1425,11 @@ fn plugin_and_sync_routes() -> Router<AppState> {
             post(plugins::open_plugin_runtime_mesh_forward),
         )
         .route(
+            "/api/plugins/{id}/runtime/mesh/capture-sink",
+            get(plugins::get_plugin_runtime_mesh_capture_sink)
+                .post(plugins::set_plugin_runtime_mesh_capture_sink),
+        )
+        .route(
             "/api/plugins/{id}/runtime/status",
             get(plugins::get_plugin_runtime_status),
         )
@@ -1420,6 +1440,26 @@ fn plugin_and_sync_routes() -> Router<AppState> {
         .route(
             "/api/plugins/{id}/runtime-location",
             get(plugins::get_plugin_runtime_location).put(plugins::put_plugin_runtime_location),
+        )
+        .route("/api/plugins/publish", get(plugins::get_app_gateway_status))
+        .route("/api/plugins/hub-market", get(plugins::list_hub_market_apps))
+        .route(
+            "/api/plugins/{id}/publish",
+            get(plugins::get_plugin_publish)
+                .put(plugins::put_plugin_publish)
+                .delete(plugins::delete_plugin_publish),
+        )
+        .route(
+            "/api/plugins/{id}/publish/market",
+            post(plugins::submit_plugin_hub_market).delete(plugins::withdraw_plugin_hub_market),
+        )
+        .route(
+            "/api/plugins/{id}/publish/package",
+            post(plugins::upload_plugin_hub_package),
+        )
+        .route(
+            "/api/plugins/{id}/publish/package/{pkg_id}",
+            delete(plugins::withdraw_plugin_hub_package),
         )
         // Unified Astmora Sync Protocol v1 (State Sync + FS Sync + Resumable Large-File Xfer)
         .route(
@@ -3922,10 +3962,172 @@ fn resolve_origin_device(
     })
 }
 
+/// Single-Brain v5 0-Token chat router for `intelligence-hub` Front Desk tabs (`main` / `chat-*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HubChatRoute {
+    /// Ultra-thin Front Desk (7 lightweight tools): trivial greeting, time/date/weather, short
+    /// acknowledgment, or pure read-only host-health briefing (`hub_briefing`).
+    FrontDeskFast,
+    /// Single True Brain (`intelligence-hub:brain-ops`): P0 OwnerLive preemption, cross-tab/cross-device
+    /// continuous memory, read-only code/web/KB inspection, and unified `dispatch_work`.
+    SingleBrainP0,
+}
+
+/// Pure 0-Token allowlist classifier deciding whether a `intelligence-hub` Front Desk message
+/// should stay on the ultra-thin 7-tool Front Desk (`FrontDeskFast`) or pass directly into the
+/// Single True Brain (`brain-ops`, `SingleBrainP0`).
+///
+/// Allowlist-first design guarantees zero split-brain on real work or cross-tab follow-ups:
+/// only stateless greetings/time/weather and pure host-health status checks stay on Front Desk;
+/// EVERYTHING else (code, files, fixes, memory follow-ups, research, images, tasks) goes straight
+/// to `brain-ops`.
+pub(crate) fn classify_hub_front_desk_route(message: &str, has_images: bool) -> HubChatRoute {
+    if has_images {
+        return HubChatRoute::SingleBrainP0;
+    }
+    let trimmed = message
+        .trim()
+        .strip_prefix("[语音]")
+        .unwrap_or(message.trim())
+        .trim();
+    if trimmed.is_empty() {
+        return HubChatRoute::FrontDeskFast;
+    }
+    let char_len = trimmed.chars().count();
+    if char_len > 140 {
+        return HubChatRoute::SingleBrainP0;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Any code/file/edit/debug/task/memory-continuation cue ALWAYS goes to Single True Brain.
+    const DEEP_CUES: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".py", ".js", ".json", ".toml", ".sql", ".sh", ".md", ".yaml",
+        ".yml", "/home/", "/tmp/", "src/", "astmora-core", "astmora-app", "gatekeeper",
+        "dispatch_work", "session_open", "worktree", "critic", "git ", "cargo", "pytest", "npm ",
+        "curl ", "ssh ", "docker", "bug", "fix", "patch", "diff", "commit", "refactor", "audit",
+        "redis", "mysql", "postgres", "ttl", "缓存", "代码", "源码", "函数", "行号", "文件",
+        "日志", "堆栈", "报错", "修复", "修改", "改一下", "改成", "重构", "审计", "排查", "定位",
+        "实现", "编写", "写个", "脚本", "创建", "删除", "编译", "测试", "部署", "重启", "回滚",
+        "数据库", "接口", "路由", "配置", "搜索", "调研", "查一下", "记住", "记一下", "记录",
+        "备忘", "刚才", "之前", "上次", "继续", "上个", "那个", "代号", "计划", "方案", "架构",
+        "分析", "优化", "为什么", "怎么改", "帮我改", "帮我修", "帮我写", "派给", "委派",
+    ];
+    if DEEP_CUES.iter().any(|cue| lower.contains(cue)) {
+        return HubChatRoute::SingleBrainP0;
+    }
+
+    // Pure read-only host-health / briefing / pending-decision check stays on Front Desk
+    // (1 round of `hub_briefing(include_host_health=true)` with 7 ultra-light tools).
+    const BRIEFING_CUES: &[&str] = &[
+        "运行情况", "运行状态", "体检", "健康状态", "健康检查", "服务状态", "服务端口",
+        "端口", "显存", "gpu", "mesh", "待办", "简报", "审批", "待拍板", "待确认", "负载",
+    ];
+    if char_len <= 120 && BRIEFING_CUES.iter().any(|cue| lower.contains(cue)) {
+        return HubChatRoute::FrontDeskFast;
+    }
+
+    // Pure time / date / weather queries (<= 28 chars).
+    const TIME_WEATHER_CUES: &[&str] = &[
+        "几点", "什么时间", "当前时间", "现在时间", "几号", "星期几", "周几", "天气", "报时",
+    ];
+    if char_len <= 28 && TIME_WEATHER_CUES.iter().any(|cue| lower.contains(cue)) {
+        return HubChatRoute::FrontDeskFast;
+    }
+
+    // Pure short greetings / acknowledgments ONLY (<= 14 chars, so words like "收到" or "好的"
+    // embedded inside a real instruction never hijack the turn onto Front Desk).
+    let stripped = lower.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '。' | '！' | '？' | '!' | '?' | '.' | ',' | '，' | '~' | '～')
+    });
+    if stripped.chars().count() <= 14 {
+        const PURE_GREETINGS: &[&str] = &[
+            "hi", "hello", "hey", "ok", "okay", "ping", "早", "嗯", "好", "好的", "收到", "明白",
+            "谢谢", "感谢", "辛苦了", "你好", "您好", "早上好", "早安", "午安", "晚上好", "晚安",
+            "在吗", "在不在", "傻妞", "哈哈", "测试",
+        ];
+        if PURE_GREETINGS
+            .iter()
+            .any(|g| stripped == *g || stripped == format!("傻妞{g}") || stripped == format!("{g}傻妞"))
+        {
+            return HubChatRoute::FrontDeskFast;
+        }
+    }
+
+    HubChatRoute::SingleBrainP0
+}
+
+/// Mirror a completed `(User, Assistant)` exchange executed on an agent's Single True Brain
+/// (`brain-ops` or a concurrent `bg-live-*` auto-fork) back into the caller's tab (`main`/`chat-*`).
+pub(crate) async fn mirror_single_brain_exchange_to_tab(
+    runtime: &Runtime,
+    agent_id: &str,
+    caller_session_id: &str,
+    user_message: &str,
+    assistant_reply: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+) {
+    let tab_sid = caller_session_id.trim();
+    if tab_sid.is_empty() || tab_sid == crate::domain::BRAIN_OPS_SESSION_ID {
+        return;
+    }
+    let _ = runtime
+        .append_exchange_serialized(
+            agent_id,
+            tab_sid,
+            user_message,
+            assistant_reply,
+            "single_brain_p0_mirror",
+            started_at,
+        )
+        .await;
+}
+
+/// Background Auto Squash Merge: folds a completed concurrent `bg-live-*` branch exchange back
+/// into `(agent_id, brain-ops)` (serialized on `brain-ops`'s `session_turn_lock` so an
+/// in-flight primary turn is NEVER clobbered) and logs the merge into `shared_memory`.
+pub(crate) fn spawn_live_branch_squash_merge(
+    runtime: Runtime,
+    agent_id: String,
+    caller_tab_sid: String,
+    branch_sid: String,
+    user_message: String,
+    assistant_reply: String,
+    started_at: chrono::DateTime<chrono::Utc>,
+) {
+    tokio::spawn(async move {
+        let tagged_user = format!("[并发窗口 {caller_tab_sid}] {user_message}");
+        let _ = runtime
+            .append_exchange_serialized(
+                &agent_id,
+                crate::domain::BRAIN_OPS_SESSION_ID,
+                &tagged_user,
+                &assistant_reply,
+                "single_brain_live_fork_merge",
+                started_at,
+            )
+            .await;
+        let summary_preview: String = assistant_reply.trim().chars().take(240).collect();
+        let _ = runtime
+            .shared_memory()
+            .record_merge(astmora_core::domain::NewBranchMerge {
+                agent_id,
+                parent_session_id: crate::domain::BRAIN_OPS_SESSION_ID.to_owned(),
+                branch_session_id: branch_sid,
+                role: "live_branch".to_owned(),
+                status: astmora_core::domain::BranchMergeStatus::Done,
+                merge_mode: astmora_core::domain::BranchMergeMode::Silent,
+                summary: format!("[{caller_tab_sid}] {summary_preview}"),
+                facts: Vec::new(),
+                artifacts: Vec::new(),
+            });
+    });
+}
+
 async fn agent_chat_sse(
     State(state): State<AppState>,
     Extension(mesh): Extension<crate::mesh::MeshManager>,
     Extension(daemon): Extension<DaemonManager>,
+    hub_control: Option<Extension<crate::hub_control::HubControlService>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<ChatBody>,
@@ -3956,26 +4158,190 @@ async fn agent_chat_sse(
     let (tx, rx) = mpsc::unbounded_channel::<RuntimeEvent>();
     let runtime = state.runtime.clone();
     let session_id = normalize_session_id(body.session_id.as_deref(), &id);
+    let hub_ctrl = hub_control.map(|Extension(hc)| hc);
     let origin_device = resolve_origin_device(
         &headers,
         body.origin_device_id.as_deref(),
         body.origin_device_name.as_deref(),
         body.origin_platform.as_deref(),
     );
-    runtime.set_session_origin_device(&id, &session_id, origin_device);
-    if body.steer && !body.interrupt && runtime.is_session_running(&id, &session_id) {
+    runtime.set_session_origin_device(&id, &session_id, origin_device.clone());
+
+    let is_hub = id == crate::domain::HUB_AGENT_ID;
+    let is_front_tab =
+        session_id == crate::domain::MAIN_SESSION_ID || session_id.starts_with("chat-");
+    let is_direct_brain = session_id == crate::domain::BRAIN_OPS_SESSION_ID;
+    // Universal Single-Brain v6:
+    // - `intelligence-hub`: pure greetings/time/host-health stay on the 7-tool Front Desk
+    //   (+ 0-latency mirror into `brain-ops`); everything else passes straight into `brain-ops`.
+    // - ALL specialist agents: every interactive window (`main` / `chat-*`) passes directly into
+    //   that specialist's Single True Brain (`brain-ops`) or concurrent `bg-live-*` auto-fork!
+    let route_to_single_brain = is_front_tab
+        && runtime.runtime_policy().split_front_back_planes
+        && (!is_hub
+            || classify_hub_front_desk_route(&body.message, !images.is_empty())
+                == HubChatRoute::SingleBrainP0);
+
+    // Steer active turn (routing cleanly to either `brain-ops` or a concurrent `bg-live-*` fork).
+    let bridged_steer_target = if is_front_tab {
+        hub_ctrl
+            .as_ref()
+            .and_then(|hc| hc.resolve_p0_bridge_target(&id, &session_id))
+            .filter(|exec_sid| runtime.is_session_running(&id, exec_sid))
+    } else {
+        None
+    };
+    if body.steer
+        && !body.interrupt
+        && (bridged_steer_target.is_some() || runtime.is_session_running(&id, &session_id))
+    {
+        let target_sid = bridged_steer_target
+            .as_deref()
+            .unwrap_or(session_id.as_str());
         let preview = body.message.trim().to_owned();
-        let queue_len = runtime.steer(&id, &session_id, body.message, images);
+        let queue_len = runtime.steer(&id, target_sid, body.message, images);
         let _ = tx.send(RuntimeEvent::SteerQueued {
             session_id,
             message: preview,
             pending_count: queue_len,
         });
         drop(tx);
+    } else if route_to_single_brain {
+        if body.interrupt {
+            let prev_target = hub_ctrl
+                .as_ref()
+                .and_then(|hc| hc.resolve_p0_bridge_target(&id, &session_id))
+                .unwrap_or_else(|| crate::domain::BRAIN_OPS_SESSION_ID.to_owned());
+            let _ = runtime.stop(&id, &prev_target);
+        }
+        let (exec_sid, is_auto_fork, p0_guard) = match hub_ctrl
+            .as_ref()
+            .map(|hc| hc.acquire_p0_exec_target(&id, &session_id))
+        {
+            Some(crate::hub_control::P0ExecAllocation::PrimaryBrain { guard }) => (
+                crate::domain::BRAIN_OPS_SESSION_ID.to_owned(),
+                false,
+                Some(guard),
+            ),
+            Some(crate::hub_control::P0ExecAllocation::AutoFork {
+                branch_session_id,
+                guard,
+            }) => (branch_session_id, true, Some(guard)),
+            None => (crate::domain::BRAIN_OPS_SESSION_ID.to_owned(), false, None),
+        };
+        runtime.set_session_origin_device(&id, &exec_sid, origin_device);
+        let target_agent_id = id.clone();
+        let caller_sid = session_id.clone();
+        let user_msg = body.message.clone();
+        let started_at = chrono::Utc::now();
+        let req = TurnRequest {
+            agent_id: id,
+            session_id: exec_sid.clone(),
+            message: body.message,
+            images,
+            model_override: body.model,
+        };
+        tokio::spawn(async move {
+            let _p0_guard = p0_guard;
+            if is_auto_fork {
+                if let Err(err) = runtime
+                    .create_live_branch_session(&target_agent_id, &exec_sid)
+                    .await
+                {
+                    let _ = tx.send(RuntimeEvent::Error {
+                        session_id: caller_sid,
+                        message: format!("create concurrent live branch failed: {err}"),
+                    });
+                    return;
+                }
+            } else {
+                let _ = runtime
+                    .sessions()
+                    .load_or_create_hub_mind(&target_agent_id, crate::domain::BRAIN_OPS_SESSION_ID)
+                    .await;
+            }
+
+            let (brain_tx, mut brain_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+            let sse_tx = tx.clone();
+            let fwd_from = exec_sid.clone();
+            let fwd_to = caller_sid.clone();
+            let forward_handle = tokio::spawn(async move {
+                let mut held_done: Option<RuntimeEvent> = None;
+                while let Some(ev) = brain_rx.recv().await {
+                    let rewritten = ev.with_rewritten_session_id(&fwd_from, &fwd_to);
+                    if matches!(rewritten, RuntimeEvent::Done { .. }) {
+                        held_done = Some(rewritten);
+                    } else {
+                        let _ = sse_tx.send(rewritten);
+                    }
+                }
+                held_done
+            });
+
+            let turn_res = runtime.run_turn(req, Some(brain_tx)).await;
+            let held_done = forward_handle.await.ok().flatten();
+            if let Ok(outcome) = turn_res {
+                mirror_single_brain_exchange_to_tab(
+                    &runtime,
+                    &target_agent_id,
+                    &caller_sid,
+                    &user_msg,
+                    &outcome.content,
+                    started_at,
+                )
+                .await;
+                if let Some(done_ev) = held_done {
+                    let _ = tx.send(done_ev);
+                }
+                if is_auto_fork {
+                    let _ = runtime.close_session(&target_agent_id, &exec_sid).await;
+                    let _ = runtime
+                        .sessions()
+                        .close_and_remove(&target_agent_id, &exec_sid)
+                        .await;
+                    spawn_live_branch_squash_merge(
+                        runtime.clone(),
+                        target_agent_id,
+                        caller_sid,
+                        exec_sid,
+                        user_msg,
+                        outcome.content,
+                        started_at,
+                    );
+                }
+            } else {
+                if let Some(done_ev) = held_done {
+                    let _ = tx.send(done_ev);
+                }
+                if is_auto_fork {
+                    let _ = runtime.close_session(&target_agent_id, &exec_sid).await;
+                    let _ = runtime
+                        .sessions()
+                        .close_and_remove(&target_agent_id, &exec_sid)
+                        .await;
+                }
+            }
+        });
     } else {
         if body.interrupt {
             let _ = runtime.stop(&id, &session_id);
+        } else if is_direct_brain {
+            if let Some(ref hc) = hub_ctrl {
+                hc.preempt_agent_brain_for_owner(&id);
+            }
         }
+        let direct_brain_guard = if is_direct_brain {
+            hub_ctrl
+                .as_ref()
+                .map(|hc| hc.enter_p0_owner_bridge(&id, &session_id))
+        } else {
+            None
+        };
+        let mirror_front_desk_to_brain =
+            is_hub && is_front_tab && runtime.runtime_policy().split_front_back_planes;
+        let user_msg_for_mirror = body.message.clone();
+        let tab_sid_for_mirror = session_id.clone();
+        let started_at = chrono::Utc::now();
         let req = TurnRequest {
             agent_id: id,
             session_id,
@@ -3985,7 +4351,32 @@ async fn agent_chat_sse(
         };
 
         tokio::spawn(async move {
-            let _ = runtime.run_turn(req, Some(tx)).await;
+            let _p0_guard = direct_brain_guard;
+            let turn_res = runtime.run_turn(req, Some(tx)).await;
+            // 0-latency post-Done sync: mirror Hub `FrontDeskFast` replies into `brain-ops`
+            // so 100% of interactions across ALL tabs share seamless continuity.
+            if mirror_front_desk_to_brain {
+                if let Ok(outcome) = turn_res {
+                    if !outcome.content.trim().is_empty() {
+                        let rt_mirror = runtime.clone();
+                        let tagged_user =
+                            format!("[前台快答 {tab_sid_for_mirror}] {user_msg_for_mirror}");
+                        let reply = outcome.content;
+                        tokio::spawn(async move {
+                            let _ = rt_mirror
+                                .append_exchange_serialized(
+                                    crate::domain::HUB_AGENT_ID,
+                                    crate::domain::BRAIN_OPS_SESSION_ID,
+                                    &tagged_user,
+                                    &reply,
+                                    "front_desk_mirror",
+                                    started_at,
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
         });
     }
 
@@ -4101,6 +4492,7 @@ async fn agent_session_stream_resume(
 
 async fn steer_agent(
     State(state): State<AppState>,
+    hub_control: Option<Extension<crate::hub_control::HubControlService>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<SteerBody>,
@@ -4119,6 +4511,10 @@ async fn steer_agent(
         });
     }
     let session_id = normalize_session_id(body.session_id.as_deref(), &id);
+    let target_session_id = hub_control
+        .as_ref()
+        .and_then(|Extension(hc)| hc.resolve_p0_bridge_target(&id, &session_id))
+        .unwrap_or_else(|| session_id.clone());
     if let Some(origin) = resolve_origin_device(
         &headers,
         body.origin_device_id.as_deref(),
@@ -4127,9 +4523,11 @@ async fn steer_agent(
     ) {
         state
             .runtime
-            .set_session_origin_device(&id, &session_id, Some(origin));
+            .set_session_origin_device(&id, &target_session_id, Some(origin));
     }
-    let queue_len = state.runtime.steer(&id, &session_id, body.message, images);
+    let queue_len = state
+        .runtime
+        .steer(&id, &target_session_id, body.message, images);
     Ok(Json(json!({
         "ok": true,
         "agent_id": id,
@@ -4141,12 +4539,21 @@ async fn steer_agent(
 
 async fn stop_agent(
     State(state): State<AppState>,
+    hub_control: Option<Extension<crate::hub_control::HubControlService>>,
     Path(id): Path<String>,
     body: Option<Json<StopBody>>,
 ) -> Json<Value> {
     let raw_sid = body.and_then(|Json(b)| b.session_id);
     let session_id = normalize_session_id(raw_sid.as_deref(), &id);
-    let stopped = state.runtime.stop(&id, &session_id);
+    let bridged_target = hub_control
+        .as_ref()
+        .and_then(|Extension(hc)| hc.resolve_p0_bridge_target(&id, &session_id));
+    let mut stopped = state.runtime.stop(&id, &session_id);
+    if let Some(exec_sid) = bridged_target {
+        if exec_sid != session_id {
+            stopped = state.runtime.stop(&id, &exec_sid) || stopped;
+        }
+    }
     Json(json!({
         "ok": true,
         "agent_id": id,
@@ -4219,7 +4626,25 @@ async fn update_session_engine(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        SessionEngine::parse(raw_engine)?
+        if raw_engine.eq_ignore_ascii_case("acp") {
+            if let Some(raw_acp) = body
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let spec = if raw_acp.len() > 4 && raw_acp[..4].eq_ignore_ascii_case("acp:") {
+                    raw_acp.to_owned()
+                } else {
+                    format!("acp:{raw_acp}")
+                };
+                SessionEngine::parse(&spec)?
+            } else {
+                SessionEngine::parse(raw_engine)?
+            }
+        } else {
+            SessionEngine::parse(raw_engine)?
+        }
     } else if let Some(raw_acp) = body
         .acp_agent
         .as_deref()
@@ -6594,7 +7019,7 @@ mod tests {
         // Wait briefly for fixed brain bootstrap task.
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
-        // 1. ConsumerApp Hub main context exposes ONLY the 6 decision-brain tools.
+        // 1. Single-Brain v5 ConsumerApp Hub Front Desk exposes ONLY the 7 ultra-thin reception tools.
         let ctx = oneshot_json(
             &app,
             Request::get("/api/agent/intelligence-hub/sessions/main/context")
@@ -6613,20 +7038,11 @@ mod tests {
             tool_names,
             vec![
                 "ask_choice",
-                "brain_dispatch",
                 "decision_resolve",
+                "dispatch_work",
                 "hub_briefing",
                 "hub_companion",
-                "hub_orchestrate",
-                "hub_queue",
                 "memory_recall",
-                "memory_write",
-                "mesh_agent",
-                "report_feedback",
-                "schedule",
-                "session_close",
-                "session_open",
-                "session_status",
                 "shared_memory",
             ]
         );
@@ -6733,12 +7149,10 @@ mod tests {
 
     #[tokio::test]
     async fn hub_directive_bus_runs_dispatch_report_and_coalesces_main_digest_end_to_end() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Notify;
 
         struct BrainBusLlm {
             digest_done: Arc<Notify>,
-            main_calls: AtomicUsize,
         }
 
         #[async_trait]
@@ -6752,51 +7166,16 @@ mod tests {
                 let sid = req.window_id.clone().unwrap_or_default();
                 let last = req.messages.last().unwrap();
 
-                if sid == "main" {
-                    if last.role == crate::llm::MessageRole::Tool {
-                        assert!(
-                            last.content.contains("\"queued\":true")
-                                || last.content.contains("\"queued\": true"),
-                            "brain_dispatch must return queued directive immediately: {}",
-                            last.content
-                        );
-                        return Ok(CompletionResponse {
-                            id: "main-dispatched".into(),
-                            model: req.model,
-                            provider_id: "mock".into(),
-                            content: "已交给情报调研脑在后台核查，请稍等。".into(),
-                            ..Default::default()
-                        });
-                    }
-                    if last.content.contains("[事件 · 执行脑回报汇总]") {
-                        assert!(last.content.contains("已完成调研：路由入口正常"));
-                        self.digest_done.notify_one();
-                        return Ok(CompletionResponse {
-                            id: "main-digested".into(),
-                            model: req.model,
-                            provider_id: "mock".into(),
-                            content: "调研结果回来了：路由入口一切正常。".into(),
-                            ..Default::default()
-                        });
-                    }
-                    if self.main_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                        return Ok(CompletionResponse {
-                            id: "main-call-dispatch".into(),
-                            model: req.model,
-                            provider_id: "mock".into(),
-                            tool_calls: vec![crate::llm::ToolCall {
-                                id: "tc-dispatch".into(),
-                                name: "brain_dispatch".into(),
-                                arguments: json!({
-                                    "action": "dispatch",
-                                    "target_brain": "brain-ops",
-                                    "title": "核查路由入口",
-                                    "goal": "确认路由逻辑正常"
-                                }),
-                            }],
-                            ..Default::default()
-                        });
-                    }
+                if sid == "main" && last.content.contains("[事件 · 执行脑回报汇总]") {
+                    assert!(last.content.contains("已完成调研：路由入口正常"));
+                    self.digest_done.notify_one();
+                    return Ok(CompletionResponse {
+                        id: "main-digested".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: "调研结果回来了：路由入口一切正常。".into(),
+                        ..Default::default()
+                    });
                 }
 
                 if sid == "brain-ops" && req.messages.iter().any(|m| m.content.contains("核查路由入口"))
@@ -6864,7 +7243,6 @@ mod tests {
         let runtime = Runtime::with_custom_client(
             Arc::new(BrainBusLlm {
                 digest_done: digest_done.clone(),
-                main_calls: AtomicUsize::new(0),
             }),
             AcpRuntime::default(),
             "mock",
@@ -6925,22 +7303,28 @@ mod tests {
             .iter()
             .any(|e| e["kind"] == "user_brain_chat" && e["severity"] == "silent"));
 
-        // 2. User talks to main -> main calls brain_dispatch -> bus runs brain-ops ->
+        // 2. Directive dispatched via POST /api/hub/directives -> bus runs brain-ops ->
         //    brain-ops calls directive_report -> main coalesces & digests report!
-        let main_out = runtime
-            .run_turn(
-                crate::runtime::TurnRequest {
-                    agent_id: HUB_AGENT_ID.into(),
-                    session_id: "main".into(),
-                    message: "帮我查一下路由入口".into(),
-                    images: vec![],
-                    model_override: None,
-                },
-                None,
+        let created_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/hub/directives")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_brain": "brain-ops",
+                            "title": "核查路由入口",
+                            "goal": "确认路由逻辑正常",
+                            "priority": 80,
+                            "source": "main"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(main_out.content, "已交给情报调研脑在后台核查，请稍等。");
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
 
         tokio::time::timeout(std::time::Duration::from_secs(5), digest_done.notified())
             .await
@@ -6962,6 +7346,809 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.content.contains("调研结果回来了：路由入口一切正常。")));
+    }
+
+    #[test]
+    fn single_brain_v5_front_desk_router_classifies_fast_vs_single_brain_p0() {
+        assert_eq!(
+            classify_hub_front_desk_route("现在几点了？", false),
+            HubChatRoute::FrontDeskFast
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("你好", false),
+            HubChatRoute::FrontDeskFast
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("帮我做一次完整的本机运行状态体检（服务端口、GPU、Mesh、内存负载）", false),
+            HubChatRoute::FrontDeskFast
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("看下 astmora 运行情况", false),
+            HubChatRoute::FrontDeskFast
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("审计 gatekeeper.rs 的抢占逻辑", false),
+            HubChatRoute::SingleBrainP0
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("记住核心代号是 AST-V5", false),
+            HubChatRoute::SingleBrainP0
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("核心代号是什么？", false),
+            HubChatRoute::SingleBrainP0
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("记一下，我们下周把 Redis 缓存 TTL 统一改成 45 秒，确认收到即可。", false),
+            HubChatRoute::SingleBrainP0
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("收到", false),
+            HubChatRoute::FrontDeskFast
+        );
+        assert_eq!(
+            classify_hub_front_desk_route("你好", true),
+            HubChatRoute::SingleBrainP0
+        );
+    }
+
+    #[tokio::test]
+    async fn single_brain_v5_p0_passthrough_rewrites_sse_and_preserves_cross_tab_memory() {
+        struct CrossTabEchoLlm;
+
+        #[async_trait]
+        impl LlmClient for CrossTabEchoLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let sid = req.window_id.clone().unwrap_or_default();
+                let saw_secret = req
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("SECRET-OMEGA-99"));
+                let content = format!("window={sid};saw_secret={saw_secret}");
+                Ok(CompletionResponse {
+                    id: format!("resp-{sid}"),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        sessions
+            .load_or_create_main(crate::domain::HUB_AGENT_ID)
+            .await
+            .unwrap();
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(CrossTabEchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        )
+        .with_runtime_mode(crate::runtime::RuntimeMode::ConsumerApp);
+        let shared_db = crate::domain::open_shared_in_memory().unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let app = router(AppState {
+            llm,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus,
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db,
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        // Turn 1 sent to `chat-tab-a`: deep message routes via 0-Token P0 to `brain-ops`,
+        // rewrites streamed SSE `session_id` back to `chat-tab-a`, and mirrors history.
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session_id": "chat-tab-a",
+                            "message": "记住我们的项目代号是 SECRET-OMEGA-99"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let body1 = String::from_utf8(
+            axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body1.contains("\"session_id\":\"chat-tab-a\""),
+            "SSE stream must rewrite session_id to caller tab: {body1}"
+        );
+        assert!(
+            body1.contains("window=brain-ops;saw_secret=true"),
+            "P0 passthrough must execute inside Single True Brain `brain-ops`: {body1}"
+        );
+
+        // Turn 2 sent to a COMPLETELY DIFFERENT tab `chat-tab-b`: immediately sees Turn 1
+        // inside `brain-ops`!
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session_id": "chat-tab-b",
+                            "message": "核心代号是什么？"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let body2 = String::from_utf8(
+            axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body2.contains("\"session_id\":\"chat-tab-b\""),
+            "SSE stream must rewrite session_id to tab B: {body2}"
+        );
+        assert!(
+            body2.contains("window=brain-ops;saw_secret=true"),
+            "Tab B MUST remember secret told in Tab A via Single True Brain: {body2}"
+        );
+
+        // Verify tab history mirroring persisted clean (User, Assistant) into BOTH tabs.
+        let tab_a = runtime
+            .sessions()
+            .get(crate::domain::HUB_AGENT_ID, "chat-tab-a")
+            .await
+            .unwrap();
+        assert_eq!(tab_a.entries.len(), 2);
+        assert!(tab_a.entries[0].content.contains("SECRET-OMEGA-99"));
+        assert!(tab_a.entries[1].content.contains("window=brain-ops"));
+
+        let tab_b = runtime
+            .sessions()
+            .get(crate::domain::HUB_AGENT_ID, "chat-tab-b")
+            .await
+            .unwrap();
+        assert_eq!(tab_b.entries.len(), 2);
+        assert!(tab_b.entries[1].content.contains("saw_secret=true"));
+    }
+
+    #[tokio::test]
+    async fn single_brain_v52_concurrent_multi_window_auto_forks_and_squash_merges_without_blocking() {
+        use tokio::sync::Notify;
+
+        struct ConcurrentBranchLlm {
+            tab_a_entered: Arc<Notify>,
+            release_tab_a: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl LlmClient for ConcurrentBranchLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let sid = req.window_id.clone().unwrap_or_default();
+                let last_user = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == crate::llm::MessageRole::User)
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                if last_user.contains("SLOW_TAB_A_AUDIT") {
+                    self.tab_a_entered.notify_one();
+                    self.release_tab_a.notified().await;
+                    return Ok(CompletionResponse {
+                        id: "resp-a".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: format!("A_DONE;window={sid};fact=ALPHA_91"),
+                        ..Default::default()
+                    });
+                }
+                if last_user.contains("PARALLEL_TAB_B_TASK") {
+                    return Ok(CompletionResponse {
+                        id: "resp-b".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: format!("B_DONE;window={sid};fact=BETA_42"),
+                        ..Default::default()
+                    });
+                }
+                let saw_alpha = req.messages.iter().any(|m| m.content.contains("ALPHA_91"));
+                let saw_beta = req.messages.iter().any(|m| m.content.contains("BETA_42"));
+                Ok(CompletionResponse {
+                    id: "resp-c".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: format!("C_DONE;window={sid};saw_alpha={saw_alpha};saw_beta={saw_beta}"),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        sessions
+            .load_or_create_main(crate::domain::HUB_AGENT_ID)
+            .await
+            .unwrap();
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let tab_a_entered = Arc::new(Notify::new());
+        let release_tab_a = Arc::new(Notify::new());
+        let runtime = Runtime::with_custom_client(
+            Arc::new(ConcurrentBranchLlm {
+                tab_a_entered: tab_a_entered.clone(),
+                release_tab_a: release_tab_a.clone(),
+            }),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        )
+        .with_runtime_mode(crate::runtime::RuntimeMode::ConsumerApp);
+        let shared_db = crate::domain::open_shared_in_memory().unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let app = router(AppState {
+            llm,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus,
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db,
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        // 1. Launch slow Tab A on `brain-ops` and wait until it is actively inside the LLM call.
+        let app_a = app.clone();
+        let handle_a = tokio::spawn(async move {
+            let resp = app_a
+                .oneshot(
+                    Request::post("/api/agent/intelligence-hub/chat")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "session_id": "chat-concurrent-a",
+                                "message": "排查代码 SLOW_TAB_A_AUDIT"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), tab_a_entered.notified())
+            .await
+            .expect("Tab A must enter brain-ops");
+
+        // 2. WHILE Tab A is blocked inside `brain-ops`, send Tab B simultaneously!
+        //    Tab B MUST NOT block on Tab A — it must auto-fork `bg-live-*` and complete
+        //    immediately BEFORE `release_tab_a` is ever triggered!
+        let resp_b = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            app.clone().oneshot(
+                Request::post("/api/agent/intelligence-hub/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session_id": "chat-concurrent-b",
+                            "message": "分析方案 PARALLEL_TAB_B_TASK"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("Tab B request must not block on busy brain-ops")
+        .unwrap();
+        let body_b = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            axum::body::to_bytes(resp_b.into_body(), 1024 * 1024),
+        )
+        .await
+        .expect("Tab B SSE stream must finish in parallel while Tab A is still running")
+        .unwrap();
+        let body_b_str = String::from_utf8(body_b.to_vec()).unwrap();
+        assert!(
+            body_b_str.contains("\"session_id\":\"chat-concurrent-b\""),
+            "Tab B SSE must rewrite bg-live-* back to chat-concurrent-b: {body_b_str}"
+        );
+        assert!(
+            body_b_str.contains("B_DONE;window=bg-live-"),
+            "Tab B must execute on an auto-forked bg-live-* branch: {body_b_str}"
+        );
+
+        // 3. Now release Tab A and wait for Tab A + background Squash Merge to settle.
+        release_tab_a.notify_one();
+        let body_a_str = handle_a.await.unwrap();
+        assert!(
+            body_a_str.contains("A_DONE;window=brain-ops"),
+            "Tab A must complete on primary brain-ops: {body_a_str}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // 4. Turn 3 on a brand-new Tab C MUST see BOTH Tab A's result AND Tab B's Squash-Merged result!
+        let resp_c = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session_id": "chat-concurrent-c",
+                            "message": "分析一下刚才两个窗口的结论"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body_c_str = String::from_utf8(
+            axum::body::to_bytes(resp_c.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body_c_str.contains("C_DONE;window=brain-ops;saw_alpha=true;saw_beta=true"),
+            "Tab C must inherit BOTH Tab A and Squash-Merged Tab B inside brain-ops: {body_c_str}"
+        );
+
+        // 5. Verify `shared_memory` recorded the live-branch Squash Merge audit entry.
+        let merges = runtime
+            .shared_memory()
+            .list_merges(
+                crate::domain::HUB_AGENT_ID,
+                crate::domain::BRAIN_OPS_SESSION_ID,
+                10,
+            )
+            .unwrap();
+        assert!(
+            merges
+                .iter()
+                .any(|m| m.role == "live_branch" && m.branch_session_id.starts_with("bg-live-")),
+            "live-branch squash merge must be recorded in shared_memory: {merges:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_brain_v52_front_desk_fast_mirrors_into_brain_ops_for_zero_gap_continuity() {
+        struct MirrorCheckLlm;
+
+        #[async_trait]
+        impl LlmClient for MirrorCheckLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let sid = req.window_id.clone().unwrap_or_default();
+                if sid != crate::domain::BRAIN_OPS_SESSION_ID {
+                    return Ok(CompletionResponse {
+                        id: "fd-resp".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: "FRONT_DESK_BRIEFING: GPU_TEMP_47C".into(),
+                        ..Default::default()
+                    });
+                }
+                let saw_briefing = req
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("GPU_TEMP_47C"));
+                Ok(CompletionResponse {
+                    id: "brain-resp".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: format!("BRAIN_FOLLOWUP;saw_briefing={saw_briefing}"),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        sessions
+            .load_or_create_main(crate::domain::HUB_AGENT_ID)
+            .await
+            .unwrap();
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(MirrorCheckLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        )
+        .with_runtime_mode(crate::runtime::RuntimeMode::ConsumerApp);
+        let shared_db = crate::domain::open_shared_in_memory().unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let app = router(AppState {
+            llm,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus,
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db,
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        // Turn 1: `FrontDeskFast` host-health check on `main`.
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session_id": "main",
+                            "message": "看下本机运行情况"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b1 = String::from_utf8(
+            axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(b1.contains("FRONT_DESK_BRIEFING: GPU_TEMP_47C"));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // Turn 2: Follow-up on another tab -> routes to `brain-ops` and sees the mirrored briefing!
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session_id": "chat-followup",
+                            "message": "刚才体检里的 GPU 温度正常吗？"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b2 = String::from_utf8(
+            axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            b2.contains("BRAIN_FOLLOWUP;saw_briefing=true"),
+            "brain-ops must see mirrored FrontDeskFast briefing across tabs: {b2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn universal_v6_specialist_single_brain_shares_memory_and_auto_forks_concurrently() {
+        use tokio::sync::Notify;
+
+        struct SpecialistBrainLlm {
+            tab_a_entered: Arc<Notify>,
+            release_tab_a: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl LlmClient for SpecialistBrainLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let sid = req.window_id.clone().unwrap_or_default();
+                let last_user = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == crate::llm::MessageRole::User)
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                if last_user.contains("SPEC_SLOW_A") {
+                    self.tab_a_entered.notify_one();
+                    self.release_tab_a.notified().await;
+                    return Ok(CompletionResponse {
+                        id: "spec-a".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: format!("SPEC_A;window={sid};fact=SPEC_ALPHA"),
+                        ..Default::default()
+                    });
+                }
+                if last_user.contains("SPEC_FAST_B") {
+                    return Ok(CompletionResponse {
+                        id: "spec-b".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: format!("SPEC_B;window={sid};fact=SPEC_BETA"),
+                        ..Default::default()
+                    });
+                }
+                let saw_a = req.messages.iter().any(|m| m.content.contains("SPEC_ALPHA"));
+                let saw_b = req.messages.iter().any(|m| m.content.contains("SPEC_BETA"));
+                Ok(CompletionResponse {
+                    id: "spec-c".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: format!("SPEC_C;window={sid};saw_a={saw_a};saw_b={saw_b}"),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let mut spec = crate::domain::AgentConfig::default_hub();
+        spec.id = "proj-alpha".into();
+        spec.name = "Alpha 专家".into();
+        spec.is_hub = false;
+        spec.category = "engineering".into();
+        agents.save(&spec).unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        sessions.load_or_create_main("proj-alpha").await.unwrap();
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let tab_a_entered = Arc::new(Notify::new());
+        let release_tab_a = Arc::new(Notify::new());
+        let runtime = Runtime::with_custom_client(
+            Arc::new(SpecialistBrainLlm {
+                tab_a_entered: tab_a_entered.clone(),
+                release_tab_a: release_tab_a.clone(),
+            }),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        )
+        .with_runtime_mode(crate::runtime::RuntimeMode::ConsumerApp);
+        let shared_db = crate::domain::open_shared_in_memory().unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let app = router(AppState {
+            llm,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus,
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db,
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        // Specialist `brain-ops` has full direct execution tools (`write`, `bash`) and NO `brain_dispatch`.
+        let ctx_spec = oneshot_json(
+            &app,
+            Request::get("/api/agent/proj-alpha/sessions/main/context")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let spec_tools: Vec<&str> = ctx_spec["tool_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(spec_tools.contains(&"write") && spec_tools.contains(&"bash"));
+        assert!(!spec_tools.contains(&"brain_dispatch"));
+
+        // Concurrent multi-window chat on specialist `proj-alpha`: Tab A occupies `brain-ops`,
+        // Tab B auto-forks `bg-live-*` without blocking, then Tab C recalls BOTH!
+        let app_a = app.clone();
+        let h_a = tokio::spawn(async move {
+            let resp = app_a
+                .oneshot(
+                    Request::post("/api/agent/proj-alpha/chat")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"session_id": "main", "message": "SPEC_SLOW_A"}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), tab_a_entered.notified())
+            .await
+            .expect("specialist Tab A must enter brain-ops");
+
+        let resp_b = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            app.clone().oneshot(
+                Request::post("/api/agent/proj-alpha/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"session_id": "chat-spec-b", "message": "SPEC_FAST_B"}).to_string(),
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("specialist Tab B must not block")
+        .unwrap();
+        let b_str = String::from_utf8(
+            axum::body::to_bytes(resp_b.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(b_str.contains("SPEC_B;window=bg-live-"), "{b_str}");
+        assert!(b_str.contains("\"session_id\":\"chat-spec-b\""), "{b_str}");
+
+        release_tab_a.notify_one();
+        let a_str = h_a.await.unwrap();
+        assert!(a_str.contains("SPEC_A;window=brain-ops"), "{a_str}");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let resp_c = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/proj-alpha/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"session_id": "chat-spec-c", "message": "summarize"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let c_str = String::from_utf8(
+            axum::body::to_bytes(resp_c.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            c_str.contains("SPEC_C;window=brain-ops;saw_a=true;saw_b=true"),
+            "specialist Tab C must see BOTH Tab A and Squash-Merged Tab B: {c_str}"
+        );
     }
 
     #[tokio::test]

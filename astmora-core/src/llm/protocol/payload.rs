@@ -81,6 +81,9 @@ pub fn build_chat_payload(
             })
             .collect();
         payload.insert("tools".into(), Value::Array(tools));
+        // Explicitly encourage parallel tool calls on OpenAI-compatible Chat Completions routes
+        // (matching `build_responses_payload`), preventing models from defaulting to serial 1-by-1 calls.
+        payload.insert("parallel_tool_calls".into(), json!(true));
     }
 
     if let Some(fmt) = response_format {

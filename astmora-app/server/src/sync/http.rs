@@ -16,10 +16,7 @@ use futures::stream::Stream;
 use serde_json::{json, Value};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
 
-use crate::{
-    http::ApiError,
-    mesh::is_local_or_same_account_mesh_or_trusted_web,
-};
+use crate::http::{daemon::is_trusted_workbench_client_parts, ApiError};
 
 use super::{
     fs::{FsAckRequest, FsBatchPullRequest, FsBatchPushRequest, FsDiffRequest},
@@ -30,12 +27,12 @@ use super::{
 const MAX_SYNC_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 fn ensure_sync_authorized(req: &Request) -> Result<(), ApiError> {
-    if is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
+    if is_trusted_workbench_client_parts(req.extensions(), req.headers(), req.uri().query()) {
         Ok(())
     } else {
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机、同账号接入端或可信 Web 会话访问同步协议接口",
+            "仅允许本机、同账号接入端、已配对设备或可信 Web 会话访问同步协议接口",
         ))
     }
 }
@@ -77,21 +74,30 @@ pub async fn state_list_namespace(
     })))
 }
 
-/// `GET /api/sync/v1/events` — real-time SSE push notifications for state/FS delta changes.
-pub async fn stream_sync_events(
-    Extension(sync): Extension<SyncService>,
-    req: Request,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    ensure_sync_authorized(&req)?;
-    let rx = sync.state.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+fn build_sync_events_sse(
+    rx: tokio::sync::broadcast::Receiver<super::SyncDeltaEvent>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let initial = futures::stream::once(async {
+        Ok::<Event, Infallible>(Event::default().event("ready").data(r#"{"kind":"ready"}"#))
+    });
+    let live = BroadcastStream::new(rx).filter_map(|item| match item {
         Ok(ev) => {
             let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
             Some(Ok(Event::default().event(ev.kind).data(payload)))
         }
         Err(_) => None,
     });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
+    Sse::new(initial.chain(live))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+}
+
+/// `GET /api/sync/v1/events` — real-time SSE push notifications for state/FS delta changes.
+pub async fn stream_sync_events(
+    Extension(sync): Extension<SyncService>,
+    req: Request,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    ensure_sync_authorized(&req)?;
+    Ok(build_sync_events_sse(sync.state.subscribe()))
 }
 
 /// `POST /api/sync/v1/fs/{scope}/diff`
@@ -244,4 +250,107 @@ pub async fn fs_xfer_upload(
         "finalized": finalized,
         "server_cursor": cursor,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::{
+        extract::ConnectInfo,
+        http::{Request as HttpRequest, StatusCode},
+        response::IntoResponse,
+    };
+
+    use super::*;
+    use crate::{
+        config::ConfigStore,
+        daemon::{DaemonManager, PairExchangeRequest},
+        domain::open_shared_sqlite,
+        mesh::MeshPeerContext,
+        sync::StateSyncStore,
+    };
+
+    fn make_daemon_with_paired_token() -> (tempfile::TempDir, DaemonManager, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_shared_sqlite(&dir.path().join("test.db")).unwrap();
+        let config = ConfigStore::from_shared(db).unwrap();
+        let daemon = DaemonManager::new(
+            config,
+            dir.path().to_path_buf(),
+            8000,
+            "0.0.0.0:8000".to_owned(),
+        );
+        let ticket = daemon.create_pairing_ticket(Some(300)).unwrap();
+        let exchanged = daemon
+            .exchange_pairing_code(PairExchangeRequest {
+                code: ticket.code,
+                device_name: "DESKTOP-TEST".to_owned(),
+                client_type: "desktop".to_owned(),
+                os: "windows".to_owned(),
+            })
+            .unwrap();
+        (dir, daemon, exchanged.device_token)
+    }
+
+    #[test]
+    fn ensure_sync_authorized_allows_paired_lan_token_and_blocks_cross_account_mesh() {
+        let (_dir, daemon, token) = make_daemon_with_paired_token();
+        let lan_peer = ConnectInfo(SocketAddr::from(([192, 168, 31, 50], 54321)));
+
+        // Unauthenticated LAN request is rejected.
+        let mut req_no_tok = HttpRequest::builder()
+            .uri("/api/sync/v1/events")
+            .body(Body::empty())
+            .unwrap();
+        req_no_tok.extensions_mut().insert(lan_peer);
+        req_no_tok.extensions_mut().insert(daemon.clone());
+        assert!(ensure_sync_authorized(&req_no_tok).is_err());
+
+        // Paired device_token over query param (EventSource path) is authorized.
+        let mut req_query_tok = HttpRequest::builder()
+            .uri(format!("/api/sync/v1/events?device_token={token}"))
+            .body(Body::empty())
+            .unwrap();
+        req_query_tok.extensions_mut().insert(lan_peer);
+        req_query_tok.extensions_mut().insert(daemon.clone());
+        assert!(ensure_sync_authorized(&req_query_tok).is_ok());
+
+        // Cross-account MeshGroup peer stays forbidden even if carrying a token.
+        let mut req_cross_mesh = HttpRequest::builder()
+            .uri(format!("/api/sync/v1/events?device_token={token}"))
+            .body(Body::empty())
+            .unwrap();
+        req_cross_mesh.extensions_mut().insert(MeshPeerContext {
+            remote_node_id: "peer-other-account".to_owned(),
+            account_id: "acc_other".to_owned(),
+            is_same_account: false,
+            is_same_mesh_group: true,
+            scopes: vec!["workbench".to_owned()],
+        });
+        req_cross_mesh.extensions_mut().insert(daemon);
+        assert!(ensure_sync_authorized(&req_cross_mesh).is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_sync_events_emits_initial_ready_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_shared_sqlite(&dir.path().join("sync.db")).unwrap();
+        let state_store = StateSyncStore::open(db).unwrap();
+
+        let resp = build_sync_events_sse(state_store.subscribe()).into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut stream = resp.into_body().into_data_stream();
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("initial ready SSE frame should arrive immediately")
+            .expect("stream should yield a chunk")
+            .expect("chunk should be ok");
+        let text = String::from_utf8_lossy(&first_chunk);
+        assert!(
+            text.contains("event: ready") && text.contains(r#"{"kind":"ready"}"#),
+            "unexpected initial SSE chunk: {text:?}"
+        );
+    }
 }

@@ -382,6 +382,10 @@ pub(super) fn resolve_async_callback_session(
     caller_session_id: &str,
     requested: Option<&str>,
 ) -> String {
+    let caller = caller_session_id.trim();
+    if is_hub_mind_session_id(caller) || crate::domain::is_live_branch_session_id(caller) {
+        return crate::domain::BRAIN_OPS_SESSION_ID.to_owned();
+    }
     if agent_id != HUB_AGENT_ID {
         return MAIN_SESSION_ID.to_owned();
     }
@@ -390,12 +394,7 @@ pub(super) fn resolve_async_callback_session(
             return req.to_owned();
         }
     }
-    let caller = caller_session_id.trim();
-    if is_hub_mind_session_id(caller) {
-        caller.to_owned()
-    } else {
-        MAIN_SESSION_ID.to_owned()
-    }
+    MAIN_SESSION_ID.to_owned()
 }
 
 /// Exact-prefix guard for durable fact dedupe / supersede: only an existing memory record whose
@@ -537,6 +536,108 @@ impl Runtime {
             .map_err(|e| format!("parse fork spawn response: {e}"))
     }
 
+    /// Sanitize `brain-ops` entries for a concurrent `bg-live-*` auto-fork:
+    /// drops any incomplete trailing in-flight turn (orphan tool_calls / pending tool outputs /
+    /// unanswered user turn currently being served by another window) so the branch ALWAYS ends
+    /// cleanly on a finished Assistant reply and never triggers upstream 400 schema errors.
+    pub fn sanitize_entries_for_live_branch(entries: &[SessionEntry]) -> Vec<SessionEntry> {
+        let mut clean = entries.to_vec();
+        while let Some(last) = clean.last() {
+            if last.role == MessageRole::Assistant && last.tool_calls.is_empty() {
+                break;
+            }
+            clean.pop();
+        }
+        const MAX_INHERITED_LIVE_BRANCH_ENTRIES: usize = 40;
+        if clean.len() > MAX_INHERITED_LIVE_BRANCH_ENTRIES {
+            let start = clean.len() - MAX_INHERITED_LIVE_BRANCH_ENTRIES;
+            let user_start = clean[start..]
+                .iter()
+                .position(|e| e.role == MessageRole::User && e.tool_call_id.is_none())
+                .map(|off| start + off)
+                .unwrap_or(start);
+            clean = clean.split_off(user_start);
+        }
+        clean
+    }
+
+    /// Creates an isolated ephemeral concurrent live branch (`bg-live-<8hex>`) cloned from ANY
+    /// agent's Single True Brain (`brain-ops`) so multiple windows/devices can converse with that
+    /// agent in true lock-free parallelism before auto-Squash-Merging back.
+    pub async fn create_live_branch_session(
+        &self,
+        agent_id: &str,
+        branch_session_id: &str,
+    ) -> Result<HotSession, DomainError> {
+        let aid = agent_id.trim();
+        let parent = self
+            .sessions
+            .load_or_create_hub_mind(aid, crate::domain::BRAIN_OPS_SESSION_ID)
+            .await?;
+        let inherited_entries = Self::sanitize_entries_for_live_branch(&parent.entries);
+        let now = Utc::now();
+        let branch = HotSession {
+            id: branch_session_id.trim().to_owned(),
+            agent_id: aid.to_owned(),
+            kind: SessionKind::Background,
+            engine: parent.engine,
+            model: parent.model,
+            target_device: parent.target_device,
+            acp_device: None,
+            acp_host_device: None,
+            acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
+            acp_mode: None,
+            acp_model: None,
+            acp_usage: None,
+            parent_session_id: Some(crate::domain::BRAIN_OPS_SESSION_ID.to_owned()),
+            goal: Some("并发多窗口自动分支（完结自动合并回主会话）".to_owned()),
+            cwd: parent.cwd,
+            capability: Some("live_branch".to_owned()),
+            background: false,
+            keep_open: false,
+            status: SessionStatus::Active,
+            summary: parent.summary,
+            watermark_seq: 0,
+            activated_tool_groups: Vec::new(),
+            entries: inherited_entries,
+            created_at: now,
+            updated_at: now,
+        };
+        self.sessions.create(&branch).await?;
+        Ok(branch)
+    }
+
+    /// Host `ToolProvider` bridge (used by Hub's unified `dispatch_work` tool) that invokes the
+    /// exact same `exec_session_open` pipeline (Context Fork + Git worktree + `verified_evidence`
+    /// + Independent Diff Critic) with the caller's session and working directory.
+    pub async fn run_session_open_from_provider(
+        &self,
+        ctx: &super::extensions::ToolContext,
+        args: &Value,
+    ) -> ToolExecutionOutput {
+        let parent = match self.sessions.get(&ctx.agent.id, &ctx.session_id).await {
+            Ok(s) => s,
+            Err(_) => match self.sessions.load_or_create_main(&ctx.agent.id).await {
+                Ok(s) => s,
+                Err(e) => return ToolExecutionOutput::err(format!("load parent session: {e}")),
+            },
+        };
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let collab_trace = super::engine::CollabTrace::default();
+        self.exec_session_open(
+            &ctx.agent,
+            &parent,
+            args,
+            &ctx.base_cwd,
+            None,
+            &mut cancel_rx,
+            &collab_trace,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn exec_session_open(
         &self,
@@ -648,6 +749,7 @@ impl Runtime {
             .get("worktree")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let explicit_critic = args.get("critic").and_then(Value::as_bool);
         let default_bg = self.runtime_policy().split_front_back_planes
             && parent.kind == SessionKind::Main
             && parent.id == MAIN_SESSION_ID;
@@ -924,6 +1026,7 @@ impl Runtime {
         }
 
         // Synchronous inline fork execution (blocks current main turn until finished).
+        let pre_run_max_seq = child.entries.last().map(|e| e.seq).unwrap_or(0);
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
         let sync_exec = async {
             match engine {
@@ -961,7 +1064,7 @@ impl Runtime {
                 }
             }
         };
-        let (outcome, timed_out): (Result<String, String>, bool) = if let Some(secs) = timeout_secs
+        let (mut outcome, timed_out): (Result<String, String>, bool) = if let Some(secs) = timeout_secs
         {
             match tokio::time::timeout(Duration::from_secs(secs), sync_exec).await {
                 Ok(res) => (res, false),
@@ -974,6 +1077,41 @@ impl Runtime {
         // process may still be alive. `cancel_rx` here belongs to the PARENT turn, so we must
         // NOT call `stop` (that would kill the parent session); instead force-close the
         // residual ACP child window below even when `keep_open == true`.
+
+        // Capture kernel-verified execution evidence (modified files & bash command tails)
+        // directly from the child session BEFORE closing/removing it, so parent Hub main can
+        // verify truth in 0 extra tool rounds instead of re-reading every modified file.
+        let mut verified_evidence = self
+            .sessions
+            .get(&agent.id, &sid)
+            .await
+            .ok()
+            .and_then(|finished| collect_fork_verified_evidence(&finished.entries, pre_run_max_seq));
+
+        // Independent Write-Review Critic gate: for isolated coding worktrees or explicit
+        // `critic=true` sync API forks, run a 1-shot stateless zero-tool diff review and at most
+        // 1 targeted repair cycle before closing the child window.
+        let critic_enabled = explicit_critic.unwrap_or(worktree_record.is_some())
+            && !is_acp
+            && !timed_out
+            && outcome.is_ok()
+            && std::env::var("ASTMORA_DIFF_CRITIC_ENABLED").ok().as_deref() != Some("0");
+        if critic_enabled {
+            self.maybe_run_independent_diff_critic(
+                agent,
+                &sid,
+                goal,
+                &cwd,
+                model_override.as_deref(),
+                pre_run_max_seq,
+                &mut verified_evidence,
+                &mut outcome,
+                events.clone(),
+                cancel_rx,
+                collab_trace,
+            )
+            .await;
+        }
 
         if keep_open {
             if is_acp && timed_out {
@@ -1054,7 +1192,7 @@ impl Runtime {
                         background: false,
                     },
                 );
-                ToolExecutionOutput::ok_json(json!({
+                let mut out_obj = json!({
                     "ok": true,
                     "session_id": sid,
                     "engine": engine_raw,
@@ -1074,7 +1212,11 @@ impl Runtime {
                     "reuse_mode": reuse_resolution.mode_str(),
                     "reused_from_session_id": reuse_resolution.from_sid(),
                     "reuse_rejected_reason": reuse_resolution.rejected_reason(),
-                }))
+                });
+                if let Some(ev) = verified_evidence {
+                    out_obj["verified_evidence"] = ev;
+                }
+                ToolExecutionOutput::ok_json(out_obj)
             }
             Err(err) => {
                 let was_cancelled = *cancel_rx.borrow();
@@ -1894,11 +2036,18 @@ impl Runtime {
     pub(super) fn resolve_shared_scope_parent(_agent: &AgentConfig, session: &HotSession) -> String {
         if session.kind == SessionKind::Fork {
             match session.parent_session_id.as_deref() {
-                Some(p) if is_hub_mind_session_id(p) => MAIN_SESSION_ID.to_owned(),
+                Some(p)
+                    if is_hub_mind_session_id(p)
+                        || crate::domain::is_live_branch_session_id(p) =>
+                {
+                    MAIN_SESSION_ID.to_owned()
+                }
                 Some(p) => p.to_owned(),
                 None => MAIN_SESSION_ID.to_owned(),
             }
-        } else if is_hub_mind_session_id(&session.id) {
+        } else if is_hub_mind_session_id(&session.id)
+            || crate::domain::is_live_branch_session_id(&session.id)
+        {
             MAIN_SESSION_ID.to_owned()
         } else {
             session
@@ -5661,6 +5810,323 @@ pub(super) fn format_read_only_handoff_note(
     note
 }
 
+/// Extract kernel-verified execution facts (modified file paths + bash commands with
+/// ok/exit status and output tails) from a completed Fork's own session entries
+/// (`seq > pre_run_max_seq`). Attached to synchronous `session_open` results so the
+/// parent Hub main session can verify ground truth without spending extra tool rounds
+/// re-reading every edited file.
+fn collect_fork_verified_evidence(
+    entries: &[crate::domain::SessionEntry],
+    pre_run_max_seq: i64,
+) -> Option<Value> {
+    let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
+    let mut modified_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut commands: Vec<Value> = Vec::new();
+    let mut tool_calls_count: usize = 0;
+    let mut tool_errors_count: usize = 0;
+
+    for e in entries.iter().filter(|e| e.seq > pre_run_max_seq) {
+        if e.role == MessageRole::Assistant {
+            for tc in &e.tool_calls {
+                let preview = if tc.name == "bash" {
+                    tc.arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(|c| {
+                            let one = c.replace('\n', " ");
+                            let mut it = one.chars();
+                            let head: String = it.by_ref().take(140).collect();
+                            if it.next().is_some() {
+                                format!("{head}…")
+                            } else {
+                                head
+                            }
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                call_meta.insert(tc.id.clone(), (tc.name.clone(), preview));
+            }
+            continue;
+        }
+        if e.role != MessageRole::Tool {
+            continue;
+        }
+        tool_calls_count += 1;
+        let meta = e.tool_call_id.as_deref().and_then(|id| call_meta.get(id));
+        let tname = e
+            .tool_name
+            .as_deref()
+            .or_else(|| meta.map(|(n, _)| n.as_str()))
+            .unwrap_or("");
+        let trimmed = e.content.trim();
+        let is_err = trimmed.starts_with("error:")
+            || trimmed.starts_with("Error:")
+            || trimmed.contains("\"ok\":false")
+            || trimmed.contains("\"ok\": false")
+            || (tname == "bash"
+                && trimmed.contains("exit_code=")
+                && !trimmed.contains("exit_code=0")
+                && !trimmed.contains("exit_code: 0"));
+        if is_err {
+            tool_errors_count += 1;
+        }
+        if matches!(tname, "write" | "edit" | "apply_patch") && !is_err {
+            if let Some(p) = e.tool_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                modified_files.insert(p.to_owned());
+            }
+            for p in &e.tool_paths {
+                if !p.trim().is_empty() {
+                    modified_files.insert(p.clone());
+                }
+            }
+        } else if tname == "bash" {
+            let cmd_preview = meta.map(|(_, p)| p.as_str()).unwrap_or("");
+            let chars: Vec<char> = trimmed.chars().collect();
+            let tail: String = if chars.len() > 320 {
+                format!("…{}", chars[chars.len() - 320..].iter().collect::<String>())
+            } else {
+                trimmed.to_owned()
+            };
+            commands.push(json!({
+                "command": cmd_preview,
+                "ok": !is_err,
+                "output_tail": tail,
+            }));
+        }
+    }
+
+    if tool_calls_count == 0 {
+        return None;
+    }
+    if commands.len() > 4 {
+        commands = commands.split_off(commands.len() - 4);
+    }
+    Some(json!({
+        "modified_files": modified_files.into_iter().collect::<Vec<_>>(),
+        "commands": commands,
+        "tool_calls": tool_calls_count,
+        "tool_errors": tool_errors_count,
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffCriticVerdict {
+    needs_fix: bool,
+    critical_issues: Vec<String>,
+    summary: String,
+}
+
+fn parse_diff_critic_verdict(raw: &str) -> Option<DiffCriticVerdict> {
+    let trimmed = raw.trim();
+    let candidate = if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            &trimmed[start..=end]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let val: Value = serde_json::from_str(candidate).ok()?;
+    let verdict = val
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("PASS")
+        .trim()
+        .to_ascii_uppercase();
+    let critical_issues: Vec<String> = val
+        .get("critical_issues")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let summary = val
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let needs_fix = verdict == "NEEDS_FIX" && !critical_issues.is_empty();
+    Some(DiffCriticVerdict {
+        needs_fix,
+        critical_issues,
+        summary,
+    })
+}
+
+fn collect_diff_excerpt_for_critic(cwd: &Path, modified_files: &[String]) -> Option<String> {
+    // 1. Prefer `git diff` (staged + unstaged) when running inside a Git repo/worktree.
+    if let Ok(out) = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(["diff", "HEAD"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout).into_owned();
+            if txt.lines().count() >= 6 {
+                let capped: String = txt.chars().take(12_000).collect();
+                return Some(capped);
+            }
+        }
+    }
+    // 2. Fallback for non-git isolated workspaces: read up to 3 modified source files.
+    let mut parts = Vec::new();
+    let mut total_lines = 0usize;
+    for path in modified_files.iter().take(3) {
+        if let Ok(body) = std::fs::read_to_string(path) {
+            total_lines += body.lines().count();
+            let capped: String = body.chars().take(4_000).collect();
+            parts.push(format!("=== FILE: {path} ===\n{capped}"));
+        }
+    }
+    if total_lines >= 6 && !parts.is_empty() {
+        Some(parts.join("\n\n"))
+    } else {
+        None
+    }
+}
+
+impl Runtime {
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_run_independent_diff_critic(
+        &self,
+        agent: &AgentConfig,
+        sid: &str,
+        goal: &str,
+        cwd: &Path,
+        model_override: Option<&str>,
+        pre_run_max_seq: i64,
+        verified_evidence: &mut Option<Value>,
+        outcome: &mut Result<String, String>,
+        events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        collab_trace: &super::engine::CollabTrace,
+    ) {
+        let modified_files: Vec<String> = verified_evidence
+            .as_ref()
+            .and_then(|v| v.get("modified_files"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if modified_files.is_empty() {
+            return;
+        }
+        let Some(diff_excerpt) = collect_diff_excerpt_for_critic(cwd, &modified_files) else {
+            return;
+        };
+        let cmds_summary = verified_evidence
+            .as_ref()
+            .and_then(|v| v.get("commands"))
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "[]".to_owned());
+        let model = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| agent.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.default_model.clone());
+
+        let critic_system = "You are an independent, ruthless Senior Principal Code Reviewer.\n\
+            Inspect ONLY the original goal, the actual code diff/files, and executed test outputs.\n\
+            Return STRICT JSON only (no markdown outside JSON):\n\
+            {\"verdict\":\"PASS\"|\"NEEDS_FIX\",\"critical_issues\":[\"<file:line concrete defect>\"],\"summary\":\"<1 concise sentence>\"}\n\
+            Rules:\n\
+            - Return NEEDS_FIX ONLY for objective correctness bugs, edge-case regressions, violated requirements, or missing critical error handling.\n\
+            - NEVER return NEEDS_FIX for style, comments, naming, or subjective refactors.";
+        let critic_user = format!(
+            "## Goal\n{}\n\n## Modified Files & Diff\n{}\n\n## Executed Verification Commands\n{}",
+            goal.trim(),
+            diff_excerpt,
+            cmds_summary
+        );
+        let req = crate::llm::CompletionRequest {
+            model,
+            agent_id: Some(agent.id.clone()),
+            window_id: Some(format!("{sid}:critic")),
+            messages: vec![
+                crate::llm::LlmMessage::system(critic_system),
+                crate::llm::LlmMessage::user(critic_user),
+            ],
+            tools: Vec::new(),
+            tool_choice: None,
+            reasoning_effort: Some("medium".to_owned()),
+            max_output_tokens: Some(1024),
+            temperature: Some(0.0),
+        };
+        let t0 = std::time::Instant::now();
+        let critic_res = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.llm_client.complete(req, None, Some(cancel_rx)),
+        )
+        .await;
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        let Ok(Ok(resp)) = critic_res else {
+            return;
+        };
+        let Some(verdict) = parse_diff_critic_verdict(&resp.content) else {
+            return;
+        };
+        let mut repaired = false;
+        let issues_found = verdict.critical_issues.len();
+        if verdict.needs_fix {
+            if let Ok(child_sess) = self.sessions.get(&agent.id, sid).await {
+                let repair_prompt = format!(
+                    "[Independent Diff Critic — NEEDS_FIX]\nAn independent reviewer inspected your diff and found objective defects:\n- {}\n\nFix ONLY these concrete defects now, re-run verification tests, and return your concise final summary.",
+                    verdict.critical_issues.join("\n- ")
+                );
+                if let Ok(Ok(repaired_out)) = tokio::time::timeout(
+                    Duration::from_secs(90),
+                    self.run_session_loop(
+                        agent,
+                        child_sess,
+                        &repair_prompt,
+                        Vec::new(),
+                        model_override,
+                        events,
+                        cancel_rx,
+                        1,
+                        collab_trace.clone(),
+                    ),
+                )
+                .await
+                {
+                    repaired = true;
+                    *outcome = Ok(repaired_out.content);
+                    if let Ok(updated) = self.sessions.get(&agent.id, sid).await {
+                        *verified_evidence =
+                            collect_fork_verified_evidence(&updated.entries, pre_run_max_seq);
+                    }
+                }
+            }
+        }
+        if let Some(ev) = verified_evidence.as_mut().and_then(Value::as_object_mut) {
+            ev.insert(
+                "diff_critic".to_owned(),
+                json!({
+                    "verdict": if verdict.needs_fix { "NEEDS_FIX" } else { "PASS" },
+                    "repaired": repaired,
+                    "issues_found": issues_found,
+                    "summary": verdict.summary,
+                    "latency_ms": latency_ms,
+                }),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -5722,6 +6188,10 @@ mod tests {
             MAIN_SESSION_ID
         );
         assert_eq!(
+            resolve_async_callback_session(HUB_AGENT_ID, "bg-live-a1b2c3d4", None),
+            BRAIN_OPS_SESSION_ID
+        );
+        assert_eq!(
             resolve_async_callback_session(HUB_AGENT_ID, MAIN_SESSION_ID, Some("main")),
             MAIN_SESSION_ID
         );
@@ -5740,6 +6210,14 @@ mod tests {
         assert_eq!(
             resolve_async_callback_session("proj-myo", "chat-1", None),
             MAIN_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session("proj-myo", BRAIN_OPS_SESSION_ID, None),
+            BRAIN_OPS_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session("proj-myo", "bg-live-deadbeef", None),
+            BRAIN_OPS_SESSION_ID
         );
     }
 
@@ -5785,5 +6263,97 @@ mod tests {
             ops_msg.contains("directive_report"),
             "非 main（如 brain-ops）必须保留 directive_report 指引: {ops_msg}"
         );
+    }
+
+    #[test]
+    fn collect_fork_verified_evidence_extracts_modified_files_and_bash_tails() {
+        use super::{collect_fork_verified_evidence, MessageRole};
+        use crate::domain::SessionEntry;
+        use crate::llm::ToolCall;
+        use serde_json::json;
+
+        let mk_entry = |seq: i64, role: MessageRole, content: &str| SessionEntry {
+            seq,
+            role,
+            content: content.into(),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: Utc::now(),
+        };
+        let entries = vec![
+            // Inherited parent entry (seq <= pre_run_max_seq = 5) must be ignored.
+            SessionEntry {
+                tool_name: Some("write".into()),
+                tool_path: Some("/old/ignored.py".into()),
+                ..mk_entry(5, MessageRole::Tool, "ok")
+            },
+            SessionEntry {
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "edit".into(),
+                        arguments: json!({"path": "/tmp/a.py"}),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "python3 -m unittest test_suite.py"}),
+                    },
+                ],
+                ..mk_entry(6, MessageRole::Assistant, "")
+            },
+            SessionEntry {
+                tool_call_id: Some("c1".into()),
+                tool_name: Some("edit".into()),
+                tool_path: Some("/tmp/a.py".into()),
+                ..mk_entry(7, MessageRole::Tool, "{\"ok\":true}")
+            },
+            SessionEntry {
+                tool_call_id: Some("c2".into()),
+                tool_name: Some("bash".into()),
+                ..mk_entry(8, MessageRole::Tool, "Ran 3 tests in 0.001s\nOK")
+            },
+        ];
+        let ev = collect_fork_verified_evidence(&entries, 5).expect("evidence");
+        assert_eq!(ev["modified_files"], json!(["/tmp/a.py"]));
+        assert_eq!(ev["tool_calls"], 2);
+        assert_eq!(ev["tool_errors"], 0);
+        assert_eq!(ev["commands"][0]["ok"], true);
+        assert!(ev["commands"][0]["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("Ran 3 tests"));
+    }
+
+    #[test]
+    fn parse_diff_critic_verdict_handles_json_and_fenced_blocks() {
+        use super::parse_diff_critic_verdict;
+
+        let pass = parse_diff_critic_verdict(
+            r#"{"verdict":"PASS","critical_issues":[],"summary":"All boundary checks handled."}"#,
+        )
+        .expect("pass verdict");
+        assert!(!pass.needs_fix);
+        assert!(pass.critical_issues.is_empty());
+
+        let fix = parse_diff_critic_verdict(
+            "```json\n{\"verdict\":\"NEEDS_FIX\",\"critical_issues\":[\"src/lib.rs:42 off-by-one\"],\"summary\":\"Off-by-one in cutoff\"}\n```",
+        )
+        .expect("fix verdict");
+        assert!(fix.needs_fix);
+        assert_eq!(fix.critical_issues, vec!["src/lib.rs:42 off-by-one"]);
+
+        // NEEDS_FIX with empty issues degrades safely to no-op.
+        let empty_fix = parse_diff_critic_verdict(
+            r#"{"verdict":"NEEDS_FIX","critical_issues":[],"summary":"minor style"}"#,
+        )
+        .expect("empty fix");
+        assert!(!empty_fix.needs_fix);
     }
 }

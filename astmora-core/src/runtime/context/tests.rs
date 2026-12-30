@@ -2117,14 +2117,21 @@ mod kv_prefix_invariance_tests {
         fn hub_tool_scope(&self, name: &str) -> Option<crate::runtime::extensions::HubToolScope> {
             use crate::runtime::extensions::HubToolScope;
             match name {
-                "hub_briefing" | "brain_dispatch" | "decision_resolve" => {
-                    Some(HubToolScope::MAIN_DECISION)
+                "dispatch_work" | "hub_briefing" | "decision_resolve" => {
+                    Some(HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN)
                 }
-                "ask_choice" => Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_GENERAL),
-                "notify_user" => Some(HubToolScope::FORK_GENERAL),
-                "hub_queue" => Some(
-                    HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER,
+                "hub_companion" => Some(
+                    HubToolScope::MAIN_DECISION
+                        | HubToolScope::OPS_BRAIN
+                        | HubToolScope::FORK_ACTION,
                 ),
+                "ask_choice" => Some(
+                    HubToolScope::MAIN_DECISION
+                        | HubToolScope::OPS_BRAIN
+                        | HubToolScope::FORK_GENERAL,
+                ),
+                "notify_user" => Some(HubToolScope::FORK_GENERAL),
+                "hub_queue" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
                 "directive_report"
                 | "hub_decide_choice"
                 | "hub_decide_approval"
@@ -2190,8 +2197,9 @@ mod kv_prefix_invariance_tests {
             _kind: SessionKind,
         ) -> Vec<ToolDefinition> {
             [
+                "dispatch_work",
                 "hub_briefing",
-                "brain_dispatch",
+                "hub_companion",
                 "decision_resolve",
                 "directive_report",
                 "hub_overview",
@@ -2320,20 +2328,14 @@ mod kv_prefix_invariance_tests {
             actual,
             vec![
                 "ask_choice",
-                "brain_dispatch",
                 "decision_resolve",
+                "dispatch_work",
                 "hub_briefing",
-                "hub_orchestrate",
-                "hub_queue",
+                "hub_companion",
                 "memory_recall",
-                "memory_write",
-                "schedule",
-                "session_close",
-                "session_open",
-                "session_status",
                 "shared_memory",
             ],
-            "ConsumerApp Hub main must expose the 13-tool decision & 1-hop dispatch surface (incl. `hub_companion`/`schedule` whitelist members; `hub_companion` arrives via server-side autonomy extension)"
+            "Single-Brain v5 ConsumerApp Front Desk must expose ONLY the 7 ultra-thin reception tools"
         );
 
         let mut bridge_names: Vec<String> = mgr
@@ -2345,8 +2347,9 @@ mod kv_prefix_invariance_tests {
         assert_eq!(bridge_names, actual);
 
         let sys_prompt = &assembled.messages[0].content;
-        assert!(sys_prompt.contains("智能中枢决策总枢"));
+        assert!(sys_prompt.contains("极速前台接待窗"));
         assert!(sys_prompt.contains("brain-ops"));
+        assert!(sys_prompt.contains("dispatch_work"));
         assert!(!sys_prompt.contains("hub_manage_projects"));
 
         // Standalone Hub main keeps full management tools intact.
@@ -2391,17 +2394,21 @@ mod kv_prefix_invariance_tests {
                 "glob",
                 "grep",
                 "symbols",
-                "bash",
+                "codemode",
+                "web_search",
+                "web_fetch",
                 "shared_memory",
                 "memory_recall",
                 "memory_write",
+                "schedule",
                 "experience_recall",
                 "experience_write",
                 "mcp_call",
-                "session_open",
-                "session_status",
-                "session_close",
-                "hub_orchestrate",
+                "dispatch_work",
+                "hub_briefing",
+                "hub_companion",
+                "decision_resolve",
+                "ask_choice",
                 "hub_decide_choice",
                 "hub_decide_approval",
                 "hub_escalate_to_user",
@@ -2414,10 +2421,15 @@ mod kv_prefix_invariance_tests {
                 "directive_report",
             ],
             &[
+                "bash",
                 "write",
                 "edit",
                 "apply_patch",
                 "pty",
+                "session_open",
+                "session_status",
+                "session_close",
+                "hub_orchestrate",
                 "agent_foundry",
                 "capability_forge",
                 "workbench_browser",

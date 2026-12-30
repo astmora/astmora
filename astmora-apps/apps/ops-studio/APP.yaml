@@ -1,7 +1,7 @@
 schema_version: 1
 id: ops-studio
 name: 运维工作台 (SSH · SQL · Redis · ES)
-version: 1.1.2
+version: 1.5.0
 category: ops
 tags:
 - ops
@@ -24,7 +24,7 @@ description: MoraLink 专业级一体化运维与数据工作台（单文件 JS�
   Astmora 凭证库（Vault）。
 ui:
   url: ''
-  html_entry: ui/index.html
+  ui_module: ui/entry.mjs
   title: 运维工作台
   icon: server
   open_mode: embed
@@ -90,7 +90,7 @@ contributes:
   - id: ops-studio
     title: 运维工作台
     icon: server
-    html_entry: ui/index.html
+    ui_module: ui/entry.mjs
     default_width: 640
     bridge_scopes:
     - rpc

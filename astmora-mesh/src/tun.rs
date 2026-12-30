@@ -11,12 +11,12 @@
 //!     and match `dst_ip == local_mesh_ip`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::Ipv4Addr,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock, Weak,
     },
     time::{Duration, Instant},
@@ -32,13 +32,22 @@ use tracing::{debug, info, trace, warn};
 
 use crate::{
     endpoint::{MeshNode, TunConnectionHandler},
-    proto::{ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_TUN_PREFIX_LEN, ASTMORA_MESH_VIRTUAL_NET_CIDR},
+    proto::{
+        is_astmora_mesh_ip, ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_TUN_PREFIX_LEN,
+        ASTMORA_MESH_VIRTUAL_NET_CIDR,
+    },
 };
 
 const MAX_TUN_PACKET_BYTES: usize = 4096;
 const PEER_TX_QUEUE_DEPTH: usize = 1024;
 /// Maximum concurrent framed uni-stream reader tasks spawned per `ALPN_TUN` connection.
 const MAX_CONCURRENT_UNI_READERS_PER_CONN: usize = 64;
+const HUBNET_PEER_TTL: Duration = Duration::from_secs(300);
+const HUBNET_NEG_IP_TTL: Duration = Duration::from_secs(15);
+const HUBNET_NEG_PEER_TTL: Duration = Duration::from_secs(30);
+const HUBNET_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const HUBNET_CACHE_MAX_ENTRIES: usize = 4096;
+const MAX_CONCURRENT_HUBNET_LOOKUPS: usize = 16;
 /// Base backoff after a failed peer dial. It doubles per consecutive failure (up to
 /// `PEER_DIAL_BACKOFF_MAX`) and is jittered, so a hub outage does not turn into a request
 /// storm: without this, every routed peer retried on its own fixed 2 s timer, i.e. up to
@@ -3201,6 +3210,87 @@ struct PeerRoutingTable {
     peer_to_ip: HashMap<EndpointId, Ipv4Addr>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HubNetPeerEntry {
+    peer_id: EndpointId,
+    ip: Ipv4Addr,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct HubNetRoutingTable {
+    ip_to_entry: HashMap<Ipv4Addr, HubNetPeerEntry>,
+    peer_to_entry: HashMap<EndpointId, HubNetPeerEntry>,
+    neg_ip_cache: HashMap<Ipv4Addr, Instant>,
+    neg_peer_cache: HashMap<EndpointId, Instant>,
+    inflight_ips: HashSet<Ipv4Addr>,
+}
+
+impl HubNetRoutingTable {
+    fn prune_if_needed(&mut self, now: Instant) {
+        if self.peer_to_entry.len() >= HUBNET_CACHE_MAX_ENTRIES {
+            self.peer_to_entry.retain(|_, e| e.expires_at > now);
+            self.ip_to_entry.retain(|_, e| e.expires_at > now);
+            if self.peer_to_entry.len() >= HUBNET_CACHE_MAX_ENTRIES {
+                self.peer_to_entry.clear();
+                self.ip_to_entry.clear();
+            }
+        }
+        if self.neg_ip_cache.len() >= HUBNET_CACHE_MAX_ENTRIES / 2 {
+            self.neg_ip_cache.retain(|_, exp| *exp > now);
+        }
+        if self.neg_peer_cache.len() >= HUBNET_CACHE_MAX_ENTRIES / 2 {
+            self.neg_peer_cache.retain(|_, exp| *exp > now);
+        }
+    }
+
+    fn insert(&mut self, peer_id: EndpointId, ip: Ipv4Addr, now: Instant) {
+        self.prune_if_needed(now);
+        // Evict stale mappings if an IP or peer rotated.
+        if let Some(prev) = self.peer_to_entry.remove(&peer_id) {
+            if prev.ip != ip {
+                self.ip_to_entry.remove(&prev.ip);
+            }
+        }
+        if let Some(prev) = self.ip_to_entry.remove(&ip) {
+            if prev.peer_id != peer_id {
+                self.peer_to_entry.remove(&prev.peer_id);
+            }
+        }
+        self.neg_ip_cache.remove(&ip);
+        self.neg_peer_cache.remove(&peer_id);
+        let entry = HubNetPeerEntry {
+            peer_id,
+            ip,
+            expires_at: now + HUBNET_PEER_TTL,
+        };
+        self.ip_to_entry.insert(ip, entry);
+        self.peer_to_entry.insert(peer_id, entry);
+    }
+
+    fn lookup_peer_by_ip(&self, ip: Ipv4Addr, now: Instant) -> Option<EndpointId> {
+        self.ip_to_entry
+            .get(&ip)
+            .filter(|e| e.expires_at > now)
+            .map(|e| e.peer_id)
+    }
+
+    fn lookup_ip_by_peer(&self, peer_id: &EndpointId, now: Instant) -> Option<Ipv4Addr> {
+        self.peer_to_entry
+            .get(peer_id)
+            .filter(|e| e.expires_at > now)
+            .map(|e| e.ip)
+    }
+
+    fn clear_all(&mut self) {
+        self.ip_to_entry.clear();
+        self.peer_to_entry.clear();
+        self.neg_ip_cache.clear();
+        self.neg_peer_cache.clear();
+        self.inflight_ips.clear();
+    }
+}
+
 struct TunCounters {
     tx_packets: AtomicU64,
     rx_packets: AtomicU64,
@@ -3382,6 +3472,10 @@ struct RouterShared {
     interface_name: String,
     mtu: u16,
     routes: RwLock<PeerRoutingTable>,
+    hubnet_enabled: AtomicBool,
+    hubnet_allow_inbound: AtomicBool,
+    hubnet_routes: RwLock<HubNetRoutingTable>,
+    hubnet_lookup_sem: Arc<Semaphore>,
     peers: Mutex<HashMap<EndpointId, Arc<PeerLinkSlot>>>,
     counters: TunCounters,
     stop_tx: watch::Sender<bool>,
@@ -3419,6 +3513,10 @@ impl MeshTunRouter {
             interface_name: interface_name.clone(),
             mtu,
             routes: RwLock::new(PeerRoutingTable::default()),
+            hubnet_enabled: AtomicBool::new(false),
+            hubnet_allow_inbound: AtomicBool::new(false),
+            hubnet_routes: RwLock::new(HubNetRoutingTable::default()),
+            hubnet_lookup_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HUBNET_LOOKUPS)),
             peers: Mutex::new(HashMap::new()),
             counters: TunCounters::default(),
             stop_tx,
@@ -3431,12 +3529,103 @@ impl MeshTunRouter {
         let handler: TunConnectionHandler = Arc::new(move |peer_auth, conn| {
             let shared_c = shared_in.clone();
             Box::pin(async move {
-                if !peer_auth.is_trusted_mesh() {
+                let remote_peer = conn.remote_id();
+                if peer_auth.is_trusted_mesh() {
+                    install_peer_connection(shared_c, remote_peer, conn).await;
+                    return;
+                }
+                if !peer_auth.is_hubnet_pending {
                     conn.close(403u32.into(), b"tun requires trusted mesh peer");
                     return;
                 }
-                let remote_peer = conn.remote_id();
-                install_peer_connection(shared_c, remote_peer, conn).await;
+                if !shared_c.hubnet_enabled.load(Ordering::Relaxed) {
+                    conn.close(403u32.into(), b"hubnet disabled");
+                    return;
+                }
+                let now = Instant::now();
+                let already_verified = {
+                    let guard = shared_c
+                        .hubnet_routes
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.lookup_ip_by_peer(&remote_peer, now).is_some()
+                };
+                if already_verified {
+                    install_peer_connection(shared_c, remote_peer, conn).await;
+                    return;
+                }
+                if !shared_c.hubnet_allow_inbound.load(Ordering::Relaxed) {
+                    debug!(%remote_peer, "rejected unsolicited HubNet inbound ALPN_TUN (hubnet_allow_inbound=false)");
+                    conn.close(403u32.into(), b"hubnet inbound disabled");
+                    return;
+                }
+                let negatively_cached = {
+                    let guard = shared_c
+                        .hubnet_routes
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .neg_peer_cache
+                        .get(&remote_peer)
+                        .is_some_and(|exp| *exp > now)
+                };
+                if negatively_cached {
+                    conn.close(403u32.into(), b"hubnet peer rejected");
+                    return;
+                }
+                let Ok(_permit) = Arc::clone(&shared_c.hubnet_lookup_sem).try_acquire_owned() else {
+                    conn.close(503u32.into(), b"hubnet verify busy");
+                    return;
+                };
+                let Some(node) = shared_c.node.upgrade() else {
+                    conn.close(503u32.into(), b"node shutting down");
+                    return;
+                };
+                let verify = tokio::time::timeout(
+                    HUBNET_LOOKUP_TIMEOUT,
+                    node.hub_client()
+                        .resolve_hubnet_node_id(&remote_peer.to_string()),
+                )
+                .await;
+                match verify {
+                    Ok(Ok(resp)) => {
+                        let verified_ip = resp
+                            .mesh_ip
+                            .parse::<Ipv4Addr>()
+                            .ok()
+                            .filter(|ip| is_astmora_mesh_ip(*ip) && *ip != shared_c.self_ip);
+                        if let Some(official_ip) = verified_ip {
+                            {
+                                let mut guard = shared_c
+                                    .hubnet_routes
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard.insert(remote_peer, official_ip, Instant::now());
+                            }
+                            debug!(%remote_peer, %official_ip, "accepted verified HubNet inbound ALPN_TUN peer");
+                            install_peer_connection(shared_c, remote_peer, conn).await;
+                        } else {
+                            let mut guard = shared_c
+                                .hubnet_routes
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .neg_peer_cache
+                                .insert(remote_peer, Instant::now() + HUBNET_NEG_PEER_TTL);
+                            conn.close(403u32.into(), b"hubnet peer invalid mesh ip");
+                        }
+                    }
+                    _ => {
+                        let mut guard = shared_c
+                            .hubnet_routes
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .neg_peer_cache
+                            .insert(remote_peer, Instant::now() + HUBNET_NEG_PEER_TTL);
+                        conn.close(403u32.into(), b"hubnet peer verification failed");
+                    }
+                }
             })
         });
         node.set_tun_handler(Some(handler));
@@ -3549,10 +3738,24 @@ impl MeshTunHandle {
             *guard = next;
         }
 
-        // Evict cached links for peers no longer in our trusted routing table.
-        let allowed_ids: std::collections::HashSet<EndpointId> = {
+        // Evict cached links for peers no longer in our trusted or active HubNet routing tables.
+        let now = Instant::now();
+        let allowed_ids: HashSet<EndpointId> = {
             let routes = self.shared.routes.read().unwrap_or_else(|e| e.into_inner());
-            routes.peer_to_ip.keys().copied().collect()
+            let hubnet = self
+                .shared
+                .hubnet_routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut ids: HashSet<EndpointId> = routes.peer_to_ip.keys().copied().collect();
+            if self.shared.hubnet_enabled.load(Ordering::Relaxed) {
+                for (pid, entry) in &hubnet.peer_to_entry {
+                    if entry.expires_at > now {
+                        ids.insert(*pid);
+                    }
+                }
+            }
+            ids
         };
         let removed: Vec<Arc<PeerLinkSlot>> = {
             let mut peers = self.shared.peers.lock().await;
@@ -3573,6 +3776,105 @@ impl MeshTunHandle {
                 live.conn.close(403u32.into(), b"peer removed from tun table");
             }
         }
+    }
+
+    /// Updates live HubNet L3 policy (`enabled`: allow on-demand cross-account `ALPN_TUN`
+    /// resolution; `allow_inbound`: allow unsolicited cross-account peers to initiate `ALPN_TUN`
+    /// connections to this device's open ports).
+    pub async fn set_hubnet_policy(&self, enabled: bool, allow_inbound: bool) {
+        self.shared
+            .hubnet_enabled
+            .store(enabled, Ordering::Relaxed);
+        self.shared
+            .hubnet_allow_inbound
+            .store(enabled && allow_inbound, Ordering::Relaxed);
+        if !enabled {
+            self.shared
+                .hubnet_routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_all();
+            let trusted_ids: HashSet<EndpointId> = {
+                let routes = self.shared.routes.read().unwrap_or_else(|e| e.into_inner());
+                routes.peer_to_ip.keys().copied().collect()
+            };
+            let removed: Vec<Arc<PeerLinkSlot>> = {
+                let mut peers = self.shared.peers.lock().await;
+                let stale: Vec<EndpointId> = peers
+                    .keys()
+                    .copied()
+                    .filter(|id| !trusted_ids.contains(id))
+                    .collect();
+                stale
+                    .into_iter()
+                    .filter_map(|id| peers.remove(&id))
+                    .collect()
+            };
+            for slot in removed {
+                let _ = slot.evict_tx.send(true);
+                if let Some(live) = slot.conn.lock().await.take() {
+                    live.conn.close(403u32.into(), b"hubnet disabled");
+                }
+            }
+        }
+    }
+
+    /// Pre-warms an on-demand HubNet peer mapping (e.g. immediately after private domain DNS
+    /// resolution of `<slug>.mora`) so the very first outbound IP packet connects with zero drop.
+    pub fn register_hubnet_peer(&self, peer_id: EndpointId, ip: Ipv4Addr) {
+        if ip == self.shared.self_ip || !is_astmora_mesh_ip(ip) {
+            return;
+        }
+        let mut guard = self
+            .shared
+            .hubnet_routes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(peer_id, ip, Instant::now());
+    }
+
+    pub fn hubnet_peer_count(&self) -> usize {
+        let now = Instant::now();
+        self.shared
+            .hubnet_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .peer_to_entry
+            .values()
+            .filter(|e| e.expires_at > now)
+            .count()
+    }
+
+    /// Looks up the cryptographically verified `EndpointId` currently mapped to an Astmora Mesh
+    /// IPv4 address on this TUN interface.
+    ///
+    /// Returns `(peer_id, is_personal_mesh)`:
+    /// - `is_personal_mesh == true`: peer belongs to our same-account or same-Mesh-group table.
+    /// - `is_personal_mesh == false`: peer was verified via HubNet anti-spoofing lookup.
+    pub fn lookup_peer_by_mesh_ip(&self, ip: Ipv4Addr) -> Option<(EndpointId, bool)> {
+        if let Some(&peer_id) = self
+            .shared
+            .routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ip_to_peer
+            .get(&ip)
+        {
+            return Some((peer_id, true));
+        }
+        if self.shared.hubnet_enabled.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if let Some(peer_id) = self
+                .shared
+                .hubnet_routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup_peer_by_ip(ip, now)
+            {
+                return Some((peer_id, false));
+            }
+        }
+        None
     }
 
     pub fn status(&self) -> TunStatusSnapshot {
@@ -3916,7 +4218,18 @@ async fn handle_inbound_packet(shared: &RouterShared, remote_peer: EndpointId, p
     let allowed_src = {
         let routes = shared.routes.read().unwrap_or_else(|e| e.into_inner());
         routes.peer_to_ip.get(&remote_peer).copied()
-    };
+    }
+    .or_else(|| {
+        if !shared.hubnet_enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let now = Instant::now();
+        let guard = shared
+            .hubnet_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.lookup_ip_by_peer(&remote_peer, now)
+    });
     if allowed_src != Some(src_ip) {
         warn!(
             %remote_peer,
@@ -3978,8 +4291,95 @@ async fn run_tun_outbound_loop(shared: Arc<RouterShared>, mut stop_rx: watch::Re
         let target_peer = {
             let routes = shared.routes.read().unwrap_or_else(|e| e.into_inner());
             routes.ip_to_peer.get(&dst_ip).copied()
-        };
+        }
+        .or_else(|| {
+            if !shared.hubnet_enabled.load(Ordering::Relaxed) {
+                return None;
+            }
+            let guard = shared
+                .hubnet_routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.lookup_peer_by_ip(dst_ip, Instant::now())
+        });
         let Some(peer_id) = target_peer else {
+            // If HubNet is enabled and destination is inside the Astmora Mesh IP space, perform an
+            // async singleflight on-demand resolution against Hub instead of failing immediately.
+            if shared.hubnet_enabled.load(Ordering::Relaxed) && is_astmora_mesh_ip(dst_ip) {
+                let now = Instant::now();
+                let (neg_cached, started_lookup) = {
+                    let mut guard = shared
+                        .hubnet_routes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.neg_ip_cache.get(&dst_ip).is_some_and(|exp| *exp > now) {
+                        (true, false)
+                    } else if guard.inflight_ips.contains(&dst_ip) {
+                        (false, false)
+                    } else {
+                        guard.inflight_ips.insert(dst_ip);
+                        (false, true)
+                    }
+                };
+                if started_lookup {
+                    if let (Some(node), Ok(permit)) = (
+                        shared.node.upgrade(),
+                        Arc::clone(&shared.hubnet_lookup_sem).try_acquire_owned(),
+                    ) {
+                        let shared_c = shared.clone();
+                        let pkt_owned = pkt.to_vec();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let res = tokio::time::timeout(
+                                HUBNET_LOOKUP_TIMEOUT,
+                                node.hub_client().resolve_hubnet_ip(dst_ip),
+                            )
+                            .await;
+                            let resolved = match res {
+                                Ok(Ok(resp)) => resp
+                                    .node_id
+                                    .parse::<EndpointId>()
+                                    .ok()
+                                    .filter(|_| resp.mesh_ip.parse::<Ipv4Addr>().ok() == Some(dst_ip)),
+                                _ => None,
+                            };
+                            {
+                                let mut guard = shared_c
+                                    .hubnet_routes
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard.inflight_ips.remove(&dst_ip);
+                                if let Some(ep) = resolved {
+                                    guard.insert(ep, dst_ip, Instant::now());
+                                } else {
+                                    guard
+                                        .neg_ip_cache
+                                        .insert(dst_ip, Instant::now() + HUBNET_NEG_IP_TTL);
+                                }
+                            }
+                            if let Some(ep) = resolved {
+                                let slot = get_or_spawn_peer_slot(&shared_c, ep).await;
+                                let _ = slot.tx_queue.try_send(pkt_owned);
+                            } else {
+                                let icmp =
+                                    build_ipv4_icmp_host_unreachable(shared_c.self_ip, src_ip, &pkt_owned);
+                                let _ = shared_c.tun.write_packet(&icmp).await;
+                            }
+                        });
+                        continue;
+                    } else {
+                        shared
+                            .hubnet_routes
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .inflight_ips
+                            .remove(&dst_ip);
+                    }
+                } else if !neg_cached {
+                    // Lookup already in flight; drop duplicate SYN without emitting false ICMP error.
+                    continue;
+                }
+            }
             // Unassigned mesh IP: answer ICMP Host Unreachable so the connection fails fast instead
             // of hanging until the client's own SYN timeout. (Multicast / broadcast / self-addressed
             // packets were already filtered above.)
@@ -4088,6 +4488,17 @@ async fn run_peer_tx_worker(
                     continue;
                 }
             }
+            let is_trusted_peer = {
+                let routes = shared.routes.read().unwrap_or_else(|e| e.into_inner());
+                routes.peer_to_ip.contains_key(&peer_id)
+            };
+            let dial_fut = async {
+                if is_trusted_peer {
+                    node.connect_tun(peer_id).await
+                } else {
+                    node.connect_hubnet_tun(peer_id).await
+                }
+            };
             let dial_res = tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut stop_rx) => {
@@ -4098,7 +4509,7 @@ async fn run_peer_tx_worker(
                     shared.hub_dial_breaker.lock().await.on_non_hub_failure();
                     break;
                 }
-                res = tokio::time::timeout(PEER_DIAL_TIMEOUT, node.connect_tun(peer_id)) => res,
+                res = tokio::time::timeout(PEER_DIAL_TIMEOUT, dial_fut) => res,
             };
             match dial_res {
                 Ok(Ok(conn)) => {

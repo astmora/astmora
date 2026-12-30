@@ -2,13 +2,17 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
   ArrowUp,
+  Brain,
   BrainCircuit,
   Check,
   ChevronDown,
   GitBranch,
+  Globe,
   Loader2,
+  MessageSquare,
   Mic,
   Monitor,
+  PanelLeft,
   Paperclip,
   Plus,
   Search,
@@ -18,12 +22,14 @@ import {
   Sparkles,
   Users,
   X,
+  Zap,
 } from 'lucide-react'
 import {
   type ClipboardEvent,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -31,8 +37,10 @@ import {
 } from 'react'
 
 import {
+  type AcpAgentOption,
   type Agent,
   type AgentWindow,
+  type ModelCatalog,
   type SecurityPermissionMode,
   type UploadedChatFile,
   composeAttachmentMessage,
@@ -41,13 +49,17 @@ import {
   getHubGatekeeper,
   getSecurityPolicy,
   listAgents,
+  listDeviceAcpAgents,
   listGroups,
   listLlmProviders,
   loadModelCatalog,
+  makeGroupAgentParam,
   openWindow,
   postGroupMessage,
+  probeAcpAgent,
   saveModel,
   saveReasoning,
+  saveWindowAcp,
   saveWindowWorkClient,
   updateSecurityPolicy,
   uploadChatFile,
@@ -58,7 +70,15 @@ import { openCommandMenu } from '@/components/command-menu'
 import { AppErrorBoundary } from '@/components/error-boundary'
 import { GroupChatPane } from '@/components/group-chat-pane'
 import { openHubConsole } from '@/components/home/hub-gatekeeper-dialog'
+import { ensureMessagesRoster } from '@/components/layout/app-sidebar'
 import { LlmSetupBanner } from '@/components/llm-setup-banner'
+import {
+  acpDefaultModeValue,
+  acpPermissionOptions,
+  formatModelEngineButtonSummary,
+  isRemoteAcpDevice,
+  ModelEngineDialog,
+} from '@/components/model-engine-dialog'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
 import { queueLauncherPrompt } from '@/lib/launcher-handoff'
@@ -100,12 +120,21 @@ function windowDisplayTitle(win: AgentWindow): string {
   return win.id
 }
 
-function shortModelName(model: string): string {
-  const clean = model.trim()
-  if (!clean) return ''
-  const parts = clean.split('/')
-  const tail = parts[parts.length - 1] || clean
-  return tail.length > 20 ? `${tail.slice(0, 18)}…` : tail
+function readHomeRailOpen(): boolean {
+  try {
+    const raw = localStorage.getItem('astmora.home.conv-open')
+    if (raw === '0' || raw === 'false') return false
+  } catch {
+    // Ignore storage errors.
+  }
+  return true
+}
+
+type DraftAcpSelection = {
+  agent: string
+  model: string
+  device: string
+  mode: string
 }
 
 export function Home() {
@@ -179,6 +208,11 @@ function HomeLauncher() {
   const [sending, setSending] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [openPopover, setOpenPopover] = useState<LauncherPopover>(null)
+  const [engineModalOpen, setEngineModalOpen] = useState(false)
+  const [draftAcp, setDraftAcp] = useState<DraftAcpSelection | null>(null)
+  const [refreshingApiModels, setRefreshingApiModels] = useState(false)
+  const [probingAcpAgent, setProbingAcpAgent] = useState('')
+  const [homeRailOpen, setHomeRailOpen] = useState<boolean>(readHomeRailOpen)
   const [robotPoked, setRobotPoked] = useState(false)
   const [voiceOpen, setVoiceOpen] = useState(false)
   const voiceEnabled = useVoiceCapabilityEnabled()
@@ -189,6 +223,17 @@ function HomeLauncher() {
   const launcherRootRef = useRef<HTMLDivElement | null>(null)
   const composingRef = useRef(false)
   const lastCompositionEndAtRef = useRef(0)
+  const probedAcpRef = useRef<Set<string>>(new Set())
+  const lastAcpProviderRef = useRef('')
+
+  useEffect(() => {
+    const onRailChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ open?: boolean }>).detail
+      if (typeof detail?.open === 'boolean') setHomeRailOpen(detail.open)
+    }
+    window.addEventListener('astmora:home-rail-changed', onRailChanged)
+    return () => window.removeEventListener('astmora:home-rail-changed', onRailChanged)
+  }, [])
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 60_000)
@@ -402,20 +447,122 @@ function HomeLauncher() {
     (autonomyOverviewQuery.data?.recently_executed_proposals?.length ?? 0)
 
   const activeEffort = activeAgent?.reasoningEffort || 'low'
-  const activeModel = activeAgent?.model || modelCatalogQuery.data?.defaultModel || ''
+  const modelsList = modelCatalogQuery.data?.models ?? []
+  const apiModelsMeta = modelCatalogQuery.data?.apiModels ?? []
+  const apiProvidersList = modelCatalogQuery.data?.apiProviders ?? []
+  const localAcpAgentsList = modelCatalogQuery.data?.acpAgents ?? []
+  const defaultApiModel = modelCatalogQuery.data?.defaultModel ?? ''
+  const activeModel = activeAgent?.model || defaultApiModel || modelsList[0] || ''
 
-  const selectableModels = useMemo(() => {
-    const set = new Set<string>()
-    const def = modelCatalogQuery.data?.defaultModel?.trim()
-    if (def) set.add(def)
-    for (const m of modelCatalogQuery.data?.models ?? []) {
-      if (m.trim()) set.add(m.trim())
-    }
-    for (const apiM of modelCatalogQuery.data?.apiModels ?? []) {
-      if (apiM.id?.trim()) set.add(apiM.id.trim())
-    }
-    return Array.from(set).slice(0, 14)
-  }, [modelCatalogQuery.data])
+  const effectiveAcpAgent = activeWindow ? activeWindow.acpAgent || '' : draftAcp?.agent || ''
+  const effectiveAcpModel = activeWindow ? activeWindow.acpModel || '' : draftAcp?.model || ''
+  const effectiveAcpDevice = activeWindow ? activeWindow.acpDevice || '' : draftAcp?.device || ''
+  const effectiveAcpMode = activeWindow ? activeWindow.acpMode || '' : draftAcp?.mode || ''
+  const effectiveAgentDevice =
+    selectedClientId || activeWindow?.workClient || activeAgent?.deviceId || ''
+
+  const remoteAcpAgentsQuery = useQuery({
+    queryKey: ['device-acp-agents', effectiveAcpDevice],
+    queryFn: () => listDeviceAcpAgents(effectiveAcpDevice),
+    enabled: isRemoteAcpDevice(effectiveAcpDevice),
+    staleTime: 15_000,
+    retry: false,
+  })
+  const effectiveAcpAgentsList = useMemo<AcpAgentOption[]>(() => {
+    if (!isRemoteAcpDevice(effectiveAcpDevice)) return localAcpAgentsList
+    const fetched = remoteAcpAgentsQuery.data ?? []
+    if (fetched.length > 0) return fetched
+    const peer = (clientsQuery.data ?? []).find((c) => c.id === effectiveAcpDevice)
+    if (!peer) return localAcpAgentsList
+    return peer.acpAgents.map((a) => ({
+      id: a.id,
+      name: a.name,
+      available: a.available,
+      modes: [],
+      models: [],
+      currentMode: '',
+      currentModel: '',
+    }))
+  }, [clientsQuery.data, effectiveAcpDevice, localAcpAgentsList, remoteAcpAgentsQuery.data])
+
+  useEffect(() => {
+    setDraftAcp(null)
+  }, [activeAgent?.id])
+
+  const probeAcpModels = useCallback(
+    (provider: string, force = false, explicitDevice?: string) => {
+      if (!provider || provider === 'api') return
+      const rawDevice = explicitDevice !== undefined ? explicitDevice : effectiveAcpDevice
+      const deviceScope = isRemoteAcpDevice(rawDevice) ? rawDevice : ''
+      const cacheKey = deviceScope ? `${deviceScope}:${provider}` : provider
+      if (deviceScope) {
+        const currentRemote = queryClient.getQueryData<AcpAgentOption[]>([
+          'device-acp-agents',
+          deviceScope,
+        ])
+        const existing = currentRemote?.find((item) => item.id === provider)
+        if (!force && existing && existing.models.length > 0) return
+      } else {
+        const currentCatalog = queryClient.getQueryData<ModelCatalog>(['model-catalog'])
+        const existing = currentCatalog?.acpAgents.find((item) => item.id === provider)
+        if (!force && existing && existing.models.length > 0) return
+      }
+      if (!force && probedAcpRef.current.has(cacheKey)) return
+      probedAcpRef.current.add(cacheKey)
+      setProbingAcpAgent(provider)
+      void probeAcpAgent(provider, force, deviceScope || undefined)
+        .then((probed) => {
+          if (!probed) return
+          if (deviceScope) {
+            queryClient.setQueryData<AcpAgentOption[]>(
+              ['device-acp-agents', deviceScope],
+              (prev) => {
+                const list = prev ?? []
+                const exists = list.some((item) => item.id === probed.id)
+                return exists
+                  ? list.map((item) => (item.id === probed.id ? probed : item))
+                  : [...list, probed]
+              },
+            )
+          } else {
+            queryClient.setQueryData<ModelCatalog>(['model-catalog'], (prev) => {
+              if (!prev) return prev
+              const exists = prev.acpAgents.some((item) => item.id === probed.id)
+              return {
+                ...prev,
+                acpAgents: exists
+                  ? prev.acpAgents.map((item) => (item.id === probed.id ? probed : item))
+                  : [...prev.acpAgents, probed],
+              }
+            })
+          }
+        })
+        .catch(() => {
+          probedAcpRef.current.delete(cacheKey)
+        })
+        .finally(() => {
+          setProbingAcpAgent((current) => (current === provider ? '' : current))
+        })
+    },
+    [effectiveAcpDevice, queryClient],
+  )
+
+  const refreshApiModels = useCallback(() => {
+    if (refreshingApiModels) return
+    setRefreshingApiModels(true)
+    void loadModelCatalog({ probe: 'api', refresh: true })
+      .then((fresh) => {
+        queryClient.setQueryData<ModelCatalog>(['model-catalog'], fresh)
+      })
+      .finally(() => setRefreshingApiModels(false))
+  }, [queryClient, refreshingApiModels])
+
+  useEffect(() => {
+    if (!effectiveAcpAgent) return
+    lastAcpProviderRef.current = effectiveAcpAgent
+    if (!modelCatalogQuery.isSuccess) return
+    probeAcpModels(effectiveAcpAgent)
+  }, [effectiveAcpAgent, modelCatalogQuery.isSuccess, probeAcpModels])
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList)
@@ -465,15 +612,109 @@ function HomeLauncher() {
     }
   }
 
+  const refreshAgentInCache = useCallback(
+    (updated: Agent) => {
+      queryClient.setQueryData<Agent[]>(['agents'], (prev) =>
+        prev ? prev.map((a) => (a.id === updated.id ? updated : a)) : [updated],
+      )
+    },
+    [queryClient],
+  )
+
   const handleSelectModel = async (model: string) => {
     if (!activeAgent) return
-    setOpenPopover(null)
     setStatusError(null)
+    if (!activeWindow) {
+      setDraftAcp(null)
+    }
     try {
-      await saveModel(activeAgent.id, model)
-      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      const updated = await saveModel(activeAgent.id, model)
+      refreshAgentInCache(updated)
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : '模型切换失败')
+    }
+  }
+
+  const handleSelectAcpAgent = async (value: string, deviceId?: string) => {
+    if (!activeAgent) return
+    setStatusError(null)
+    const nextProvider = value === 'api' ? '' : value
+    const nextDevice = deviceId !== undefined ? deviceId : effectiveAcpDevice
+    if (nextProvider) {
+      lastAcpProviderRef.current = nextProvider
+    }
+    if (!activeWindow) {
+      if (!nextProvider) {
+        setDraftAcp(null)
+        void queryClient.invalidateQueries({ queryKey: ['model-catalog'] })
+        return
+      }
+      setDraftAcp((prev) => ({
+        agent: nextProvider,
+        device: nextDevice,
+        model: prev && prev.agent === nextProvider && prev.device === nextDevice ? prev.model : '',
+        mode: prev && prev.agent === nextProvider ? prev.mode : '',
+      }))
+      probeAcpModels(nextProvider, false, nextDevice)
+      if (isRemoteAcpDevice(nextDevice)) {
+        void queryClient.invalidateQueries({ queryKey: ['device-acp-agents', nextDevice] })
+      }
+      return
+    }
+    try {
+      const updated = await saveWindowAcp(
+        activeAgent.id,
+        activeWindow.id,
+        nextProvider,
+        deviceId !== undefined ? { acpDevice: nextDevice } : undefined,
+      )
+      refreshAgentInCache(updated)
+      if (nextProvider) {
+        probeAcpModels(nextProvider, false, nextDevice)
+        if (isRemoteAcpDevice(nextDevice)) {
+          void queryClient.invalidateQueries({ queryKey: ['device-acp-agents', nextDevice] })
+        }
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ['model-catalog'] })
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : '对话引擎切换失败')
+    }
+  }
+
+  const handleSelectAcpModel = async (modelValue: string) => {
+    if (!activeAgent || !effectiveAcpAgent) return
+    setStatusError(null)
+    const normalized = modelValue === 'default' ? '' : modelValue
+    if (!activeWindow) {
+      setDraftAcp((prev) => (prev ? { ...prev, model: normalized } : null))
+      return
+    }
+    try {
+      const updated = await saveWindowAcp(activeAgent.id, activeWindow.id, effectiveAcpAgent, {
+        model: normalized,
+      })
+      refreshAgentInCache(updated)
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'ACP 模型切换失败')
+    }
+  }
+
+  const handleSelectAcpMode = async (mode: string) => {
+    if (!activeAgent || !effectiveAcpAgent) return
+    setOpenPopover(null)
+    setStatusError(null)
+    if (!activeWindow) {
+      setDraftAcp((prev) => (prev ? { ...prev, mode } : null))
+      return
+    }
+    try {
+      const updated = await saveWindowAcp(activeAgent.id, activeWindow.id, effectiveAcpAgent, {
+        mode,
+      })
+      refreshAgentInCache(updated)
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : '权限模式切换失败')
     }
   }
 
@@ -502,9 +743,10 @@ function HomeLauncher() {
         setPrompt('')
         setAttachments([])
         void queryClient.invalidateQueries({ queryKey: ['groups'] })
+        ensureMessagesRoster()
         await navigate({
-          to: '/home',
-          search: { group: activeGroup.id },
+          to: '/',
+          search: { agent: makeGroupAgentParam(activeGroup.id), window: '' },
         })
         return
       }
@@ -523,11 +765,15 @@ function HomeLauncher() {
         )
         const created = updatedAgent.windows[updatedAgent.windows.length - 1]
         targetWindowId = created?.id || 'main'
-        queryClient.setQueryData<Agent[]>(['agents'], (prev) =>
-          prev
-            ? prev.map((a) => (a.id === updatedAgent.id ? updatedAgent : a))
-            : [updatedAgent],
-        )
+        let latestAgent = updatedAgent
+        if (draftAcp?.agent) {
+          latestAgent = await saveWindowAcp(targetAgent.id, targetWindowId, draftAcp.agent, {
+            ...(draftAcp.model ? { model: draftAcp.model } : {}),
+            ...(draftAcp.mode ? { mode: draftAcp.mode } : {}),
+            acpDevice: draftAcp.device,
+          })
+        }
+        refreshAgentInCache(latestAgent)
       } else {
         targetWindowId = selectedSessionId || 'main'
       }
@@ -546,12 +792,14 @@ function HomeLauncher() {
       setPrompt('')
       setAttachments([])
       setUseWorktree(false)
+      setDraftAcp(null)
 
+      ensureMessagesRoster()
       await navigate({
-        to: '/home',
+        to: '/',
         search: {
           agent: targetAgent.id,
-          window: targetWindowId,
+          window: targetWindowId === 'main' ? '' : targetWindowId,
         },
       })
     } catch (err) {
@@ -591,9 +839,18 @@ function HomeLauncher() {
         ? windowDisplayTitle(activeWindow)
         : '主会话'
 
-  const modelEffortSummary = activeModel
-    ? `${shortModelName(activeModel)} · ${effortDisplay(activeEffort)}`
-    : effortDisplay(activeEffort)
+  const engineButtonSummary = formatModelEngineButtonSummary({
+    model: activeModel,
+    apiModels: apiModelsMeta,
+    apiProviders: apiProvidersList,
+    acpAgent: effectiveAcpAgent,
+    acpModel: effectiveAcpModel,
+    acpDevice: effectiveAcpDevice,
+    acpAgents: effectiveAcpAgentsList,
+    acpProbing: Boolean(effectiveAcpAgent && probingAcpAgent === effectiveAcpAgent),
+    agentDevice: effectiveAgentDevice,
+    clients: clientsQuery.data ?? [],
+  })
 
   const canSend =
     (prompt.trim().length > 0 || attachments.length > 0) && !sending && !uploadingFiles
@@ -647,29 +904,56 @@ function HomeLauncher() {
         </div>
       </header>
 
-      {/* Actionable Gatekeeper & Back-Brain Evolution Pills */}
-      {(gatekeeperNeedsAttention > 0 || pendingEvolutionCount > 0) && (
-        <div className="hidden h-12 shrink-0 items-center justify-end gap-2 px-5 pt-2 md:flex">
-          {pendingEvolutionCount > 0 && (
-            <button
-              type="button"
-              onClick={() => openHubConsole('evolution')}
-              className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-brand/30 bg-brand/10 px-2.5 text-[12px] font-medium text-brand transition-colors hover:bg-brand/15 dark:text-brand-bright"
-            >
-              <Sparkles size={12} />
-              <span className="tabular-nums">{pendingEvolutionCount} 条进化建议</span>
-            </button>
-          )}
-          {gatekeeperNeedsAttention > 0 && (
-            <button
-              type="button"
-              onClick={() => openHubConsole('overview')}
-              className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
-            >
-              <span className="size-1.5 rounded-full bg-amber-500" />
-              <span>{gatekeeperNeedsAttention} 项待确认</span>
-            </button>
-          )}
+      {/* Desktop Top Utility Row: rail reopen pill (when collapsed) + actionable Gatekeeper / Evolution pills */}
+      {(!homeRailOpen || gatekeeperNeedsAttention > 0 || pendingEvolutionCount > 0) && (
+        <div className="hidden h-12 shrink-0 items-center justify-between gap-2 px-5 pt-2 md:flex">
+          <div className="flex items-center gap-1.5">
+            {!homeRailOpen && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('astmora:open-home-rail'))}
+                  className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border/75 bg-card/80 px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <PanelLeft size={13.5} strokeWidth={1.7} />
+                  <span>展开会话栏</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    ensureMessagesRoster()
+                    void navigate({ to: '/', search: { agent: '', window: '' } })
+                  }}
+                  className="inline-flex h-7.5 items-center gap-1.5 rounded-lg px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <MessageSquare size={13} strokeWidth={1.7} />
+                  <span>消息工作台</span>
+                </button>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {pendingEvolutionCount > 0 && (
+              <button
+                type="button"
+                onClick={() => openHubConsole('evolution')}
+                className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-brand/30 bg-brand/10 px-2.5 text-[12px] font-medium text-brand transition-colors hover:bg-brand/15 dark:text-brand-bright"
+              >
+                <Sparkles size={12} />
+                <span className="tabular-nums">{pendingEvolutionCount} 条进化建议</span>
+              </button>
+            )}
+            {gatekeeperNeedsAttention > 0 && (
+              <button
+                type="button"
+                onClick={() => openHubConsole('overview')}
+                className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
+              >
+                <span className="size-1.5 rounded-full bg-amber-500" />
+                <span>{gatekeeperNeedsAttention} 项待确认</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1025,90 +1309,100 @@ function HomeLauncher() {
                 {/* Right Ghost Group + Monochrome High-Contrast Send */}
                 <div className="ms-auto flex items-center gap-1">
                   {!isGroupTarget && (
-                    <div className="relative" data-launcher-popover="effort">
+                    <>
                       <button
                         type="button"
-                        aria-haspopup="menu"
-                        aria-expanded={openPopover === 'effort'}
+                        aria-label="选择模型与引擎"
+                        title={engineButtonSummary.title}
                         disabled={!activeAgent}
-                        onClick={() =>
-                          setOpenPopover((cur) => (cur === 'effort' ? null : 'effort'))
-                        }
-                        className="inline-flex h-[30px] max-w-[200px] items-center gap-1 rounded-[9px] px-2.5 text-[12.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50"
+                        onClick={() => {
+                          setOpenPopover(null)
+                          setEngineModalOpen(true)
+                        }}
+                        className={`inline-flex h-[30px] max-w-[230px] items-center gap-1.5 rounded-[9px] border px-2.5 text-[12.5px] transition-colors disabled:opacity-50 ${
+                          engineButtonSummary.isAcp
+                            ? 'border-border/75 bg-secondary/70 text-foreground/90 hover:bg-secondary'
+                            : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground'
+                        }`}
                       >
-                        <span className="truncate">{modelEffortSummary}</span>
+                        {engineButtonSummary.isSharedOrRemote ? (
+                          <Globe
+                            size={12.5}
+                            strokeWidth={1.7}
+                            className="shrink-0 text-brand dark:text-brand-bright"
+                          />
+                        ) : engineButtonSummary.isAcp ? (
+                          <span
+                            className="size-1.5 shrink-0 rounded-full bg-brand dark:bg-brand-bright"
+                            aria-hidden
+                          />
+                        ) : (
+                          <Zap size={13} strokeWidth={1.6} className="shrink-0 opacity-80" />
+                        )}
+                        <span className="truncate">{engineButtonSummary.label}</span>
                         <ChevronDown size={12} className="shrink-0 opacity-70" />
                       </button>
 
-                      {openPopover === 'effort' && (
-                        <div
-                          role="menu"
-                          className="absolute right-0 bottom-full z-40 mb-2 max-h-[min(320px,48vh)] w-64 overflow-y-auto rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
-                        >
-                          <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-                            思考深度
-                          </div>
-                          {(
-                            [
-                              ['low', '均衡 · 快速响应'],
-                              ['high', '深度 · 复杂推理'],
-                              ['max', '最深 · 全力思考'],
-                            ] as const
-                          ).map(([val, text]) => {
-                            const selected = activeEffort === val
-                            return (
-                              <button
-                                key={val}
-                                type="button"
-                                onClick={() => void handleSelectEffort(val)}
-                                className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors ${
-                                  selected
-                                    ? 'bg-brand/10 font-medium text-foreground'
-                                    : 'text-foreground/90 hover:bg-menu-hover'
-                                }`}
-                              >
-                                <span>{text}</span>
-                                {selected && (
-                                  <Check size={14} className="text-brand dark:text-brand-bright" />
-                                )}
-                              </button>
-                            )
-                          })}
+                      {!engineButtonSummary.isAcp && (
+                        <div className="relative" data-launcher-popover="effort">
+                          <button
+                            type="button"
+                            aria-label="思考深度"
+                            aria-haspopup="menu"
+                            aria-expanded={openPopover === 'effort'}
+                            disabled={!activeAgent}
+                            onClick={() =>
+                              setOpenPopover((cur) => (cur === 'effort' ? null : 'effort'))
+                            }
+                            className="inline-flex h-[30px] items-center gap-1 rounded-[9px] px-2 text-[12.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50"
+                          >
+                            <Brain size={13} strokeWidth={1.6} className="shrink-0 opacity-80" />
+                            <span>{effortDisplay(activeEffort)}</span>
+                            <ChevronDown size={12} className="shrink-0 opacity-70" />
+                          </button>
 
-                          {selectableModels.length > 0 && (
-                            <>
-                              <div className="my-1.5 h-px bg-border/80" />
+                          {openPopover === 'effort' && (
+                            <div
+                              role="menu"
+                              className="absolute right-0 bottom-full z-40 mb-2 w-56 rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
+                            >
                               <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-                                模型引擎
+                                思考深度
                               </div>
-                              {selectableModels.map((modelId) => {
-                                const selected = activeModel === modelId
+                              {(
+                                [
+                                  ['low', '均衡 · 快速响应'],
+                                  ['high', '深度 · 复杂推理'],
+                                  ['max', '最深 · 全力思考'],
+                                ] as const
+                              ).map(([val, text]) => {
+                                const selected = activeEffort === val
                                 return (
                                   <button
-                                    key={modelId}
+                                    key={val}
                                     type="button"
-                                    onClick={() => void handleSelectModel(modelId)}
-                                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                                    onClick={() => void handleSelectEffort(val)}
+                                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors ${
                                       selected
                                         ? 'bg-brand/10 font-medium text-foreground'
-                                        : 'text-foreground/85 hover:bg-menu-hover'
+                                        : 'text-foreground/90 hover:bg-menu-hover'
                                     }`}
                                   >
-                                    <span className="truncate">{shortModelName(modelId)}</span>
+                                    <span>{text}</span>
                                     {selected && (
                                       <Check
-                                        size={13.5}
-                                        className="shrink-0 text-brand dark:text-brand-bright"
+                                        size={14}
+                                        className="text-brand dark:text-brand-bright"
                                       />
                                     )}
                                   </button>
                                 )
                               })}
-                            </>
+                            </div>
                           )}
                         </div>
                       )}
-                    </div>
+                    </>
                   )}
 
                   {!isGroupTarget && voiceEnabled && (
@@ -1269,75 +1563,160 @@ function HomeLauncher() {
               <span className="size-[3px] rounded-full bg-muted-foreground/35" aria-hidden />
 
               <div className="relative" data-launcher-popover="security">
-                <button
-                  type="button"
-                  aria-haspopup="menu"
-                  aria-expanded={openPopover === 'security'}
-                  onClick={() =>
-                    setOpenPopover((cur) => (cur === 'security' ? null : 'security'))
-                  }
-                  className={`inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-accent/55 ${
-                    securityMode === 'danger_full_access'
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'hover:text-foreground'
-                  }`}
-                >
-                  {securityMode === 'danger_full_access' ? (
-                    <ShieldAlert size={13} strokeWidth={1.8} />
-                  ) : (
-                    <ShieldCheck size={13} strokeWidth={1.8} className="opacity-80" />
-                  )}
-                  <span>{securityDisplay(securityMode)}</span>
-                  <ChevronDown size={11} className="opacity-60" />
-                </button>
+                {(() => {
+                  const isAcpSecurity = !isGroupTarget && Boolean(effectiveAcpAgent)
+                  const acpModes = isAcpSecurity
+                    ? acpPermissionOptions(effectiveAcpAgent, effectiveAcpAgentsList)
+                    : []
+                  const activeAcpModeVal = isAcpSecurity
+                    ? effectiveAcpMode ||
+                      acpDefaultModeValue(effectiveAcpAgent, effectiveAcpAgentsList)
+                    : ''
+                  const activeAcpModeLabel =
+                    acpModes.find(([id]) => id === activeAcpModeVal)?.[1] ?? activeAcpModeVal
+                  const isHighRisk = isAcpSecurity
+                    ? activeAcpModeVal === 'full-access' || activeAcpModeVal === 'bypassPermissions'
+                    : securityMode === 'danger_full_access'
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={openPopover === 'security'}
+                        onClick={() =>
+                          setOpenPopover((cur) => (cur === 'security' ? null : 'security'))
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-accent/55 ${
+                          isHighRisk
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'hover:text-foreground'
+                        }`}
+                      >
+                        {isHighRisk ? (
+                          <ShieldAlert size={13} strokeWidth={1.8} />
+                        ) : (
+                          <ShieldCheck size={13} strokeWidth={1.8} className="opacity-80" />
+                        )}
+                        <span>
+                          {isAcpSecurity ? activeAcpModeLabel : securityDisplay(securityMode)}
+                        </span>
+                        <ChevronDown size={11} className="opacity-60" />
+                      </button>
 
-                {openPopover === 'security' && (
-                  <div
-                    role="menu"
-                    className="absolute right-0 bottom-full z-40 mb-2 w-60 rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
-                  >
-                    <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-                      执行权限模式
-                    </div>
-                    {(
-                      [
-                        ['read_only', '只读模式', '仅读取与分析，不修改文件'],
-                        ['workspace_write', '工作区可写', '允许在当前工作区读写与运行'],
-                        ['danger_full_access', '完全权限', '放开沙箱与系统级操作限制'],
-                      ] as const
-                    ).map(([mode, label, desc]) => {
-                      const selected = securityMode === mode
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => void handleSelectSecurityMode(mode)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
-                            selected
-                              ? 'bg-brand/10 text-foreground'
-                              : 'text-foreground/90 hover:bg-menu-hover'
-                          }`}
+                      {openPopover === 'security' && (
+                        <div
+                          role="menu"
+                          className="absolute right-0 bottom-full z-40 mb-2 w-60 rounded-2xl border border-border-accent/90 bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
                         >
-                          <span className="flex min-w-0 flex-col">
-                            <span className="text-[12.5px] font-medium">{label}</span>
-                            <span className="text-[11px] text-muted-foreground">{desc}</span>
-                          </span>
-                          {selected && (
-                            <Check
-                              size={13.5}
-                              className="shrink-0 text-brand dark:text-brand-bright"
-                            />
-                          )}
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
+                          <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                            {isAcpSecurity ? 'ACP 权限模式' : '执行权限模式'}
+                          </div>
+                          {isAcpSecurity
+                            ? acpModes.map(([modeId, modeLabel]) => {
+                                const selected = activeAcpModeVal === modeId
+                                return (
+                                  <button
+                                    key={modeId}
+                                    type="button"
+                                    onClick={() => void handleSelectAcpMode(modeId)}
+                                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                                      selected
+                                        ? 'bg-brand/10 text-foreground'
+                                        : 'text-foreground/90 hover:bg-menu-hover'
+                                    }`}
+                                  >
+                                    <span className="text-[12.5px] font-medium">{modeLabel}</span>
+                                    {selected && (
+                                      <Check
+                                        size={13.5}
+                                        className="shrink-0 text-brand dark:text-brand-bright"
+                                      />
+                                    )}
+                                  </button>
+                                )
+                              })
+                            : (
+                                [
+                                  ['read_only', '只读模式', '仅读取与分析，不修改文件'],
+                                  ['workspace_write', '工作区可写', '允许在当前工作区读写与运行'],
+                                  ['danger_full_access', '完全权限', '放开沙箱与系统级操作限制'],
+                                ] as const
+                              ).map(([mode, label, desc]) => {
+                                const selected = securityMode === mode
+                                return (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    onClick={() => void handleSelectSecurityMode(mode)}
+                                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                                      selected
+                                        ? 'bg-brand/10 text-foreground'
+                                        : 'text-foreground/90 hover:bg-menu-hover'
+                                    }`}
+                                  >
+                                    <span className="flex min-w-0 flex-col">
+                                      <span className="text-[12.5px] font-medium">{label}</span>
+                                      <span className="text-[11px] text-muted-foreground">
+                                        {desc}
+                                      </span>
+                                    </span>
+                                    {selected && (
+                                      <Check
+                                        size={13.5}
+                                        className="shrink-0 text-brand dark:text-brand-bright"
+                                      />
+                                    )}
+                                  </button>
+                                )
+                              })}
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
               </div>
             </div>
           </div>
         </div>
       </section>
+
+      {activeAgent && (
+        <ModelEngineDialog
+          open={engineModalOpen}
+          onOpenChange={setEngineModalOpen}
+          description={
+            activeWindow
+              ? '为当前已选窗口选择 API 或 ACP 引擎及对应模型。'
+              : '为本次新发起的任务选择 API 或 ACP 引擎及对应模型。'
+          }
+          busy={sending}
+          model={activeModel}
+          defaultModel={defaultApiModel}
+          models={modelsList}
+          apiModels={apiModelsMeta}
+          apiProviders={apiProvidersList}
+          apiRefreshing={refreshingApiModels}
+          onRefreshApi={refreshApiModels}
+          onOpenSettings={() => void navigate({ to: '/settings', search: { tab: 'models' } })}
+          agentDevice={effectiveAgentDevice}
+          clients={clientsQuery.data ?? []}
+          onRefreshPeers={() => {
+            void queryClient.invalidateQueries({ queryKey: ['clients'] })
+            void queryClient.invalidateQueries({ queryKey: ['device-acp-agents'] })
+          }}
+          onOpenDevices={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
+          acpDevice={effectiveAcpDevice}
+          acpAgent={effectiveAcpAgent}
+          acpModel={effectiveAcpModel}
+          localAcpAgents={localAcpAgentsList}
+          acpProbing={Boolean(effectiveAcpAgent && probingAcpAgent === effectiveAcpAgent)}
+          onRefreshAcp={(provider, deviceId) => probeAcpModels(provider, true, deviceId)}
+          lastAcpProvider={lastAcpProviderRef.current}
+          onAcpAgent={(value, deviceId) => void handleSelectAcpAgent(value, deviceId)}
+          onAcpModel={(modelValue) => void handleSelectAcpModel(modelValue)}
+          onModel={(value) => void handleSelectModel(value)}
+        />
+      )}
 
       {activeAgent && (
         <VoiceCallDialog

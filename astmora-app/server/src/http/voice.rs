@@ -4434,6 +4434,21 @@ async fn persist_voice_turn_to_session(
             .append_out_of_band_entries(agent_id, &session.id, new_entries)
             .await;
     }
+    if session.id != crate::domain::BRAIN_OPS_SESSION_ID
+        && state.runtime.runtime_policy().split_front_back_planes
+    {
+        let _ = state
+            .runtime
+            .append_exchange_serialized(
+                agent_id,
+                crate::domain::BRAIN_OPS_SESSION_ID,
+                &format!("[语音] {user_msg}"),
+                reply,
+                "voice_fast_mirror",
+                started_at,
+            )
+            .await;
+    }
 }
 
 /// Ultra-low-latency direct streaming path for pure conversational voice turns:
@@ -4829,10 +4844,10 @@ async fn run_hub_voice_turn(
         }),
     );
 
-    if let Some(origin) = origin_device {
+    if let Some(ref origin) = origin_device {
         state
             .runtime
-            .set_session_origin_device(&cfg.agent_id, &cfg.session_id, Some(origin));
+            .set_session_origin_device(&cfg.agent_id, &cfg.session_id, Some(origin.clone()));
     }
 
     if !force_tools_orchestration
@@ -4861,10 +4876,61 @@ async fn run_hub_voice_turn(
         Some(ctx) => format!("[语音] {spoken_text}\n\n{ctx}"),
         None => format!("[语音] {spoken_text}"),
     };
+    let voice_started_at = Utc::now();
+    let is_voice_front_tab =
+        cfg.session_id == MAIN_SESSION_ID || cfg.session_id.starts_with("chat-");
+    let route_voice_to_single_brain = is_voice_front_tab
+        && state.runtime.runtime_policy().split_front_back_planes
+        && (cfg.agent_id != HUB_AGENT_ID
+            || force_tools_orchestration
+            || super::classify_hub_front_desk_route(&spoken_text, !images.is_empty())
+                == super::HubChatRoute::SingleBrainP0);
+    let (effective_session_id, voice_is_auto_fork) = if route_voice_to_single_brain {
+        let brain_busy = state
+            .runtime
+            .is_session_active(&cfg.agent_id, crate::domain::BRAIN_OPS_SESSION_ID);
+        let (target_sid, auto_fork) = if brain_busy {
+            let branch_sid = format!(
+                "{}{}",
+                astmora_core::domain::LIVE_BRANCH_PREFIX,
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
+            if state
+                .runtime
+                .create_live_branch_session(&cfg.agent_id, &branch_sid)
+                .await
+                .is_ok()
+            {
+                (branch_sid, true)
+            } else {
+                let _ = state
+                    .runtime
+                    .sessions()
+                    .load_or_create_hub_mind(&cfg.agent_id, crate::domain::BRAIN_OPS_SESSION_ID)
+                    .await;
+                (crate::domain::BRAIN_OPS_SESSION_ID.to_owned(), false)
+            }
+        } else {
+            let _ = state
+                .runtime
+                .sessions()
+                .load_or_create_hub_mind(&cfg.agent_id, crate::domain::BRAIN_OPS_SESSION_ID)
+                .await;
+            (crate::domain::BRAIN_OPS_SESSION_ID.to_owned(), false)
+        };
+        if let Some(origin) = origin_device.clone() {
+            state
+                .runtime
+                .set_session_origin_device(&cfg.agent_id, &target_sid, Some(origin));
+        }
+        (target_sid, auto_fork)
+    } else {
+        (cfg.session_id.clone(), false)
+    };
     let req = TurnRequest {
         agent_id: cfg.agent_id.clone(),
-        session_id: cfg.session_id.clone(),
-        message,
+        session_id: effective_session_id.clone(),
+        message: message.clone(),
         images,
         model_override: None,
     };
@@ -5013,6 +5079,73 @@ async fn run_hub_voice_turn(
             "turn_id": turn_id,
         }),
     );
+
+    if route_voice_to_single_brain && !full_reply.trim().is_empty() {
+        let rt_mirror = state.runtime.clone();
+        let aid_mirror = cfg.agent_id.clone();
+        let tab_sid = cfg.session_id.clone();
+        let user_line = message.clone();
+        let reply_line = full_reply.clone();
+        let exec_sid_cleanup = effective_session_id.clone();
+        tokio::spawn(async move {
+            super::mirror_single_brain_exchange_to_tab(
+                &rt_mirror,
+                &aid_mirror,
+                &tab_sid,
+                &user_line,
+                &reply_line,
+                voice_started_at,
+            )
+            .await;
+            if voice_is_auto_fork {
+                let _ = rt_mirror.close_session(&aid_mirror, &exec_sid_cleanup).await;
+                let _ = rt_mirror
+                    .sessions()
+                    .close_and_remove(&aid_mirror, &exec_sid_cleanup)
+                    .await;
+                super::spawn_live_branch_squash_merge(
+                    rt_mirror,
+                    aid_mirror,
+                    tab_sid,
+                    exec_sid_cleanup,
+                    user_line,
+                    reply_line,
+                    voice_started_at,
+                );
+            }
+        });
+    } else if !route_voice_to_single_brain
+        && cfg.agent_id == HUB_AGENT_ID
+        && state.runtime.runtime_policy().split_front_back_planes
+        && !full_reply.trim().is_empty()
+    {
+        let rt_mirror = state.runtime.clone();
+        let user_line = message.clone();
+        let reply_line = full_reply.clone();
+        tokio::spawn(async move {
+            let _ = rt_mirror
+                .append_exchange_serialized(
+                    HUB_AGENT_ID,
+                    crate::domain::BRAIN_OPS_SESSION_ID,
+                    &user_line,
+                    &reply_line,
+                    "voice_front_desk_mirror",
+                    voice_started_at,
+                )
+                .await;
+        });
+    } else if voice_is_auto_fork {
+        let rt_cleanup = state.runtime.clone();
+        let aid_cleanup = cfg.agent_id.clone();
+        let exec_sid_cleanup = effective_session_id.clone();
+        tokio::spawn(async move {
+            let _ = rt_cleanup.close_session(&aid_cleanup, &exec_sid_cleanup).await;
+            let _ = rt_cleanup
+                .sessions()
+                .close_and_remove(&aid_cleanup, &exec_sid_cleanup)
+                .await;
+        });
+    }
 
     if cfg.tts_enabled && queued_any_tts {
         let _ = tts_tx.send(TtsJob {
@@ -5629,7 +5762,7 @@ pub(crate) fn friendly_tool_label(tool_name: &str) -> &'static str {
         "browser_control" => "正在操作浏览器",
         "hub_overview" => "正在盘点全局态势",
         "hub_briefing" => "正在获取全局简报",
-        "brain_dispatch" => "正在调度执行脑处理",
+        "dispatch_work" => "正在派发并行任务",
         "decision_resolve" => "正在提交决策处理",
         "directive_report" => "正在向主脑汇报结果",
         "hub_orchestrate" => "正在委派专家处理",

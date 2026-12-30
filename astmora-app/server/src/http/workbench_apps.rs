@@ -336,14 +336,23 @@ async fn get_store_app_icon(
 }
 
 /// `GET /api/apps/store`
-async fn list_app_store(Extension(store): Extension<AppStoreManager>) -> Json<Value> {
-    let data = store.list_store().await;
+async fn list_app_store(
+    Extension(store): Extension<AppStoreManager>,
+    Extension(mesh): Extension<crate::mesh::MeshManager>,
+) -> Json<Value> {
+    let mut data = store.list_store().await;
+    if let Ok(hub) = mesh.active_hub_client().await {
+        if let Ok(hub_resp) = hub.list_hub_store_packages(false).await {
+            store.merge_hub_store_packages(&mut data, hub_resp.packages);
+        }
+    }
     Json(serde_json::to_value(data).unwrap_or_else(|_| json!({ "sources": [], "apps": [] })))
 }
 
 /// `POST /api/apps/store/sync`
 async fn sync_app_store(
     Extension(store): Extension<AppStoreManager>,
+    Extension(mesh): Extension<crate::mesh::MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     if !is_trusted_workbench_client(&req) {
@@ -352,7 +361,12 @@ async fn sync_app_store(
             "仅允许本机或同账号可信终端同步应用商店索引",
         ));
     }
-    let data = store.sync_sources().await;
+    let mut data = store.sync_sources().await;
+    if let Ok(hub) = mesh.active_hub_client().await {
+        if let Ok(hub_resp) = hub.list_hub_store_packages(false).await {
+            store.merge_hub_store_packages(&mut data, hub_resp.packages);
+        }
+    }
     Ok(Json(
         serde_json::to_value(data).unwrap_or_else(|_| json!({ "sources": [], "apps": [] })),
     ))
@@ -403,6 +417,7 @@ async fn install_app_store_item(
     State(state): State<AppState>,
     Extension(store): Extension<AppStoreManager>,
     Extension(registry): Extension<PluginRegistry>,
+    Extension(mesh): Extension<crate::mesh::MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     if !is_trusted_workbench_client(&req) {
@@ -416,10 +431,71 @@ async fn install_app_store_item(
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
     let body: InstallAppStoreRequest = serde_json::from_slice(&bytes)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("JSON 格式错误: {e}")))?;
-    let version = store
-        .install_app(body.source_id.as_deref(), &body.id, body.version.as_deref())
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+
+    let version = if body.source_id.as_deref() == Some(crate::apps::store_market::HUB_STORE_SOURCE_ID)
+    {
+        let hub = mesh
+            .active_hub_client()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("未连接 Hub：{e}")))?;
+        let target_version = match body
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(v) => v.to_owned(),
+            None => {
+                let listing = hub
+                    .list_hub_store_packages(false)
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(StatusCode::BAD_GATEWAY, format!("查询 Hub 应用商店失败：{e}"))
+                    })?;
+                let mut candidates: Vec<_> = listing
+                    .packages
+                    .into_iter()
+                    .filter(|p| p.app_id == body.id && p.review_status == "approved")
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    crate::plugins::market::compare_version_keys(&a.version, &b.version)
+                });
+                candidates
+                    .pop()
+                    .map(|p| p.version)
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            StatusCode::NOT_FOUND,
+                            format!("Hub 应用商店中未找到已上架的 `{}`", body.id),
+                        )
+                    })?
+            }
+        };
+        let (meta_view, archive_bytes) = hub
+            .download_hub_store_package(&body.id, &target_version)
+            .await
+            .map_err(|e| {
+                ApiError::new(StatusCode::BAD_GATEWAY, format!("从 Hub 下载应用包失败：{e}"))
+            })?;
+        // Stop any running process of this app before swapping its directory atomically.
+        registry.stop_runtime_for(&body.id).await;
+        store
+            .install_hub_package_archive(
+                &body.id,
+                &target_version,
+                meta_view.as_ref().map(|m| m.package_sha256.as_str()),
+                &archive_bytes,
+            )
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?
+    } else {
+        registry.stop_runtime_for(&body.id).await;
+        store
+            .install_app(body.source_id.as_deref(), &body.id, body.version.as_deref())
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?
+    };
+
     let rec = registry
         .finalize_app_store_install(&body.id)
         .await

@@ -166,7 +166,8 @@ async function readError(response: Response, fallback: string) {
     const body = JSON.parse(text) as { error?: unknown }
     if (body.error === 'device_online') return '这台还在线'
     if (body.error === 'device_not_found') return '没有这台设备'
-    if (body.error === 'device_name_invalid') return '名字空了，或超过 40 个字'
+    if (body.error === 'device_name_invalid') return '名字空了，或超过 64 个字'
+    if (typeof body.error === 'string' && body.error.trim()) return body.error.trim()
   } catch {
     return text
   }

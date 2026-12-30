@@ -12,7 +12,7 @@ import { GlobalHubIncomingCallController } from '@/components/hub-incoming-call-
 import { GlobalHubConsoleController } from '@/components/home/hub-gatekeeper-dialog'
 import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
 import { HomeConversationRail } from '@/components/home/conversation-rail'
-import { AppSidebar } from '@/components/layout/app-sidebar'
+import { AppSidebar, ensureMessagesRoster } from '@/components/layout/app-sidebar'
 import { DesktopStatusBar } from '@/components/layout/desktop-statusbar'
 import { DESKTOP_TITLEBAR_HEIGHT_PX, DesktopTitlebar } from '@/components/layout/desktop-titlebar'
 import { GlobalCopilotDrawer } from '@/components/layout/global-copilot-drawer'
@@ -39,6 +39,14 @@ function readConvRailOpen(): boolean {
   return true
 }
 
+function readMessagesRosterOpen(): boolean {
+  try {
+    return localStorage.getItem('astmora-roster-open') !== 'closed'
+  } catch {
+    return true
+  }
+}
+
 function parentFilePath(path: string) {
   const parts = path.split('/').filter((part) => part && part !== '.' && part !== '..')
   parts.pop()
@@ -57,35 +65,63 @@ export function Shell({ children }: { children: ReactNode }) {
   const tabsState = useWorkspaceTabsState()
   const activeWorkspaceTab = tabsState.tabs.find((t) => t.id === tabsState.activeId)
   const [convRailOpen, setConvRailOpen] = useState<boolean>(readConvRailOpen)
+  const [messagesRosterOpen, setMessagesRosterOpen] = useState<boolean>(readMessagesRosterOpen)
   const [attachReconnecting, setAttachReconnecting] = useState(false)
   const syncRevRef = useRef(1)
+  const syncSupportedRef = useRef(true)
   const statusBarVisible = useStatusBarVisible()
   const isHomeRoute = location.pathname === '/home' || location.pathname.startsWith('/home/')
+  const isMessagesRoute = location.pathname === '/' || location.pathname === ''
+
+  const setConvRailOpenSynced = (next: boolean | ((prev: boolean) => boolean)) => {
+    setConvRailOpen((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next
+      try {
+        localStorage.setItem(CONV_RAIL_OPEN_KEY, resolved ? '1' : '0')
+      } catch {
+        // Ignore storage write errors.
+      }
+      window.dispatchEvent(
+        new CustomEvent('astmora:home-rail-changed', { detail: { open: resolved } }),
+      )
+      return resolved
+    })
+  }
+
+  useEffect(() => {
+    const onEnsure = () => setMessagesRosterOpen(true)
+    const onCollapse = () => setMessagesRosterOpen(false)
+    const onChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ open?: boolean }>).detail
+      if (typeof detail?.open === 'boolean') setMessagesRosterOpen(detail.open)
+    }
+    const onOpenHomeRail = () => setConvRailOpenSynced(true)
+    const onCloseHomeRail = () => setConvRailOpenSynced(false)
+    window.addEventListener('astmora:ensure-roster', onEnsure)
+    window.addEventListener('astmora:collapse-roster', onCollapse)
+    window.addEventListener('astmora:roster-changed', onChanged)
+    window.addEventListener('astmora:open-home-rail', onOpenHomeRail)
+    window.addEventListener('astmora:close-home-rail', onCloseHomeRail)
+    return () => {
+      window.removeEventListener('astmora:ensure-roster', onEnsure)
+      window.removeEventListener('astmora:collapse-roster', onCollapse)
+      window.removeEventListener('astmora:roster-changed', onChanged)
+      window.removeEventListener('astmora:open-home-rail', onOpenHomeRail)
+      window.removeEventListener('astmora:close-home-rail', onCloseHomeRail)
+    }
+  }, [])
 
   const handleToggleConvRail = () => {
-    if (location.pathname === '/' || location.pathname === '') {
+    if (isMessagesRoute) {
       window.dispatchEvent(new CustomEvent('astmora:toggle-roster'))
       return
     }
     if (!isHomeRoute) {
-      setConvRailOpen(true)
-      try {
-        localStorage.setItem(CONV_RAIL_OPEN_KEY, '1')
-      } catch {
-        // Ignore storage errors.
-      }
-      void navigate({ to: '/home', search: {} })
+      ensureMessagesRoster()
+      void navigate({ to: '/', search: { agent: '', window: '' } })
       return
     }
-    setConvRailOpen((prev) => {
-      const next = !prev
-      try {
-        localStorage.setItem(CONV_RAIL_OPEN_KEY, next ? '1' : '0')
-      } catch {
-        // Ignore storage write errors.
-      }
-      return next
-    })
+    setConvRailOpenSynced((prev) => !prev)
   }
 
   // Global Ctrl+N / Cmd+N shortcut -> jump to clean New Session launcher
@@ -110,8 +146,9 @@ export function Shell({ children }: { children: ReactNode }) {
     const bind = () => {
       cleanup?.()
       cleanup = null
+      setAttachReconnecting(false)
+      syncSupportedRef.current = true
       if (!isAttachSyncActive()) {
-        setAttachReconnecting(false)
         return
       }
       cleanup = subscribeSyncEvents(
@@ -120,6 +157,11 @@ export function Shell({ children }: { children: ReactNode }) {
         },
         (connected) => {
           setAttachReconnecting(!connected)
+        },
+        {
+          onChannelStatus: (status) => {
+            syncSupportedRef.current = status !== 'unsupported'
+          },
         },
       )
     }
@@ -133,8 +175,9 @@ export function Shell({ children }: { children: ReactNode }) {
 
   // Debounced mirror of workspace layout (`ui_state/workspace_tabs`) to connected Host Server
   useEffect(() => {
-    if (!isAttachSyncActive()) return
+    if (!isAttachSyncActive() || !syncSupportedRef.current) return
     const timer = window.setTimeout(() => {
+      if (!syncSupportedRef.current) return
       syncRevRef.current += 1
       const summary = {
         activeId: tabsState.activeId,
@@ -246,7 +289,7 @@ export function Shell({ children }: { children: ReactNode }) {
       }}
     >
       <DesktopTitlebar
-        sidebarOpen={isHomeRoute ? convRailOpen : true}
+        sidebarOpen={isHomeRoute ? convRailOpen : isMessagesRoute ? messagesRosterOpen : false}
         onToggleSidebar={handleToggleConvRail}
       />
       <SidebarProvider

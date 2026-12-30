@@ -406,6 +406,7 @@ impl AndroidMeshEngine {
             peer_names: HashMap::new(),
             subnet_routes: Vec::new(),
             bypass,
+            ..ExitProxyRouter::default()
         };
 
         Ok(Arc::new(Self {
@@ -2466,6 +2467,7 @@ fn build_forward_policy(cfg: &ExitNetworkConfig) -> ForwardServerPolicy {
         allow_jump_lan: cfg.allow_jump_lan,
         advertise_routes: parse_advertise_subnets(&cfg.advertise_routes).unwrap_or_default(),
         web_ui_ingress_port: None,
+        capture_proxy_port: None,
     }
 }
 

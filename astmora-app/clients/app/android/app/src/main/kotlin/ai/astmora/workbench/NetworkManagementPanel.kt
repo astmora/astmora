@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -967,6 +968,9 @@ internal fun NetworkManagementPanel(
         }
     }
 
+    var renameDialogOpen by remember { mutableStateOf(false) }
+    var renameDraft by remember { mutableStateOf("") }
+
     val cfg = networkStatus?.config
     val tun = meshStatus?.tun
     val tunRunning = tun?.running == true
@@ -1052,6 +1056,17 @@ internal fun NetworkManagementPanel(
                             fontSize = 11.5.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (targetBaseUrl.isNotBlank()) {
+                        NetworkChipButton(
+                            text = "改名",
+                            enabled = !loading && busyAction.isEmpty(),
+                            onClick = {
+                                renameDraft = meshStatus?.deviceName?.takeIf { it.isNotBlank() }
+                                    ?: targetHostLabel
+                                renameDialogOpen = true
+                            },
                         )
                     }
                     NetworkChipButton(
@@ -2411,6 +2426,63 @@ internal fun NetworkManagementPanel(
                 }
             }
         }
+    }
+
+    if (renameDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { renameDialogOpen = false },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    text = "修改设备名称",
+                    color = colors.foreground,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                BasicTextField(
+                    value = renameDraft,
+                    onValueChange = { if (it.length <= 64) renameDraft = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = colors.foreground, fontSize = 14.sp),
+                    cursorBrush = SolidColor(colors.brandBright),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .border(1.dp, colors.input, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                )
+            },
+            confirmButton = {
+                SmallButton(
+                    label = if (busyAction == "rename") "保存中…" else "保存",
+                    enabled = busyAction.isEmpty() && renameDraft.trim().isNotEmpty(),
+                ) {
+                    val base = targetBaseUrl.ifBlank { return@SmallButton }
+                    val nextName = renameDraft.trim()
+                    renameDialogOpen = false
+                    scope.launch {
+                        busyAction = "rename"
+                        errorMsg = ""
+                        LocalMeshClient.renameSelfDevice(base, nextName).fold(
+                            onSuccess = { savedName ->
+                                noticeMsg = "已将设备名修改为「$savedName」"
+                                refreshAll(silent = true)
+                            },
+                            onFailure = { err ->
+                                errorMsg = err.message ?: "修改设备名称失败"
+                            },
+                        )
+                        busyAction = ""
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton("取消") { renameDialogOpen = false }
+            },
+        )
     }
 }
 

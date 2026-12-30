@@ -275,9 +275,19 @@ impl Runtime {
         worktree_repo_override: Option<&std::path::Path>,
     ) -> Result<(HotSession, Option<crate::runtime::worktree::WorktreeRecord>), DomainError> {
         let agent = self.agents.get(agent_id)?;
+        let main_session = self.sessions.get(&agent.id, MAIN_SESSION_ID).await.ok();
+        let initial_engine = main_session
+            .as_ref()
+            .map(|m| m.effective_engine(&agent.engine))
+            .unwrap_or_else(|| agent.engine.clone());
         let id = format!("chat-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let mut session = HotSession::new_main_with_engine(&agent.id, agent.engine.clone());
+        let mut session = HotSession::new_main_with_engine(&agent.id, initial_engine);
         session.id = id.clone();
+        if let Some(ref main) = main_session {
+            session.acp_device = main.acp_device.clone();
+            session.acp_mode = main.acp_mode.clone();
+            session.acp_model = main.acp_model.clone();
+        }
         let clean_title = title
             .map(str::trim)
             .filter(|s| !s.is_empty())

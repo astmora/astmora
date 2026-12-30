@@ -142,12 +142,45 @@ def build_registry(repo_root: Path, store_name: str, repo_url: str) -> dict:
             ui_block = manifest.get("ui") or manifest.get("nav_entry") or {}
             runtime_block = manifest.get("runtime") or {}
             agent_block = manifest.get("agent") or {}
-            has_ui = bool(ui_block) or bool(runtime_block.get("ui_path")) or (app_dir / "ui").is_dir()
-            if not has_ui:
-                all_issues.append(f"[app:{app_id}] APP.yaml must declare a UI entry (`ui:` / `runtime.ui_path` / `ui/`)")
+            contributes_block = manifest.get("contributes") or {}
+
+            ui_module = str(ui_block.get("ui_module") or "").strip()
+            html_entry = str(ui_block.get("html_entry") or "").strip()
+            ui_url = str(ui_block.get("url") or "").strip()
+            runtime_ui_path = str(runtime_block.get("ui_path") or "").strip()
+
+            if html_entry:
+                all_issues.append(
+                    f"[app:{app_id}] forbidden legacy `ui.html_entry` ('{html_entry}'): "
+                    "only `native` (`ui.ui_module`) and `service` (`ui.url` / `runtime.ui_path`) apps are allowed"
+                )
+            for panel in (contributes_block.get("workbench_panels") or []):
+                if isinstance(panel, dict) and str(panel.get("html_entry") or "").strip():
+                    all_issues.append(
+                        f"[app:{app_id}] forbidden legacy `html_entry` in workbench_panels[{panel.get('id')}]: "
+                        "use `ui_module` (native) or `url` (service)"
+                    )
+
+            if ui_module and ui_url:
+                all_issues.append(
+                    f"[app:{app_id}] ambiguous app_type: cannot set both `ui.ui_module` (native) and `ui.url` (service)"
+                )
+            elif ui_module:
+                app_type = "native"
+                mod_rel = ui_module if ui_module.startswith("ui/") else f"ui/{ui_module}"
+                if not (app_dir / mod_rel).is_file():
+                    all_issues.append(f"[app:{app_id}] declared native `ui.ui_module` not found: {mod_rel}")
+            elif ui_url or runtime_ui_path:
+                app_type = "service"
+            else:
+                app_type = "service"
+                all_issues.append(
+                    f"[app:{app_id}] APP.yaml must declare either `ui.ui_module` (native app) "
+                    "or `ui.url` / `runtime.ui_path` (service app)"
+                )
 
             tree_sha = compute_tree_sha256(app_dir)
-            has_native_ui = bool(ui_block.get("ui_module")) or (app_dir / "ui" / "entry.mjs").is_file()
+            has_native_ui = app_type == "native"
             has_agent_bridge = bool(
                 agent_block
                 or (app_dir / "SKILL.md").is_file()
@@ -179,6 +212,7 @@ def build_registry(repo_root: Path, store_name: str, repo_url: str) -> dict:
             entry: dict = {
                 "name": str(manifest.get("name") or app_id),
                 "latest": version,
+                "app_type": app_type,
                 "category": category,
                 "tags": tags,
                 "description": str(manifest.get("description") or "").strip(),

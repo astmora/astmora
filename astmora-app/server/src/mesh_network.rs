@@ -105,6 +105,10 @@ pub struct ExitNetworkConfig {
     /// Allow trusted same-account/same-group peers to use this host as a LAN jump node.
     #[serde(default = "default_true")]
     pub allow_jump_lan: bool,
+    /// Allow cross-account HubNet peers to initiate unsolicited inbound L3 `ALPN_TUN` connections
+    /// to this device's open service ports (defaults to `false` for personal desktop/mobile apps).
+    #[serde(default)]
+    pub hubnet_allow_inbound: bool,
     /// Enable this host's local TUN-less mixed SOCKS5 + HTTP Exit/Subnet proxy.
     #[serde(default)]
     pub exit_proxy_enabled: bool,
@@ -163,6 +167,7 @@ impl Default for ExitNetworkConfig {
             advertise_routes: Vec::new(),
             accept_routes: true,
             allow_jump_lan: true,
+            hubnet_allow_inbound: false,
             exit_proxy_enabled: false,
             system_proxy_enabled: false,
             tun_exit_enabled: false,
@@ -201,6 +206,8 @@ pub struct ExitNetworkPatch {
     pub accept_routes: Option<bool>,
     #[serde(default)]
     pub allow_jump_lan: Option<bool>,
+    #[serde(default)]
+    pub hubnet_allow_inbound: Option<bool>,
     #[serde(default)]
     pub exit_proxy_enabled: Option<bool>,
     #[serde(default)]
@@ -317,6 +324,9 @@ pub struct ExitNodeCandidateView {
     /// Virtual Mesh IPv4 assigned by Hub (`10.123.45.x`), when the node has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh_ip: Option<String>,
+    /// Globally unique private HubNet domain slug (e.g. `"las-test"` -> `las-test.mora`), if claimed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_domain: Option<String>,
     pub os: String,
     pub arch: String,
     pub online: bool,
@@ -476,6 +486,8 @@ pub struct MeshNetworkStatusView {
     pub proxy_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_proxy_port: Option<u16>,
     pub proxy_traffic: TrafficSnapshot,
     pub dns_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -588,6 +600,7 @@ pub struct MeshNetworkManager {
     /// True when more remote advertised subnets were accepted than Linux Netlink can install.
     remote_subnets_truncated: RwLock<bool>,
     candidates: RwLock<Vec<ExitNodeCandidateView>>,
+    hubnet: RwLock<astmora_mesh::HubNetConfig>,
     exit_health: RwLock<ExitHealthState>,
     /// Serializes [`Self::reconcile`] so two concurrent reconciles (status GET + POST, or GET +
     /// health probe) can never interleave router / effective-exit / proxy-listener writes from
@@ -842,6 +855,7 @@ impl MeshNetworkManager {
             allow_jump_lan: persisted.exit.allow_jump_lan,
             advertise_routes: advertise_cidrs,
             web_ui_ingress_port: None,
+            capture_proxy_port: None,
         }));
         let (bypass, bypass_rule_errors) = ExitBypassPolicy::from_lines_lenient(
             persisted.exit.bypass_lan,
@@ -898,6 +912,7 @@ impl MeshNetworkManager {
             active_subnets: RwLock::new(Vec::new()),
             remote_subnets_truncated: RwLock::new(false),
             candidates: RwLock::new(Vec::new()),
+            hubnet: RwLock::new(astmora_mesh::HubNetConfig::default()),
             exit_health: RwLock::new(ExitHealthState::default()),
             reconcile_lock: Mutex::new(()),
         }
@@ -1277,11 +1292,47 @@ impl MeshNetworkManager {
         self.dns_resolver.set_node(node);
     }
 
+    pub fn set_hubnet_config(&self, cfg: astmora_mesh::HubNetConfig) {
+        self.dns_resolver.set_hubnet_config(cfg.clone());
+        {
+            let mut r = self.exit_router.write().unwrap_or_else(|e| e.into_inner());
+            r.hubnet_domain_suffix = cfg.enabled.then(|| cfg.domain_suffix.clone());
+        }
+        *self.hubnet.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    pub fn hubnet_config(&self) -> astmora_mesh::HubNetConfig {
+        self.hubnet
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn hubnet_allow_inbound(&self) -> bool {
+        self.persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .hubnet_allow_inbound
+    }
+
     /// Updates the local loopback port of the token-protected `ServerWebAccess` Web UI listener
     /// for incoming `ForwardPurpose::Ingress` streams (`None` fails closed).
     pub fn set_web_ui_ingress_port(&self, port: Option<u16>) {
         let mut pol = self.server_policy.write().unwrap_or_else(|e| e.into_inner());
         pol.web_ui_ingress_port = port;
+    }
+
+    /// Updates the runtime-only local packet-capture proxy port for inbound `ForwardPurpose::Exit`
+    /// streams (e.g. mobile/remote Mesh peer capture in `net-studio`). Never persisted across restarts.
+    pub fn set_capture_proxy_port(&self, port: Option<u16>) {
+        let mut pol = self.server_policy.write().unwrap_or_else(|e| e.into_inner());
+        pol.capture_proxy_port = port.filter(|&p| p > 0);
+    }
+
+    pub fn capture_proxy_port(&self) -> Option<u16> {
+        let pol = self.server_policy.read().unwrap_or_else(|e| e.into_inner());
+        pol.capture_proxy_port.filter(|&p| p > 0)
     }
 
     pub fn clear_dns_cache(&self) {
@@ -1397,6 +1448,10 @@ impl MeshNetworkManager {
             .insert("advertise_exit".to_owned(), Value::Bool(cfg.advertise_exit));
         caps.extra
             .insert("allow_jump_lan".to_owned(), Value::Bool(cfg.allow_jump_lan));
+        caps.extra.insert(
+            "hubnet_allow_inbound".to_owned(),
+            Value::Bool(cfg.hubnet_allow_inbound),
+        );
         let clean_routes: Vec<Value> = parse_advertise_subnets(&cfg.advertise_routes)
             .unwrap_or_default()
             .into_iter()
@@ -1439,6 +1494,12 @@ impl MeshNetworkManager {
         if let Some(v) = patch.allow_jump_lan {
             if next.allow_jump_lan != v {
                 next.allow_jump_lan = v;
+                caps_changed = true;
+            }
+        }
+        if let Some(v) = patch.hubnet_allow_inbound {
+            if next.hubnet_allow_inbound != v {
+                next.hubnet_allow_inbound = v;
                 caps_changed = true;
             }
         }
@@ -1887,7 +1948,8 @@ impl MeshNetworkManager {
         // 1. Build peer lookup, trusted exit candidates, and remote advertised subnet routes.
         let mut peer_names: HashMap<String, EndpointId> = HashMap::new();
         let mut dns_peer_ips: Vec<(EndpointId, std::net::Ipv4Addr)> = Vec::new();
-        let mut self_dns_record: Option<(String, Option<std::net::Ipv4Addr>)> = None;
+        let mut dns_peer_domains: Vec<(String, std::net::Ipv4Addr)> = Vec::new();
+        let mut self_dns_record: Option<(String, Option<String>, Option<std::net::Ipv4Addr>)> = None;
         let mut raw_candidates: Vec<(NodeSummary, EndpointId, bool, bool, Vec<String>)> = Vec::new();
         let mut subnet_views: Vec<ActiveSubnetRouteView> = Vec::new();
         let mut active_subnet_pairs: Vec<(Ipv4Cidr, EndpointId)> = Vec::new();
@@ -1902,7 +1964,7 @@ impl MeshNetworkManager {
                     .mesh_ip
                     .as_deref()
                     .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
-                self_dns_record = Some((node.name.clone(), ip));
+                self_dns_record = Some((node.name.clone(), node.mesh_domain.clone(), ip));
                 continue;
             }
             if !matches!(
@@ -1924,6 +1986,16 @@ impl MeshNetworkManager {
                 .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
             {
                 dns_peer_ips.push((ep, ip));
+                if let Some(dom) = node
+                    .mesh_domain
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let dom_lc = dom.to_ascii_lowercase();
+                    peer_names.insert(dom_lc.clone(), ep);
+                    dns_peer_domains.push((dom_lc, ip));
+                }
             }
             let adv_exit = node_advertise_exit(node);
             let allow_jump = node_allow_jump_lan(node);
@@ -2149,6 +2221,7 @@ impl MeshNetworkManager {
                     node_id: n.node_id,
                     name: n.name,
                     mesh_ip: n.mesh_ip,
+                    mesh_domain: n.mesh_domain,
                     os: n.os,
                     arch: n.arch,
                     online: n.online,
@@ -2194,8 +2267,10 @@ impl MeshNetworkManager {
             r.bypass = bypass;
         }
         self.dns_resolver.update_peers(&dns_peer_ips);
-        if let Some((self_name, self_ip)) = self_dns_record {
+        self.dns_resolver.update_peer_domains(&dns_peer_domains);
+        if let Some((self_name, self_domain, self_ip)) = self_dns_record {
             self.dns_resolver.set_self_record(Some(self_name), self_ip);
+            self.dns_resolver.set_self_domain(self_domain, self_ip);
         }
         if exit_changed {
             self.dns_resolver.clear_cache();
@@ -2570,6 +2645,7 @@ impl MeshNetworkManager {
             effective_exit_node_name: effective.map(|(_, name)| name),
             proxy_active,
             proxy_addr,
+            capture_proxy_port: self.capture_proxy_port(),
             proxy_traffic,
             dns_active,
             dns_addr,
@@ -2784,8 +2860,12 @@ mod tests {
         NodeSummary {
             node_id: astmora_mesh::DeviceKeypair::generate(name).node_id_str(),
             account_id: "acct".to_owned(),
+            account_handle: None,
+            account_display_name: None,
+            account_avatar_url: None,
             name: name.to_owned(),
             mesh_ip: None,
+            mesh_domain: None,
             direct_addrs: Vec::new(),
             relay_url: None,
             os: "linux".to_owned(),

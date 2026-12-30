@@ -1,11 +1,16 @@
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use astmora_mesh::{
     proto::{
-        sign_http_request, HubBellEvent, PeerRelation, HEADER_HUB_KEY, HEADER_NODE_ID,
-        HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+        sign_http_request, HubBellEvent, HubNetConfig, PeerRelation,
+        DEFAULT_PERSONAL_MESH_DOMAIN_SUFFIX, HEADER_HUB_KEY, HEADER_NODE_ID, HEADER_NONCE,
+        HEADER_SIGNATURE, HEADER_TIMESTAMP,
     },
-    EndpointId, MeshNode, MeshTunHandle, SecretKey, Url,
+    EndpointId, ExitProxyRouter, MeshDnsResolver, MeshNode, MeshTunHandle, SecretKey, Url,
 };
 use chrono::Utc;
 use uuid::Uuid;
@@ -27,15 +32,104 @@ pub struct BellTaskParams {
     pub access_key: Option<String>,
     pub node: Arc<MeshNode>,
     pub tun: Option<Arc<MeshTunHandle>>,
+    pub dns_resolver: Option<Arc<MeshDnsResolver>>,
+    pub dns_router: Option<Arc<RwLock<ExitProxyRouter>>>,
+    pub dns_bound_ip: Option<IpAddr>,
+    pub hubnet_allow_inbound: bool,
     #[cfg(feature = "remote-control")]
     pub control_state: Option<Arc<StandaloneNodeControlState>>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
+/// Returns `true` on Linux when `systemd-resolved` is active and `resolvectl` can register
+/// interface-scoped split-DNS routing domains (`~astmora`, `~mora`).
+pub fn is_systemd_resolved_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("resolvectl")
+            .arg("status")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Best-effort registers split-DNS routing domains (`~astmora` and optionally `~<hubnet_suffix>`)
+/// on the TUN interface via `resolvectl`, leaving all regular system DNS untouched.
+pub fn configure_systemd_resolved_split_dns(
+    if_name: &str,
+    dns_ip: IpAddr,
+    hubnet: &HubNetConfig,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let dns_str = dns_ip.to_string();
+        let _ = std::process::Command::new("resolvectl")
+            .args(["dns", if_name, &dns_str])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let mut domains = vec![format!("~{DEFAULT_PERSONAL_MESH_DOMAIN_SUFFIX}")];
+        let hubnet_suffix = hubnet.domain_suffix.trim().to_ascii_lowercase();
+        if hubnet.enabled && !hubnet_suffix.is_empty() {
+            domains.push(format!("~{hubnet_suffix}"));
+        }
+        let mut cmd = std::process::Command::new("resolvectl");
+        cmd.arg("domain").arg(if_name);
+        for d in &domains {
+            cmd.arg(d);
+        }
+        let _ = cmd
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (if_name, dns_ip, hubnet);
+    }
+}
+
+const TUN_PEER_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+
 pub fn spawn_hub_bell_loop(params: BellTaskParams) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let params = Arc::new(params);
+
+        // Periodic TUN peer reconciliation: even if a Hub Bell WS event is missed during a
+        // Hub restart or network blip, the L3 TUN routing/source-validation table self-heals
+        // within 60s instead of permanently dropping newly joined peers (`expected_src=None`).
+        let reconcile_task = if params.tun.is_some() {
+            let p = Arc::clone(&params);
+            let mut rx = params.shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + TUN_PEER_RECONCILE_INTERVAL,
+                    TUN_PEER_RECONCILE_INTERVAL,
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut rx) => break,
+                        _ = ticker.tick() => {
+                            sync_tun_peers_if_active(&p).await;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         let mut shutdown_rx = params.shutdown_rx.clone();
         let mut backoff_secs = 1u64;
+        let mut ever_connected = false;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -92,12 +186,33 @@ pub fn spawn_hub_bell_loop(params: BellTaskParams) -> tokio::task::JoinHandle<()
             match connect_res {
                 Ok((ws, _)) => {
                     backoff_secs = 1;
-                    debug!("connected to Astmora Hub real-time bell websocket");
+                    let is_reconnect = ever_connected;
+                    ever_connected = true;
+                    if is_reconnect {
+                        info!("reconnected to Astmora Hub bell websocket; catching up peer/relay/TUN state");
+                        if let Err(err) = params.node.sync_authorizations().await {
+                            warn!(%err, "failed to sync authorizations after bell reconnect");
+                        }
+                        if let Err(err) = params.node.sync_relays().await {
+                            debug!(%err, "failed to sync relays after bell reconnect");
+                        }
+                        sync_tun_peers_if_active(&params).await;
+                    } else {
+                        debug!("connected to Astmora Hub real-time bell websocket");
+                        if params.tun.as_ref().is_some_and(|t| t.status().peer_count == 0) {
+                            sync_tun_peers_if_active(&params).await;
+                        }
+                    }
                     let (_, mut rx) = ws.split();
                     loop {
                         let next_msg = tokio::select! {
                             biased;
-                            _ = wait_shutdown(&mut shutdown_rx) => return,
+                            _ = wait_shutdown(&mut shutdown_rx) => {
+                                if let Some(t) = reconcile_task {
+                                    t.abort();
+                                }
+                                return;
+                            }
                             msg = rx.next() => msg,
                         };
                         match next_msg {
@@ -130,6 +245,10 @@ pub fn spawn_hub_bell_loop(params: BellTaskParams) -> tokio::task::JoinHandle<()
                 _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
             }
             backoff_secs = (backoff_secs * 2).min(15);
+        }
+
+        if let Some(t) = reconcile_task {
+            t.abort();
         }
     })
 }
@@ -379,23 +498,77 @@ async fn sync_tun_peers_if_active(params: &BellTaskParams) {
     let Some(ref tun) = params.tun else {
         return;
     };
-    let Ok(resp) = params.node.hub_client().list_nodes().await else {
-        return;
+    let prev_count = tun.status().peer_count;
+    if let Ok(info) = params.node.hub_client().hub_info().await {
+        tun.set_hubnet_policy(info.hubnet.enabled, params.hubnet_allow_inbound)
+            .await;
+        if let Some(ref dns) = params.dns_resolver {
+            dns.set_hubnet_config(info.hubnet.clone());
+        }
+        if let Some(dns_ip) = params.dns_bound_ip {
+            configure_systemd_resolved_split_dns(tun.interface_name(), dns_ip, &info.hubnet);
+        }
+    }
+    let resp = match params.node.hub_client().list_nodes().await {
+        Ok(r) => r,
+        Err(err) => {
+            debug!(%err, "failed to list nodes from Hub while refreshing TUN peer table");
+            return;
+        }
     };
-    let peers: Vec<(EndpointId, Ipv4Addr)> = resp
-        .nodes
-        .into_iter()
-        .filter(|n| {
-            n.node_id != params.local_node_id
-                && matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
-        })
-        .filter_map(|n| {
-            let ep = n.node_id.parse::<EndpointId>().ok()?;
-            let ip = n.mesh_ip.as_deref()?.parse::<Ipv4Addr>().ok()?;
-            Some((ep, ip))
-        })
-        .collect();
+    let mut peers: Vec<(EndpointId, Ipv4Addr)> = Vec::new();
+    let mut peer_domains: Vec<(String, Ipv4Addr)> = Vec::new();
+    let mut peer_names = std::collections::HashMap::new();
+    for n in resp.nodes {
+        if n.node_id == params.local_node_id {
+            if let Some(ref dns) = params.dns_resolver {
+                let self_ip = n.mesh_ip.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+                dns.set_self_record(Some(n.name.clone()), self_ip);
+                dns.set_self_domain(n.mesh_domain.clone(), self_ip);
+            }
+            continue;
+        }
+        if !matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup) {
+            continue;
+        }
+        let Some(ep) = n.node_id.parse::<EndpointId>().ok() else {
+            continue;
+        };
+        let Some(ip) = n.mesh_ip.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
+        peers.push((ep, ip));
+        let name_lc = n.name.trim().to_ascii_lowercase();
+        if !name_lc.is_empty() {
+            peer_names.insert(name_lc, ep);
+        }
+        if let Some(dom) = n
+            .mesh_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            peer_domains.push((dom.to_ascii_lowercase(), ip));
+        }
+    }
     tun.update_peers(&peers).await;
+    if let Some(ref dns) = params.dns_resolver {
+        dns.update_peers(&peers);
+        dns.update_peer_domains(&peer_domains);
+    }
+    if let Some(ref router) = params.dns_router {
+        if let Ok(mut guard) = router.write() {
+            guard.peer_names = peer_names;
+        }
+    }
+    let next_count = tun.status().peer_count;
+    if next_count != prev_count {
+        info!(
+            prev_peers = prev_count,
+            next_peers = next_count,
+            "updated L3 TUN peer routing table from Hub"
+        );
+    }
 }
 
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {

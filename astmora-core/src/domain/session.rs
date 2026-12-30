@@ -58,13 +58,13 @@ impl HubBrainRole {
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Ops => "后台",
+            Self::Ops => "智能中枢",
         }
     }
 
     pub const fn role_goal(self) -> &'static str {
         match self {
-            Self::Ops => "后台 · 队列消费、并发分支、健康巡检与进化",
+            Self::Ops => "持续在线，所有设备与窗口共享记忆",
         }
     }
 }
@@ -142,9 +142,9 @@ impl HubForkRole {
 
     pub const fn default_timeout_secs(self) -> u64 {
         match self {
-            Self::Research => 120,
-            Self::Forge => 180,
-            Self::Action | Self::General => 240,
+            Self::Research => 240,
+            Self::Forge => 300,
+            Self::Action | Self::General => 480,
         }
     }
 
@@ -167,8 +167,18 @@ impl HubForkRole {
     }
 }
 
+pub const LIVE_BRANCH_PREFIX: &str = "bg-live-";
+
 pub fn is_hub_mind_session_id(session_id: &str) -> bool {
     HubBrainRole::from_session_id(session_id).is_some()
+}
+
+/// Ephemeral concurrent live branches auto-forked from any agent's Single True Brain (`brain-ops`)
+/// when multiple windows/devices message that agent simultaneously. They inherit the agent's
+/// exact tool surface, constitution, and sanitized history, run lock-free in parallel, and
+/// auto-Squash-Merge their exchange back into `brain-ops`.
+pub fn is_live_branch_session_id(session_id: &str) -> bool {
+    session_id.trim().starts_with(LIVE_BRANCH_PREFIX)
 }
 
 /// One-shot ephemeral cross-device Q&A sessions minted by the mesh `rpc_ask_agent`
@@ -222,13 +232,13 @@ pub const SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS: &str = "\
 pub fn hub_mind_short_label(session_id: &str) -> &'static str {
     HubBrainRole::from_session_id(session_id)
         .map(HubBrainRole::short_label)
-        .unwrap_or("中枢执行脑")
+        .unwrap_or("智能中枢")
 }
 
 pub fn hub_mind_role_goal(session_id: &str) -> &'static str {
     HubBrainRole::from_session_id(session_id)
         .map(HubBrainRole::role_goal)
-        .unwrap_or("中枢执行脑 · 固定窗口")
+        .unwrap_or("持续在线，所有设备与窗口共享记忆")
 }
 
 /// Matches legacy Triad session IDs (`review`/`guardian`/`builder`/`coach`/`evolve-*`)

@@ -21,7 +21,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, RwLock as StdRwLock,
+        Arc, RwLock as StdRwLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -43,6 +43,10 @@ use crate::{
         await_forward_response, open_forward_stream_pipelined_with_conn, ExitProxyRouter,
         ForwardPurpose,
     },
+    proto::{
+        extract_wildcard_device_label, HubNetConfig, DEFAULT_PERSONAL_MESH_DOMAIN_SUFFIX,
+    },
+    tun::MeshTunHandle,
 };
 
 /// Default unprivileged port for the built-in unified Split-DNS server.
@@ -169,13 +173,29 @@ impl DnsState {
 type InflightDnsMap =
     Arc<std::sync::Mutex<HashMap<(String, u16), watch::Receiver<Option<Vec<u8>>>>>>;
 
+const HUBNET_DNS_POS_TTL: Duration = Duration::from_secs(60);
+const HUBNET_DNS_NEG_TTL: Duration = Duration::from_secs(15);
+const HUBNET_DNS_CACHE_MAX_ENTRIES: usize = 2048;
+const HUBNET_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy)]
+struct HubNetDnsCacheEntry {
+    ip: Option<Ipv4Addr>,
+    expires_at: Instant,
+}
+
 /// Unified, thread-safe Split-DNS resolver shared by both [`MeshDnsServer`] (standalone local
 /// UDP/TCP listener) and `exit_stack` (L3 transparent TUN interception).
 pub struct MeshDnsResolver {
     node: StdRwLock<Option<Arc<MeshNode>>>,
     exit_router: Arc<StdRwLock<ExitProxyRouter>>,
     peer_ips: StdRwLock<HashMap<EndpointId, Ipv4Addr>>,
+    peer_domains: StdRwLock<HashMap<String, Ipv4Addr>>,
     self_record: StdRwLock<Option<(String, Ipv4Addr)>>,
+    self_domain: StdRwLock<Option<(String, Ipv4Addr)>>,
+    hubnet_config: StdRwLock<HubNetConfig>,
+    hubnet_cache: StdRwLock<HashMap<String, HubNetDnsCacheEntry>>,
+    tun_handle: StdRwLock<Option<Weak<MeshTunHandle>>>,
     state: StdRwLock<DnsState>,
     inflight: InflightDnsMap,
     dns_sem: Arc<Semaphore>,
@@ -193,7 +213,12 @@ impl MeshDnsResolver {
             node: StdRwLock::new(None),
             exit_router,
             peer_ips: StdRwLock::new(HashMap::new()),
+            peer_domains: StdRwLock::new(HashMap::new()),
             self_record: StdRwLock::new(None),
+            self_domain: StdRwLock::new(None),
+            hubnet_config: StdRwLock::new(HubNetConfig::default()),
+            hubnet_cache: StdRwLock::new(HashMap::new()),
+            tun_handle: StdRwLock::new(None),
             state: StdRwLock::new(DnsState::default()),
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dns_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS)),
@@ -203,10 +228,61 @@ impl MeshDnsResolver {
         }
     }
 
-    /// Attaches or detaches the live [`MeshNode`] used for Exit-Node DNS-over-TCP tunneling.
+    /// Attaches or detaches the live [`MeshNode`] used for Exit-Node DNS-over-TCP tunneling and
+    /// on-demand HubNet private domain resolution.
     pub fn set_node(&self, node: Option<Arc<MeshNode>>) {
         if let Ok(mut guard) = self.node.write() {
             *guard = node;
+        }
+    }
+
+    /// Attaches an optional weak reference to [`MeshTunHandle`] so on-demand HubNet domain
+    /// lookups immediately pre-warm the L3 TUN route table before the client's first SYN packet.
+    pub fn set_tun_handle(&self, tun: Option<Weak<MeshTunHandle>>) {
+        if let Ok(mut guard) = self.tun_handle.write() {
+            *guard = tun;
+        }
+    }
+
+    /// Updates HubNet private DNS config (`enabled` + `domain_suffix`, default `"mora"`).
+    pub fn set_hubnet_config(&self, cfg: HubNetConfig) {
+        if let Ok(mut guard) = self.hubnet_config.write() {
+            if *guard != cfg {
+                *guard = cfg;
+                if let Ok(mut cache) = self.hubnet_cache.write() {
+                    cache.clear();
+                }
+            }
+        }
+    }
+
+    /// Updates claimed private `mesh_domain -> 10.123.x.y` entries for known Personal Mesh peers.
+    pub fn update_peer_domains(&self, entries: &[(String, Ipv4Addr)]) {
+        if let Ok(mut map) = self.peer_domains.write() {
+            map.clear();
+            for (dom, ip) in entries {
+                let clean = dom.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    map.insert(clean, *ip);
+                }
+            }
+        }
+    }
+
+    /// Updates the local host's own claimed `<mesh_domain> -> 10.123.x.y` record.
+    pub fn set_self_domain(&self, domain: Option<String>, ip: Option<Ipv4Addr>) {
+        if let Ok(mut guard) = self.self_domain.write() {
+            *guard = match (domain, ip) {
+                (Some(d), Some(ip)) => {
+                    let clean = d.trim().to_ascii_lowercase();
+                    if clean.is_empty() {
+                        None
+                    } else {
+                        Some((clean, ip))
+                    }
+                }
+                _ => None,
+            };
         }
     }
 
@@ -242,6 +318,9 @@ impl MeshDnsResolver {
         if let Ok(mut st) = self.state.write() {
             st.cache.clear();
             st.ip_to_domain.clear();
+        }
+        if let Ok(mut cache) = self.hubnet_cache.write() {
+            cache.clear();
         }
     }
 
@@ -310,39 +389,164 @@ impl MeshDnsResolver {
             };
         }
 
-        // 2. Resolve `<name>.astmora` strictly locally (never leak internal `.astmora` names to
-        //    `223.5.5.5` or `1.1.1.1`). Uses `strip_suffix` (not `trim_end_matches`!).
-        if qname_lc == "astmora" || qname_lc.ends_with(".astmora") {
+        // 2a. Resolve Personal Mesh `<device>.astmora` AND wildcard `*.<device>.astmora` strictly
+        //     locally (never leak internal `.astmora` names to `223.5.5.5` or `1.1.1.1`).
+        if qname_lc == DEFAULT_PERSONAL_MESH_DOMAIN_SUFFIX
+            || qname_lc.ends_with(".astmora")
+        {
             self.stats
                 .mesh_domain_queries
                 .fetch_add(1, Ordering::Relaxed);
-            if let Some(host_label) = qname_lc.strip_suffix(".astmora") {
-                if !host_label.is_empty() && !host_label.contains('.') {
-                    if let Some(self_ip) = self.self_record.read().ok().and_then(|g| {
+            if let Some(device_label) =
+                extract_wildcard_device_label(&qname_lc, DEFAULT_PERSONAL_MESH_DOMAIN_SUFFIX)
+            {
+                let resolved_ip = self
+                    .self_domain
+                    .read()
+                    .ok()
+                    .and_then(|g| {
                         g.as_ref()
-                            .filter(|(name, _)| name == host_label)
+                            .filter(|(dom, _)| dom == device_label)
                             .map(|(_, ip)| *ip)
-                    }) {
+                    })
+                    .or_else(|| {
+                        self.self_record.read().ok().and_then(|g| {
+                            g.as_ref()
+                                .filter(|(name, _)| name == device_label)
+                                .map(|(_, ip)| *ip)
+                        })
+                    })
+                    .or_else(|| {
+                        self.peer_domains
+                            .read()
+                            .ok()
+                            .and_then(|m| m.get(device_label).copied())
+                    })
+                    .or_else(|| {
+                        let ep = self
+                            .exit_router
+                            .read()
+                            .ok()
+                            .and_then(|r| r.peer_names.get(device_label).copied())?;
+                        self.peer_ips.read().ok().and_then(|m| m.get(&ep).copied())
+                    });
+                if let Some(vip) = resolved_ip {
+                    return if qtype == 1 {
+                        Some(build_dns_a_response(query, vip, 60))
+                    } else {
+                        Some(build_dns_empty_noerror(query))
+                    };
+                }
+            }
+            return Some(build_dns_nxdomain(query));
+        }
+
+        // 2b. Resolve HubNet `<slug>.<hubnet_suffix>` AND wildcard `*.<slug>.<hubnet_suffix>`
+        //     (default `*.mora`). Never leaks private suffix queries to public upstream DNS.
+        let hubnet_cfg = self
+            .hubnet_config
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let hubnet_suffix = hubnet_cfg.domain_suffix.trim().to_ascii_lowercase();
+        let is_hubnet_query = !hubnet_suffix.is_empty()
+            && (qname_lc == hubnet_suffix
+                || (qname_lc.len() > hubnet_suffix.len()
+                    && qname_lc.ends_with(&hubnet_suffix)
+                    && qname_lc.as_bytes()[qname_lc.len() - hubnet_suffix.len() - 1] == b'.'));
+        if is_hubnet_query {
+            self.stats
+                .mesh_domain_queries
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(device_slug) = extract_wildcard_device_label(&qname_lc, &hubnet_suffix) {
+                // Fast local hit: self claimed domain or known Personal Mesh peer's claimed domain.
+                let local_ip = self
+                    .self_domain
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .filter(|(dom, _)| dom == device_slug)
+                            .map(|(_, ip)| *ip)
+                    })
+                    .or_else(|| {
+                        self.peer_domains
+                            .read()
+                            .ok()
+                            .and_then(|m| m.get(device_slug).copied())
+                    });
+                if let Some(vip) = local_ip {
+                    return if qtype == 1 {
+                        Some(build_dns_a_response(query, vip, 60))
+                    } else {
+                        Some(build_dns_empty_noerror(query))
+                    };
+                }
+
+                if hubnet_cfg.enabled {
+                    let now = Instant::now();
+                    let cached = self.hubnet_cache.read().ok().and_then(|c| {
+                        c.get(device_slug)
+                            .filter(|e| e.expires_at > now)
+                            .map(|e| e.ip)
+                    });
+                    let resolved_ip = match cached {
+                        Some(hit) => hit,
+                        None => {
+                            let node_opt = self.node.read().ok().and_then(|g| g.clone());
+                            let lookup_res = if let Some(node) = node_opt {
+                                tokio::time::timeout(
+                                    HUBNET_DNS_LOOKUP_TIMEOUT,
+                                    node.hub_client().resolve_hubnet_domain(device_slug),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                            } else {
+                                None
+                            };
+                            let resolved = lookup_res.and_then(|resp| {
+                                let vip = resp.mesh_ip.parse::<Ipv4Addr>().ok()?;
+                                if let Ok(ep) = resp.node_id.parse::<EndpointId>() {
+                                    if let Some(tun) = self
+                                        .tun_handle
+                                        .read()
+                                        .ok()
+                                        .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+                                    {
+                                        tun.register_hubnet_peer(ep, vip);
+                                    }
+                                }
+                                Some(vip)
+                            });
+                            if let Ok(mut cache) = self.hubnet_cache.write() {
+                                if cache.len() >= HUBNET_DNS_CACHE_MAX_ENTRIES {
+                                    let t = Instant::now();
+                                    cache.retain(|_, e| e.expires_at > t);
+                                }
+                                let ttl = if resolved.is_some() {
+                                    HUBNET_DNS_POS_TTL
+                                } else {
+                                    HUBNET_DNS_NEG_TTL
+                                };
+                                cache.insert(
+                                    device_slug.to_owned(),
+                                    HubNetDnsCacheEntry {
+                                        ip: resolved,
+                                        expires_at: Instant::now() + ttl,
+                                    },
+                                );
+                            }
+                            resolved
+                        }
+                    };
+                    if let Some(vip) = resolved_ip {
                         return if qtype == 1 {
-                            Some(build_dns_a_response(query, self_ip, 60))
+                            Some(build_dns_a_response(query, vip, 60))
                         } else {
                             Some(build_dns_empty_noerror(query))
                         };
-                    }
-                    let peer_opt = self
-                        .exit_router
-                        .read()
-                        .ok()
-                        .and_then(|r| r.peer_names.get(host_label).copied());
-                    if let Some(ep) = peer_opt {
-                        let ip_opt = self.peer_ips.read().ok().and_then(|m| m.get(&ep).copied());
-                        if let Some(vip) = ip_opt {
-                            return if qtype == 1 {
-                                Some(build_dns_a_response(query, vip, 60))
-                            } else {
-                                Some(build_dns_empty_noerror(query))
-                            };
-                        }
                     }
                 }
             }
@@ -1280,5 +1484,60 @@ mod tests {
         assert_eq!(stats.errors, 1);
 
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wildcard_personal_and_hubnet_private_domains_resolve_locally_and_never_leak() {
+        let peer_ep = crate::SecretKey::from_bytes(&[11u8; 32]).public();
+        let peer_ip = Ipv4Addr::new(10, 123, 45, 22);
+        let self_ip = Ipv4Addr::new(10, 123, 45, 2);
+
+        let mut router = ExitProxyRouter {
+            bypass: ExitBypassPolicy::from_lines(true, true, &[]).unwrap(),
+            ..ExitProxyRouter::default()
+        };
+        router.peer_names.insert("las-test".to_owned(), peer_ep);
+        let router = Arc::new(StdRwLock::new(router));
+
+        let resolver = Arc::new(MeshDnsResolver::new(Arc::clone(&router), None));
+        resolver.update_peers(&[(peer_ep, peer_ip)]);
+        resolver.set_self_record(Some("home-server".to_owned()), Some(self_ip));
+        resolver.set_self_domain(Some("home".to_owned()), Some(self_ip));
+        resolver.update_peer_domains(&[("nas-dev".to_owned(), peer_ip)]);
+        resolver.set_hubnet_config(HubNetConfig {
+            enabled: true,
+            domain_suffix: "mora".to_owned(),
+            allow_self_claim_domain: true,
+        });
+
+        // Personal Mesh wildcard (`*.las-test.astmora` & `*.home.astmora`)
+        for (qname, expected) in [
+            ("las-test.astmora", peer_ip),
+            ("api.las-test.astmora", peer_ip),
+            ("a.b.las-test.astmora", peer_ip),
+            ("nas-dev.astmora", peer_ip),
+            ("panel.nas-dev.astmora", peer_ip),
+            ("home.astmora", self_ip),
+            ("minio.home.astmora", self_ip),
+            // HubNet wildcard (`<slug>.mora` & `*.<slug>.mora`)
+            ("nas-dev.mora", peer_ip),
+            ("grafana.nas-dev.mora", peer_ip),
+            ("a.b.nas-dev.mora", peer_ip),
+            ("home.mora", self_ip),
+            ("web.home.mora", self_ip),
+        ] {
+            let q = build_query([0x12, 0x34], qname, 1);
+            let resp = resolver.handle_query(&q).await.expect("dns response");
+            assert_eq!(
+                extract_dns_a_records(&resp),
+                vec![expected],
+                "query {qname} should resolve to {expected}"
+            );
+        }
+
+        // Unknown HubNet `.mora` domain must return NXDOMAIN (never leak to upstream DNS!)
+        let q_unknown = build_query([0x77, 0x88], "does-not-exist.mora", 1);
+        let resp = resolver.handle_query(&q_unknown).await.expect("nxdomain");
+        assert_eq!(resp[3] & 0x0F, 3);
     }
 }

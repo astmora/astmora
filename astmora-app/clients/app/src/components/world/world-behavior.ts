@@ -327,7 +327,7 @@ export class WorldBehaviorController {
       this.config.bonsaiPos.z - this.bossZ,
     )
     if (bonsaiDist <= 2.0) {
-      consider({ kind: 'bonsai', name: '后脑进化温室', distance: bonsaiDist })
+      consider({ kind: 'bonsai', name: '成长温室', distance: bonsaiDist })
     }
 
     const wallDist = Math.hypot(

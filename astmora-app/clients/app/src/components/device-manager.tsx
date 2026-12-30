@@ -9,6 +9,7 @@ import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import { openDesktop, readDesktopTarget, writeDesktopTarget, type DesktopKind, type DesktopTarget } from '@/desktop-link'
 import { openVirtualScreenPip } from '@/lib/virtual-screen-store'
 import { cleanDisplayPath } from '@/lib/utils'
+import { renameMeshNode } from '@/server-base'
 import {
   browserPlaceholder,
   deviceGroup,
@@ -76,11 +77,22 @@ export function DeviceManager() {
   )
 
   const rename = useMutation({
-    mutationFn: ({ id, name }: { id: string; name: string }) => renameDevice(id, name),
+    mutationFn: async ({ id, name, meshNodeId }: { id: string; name: string; meshNodeId?: string }) => {
+      const targetMeshNode =
+        meshNodeId?.trim() || (id.startsWith('mesh:') ? id.slice('mesh:'.length).trim() : '')
+      if (targetMeshNode) {
+        await renameMeshNode(targetMeshNode, name)
+        return
+      }
+      await renameDevice(id, name)
+    },
     onSuccess: async () => {
       setEditing('')
       setNotice('')
-      await queryClient.invalidateQueries({ queryKey: ['devices'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['clients'] }),
+      ])
     },
     onError: (error: Error) => setNotice(error.message),
   })
@@ -165,6 +177,23 @@ export function DeviceManager() {
               <ClientRow
                 key={client.id}
                 client={client}
+                editing={editing === client.id}
+                draft={draft}
+                saving={rename.isPending}
+                onDraft={setDraft}
+                onEdit={() => {
+                  setNotice('')
+                  setEditing(client.id)
+                  setDraft(client.name || '')
+                }}
+                onCancel={() => setEditing('')}
+                onSave={() =>
+                  rename.mutate({
+                    id: client.id,
+                    name: draft,
+                    meshNodeId: client.meshNodeId,
+                  })
+                }
                 onForget={() => forgetHands.mutate(client.id)}
                 onMenu={(event) =>
                   openRowMenu(event, client.id, client.name || '电脑', client.address, client.os, setFlash, setMenu)
@@ -481,10 +510,24 @@ function DeviceRow({
 
 function ClientRow({
   client,
+  editing,
+  draft,
+  saving,
+  onDraft,
+  onEdit,
+  onCancel,
+  onSave,
   onForget,
   onMenu,
 }: {
   client: WorkClient
+  editing: boolean
+  draft: string
+  saving: boolean
+  onDraft: (value: string) => void
+  onEdit: () => void
+  onCancel: () => void
+  onSave: () => void
   onForget: () => void
   onMenu: (event: MouseEvent<HTMLLIElement>) => void
 }) {
@@ -506,7 +549,22 @@ function ClientRow({
       <Mark icon="computer" online={client.online} />
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <p className="truncate text-sm font-normal text-foreground">{client.name || '电脑'}</p>
+          {editing ? (
+            <input
+              value={draft}
+              maxLength={64}
+              autoFocus
+              onChange={(event) => onDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && draft.trim() && !saving) onSave()
+                if (event.key === 'Escape') onCancel()
+              }}
+              aria-label="设备名字"
+              className="h-7 w-full max-w-xs rounded-md border border-border bg-background px-2 text-sm outline-none focus:border-border-accent"
+            />
+          ) : (
+            <p className="truncate text-sm font-normal text-foreground">{client.name || '电脑'}</p>
+          )}
           {client.hands && (
             <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
               文件/Shell
@@ -521,7 +579,7 @@ function ClientRow({
         <p className="mt-0.5 truncate text-xs text-muted-foreground">{detail}</p>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
-        {client.online && client.hands && (
+        {!editing && client.online && client.hands && (
           <Link
             to="/files"
             search={{ path: '', client: client.id }}
@@ -531,7 +589,34 @@ function ClientRow({
             文件
           </Link>
         )}
-        {!client.online && (
+        {editing ? (
+          <>
+            <button
+              type="button"
+              className="h-7 rounded-md bg-foreground px-2.5 text-xs font-normal text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+              disabled={saving || !draft.trim()}
+              onClick={onSave}
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              className="h-7 rounded-md border border-border-accent px-2.5 text-xs font-normal text-foreground transition-colors hover:bg-muted"
+              onClick={onCancel}
+            >
+              取消
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="h-7 shrink-0 rounded-md border border-border-accent px-2.5 text-xs font-normal text-foreground transition-colors hover:bg-muted"
+            onClick={onEdit}
+          >
+            改名
+          </button>
+        )}
+        {!editing && !client.online && (
           <button
             type="button"
             className="h-7 shrink-0 rounded-md border border-border-accent px-2.5 text-xs font-normal text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive"

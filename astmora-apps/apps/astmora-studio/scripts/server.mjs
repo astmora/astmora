@@ -567,6 +567,21 @@ CREATE TABLE IF NOT EXISTS workspace_members (
     UNIQUE(workspace_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS studio_members (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'member',
+    relation TEXT NOT NULL DEFAULT 'hubnet',
+    last_device TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(workspace_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_studio_members_ws ON studio_members(workspace_id, last_seen_at DESC);
+
 CREATE TABLE IF NOT EXISTS api_tokens (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
@@ -1254,10 +1269,117 @@ class StudioRepo {
       actorType: "human",
       actorId: "local-dev",
       actorName: "本地开发者",
+      handle: "local-dev",
+      avatarUrl: "",
       workspaceId: workspaceId || this.defaultWorkspaceId(),
       role: "owner",
+      relation: "owner",
+      lastDevice: "local",
+      ssoAuthenticated: false,
+      canWrite: true,
+      canAdmin: true,
       agentRunId: null
     };
+  }
+  _normalizeMemberRole(raw, fallback = "member") {
+    const v = String(raw || "").trim().toLowerCase();
+    if (v === "owner" || v === "admin" || v === "member" || v === "viewer")
+      return v;
+    if (v === "guest")
+      return "viewer";
+    return fallback;
+  }
+  _rowToStudioMember(row) {
+    if (!row)
+      return null;
+    return {
+      id: row.id,
+      workspaceId: row.workspace_id,
+      handle: row.handle,
+      displayName: row.display_name || row.handle,
+      avatarUrl: row.avatar_url || "",
+      role: this._normalizeMemberRole(row.role, "member"),
+      relation: row.relation || "hubnet",
+      lastDevice: row.last_device || "",
+      firstSeenAt: row.first_seen_at,
+      lastSeenAt: row.last_seen_at
+    };
+  }
+  upsertSsoMember(workspaceId, { id, handle, displayName, avatarUrl, relation, defaultRole, lastDevice }) {
+    const wsId = workspaceId || this.defaultWorkspaceId();
+    const now = nowIso();
+    const isHostOwner = relation === "owner" || relation === "self";
+    const normDefault = isHostOwner ? "owner" : this._normalizeMemberRole(defaultRole, "member");
+    const existing = this.db.prepare("SELECT * FROM studio_members WHERE workspace_id = ? AND id = ?").get(wsId, id);
+    if (existing) {
+      const nextRole = isHostOwner ? "owner" : this._normalizeMemberRole(existing.role, normDefault);
+      const nextName = displayName || existing.display_name || handle;
+      const nextAvatar = avatarUrl || existing.avatar_url || "";
+      const nextDev = lastDevice || existing.last_device || "";
+      this.db.prepare(`UPDATE studio_members
+           SET handle = ?, display_name = ?, avatar_url = ?, role = ?, relation = ?, last_device = ?, last_seen_at = ?
+           WHERE workspace_id = ? AND id = ?`).run(handle, nextName, nextAvatar, nextRole, isHostOwner ? "owner" : relation || existing.relation, nextDev, now, wsId, id);
+      return this._rowToStudioMember(this.db.prepare("SELECT * FROM studio_members WHERE workspace_id = ? AND id = ?").get(wsId, id));
+    }
+    this.db.prepare(`INSERT INTO studio_members
+         (id, workspace_id, handle, display_name, avatar_url, role, relation, last_device, first_seen_at, last_seen_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, wsId, handle, displayName || handle, avatarUrl || "", normDefault, isHostOwner ? "owner" : relation || "hubnet", lastDevice || "", now, now);
+    const created = this._rowToStudioMember(this.db.prepare("SELECT * FROM studio_members WHERE workspace_id = ? AND id = ?").get(wsId, id));
+    this.events.emit("change", {
+      type: "studio_change",
+      source: "human",
+      workspaceId: wsId,
+      projectId: "",
+      epicId: null,
+      entityType: "member",
+      entityId: id,
+      action: "joined",
+      summary: `${created.displayName} 通过 Astmora 账号免登加入协作`,
+      timestamp: now
+    });
+    return created;
+  }
+  listMembers(workspaceId) {
+    const wsId = workspaceId || this.defaultWorkspaceId();
+    const rows = this.db.prepare(`SELECT * FROM studio_members
+         WHERE workspace_id = ?
+         ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END, last_seen_at DESC`).all(wsId);
+    return rows.map((r) => this._rowToStudioMember(r));
+  }
+  updateMemberRole(actor, workspaceId, targetUserId, rawRole) {
+    if (!actor?.canAdmin) {
+      throw httpErr(403, "仅空间所有者或管理员可以修改成员角色");
+    }
+    const wsId = workspaceId || this.defaultWorkspaceId();
+    const target = this.db.prepare("SELECT * FROM studio_members WHERE workspace_id = ? AND id = ?").get(wsId, targetUserId);
+    if (!target) {
+      throw httpErr(404, "未找到该协作成员");
+    }
+    if (target.role === "owner" || target.relation === "owner") {
+      throw httpErr(403, "宿主机所有者不可降权或移除");
+    }
+    const nextRole = this._normalizeMemberRole(rawRole, "");
+    if (!["admin", "member", "viewer"].includes(nextRole)) {
+      throw httpErr(400, "无效的角色（仅支持 admin / member / viewer）");
+    }
+    if (target.id === actor.actorId && nextRole !== "admin") {
+      throw httpErr(400, "不能将自己降级为非管理员");
+    }
+    this.db.prepare("UPDATE studio_members SET role = ? WHERE workspace_id = ? AND id = ?").run(nextRole, wsId, targetUserId);
+    const updated = this._rowToStudioMember(this.db.prepare("SELECT * FROM studio_members WHERE workspace_id = ? AND id = ?").get(wsId, targetUserId));
+    this.events.emit("change", {
+      type: "studio_change",
+      source: "human",
+      workspaceId: wsId,
+      projectId: "",
+      epicId: null,
+      entityType: "member",
+      entityId: targetUserId,
+      action: "role_updated",
+      summary: `${actor.actorName} 将 ${updated.displayName} 的角色调整为 ${nextRole}`,
+      timestamp: nowIso()
+    });
+    return updated;
   }
   _ensureDefaultWorkspace() {
     const now = nowIso();
@@ -1799,7 +1921,7 @@ class StudioRepo {
       moduleId: mod.id,
       itemType: "story",
       title: "完成本地插件化安装与跨主机代理",
-      description: "支持从 Astmora 插件市场一键安装，自动托管运行并同步 46 个 MCP 工具。",
+      description: "支持从 Astmora 应用商店一键安装，自动托管运行并提供 41 个 Skill + CLI 协同命令。",
       role: "fullstack",
       priority: "P0",
       status: "in_progress",
@@ -1807,7 +1929,7 @@ class StudioRepo {
       estimateHours: 8,
       linkedBlockIds: ["FEAT-01"],
       linkedScreenIds: ["scr-home"],
-      checklist: ["零编译单文件 Node 后端", "通用反向代理与实时主题同步", "46 个 MCP 工具自动挂载"]
+      checklist: ["零编译单文件 Node 后端", "Astmora 免登 SSO 与实时主题同步", "41 个 Skill + CLI 协同命令"]
     });
     this.upsertIntake(actor, pid, {
       id: "in-001",
@@ -3727,7 +3849,7 @@ import path4 from "node:path";
 // src/mcp.mjs
 var PROJECT_ID_DESC = "Studio 项目 ID 或绑定的 Astmora project_id（省略则取首个活跃项目）";
 var EPIC_ID_DESC = "迭代 Epic ID（省略则取该项目的默认活跃迭代）";
-var MCP_TOOLS = [
+var CLI_METHODS = [
   { name: "studio_list_projects", description: "列出 Astmora Studio 全部项目空间的摘要（含绑定 Astmora ID、迭代数、PRD/屏数/图钉数）。", inputSchema: { type: "object", properties: {} } },
   {
     name: "studio_create_project",
@@ -4269,75 +4391,136 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
     case "studio_undo_agent_run":
       return { ok: true, reverted: repo.undoAgentRun(actor, pid(), args.agent_run_id) };
     default:
-      throw Object.assign(new Error(`Unknown MCP tool: ${name}`), { status: 400 });
+      throw Object.assign(new Error(`未知的 CLI 协同方法: ${name}`), { status: 400 });
   }
 }
-async function handleMcpJsonRpc(repo, actor, req) {
-  const id = req?.id ?? null;
-  const method = String(req?.method || "");
-  if (method === "notifications/initialized" || method.startsWith("notifications/")) {
-    return { status: 202, body: null };
+var READ_ONLY_STUDIO_METHODS = new Set([
+  "rpc.methods",
+  "health",
+  "ping",
+  "studio_list_projects",
+  "studio_get_project",
+  "studio_list_epics",
+  "studio_list_prd_blocks",
+  "studio_audit_prd",
+  "studio_list_screens",
+  "studio_list_stale_items",
+  "studio_export_handoff_markdown",
+  "studio_list_test_cases",
+  "studio_list_bugs",
+  "studio_list_work_items",
+  "studio_list_intake",
+  "studio_list_cycles",
+  "studio_list_modules",
+  "studio_list_test_suites",
+  "studio_search"
+]);
+function isReadOnlyStudioMethod(methodName) {
+  const norm = String(methodName || "").trim();
+  if (READ_ONLY_STUDIO_METHODS.has(norm))
+    return true;
+  if (READ_ONLY_STUDIO_METHODS.has(`studio_${norm}`))
+    return true;
+  return false;
+}
+
+// src/sso.mjs
+import crypto4 from "node:crypto";
+var SSO_MAX_SKEW_SECS = 300;
+function decodeHeaderValue(raw) {
+  const s = String(raw || "").trim();
+  if (!s)
+    return "";
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
   }
-  if (method === "initialize") {
-    return {
-      status: 200,
-      body: {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "astmora-studio", version: "2.0.0" }
-        }
-      }
-    };
+}
+function getHeader(req, name) {
+  const v = req.headers[name.toLowerCase()];
+  if (Array.isArray(v))
+    return String(v[0] || "").trim();
+  return String(v || "").trim();
+}
+function computeSsoSignature(secret, pluginId, ts, userId, handle, role, relation) {
+  const payload = `${ts}
+${pluginId}
+${userId}
+${handle}
+${role}
+${relation}`;
+  return crypto4.createHmac("sha256", secret).update(payload, "utf8").digest("hex");
+}
+function timingSafeHexEqual(a, b) {
+  const sa = String(a || "").trim().toLowerCase();
+  const sb = String(b || "").trim().toLowerCase();
+  if (!sa || sa.length !== sb.length)
+    return false;
+  try {
+    return crypto4.timingSafeEqual(Buffer.from(sa, "utf8"), Buffer.from(sb, "utf8"));
+  } catch {
+    return false;
   }
-  if (method === "ping") {
-    return { status: 200, body: { jsonrpc: "2.0", id, result: {} } };
+}
+function resolveRequestActor(req, repo, workspaceId) {
+  const wsId = workspaceId || repo.defaultWorkspaceId();
+  const ssoSecret = String(process.env.ASTMORA_APP_SSO_SECRET || "").trim();
+  const pluginId = String(process.env.ASTMORA_PLUGIN_ID || "astmora-studio").trim() || "astmora-studio";
+  const userId = getHeader(req, "x-astmora-user-id");
+  const handle = getHeader(req, "x-astmora-user-handle");
+  const displayName = decodeHeaderValue(getHeader(req, "x-astmora-user-name"));
+  const avatarUrl = getHeader(req, "x-astmora-user-avatar");
+  const nodeId = getHeader(req, "x-astmora-node-id");
+  const deviceName = decodeHeaderValue(getHeader(req, "x-astmora-device-name"));
+  const relation = (getHeader(req, "x-astmora-user-relation") || "member").toLowerCase();
+  const headerRole = (getHeader(req, "x-astmora-user-role") || "member").toLowerCase();
+  const tsRaw = getHeader(req, "x-astmora-auth-ts");
+  const sig = getHeader(req, "x-astmora-auth-sig");
+  if (!userId && !handle && !sig) {
+    return repo.localActor(wsId);
   }
-  if (method === "tools/list") {
-    return { status: 200, body: { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } } };
+  if (!userId) {
+    throw httpErr(401, "无效的 Astmora 免登请求（缺少用户标识）");
   }
-  if (method === "tools/call") {
-    const toolName = req?.params?.name;
-    const toolArgs = req?.params?.arguments || {};
-    const agentActor = {
-      ...actor,
-      actorType: "agent",
-      actorId: actor?.actorId || "astmora-agent",
-      actorName: actor?.actorName || "Astmora Agent",
-      agentRunId: toolArgs.agent_run_id || newId("run")
-    };
-    try {
-      const out = await dispatchStudioTool(repo, agentActor, toolName, toolArgs);
-      return {
-        status: 200,
-        body: {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
-            isError: false
-          }
-        }
-      };
-    } catch (e) {
-      return {
-        status: 200,
-        body: {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: `Error: ${e?.message || e}` }],
-            isError: true
-          }
-        }
-      };
+  if (ssoSecret) {
+    const ts = Number.parseInt(tsRaw, 10);
+    if (!Number.isFinite(ts)) {
+      throw httpErr(401, "无效的 Astmora 免登时间戳");
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSec - ts) > SSO_MAX_SKEW_SECS) {
+      throw httpErr(401, "Astmora 免登签名已过期，请刷新页面重试");
+    }
+    const expectedSig = computeSsoSignature(ssoSecret, pluginId, String(ts), userId, handle, headerRole, relation);
+    if (!timingSafeHexEqual(sig, expectedSig)) {
+      throw httpErr(401, "Astmora 免登签名校验失败");
     }
   }
+  const member = repo.upsertSsoMember(wsId, {
+    id: userId,
+    handle: handle || userId,
+    displayName: displayName || handle || userId,
+    avatarUrl,
+    relation,
+    defaultRole: headerRole,
+    lastDevice: deviceName || nodeId.slice(0, 12) || "astmora"
+  });
+  const role = member.role;
   return {
-    status: 200,
-    body: { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } }
+    actorType: "human",
+    actorId: member.id,
+    actorName: member.displayName || member.handle,
+    handle: member.handle,
+    avatarUrl: member.avatarUrl || "",
+    workspaceId: wsId,
+    role,
+    relation: member.relation,
+    lastDevice: member.lastDevice,
+    ssoAuthenticated: true,
+    canWrite: role !== "viewer" && role !== "guest",
+    canAdmin: role === "owner" || role === "admin",
+    agentRunId: null
   };
 }
 
@@ -4469,8 +4652,30 @@ function matchPath(pattern, pathname) {
   }
   return uParts.length === pParts.length ? params : null;
 }
-function createRequestHandler({ repo, staticDir }) {
+function createRequestHandler({ repo, staticDir, pluginDir }) {
   const staticRoot = staticDir && fs3.existsSync(staticDir) ? fs3.realpathSync(staticDir) : null;
+  const skillFileCandidates = [
+    pluginDir ? path4.join(pluginDir, "SKILL.md") : null,
+    staticRoot ? path4.join(path4.dirname(staticRoot), "SKILL.md") : null
+  ].filter(Boolean);
+  const readSkillMarkdown = () => {
+    for (const p of skillFileCandidates) {
+      try {
+        if (fs3.existsSync(p) && fs3.statSync(p).isFile()) {
+          return fs3.readFileSync(p, "utf8");
+        }
+      } catch {}
+    }
+    return [
+      "# 项目管理 Studio (astmora-studio · Skill + CLI)",
+      "",
+      "提供 41 个产研项目管理 CLI 协同命令：",
+      "- 查看全部命令：`astmora app methods astmora-studio` 或 `GET /api/cli/methods`",
+      "- 本机调用：`astmora app call astmora-studio <method> [--json '{...}']`",
+      '- 在线调用：`POST /api/rpc` `{ "method": "<method>", "params": {...} }`'
+    ].join(`
+`);
+  };
   const serveStatic = (req, res, pathname) => {
     if (!staticRoot) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -4521,45 +4726,83 @@ function createRequestHandler({ repo, staticDir }) {
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
     const wsHeader = req.headers["x-studio-workspace"];
-    const actor = repo.localActor(typeof wsHeader === "string" && wsHeader.trim() ? wsHeader.trim() : undefined);
-    const resolvePid = (raw) => repo.resolveProjectId(actor.workspaceId, raw);
+    const wsId = typeof wsHeader === "string" && wsHeader.trim() ? wsHeader.trim() : undefined;
     try {
+      const actor = resolveRequestActor(req, repo, wsId);
+      const resolvePid = (raw) => repo.resolveProjectId(actor.workspaceId, raw);
+      const isMutating = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+      const isRpcPath = pathname === "/api/rpc" || pathname === "/rpc";
+      if (isMutating && !actor.canWrite && pathname !== "/api/v2/notifications/read" && !isRpcPath) {
+        throw httpErr(403, "当前账号为只读访客（viewer），请联系空间管理员升级为协作成员");
+      }
       let m;
       if (method === "GET" && pathname === "/.well-known/astmora-plugin.json") {
         const base = `http://${req.headers.host || "127.0.0.1"}`;
         return sendJson(res, 200, {
           schema_version: 1,
           id: "astmora-studio",
-          name: "Astmora Studio",
-          version: "2.0.0",
+          name: "项目管理 Studio",
+          version: "2.2.1",
           category: "product",
-          description: `AI 时代全流程产研协作工作台（${MCP_TOOLS.length} 个 MCP 工具）`,
+          description: `AI 时代多人协作产研项目管理工作台（Astmora 免登 SSO · Skill + CLI · ${CLI_METHODS.length} 个命令）`,
           icon: "folder-kanban",
           health_url: "/api/health",
-          mcp_url: "/api/mcp",
+          skill_url: "/api/skill",
+          cli_methods_url: "/api/cli/methods",
           rpc_url: "/api/rpc",
           ui_url: `${base}/?embed=1`,
-          auth_type: "none",
-          capabilities: ["ui", "tools", "prompt"]
+          auth_type: "astmora-sso",
+          capabilities: ["ui", "skill", "cli"]
         });
       }
       if (method === "GET" && (pathname === "/api/health" || pathname === "/health")) {
         const projects = repo.listProjectSummaries(actor.workspaceId);
         const totalEpics = projects.reduce((s, p) => s + p.epicCount, 0);
+        const members = repo.listMembers(actor.workspaceId);
         return sendJson(res, 200, {
           ok: true,
           status: "online",
           service: "astmora-studio",
-          version: "2.0.0",
-          mode: "local",
+          version: "2.2.1",
+          mode: actor.ssoAuthenticated ? "collab" : "local",
           dbBackend: "sqlite-node",
           blobBackend: repo.blobs.backendName(),
-          architecture: "plugin-managed-local-v2",
-          summary: `Astmora Studio v2.0 本地模式（${projects.length} 个项目 · ${totalEpics} 个迭代 · ${MCP_TOOLS.length} 个 MCP 工具）`,
+          architecture: "plugin-managed-collab-v2",
+          protocol: "skill+cli",
+          summary: `项目管理 Studio v2.2.1（${projects.length} 个项目 · ${totalEpics} 个迭代 · ${members.length} 位协作者 · ${CLI_METHODS.length} 个 CLI 命令）`,
           project_count: projects.length,
           epic_count: totalEpics,
-          mcp_tool_count: MCP_TOOLS.length,
+          member_count: members.length,
+          cli_method_count: CLI_METHODS.length,
           timestamp: nowIso()
+        });
+      }
+      if (method === "GET" && (pathname === "/api/skill" || pathname === "/SKILL.md")) {
+        const md = readSkillMarkdown();
+        res.writeHead(200, {
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Access-Control-Allow-Origin": "*"
+        });
+        res.end(md);
+        return;
+      }
+      if (method === "GET" && (pathname === "/api/cli/methods" || pathname === "/api/rpc" || pathname === "/rpc")) {
+        return sendJson(res, 200, {
+          ok: true,
+          protocol: "skill-cli-rpc",
+          app_id: "astmora-studio",
+          version: "2.2.1",
+          skill_url: "/api/skill",
+          rpc_url: "/api/rpc",
+          cli_command: "astmora app call astmora-studio <method> [--json '{...}']",
+          method_count: CLI_METHODS.length,
+          methods: CLI_METHODS.map((t) => ({
+            name: t.name,
+            description: t.description,
+            inputSchema: t.inputSchema,
+            readOnly: isReadOnlyStudioMethod(t.name)
+          }))
         });
       }
       if (method === "GET" && pathname === "/api/events") {
@@ -4595,37 +4838,21 @@ data: ${JSON.stringify(ev)}
         });
         return;
       }
-      if (method === "GET" && (pathname === "/api/mcp" || pathname === "/mcp")) {
-        return sendJson(res, 200, {
-          protocol: "mcp-http-jsonrpc",
-          service: "astmora-studio",
-          version: "2.0.0",
-          tool_count: MCP_TOOLS.length,
-          tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description }))
-        });
-      }
-      if (method === "POST" && (pathname === "/api/mcp" || pathname === "/mcp")) {
-        const body = await readJsonBody(req);
-        const out = await handleMcpJsonRpc(repo, actor, body);
-        if (out.status === 202) {
-          res.writeHead(202);
-          res.end();
-          return;
-        }
-        return sendJson(res, out.status, out.body);
-      }
-      if (method === "POST" && (pathname === "/api/rpc" || pathname === "/rpc")) {
+      if (method === "POST" && isRpcPath) {
         const body = await readJsonBody(req);
         const rpcMethod = String(body.method || "").trim();
         const params = body.params || {};
         if (rpcMethod === "health" || rpcMethod === "ping") {
-          return sendJson(res, 200, { ok: true, result: { status: "online", tools: MCP_TOOLS.length } });
+          return sendJson(res, 200, {
+            ok: true,
+            result: { status: "online", protocol: "skill+cli", methods: CLI_METHODS.length }
+          });
         }
-        if (rpcMethod === "rpc.methods" || rpcMethod === "__methods__") {
+        if (rpcMethod === "rpc.methods" || rpcMethod === "methods" || rpcMethod === "list_methods") {
           return sendJson(res, 200, {
             ok: true,
             result: {
-              methods: MCP_TOOLS.map((t) => ({
+              methods: CLI_METHODS.map((t) => ({
                 name: t.name,
                 description: t.description,
                 inputSchema: t.inputSchema
@@ -4634,6 +4861,12 @@ data: ${JSON.stringify(ev)}
           });
         }
         const toolName = rpcMethod.startsWith("studio_") ? rpcMethod : `studio_${rpcMethod}`;
+        if (!isReadOnlyStudioMethod(toolName) && !actor.canWrite) {
+          throw httpErr(403, `当前账号为只读访客，无法执行写操作命令 \`${toolName}\``);
+        }
+        if (toolName === "studio_undo_agent_run" && !actor.canAdmin) {
+          throw httpErr(403, "仅空间管理员可调用 studio_undo_agent_run");
+        }
         const result = await dispatchStudioTool(repo, actor, toolName, params);
         return sendJson(res, 200, { ok: true, result });
       }
@@ -4650,18 +4883,36 @@ data: ${JSON.stringify(ev)}
       }
       if (method === "GET" && pathname === "/api/v2/runtime") {
         return sendJson(res, 200, {
-          mode: "local",
+          mode: actor.ssoAuthenticated ? "collab" : "local",
           dbBackend: "sqlite-node",
           blobBackend: repo.blobs.backendName(),
           defaultWorkspaceId: repo.defaultWorkspaceId(),
-          version: "2.0.0"
+          version: "2.2.1",
+          collabEnabled: true
         });
       }
-      if (method === "GET" && pathname === "/api/v2/auth/me")
-        return sendJson(res, 200, { actor });
+      if (method === "GET" && (pathname === "/api/v2/auth/me" || pathname === "/api/me")) {
+        return sendJson(res, 200, {
+          actor,
+          ssoAuthenticated: Boolean(actor.ssoAuthenticated),
+          canWrite: Boolean(actor.canWrite),
+          canAdmin: Boolean(actor.canAdmin),
+          mode: actor.ssoAuthenticated ? "collab" : "local"
+        });
+      }
+      if (method === "GET" && pathname === "/api/v2/members") {
+        return sendJson(res, 200, { members: repo.listMembers(actor.workspaceId) });
+      }
+      if (method === "PATCH" && (m = matchPath("/api/v2/members/:uid/role", pathname))) {
+        const body = await readJsonBody(req);
+        const member = repo.updateMemberRole(actor, actor.workspaceId, m.uid, body.role);
+        return sendJson(res, 200, { ok: true, member });
+      }
       if (method === "GET" && pathname === "/api/v2/workspaces")
         return sendJson(res, 200, { workspaces: repo.listWorkspaces() });
       if (method === "POST" && pathname === "/api/v2/system/backup") {
+        if (!actor.canAdmin)
+          throw httpErr(403, "仅空间管理员可执行数据库备份");
         return sendJson(res, 200, { ok: true, path: repo.createBackup() });
       }
       if (method === "GET" && pathname === "/api/v2/my-work")
@@ -4702,6 +4953,8 @@ data: ${JSON.stringify(ev)}
           return sendJson(res, 200, repo.saveProject(actor, pid, body.project || body));
         }
         if (method === "DELETE") {
+          if (!actor.canAdmin)
+            throw httpErr(403, "仅空间管理员可删除项目");
           repo.deleteProject(actor, pid);
           return sendJson(res, 200, { projects: repo.listProjectSummaries(actor.workspaceId) });
         }
@@ -4723,6 +4976,8 @@ data: ${JSON.stringify(ev)}
         return sendJson(res, 200, repo.auditEpic(actor, resolvePid(m.pid), m.eid));
       }
       if (method === "POST" && pathname === "/api/v2/projects/import-bundle") {
+        if (!actor.canAdmin)
+          throw httpErr(403, "仅空间管理员可导入项目归档包");
         const raw = await readRawBody(req);
         const project = repo.importProjectBundle(actor, raw);
         return sendJson(res, 200, { ok: true, project });
@@ -4766,6 +5021,8 @@ data: ${JSON.stringify(ev)}
         });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/agent-runs/:runId/undo", pathname))) {
+        if (!actor.canAdmin)
+          throw httpErr(403, "仅空间管理员可撤销 AI Agent 运行记录");
         return sendJson(res, 200, { ok: true, reverted: repo.undoAgentRun(actor, resolvePid(m.pid), m.runId) });
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/trash", pathname))) {
@@ -5102,12 +5359,12 @@ if (shouldSeedDemo) {
     console.log(`[astmora-studio] seeded ${seeded} demo project(s) into ${repo.dbPath}`);
   }
 }
-var handler = createRequestHandler({ repo, staticDir });
+var handler = createRequestHandler({ repo, staticDir, pluginDir });
 var server = http.createServer(handler);
 server.listen(port, host, () => {
   const addr = server.address();
   boundPort = typeof addr === "object" && addr ? addr.port : port;
-  console.log(`[astmora-studio] v2.1.0 (local, zero-dep) listening on http://${host}:${boundPort} | db=${repo.dbPath} | ui=${staticDir || "none"}`);
+  console.log(`[astmora-studio] v2.2.1 (multi-user SSO · Skill+CLI, zero-dep) listening on http://${host}:${boundPort} | db=${repo.dbPath} | ui=${staticDir || "none"}`);
 });
 function shutdown() {
   server.close(() => {

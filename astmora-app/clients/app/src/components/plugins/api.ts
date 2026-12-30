@@ -114,7 +114,7 @@ export type PluginContributes = {
 
 export type PluginRuntimeSnapshot = {
   kind: string
-  state: 'running' | 'starting' | 'stopped' | 'error' | 'on_demand' | string
+  state: 'running' | 'starting' | 'preparing' | 'stopped' | 'error' | 'on_demand' | string
   pid?: number
   port?: number
   base_url?: string
@@ -123,6 +123,27 @@ export type PluginRuntimeSnapshot = {
   error?: string
   restarts?: number
   started_at?: string
+  runtime_source?: 'managed' | 'bundled' | 'system' | 'system_legacy' | 'plugin_local' | string
+  runtime_version?: string
+  status_message?: string
+  progress_percent?: number
+}
+
+export type ManagedRuntimeStatus = {
+  name: string
+  available: boolean
+  state: 'ready' | 'preparing' | 'missing' | 'error' | string
+  source?: string
+  version?: string
+  min_version?: string
+  managed_version?: string
+  path?: string
+  auto_download_enabled: boolean
+  progress_percent?: number
+  downloaded_bytes?: number
+  total_bytes?: number
+  message?: string
+  error?: string
 }
 
 export type PluginManifest = {
@@ -480,6 +501,36 @@ export async function restartPluginRuntime(id: string): Promise<PluginRuntimeSna
   return payload.runtime
 }
 
+export async function fetchPluginRuntimes(): Promise<ManagedRuntimeStatus[]> {
+  const response = await fetch(pluginApiUrl('/api/plugins/runtimes'), {
+    headers: { accept: 'application/json' },
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | { ok?: boolean; runtimes?: ManagedRuntimeStatus[]; error?: string }
+    | null
+  if (!response.ok || !Array.isArray(payload?.runtimes)) {
+    throw new Error(payload?.error || '获取运行时状态失败')
+  }
+  return payload.runtimes
+}
+
+export async function ensurePluginRuntime(name: string): Promise<ManagedRuntimeStatus> {
+  const response = await fetch(
+    pluginApiUrl(`/api/plugins/runtimes/${encodeURIComponent(name)}/ensure`),
+    {
+      method: 'POST',
+      headers: { accept: 'application/json' },
+    },
+  )
+  const payload = (await response.json().catch(() => null)) as
+    | { ok?: boolean; runtime?: ManagedRuntimeStatus; error?: string }
+    | null
+  if (!response.ok || !payload?.runtime) {
+    throw new Error(payload?.error || `准备 ${name} 运行时失败`)
+  }
+  return payload.runtime
+}
+
 export async function updateUnifiedPluginConfig(
   id: string,
   body: { enabled?: boolean; values?: Record<string, unknown> },
@@ -691,6 +742,289 @@ export async function publishMarketPlugin(
     throw new Error(payload?.error || '发布到市场源失败')
   }
   return payload.published
+}
+
+export type AppPublishScope = 'personal' | 'hubnet'
+export type AppAccessMode = 'open' | 'passcode' | 'allowlist'
+
+export type AppPublishEntryView = {
+  plugin_id: string
+  plugin_name: string
+  publishable: boolean
+  publish_blocked_reason?: string | null
+  enabled: boolean
+  subdomain: string
+  scope: AppPublishScope
+  access_mode: AppAccessMode
+  has_passcode: boolean
+  allowed_accounts: string[]
+  default_role: string
+  hubnet_url?: string | null
+  personal_url?: string | null
+  updated_at: string
+}
+
+export type AppGatewayBriefView = {
+  running: boolean
+  listen_addr?: string | null
+  port?: number | null
+  last_error?: string | null
+  tun_running: boolean
+  self_mesh_ip?: string | null
+  self_mesh_domain?: string | null
+  hubnet_enabled: boolean
+  hubnet_domain_suffix: string
+  hubnet_allow_inbound: boolean
+}
+
+export type HubMarketAppView = {
+  id: string
+  plugin_id: string
+  owner_account_id: string
+  owner_handle: string
+  owner_display_name?: string | null
+  owner_avatar_url?: string | null
+  host_node_id: string
+  host_device_name: string
+  host_mesh_domain?: string | null
+  host_mesh_ip?: string | null
+  host_online: boolean
+  host_hubnet_allow_inbound: boolean
+  subdomain: string
+  port: number
+  access_url?: string | null
+  name: string
+  description: string
+  category: string
+  icon: string
+  tags: string[]
+  access_mode: string
+  default_role: string
+  review_account?: string | null
+  review_instructions?: string | null
+  review_status: 'pending' | 'approved' | 'rejected' | 'suspended' | string
+  review_note?: string | null
+  reviewed_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type HubStorePackagePermissions = {
+  network_domains: string[]
+  filesystem_write: boolean
+  exec_scripts: boolean
+  credential_kinds: string[]
+  bridge_scopes: string[]
+}
+
+export type HubStorePackageView = {
+  id: string
+  app_id: string
+  version: string
+  owner_account_id: string
+  owner_handle: string
+  owner_display_name?: string | null
+  host_node_id?: string | null
+  name: string
+  description: string
+  category: string
+  icon: string
+  tags: string[]
+  runtime_kind: string
+  has_native_ui: boolean
+  permissions: HubStorePackagePermissions
+  min_core_version?: string | null
+  package_sha256: string
+  package_size_bytes: number
+  changelog: string
+  review_status: 'pending' | 'approved' | 'rejected' | 'suspended' | string
+  review_note?: string | null
+  reviewed_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type HubMarketAppsResponse = {
+  apps: HubMarketAppView[]
+  hubnet: {
+    enabled: boolean
+    domain_suffix: string
+    allow_self_claim_domain: boolean
+  }
+  mesh_ready: boolean
+  tun_running: boolean
+  self_node_id?: string | null
+  self_account_id?: string | null
+}
+
+export type PluginPublishDetailResponse = {
+  entry: AppPublishEntryView
+  market_listing?: HubMarketAppView | null
+  package_listings?: HubStorePackageView[]
+  gateway: AppGatewayBriefView
+}
+
+export type UpsertAppPublishInput = {
+  enabled: boolean
+  subdomain: string
+  scope: AppPublishScope
+  access_mode: AppAccessMode
+  passcode?: string
+  allowed_accounts: string[]
+  default_role: string
+}
+
+export type SubmitPluginMarketInput = {
+  subdomain?: string
+  name?: string
+  description?: string
+  category?: string
+  tags?: string[]
+  review_account?: string
+  review_instructions?: string
+  auto_enable_inbound?: boolean
+  auto_claim_domain?: boolean
+}
+
+export async function fetchPluginPublish(id: string): Promise<PluginPublishDetailResponse> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/publish`), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | (PluginPublishDetailResponse & { error?: string; message?: string })
+    | null
+  if (!response.ok || !payload?.entry) {
+    throw new Error(payload?.message || payload?.error || '读取应用发布配置失败')
+  }
+  return {
+    entry: payload.entry,
+    market_listing: payload.market_listing ?? null,
+    package_listings: payload.package_listings ?? [],
+    gateway: payload.gateway,
+  }
+}
+
+export async function savePluginPublish(
+  id: string,
+  input: UpsertAppPublishInput,
+): Promise<PluginPublishDetailResponse> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/publish`), {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify(input),
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | (PluginPublishDetailResponse & { error?: string; message?: string })
+    | null
+  if (!response.ok || !payload?.entry) {
+    throw new Error(payload?.message || payload?.error || '保存应用私网发布配置失败')
+  }
+  return {
+    entry: payload.entry,
+    market_listing: payload.market_listing ?? null,
+    gateway: payload.gateway,
+  }
+}
+
+export async function fetchHubMarketApps(): Promise<HubMarketAppsResponse> {
+  const response = await fetch(apiUrl('/api/plugins/hub-market'), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | (HubMarketAppsResponse & { error?: string; message?: string })
+    | null
+  if (!response.ok || !payload) {
+    throw new Error(payload?.message || payload?.error || '读取 Hub 组网应用市场失败')
+  }
+  return payload
+}
+
+export async function submitPluginToHubMarket(
+  id: string,
+  input: SubmitPluginMarketInput,
+): Promise<PluginPublishDetailResponse> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/publish/market`), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify(input),
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | (PluginPublishDetailResponse & { error?: string; message?: string })
+    | null
+  if (!response.ok || !payload?.market_listing) {
+    throw new Error(payload?.message || payload?.error || '提交在线应用审核失败')
+  }
+  return {
+    entry: payload.entry,
+    market_listing: payload.market_listing,
+    gateway: payload.gateway,
+  }
+}
+
+export async function withdrawPluginFromHubMarket(id: string): Promise<void> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/publish/market`), {
+    method: 'DELETE',
+    headers: { accept: 'application/json' },
+  })
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as
+      | { error?: string; message?: string }
+      | null
+    throw new Error(payload?.message || payload?.error || '撤回在线应用申请失败')
+  }
+}
+
+export async function uploadPluginPackageToHub(
+  id: string,
+  changelog = '',
+): Promise<{ package: HubStorePackageView; package_listings: HubStorePackageView[] }> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/publish/package`), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({ changelog }),
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | {
+        package?: HubStorePackageView
+        package_listings?: HubStorePackageView[]
+        error?: string
+        message?: string
+      }
+    | null
+  if (!response.ok || !payload?.package) {
+    throw new Error(payload?.message || payload?.error || '上传应用包到 Hub 审核失败')
+  }
+  return {
+    package: payload.package,
+    package_listings: payload.package_listings ?? [payload.package],
+  }
+}
+
+export async function withdrawPluginPackageFromHub(id: string, pkgId: string): Promise<void> {
+  const response = await fetch(
+    apiUrl(`/api/plugins/${encodeURIComponent(id)}/publish/package/${encodeURIComponent(pkgId)}`),
+    {
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+    },
+  )
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as
+      | { error?: string; message?: string }
+      | null
+    throw new Error(payload?.message || payload?.error || '撤回应用包提交失败')
+  }
 }
 
 /** 同步按钮与空态指引共用的可见文案（保持完全一致）。 */

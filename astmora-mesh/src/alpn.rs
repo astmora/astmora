@@ -35,6 +35,10 @@ pub struct PeerAuthInfo {
     /// True when an external group member (without a direct Mesh peer grant) dialed
     /// `/astmora/group-voice/1` and must be verified against active group membership on handshake.
     pub is_group_voice_pending: bool,
+    /// True when a cross-account HubNet peer (not in Personal Mesh / MeshGroup) dialed
+    /// `/astmora/tun/1` and must be verified fail-closed by `MeshTunRouter` against HubNet policy
+    /// and official `mesh_ip` anti-spoofing. Never grants Workbench, Control, Forward, or Xfer.
+    pub is_hubnet_pending: bool,
     pub scopes: Vec<String>,
 }
 
@@ -75,6 +79,9 @@ impl PeerAuthInfo {
         }
         if self.is_group_voice_pending {
             return alpn == ALPN_GROUP_VOICE;
+        }
+        if self.is_hubnet_pending {
+            return alpn == ALPN_TUN;
         }
         if self.is_trusted_mesh() {
             return matches!(
@@ -157,6 +164,7 @@ impl MeshAuthorizer {
                 is_same_mesh_group: false,
                 is_control_ticket_pending: false,
                 is_group_voice_pending: false,
+                is_hubnet_pending: false,
                 scopes: scopes.to_vec(),
             });
     }
@@ -180,6 +188,7 @@ impl MeshAuthorizer {
                 is_same_mesh_group: is_mesh_grp,
                 is_control_ticket_pending: false,
                 is_group_voice_pending: false,
+                is_hubnet_pending: false,
                 scopes: node.scopes,
             };
             next_outbound.insert(node.node_id.clone(), entry.clone());
@@ -283,6 +292,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![SCOPE_XFER.into(), SCOPE_GROUP.into()],
         };
         assert!(group_peer.allows_alpn(ALPN_PING));
@@ -303,6 +313,7 @@ mod tests {
             is_same_mesh_group: true,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         assert!(mesh_peer.is_trusted_mesh());
@@ -323,6 +334,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: true,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         assert!(!ticket_peer.is_trusted_mesh());
@@ -344,6 +356,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![SCOPE_COMPUTE.into()],
         };
         assert!(compute_peer.allows_alpn(ALPN_PING));
@@ -362,6 +375,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         assert!(self_peer.allows_alpn(ALPN_CONTROL));
@@ -375,6 +389,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![SCOPE_XFER.into(), SCOPE_GROUP.into()],
         };
         assert!(group_peer.allows_alpn(ALPN_CONTROL));
@@ -389,6 +404,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![SCOPE_CONTROL.into()],
         };
         assert!(control_peer.allows_alpn(ALPN_CONTROL));
@@ -402,6 +418,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![SCOPE_WORKBENCH.into()],
         };
         assert!(wb_peer.allows_alpn(ALPN_CONTROL));
@@ -414,6 +431,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![SCOPE_COMPUTE.into()],
         };
         assert!(!compute_only.allows_alpn(ALPN_CONTROL));
@@ -429,6 +447,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         assert!(same_account.allows_alpn(ALPN_FWD));
@@ -441,6 +460,7 @@ mod tests {
             is_same_mesh_group: true,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         assert!(same_group.allows_alpn(ALPN_FWD));
@@ -453,6 +473,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![
                 SCOPE_WORKBENCH.into(),
                 SCOPE_XFER.into(),
@@ -476,6 +497,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: true,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         assert!(!ticket_peer.allows_alpn(ALPN_FWD));
@@ -491,12 +513,37 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: true,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         assert!(pending_peer.allows_alpn(ALPN_GROUP_VOICE));
         assert!(!pending_peer.allows_alpn(ALPN_CONTROL));
         assert!(!pending_peer.allows_alpn(ALPN_WORKBENCH));
         assert!(!pending_peer.allows_alpn(ALPN_FWD));
+    }
+
+    #[test]
+    fn hubnet_pending_peer_only_allows_tun_alpn() {
+        let hubnet_peer = PeerAuthInfo {
+            remote_node_id: "hubnet_peer".into(),
+            account_id: String::new(),
+            is_same_account: false,
+            is_same_mesh_group: false,
+            is_control_ticket_pending: false,
+            is_group_voice_pending: false,
+            is_hubnet_pending: true,
+            scopes: vec![],
+        };
+        assert!(!hubnet_peer.is_trusted_mesh());
+        assert!(!hubnet_peer.is_zero_auth_control());
+        assert!(hubnet_peer.allows_alpn(ALPN_TUN));
+        assert!(!hubnet_peer.allows_alpn(ALPN_WORKBENCH));
+        assert!(!hubnet_peer.allows_alpn(ALPN_CONTROL));
+        assert!(!hubnet_peer.allows_alpn(ALPN_FWD));
+        assert!(!hubnet_peer.allows_alpn(ALPN_XFER));
+        assert!(!hubnet_peer.allows_alpn(ALPN_GROUP));
+        assert!(!hubnet_peer.allows_alpn(ALPN_GROUP_VOICE));
+        assert!(!hubnet_peer.allows_alpn(ALPN_PING));
     }
 
     fn make_node_summary(
@@ -508,8 +555,12 @@ mod tests {
         NodeSummary {
             node_id: node_id.into(),
             account_id: account_id.into(),
+            account_handle: None,
+            account_display_name: None,
+            account_avatar_url: None,
             name: node_id.into(),
             mesh_ip: None,
+            mesh_domain: None,
             direct_addrs: Vec::new(),
             relay_url: None,
             os: String::new(),
@@ -605,6 +656,7 @@ mod tests {
             is_same_mesh_group: false,
             is_control_ticket_pending: false,
             is_group_voice_pending: false,
+            is_hubnet_pending: false,
             scopes: vec![],
         };
         let mesh_group = PeerAuthInfo {

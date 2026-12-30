@@ -6,7 +6,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
-        Extension, FromRequestParts, Path, Query, Request,
+        Extension, FromRequestParts, Path, Query, Request, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
@@ -900,6 +900,36 @@ pub async fn call_plugin_rpc(
     })))
 }
 
+pub async fn list_plugin_runtimes(
+    Extension(registry): Extension<PluginRegistry>,
+) -> Json<Value> {
+    let runtimes = registry.list_managed_runtimes().await;
+    Json(json!({
+        "ok": true,
+        "runtimes": runtimes,
+    }))
+}
+
+pub async fn ensure_plugin_runtime(
+    State(state): State<AppState>,
+    Extension(registry): Extension<PluginRegistry>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let runtime = registry
+        .ensure_managed_runtime(&name)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let norm = name.trim().to_ascii_lowercase();
+    if matches!(norm.as_str(), "codex" | "codex-cli" | "codex-acp" | "codex_acp") {
+        state.llm.acp().refresh_catalog();
+        state.llm.acp().clear_probe_cooldown();
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "runtime": runtime,
+    })))
+}
+
 pub async fn get_plugin_runtime_status(
     Extension(registry): Extension<PluginRegistry>,
     Path(id): Path<String>,
@@ -1074,6 +1104,14 @@ pub struct PluginMeshForwardBody {
     pub port: u16,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PluginMeshCaptureSinkBody {
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub auto_advertise_exit: Option<bool>,
+}
+
 /// Read-only discovery of Astmora Mesh nodes (including local self node and peers) for plugins
 /// declaring `mesh:read` or `network_domains`.
 pub async fn list_plugin_mesh_nodes(
@@ -1202,6 +1240,131 @@ pub async fn open_plugin_runtime_mesh_forward(
         "remote_host": body.host.trim(),
         "remote_port": body.port,
     })))
+}
+
+fn extract_runtime_host_token(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-astmora-plugin-host-token")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        })
+        .unwrap_or("")
+}
+
+async fn build_capture_sink_snapshot(mesh: &MeshManager) -> Value {
+    let status = mesh.status_view().await;
+    let net_status = mesh.network_status().await;
+    let self_id = status.node_id.clone();
+    let mut peers: Vec<Value> = Vec::new();
+    for p in &net_status.available_exit_nodes {
+        if p.node_id == self_id {
+            continue;
+        }
+        peers.push(json!({
+            "node_id": p.node_id,
+            "name": p.name,
+            "mesh_ip": p.mesh_ip,
+            "mesh_domain": p.mesh_domain,
+            "os": p.os,
+            "arch": p.arch,
+            "online": p.online,
+            "advertise_exit": p.advertise_exit,
+            "allow_jump_lan": p.allow_jump_lan,
+        }));
+    }
+    json!({
+        "ok": true,
+        "mesh_ready": status.status == "ready",
+        "self_node_id": self_id,
+        "device_name": status.device_name,
+        "mesh_ip": status.mesh_ip,
+        "mesh_domain": status.mesh_domain,
+        "advertise_exit": net_status.config.advertise_exit,
+        "capture_proxy_port": mesh.capture_proxy_port(),
+        "exit_proxy_active": net_status.proxy_active,
+        "exit_proxy_addr": net_status.proxy_addr,
+        "effective_exit_node_id": net_status.effective_exit_node_id,
+        "effective_exit_node_name": net_status.effective_exit_node_name,
+        "peers": peers,
+    })
+}
+
+/// Host-token-authenticated status query for the local Mesh Exit capture-sink hook.
+pub async fn get_plugin_runtime_mesh_capture_sink(
+    Extension(registry): Extension<PluginRegistry>,
+    Extension(mesh): Extension<MeshManager>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = extract_runtime_host_token(&headers);
+    registry
+        .verify_runtime_mesh_capture_sink(&id, token)
+        .await
+        .map_err(|e| {
+            let code = if e.contains("授权令牌") || e.contains("已停用") || e.contains("权限") {
+                StatusCode::FORBIDDEN
+            } else if e.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(code, e)
+        })?;
+    Ok(Json(build_capture_sink_snapshot(&mesh).await))
+}
+
+/// Host-token-authenticated toggle wiring inbound Mesh `ForwardPurpose::Exit` streams into a
+/// managed Workbench packet-capture app (`127.0.0.1:<port>`). Passing `port: null` or `0` unregisters.
+pub async fn set_plugin_runtime_mesh_capture_sink(
+    Extension(registry): Extension<PluginRegistry>,
+    Extension(mesh): Extension<MeshManager>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<PluginMeshCaptureSinkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let token = extract_runtime_host_token(&headers);
+    registry
+        .verify_runtime_mesh_capture_sink(&id, token)
+        .await
+        .map_err(|e| {
+            let code = if e.contains("授权令牌") || e.contains("已停用") || e.contains("权限") {
+                StatusCode::FORBIDDEN
+            } else if e.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(code, e)
+        })?;
+
+    let target_port = body.port.filter(|&p| p > 0);
+    if let Some(p) = target_port {
+        if p < 1024 || matches!(p, 3000 | 8000 | 18765) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("抓包代理端口 {p} 非法或与受保护系统端口冲突（需 >= 1024）"),
+            ));
+        }
+    }
+
+    mesh.set_capture_proxy_port(target_port);
+
+    if let Some(want_adv) = body.auto_advertise_exit {
+        let current = mesh.network_status().await.config.advertise_exit;
+        if current != want_adv {
+            let patch = crate::mesh_network::ExitNetworkPatch {
+                advertise_exit: Some(want_adv),
+                ..Default::default()
+            };
+            let _ = mesh.update_exit_network(patch).await;
+        }
+    }
+
+    Ok(Json(build_capture_sink_snapshot(&mesh).await))
 }
 
 pub async fn proxy_plugin_net_fetch(
@@ -1412,6 +1575,14 @@ async fn proxy_plugin_app_inner(
         ApiError::new(code, e)
     })?;
 
+    let mesh_opt = req.extensions().get::<crate::mesh::MeshManager>().cloned();
+    let sso_headers: Vec<(&'static str, String)> = if let Some(mesh) = mesh_opt {
+        let identity = mesh.self_sso_identity().await;
+        crate::plugins::build_signed_sso_headers(registry.sso_secret(), &id, &identity)
+    } else {
+        Vec::new()
+    };
+
     let (mut parts, body) = req.into_parts();
     let is_ws_upgrade = parts
         .headers
@@ -1484,7 +1655,7 @@ async fn proxy_plugin_app_inner(
     for (k, v) in in_headers.iter() {
         let lower = k.as_str().to_ascii_lowercase();
         if is_hop_by_hop_header(&lower)
-            || lower == "x-astmora-device-token"
+            || lower.starts_with("x-astmora-")
             || lower == "accept-encoding"
         {
             continue;
@@ -1500,6 +1671,9 @@ async fn proxy_plugin_app_inner(
         if let Ok(val) = v.to_str() {
             builder = builder.header(k.as_str(), val);
         }
+    }
+    for (k, v) in &sso_headers {
+        builder = builder.header(*k, v.as_str());
     }
     builder = builder.header("x-forwarded-prefix", &prefix);
     if !body_bytes.is_empty() {
@@ -1611,6 +1785,298 @@ pub async fn proxy_plugin_app(
     req: Request,
 ) -> Result<Response, ApiError> {
     proxy_plugin_app_inner(registry, id, Some(rest), req).await
+}
+
+// --- Private App Publishing Gateway (HubNet / Personal Wildcard Domains + Zero-Login SSO) ---
+
+pub async fn get_app_gateway_status(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    req: Request,
+) -> Result<Json<crate::plugins::AppGatewayStatusView>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话查看私网应用发布状态",
+        ));
+    }
+    Ok(Json(gateway.status_view().await))
+}
+
+pub async fn get_plugin_publish(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话查看应用私网发布配置",
+        ));
+    }
+    let entry = gateway.get_plugin_publish_view(&id).await.map_err(|e| {
+        let code = if e.contains("未找到") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        ApiError::new(code, e)
+    })?;
+    let gateway_status = gateway.status_view().await;
+    let market_listing = gateway.find_own_hub_market_listing(&id).await;
+    let package_listings = gateway.list_own_hub_store_packages(&id).await;
+    Ok(Json(json!({
+        "entry": entry,
+        "market_listing": market_listing,
+        "package_listings": package_listings,
+        "gateway": {
+            "running": gateway_status.running,
+            "listen_addr": gateway_status.listen_addr,
+            "port": gateway_status.port,
+            "last_error": gateway_status.last_error,
+            "tun_running": gateway_status.tun_running,
+            "self_mesh_ip": gateway_status.self_mesh_ip,
+            "self_mesh_domain": gateway_status.self_mesh_domain,
+            "hubnet_enabled": gateway_status.hubnet_enabled,
+            "hubnet_domain_suffix": gateway_status.hubnet_domain_suffix,
+            "hubnet_allow_inbound": gateway_status.hubnet_allow_inbound,
+        }
+    })))
+}
+
+pub async fn put_plugin_publish(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话修改应用私网发布配置",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let payload: crate::plugins::UpsertAppPublishRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效 JSON 参数: {e}")))?;
+    let entry = gateway
+        .upsert_publish_route(&id, payload)
+        .await
+        .map_err(|e| {
+            let code = if e.contains("占用") {
+                StatusCode::CONFLICT
+            } else if e.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else if e.contains("禁止") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(code, e)
+        })?;
+    let gateway_status = gateway.status_view().await;
+    Ok(Json(json!({
+        "ok": true,
+        "entry": entry,
+        "gateway": {
+            "running": gateway_status.running,
+            "listen_addr": gateway_status.listen_addr,
+            "port": gateway_status.port,
+            "last_error": gateway_status.last_error,
+            "tun_running": gateway_status.tun_running,
+            "self_mesh_ip": gateway_status.self_mesh_ip,
+            "self_mesh_domain": gateway_status.self_mesh_domain,
+            "hubnet_enabled": gateway_status.hubnet_enabled,
+            "hubnet_domain_suffix": gateway_status.hubnet_domain_suffix,
+            "hubnet_allow_inbound": gateway_status.hubnet_allow_inbound,
+        }
+    })))
+}
+
+pub async fn delete_plugin_publish(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话取消应用私网发布",
+        ));
+    }
+    gateway
+        .delete_publish_route(&id)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn list_hub_market_apps(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Extension(mesh): Extension<crate::mesh::MeshManager>,
+) -> Result<Json<Value>, ApiError> {
+    let mesh_status = mesh.status_view().await;
+    if mesh_status.status != "ready" {
+        return Ok(Json(json!({
+            "apps": [],
+            "hubnet": mesh_status.hubnet,
+            "mesh_ready": false,
+            "tun_running": mesh_status.tun.running,
+            "self_node_id": mesh_status.node_id,
+            "self_account_id": mesh_status.account_id,
+        })));
+    }
+    let resp = gateway
+        .list_hub_market_apps(true)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({
+        "apps": resp.apps,
+        "hubnet": resp.hubnet,
+        "mesh_ready": true,
+        "tun_running": mesh_status.tun.running,
+        "self_node_id": mesh_status.node_id,
+        "self_account_id": mesh_status.account_id,
+    })))
+}
+
+pub async fn submit_plugin_hub_market(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话申请上架到 Hub 组网市场",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let payload: crate::plugins::SubmitPluginMarketRequest = if bytes.is_empty() {
+        serde_json::from_str("{}").unwrap()
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效 JSON 参数: {e}")))?
+    };
+    let listing = gateway
+        .submit_plugin_to_hub_market(&id, payload)
+        .await
+        .map_err(|e| {
+            let code = if e.contains("封禁") || e.contains("禁止") {
+                StatusCode::FORBIDDEN
+            } else if e.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(code, e)
+        })?;
+    let entry = gateway.get_plugin_publish_view(&id).await.ok();
+    let gateway_status = gateway.status_view().await;
+    Ok(Json(json!({
+        "ok": true,
+        "market_listing": listing,
+        "entry": entry,
+        "gateway": {
+            "running": gateway_status.running,
+            "listen_addr": gateway_status.listen_addr,
+            "port": gateway_status.port,
+            "last_error": gateway_status.last_error,
+            "tun_running": gateway_status.tun_running,
+            "self_mesh_ip": gateway_status.self_mesh_ip,
+            "self_mesh_domain": gateway_status.self_mesh_domain,
+            "hubnet_enabled": gateway_status.hubnet_enabled,
+            "hubnet_domain_suffix": gateway_status.hubnet_domain_suffix,
+            "hubnet_allow_inbound": gateway_status.hubnet_allow_inbound,
+        }
+    })))
+}
+
+pub async fn withdraw_plugin_hub_market(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话撤回在线应用上架申请",
+        ));
+    }
+    gateway
+        .withdraw_plugin_from_hub_market(&id)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct UploadPluginPackageBody {
+    #[serde(default)]
+    pub changelog: String,
+}
+
+pub async fn upload_plugin_hub_package(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话打包上传应用到 Hub 应用商店",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let payload: UploadPluginPackageBody = if bytes.is_empty() {
+        UploadPluginPackageBody::default()
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效 JSON 参数: {e}")))?
+    };
+    let pkg = gateway
+        .upload_plugin_package_to_hub(&id, &payload.changelog)
+        .await
+        .map_err(|e| {
+            let code = if e.contains("已被其他开发者") || e.contains("封禁") {
+                StatusCode::FORBIDDEN
+            } else if e.contains("已审核上架不可覆盖") {
+                StatusCode::CONFLICT
+            } else if e.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(code, e)
+        })?;
+    let package_listings = gateway.list_own_hub_store_packages(&id).await;
+    Ok(Json(json!({
+        "ok": true,
+        "package": pkg,
+        "package_listings": package_listings,
+    })))
+}
+
+pub async fn withdraw_plugin_hub_package(
+    Extension(gateway): Extension<crate::plugins::AppGatewayManager>,
+    Path((_id, pkg_id)): Path<(String, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或可信会话撤回应用包提交",
+        ));
+    }
+    gateway
+        .withdraw_plugin_package_from_hub(&pkg_id)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "ok": true, "id": pkg_id })))
 }
 
 // --- P2P Local-First Plugin Pack & Bidirectional Data Sync Routes ---

@@ -125,6 +125,9 @@ export type AstmoraNativePluginSdk = {
   rpc: {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>
   }
+  ws: {
+    connect(subPath: string): WebSocket
+  }
   hostFetch(path: string, init?: RequestInit): Promise<Response>
   net: {
     fetch(options: NativePluginNetFetchOptions): Promise<NativePluginNetFetchResponse>
@@ -184,6 +187,7 @@ export type AstmoraNativePluginSdk = {
   ui: {
     toast(message: string, tone?: 'info' | 'success' | 'warning' | 'error'): void
     navigate(to: string): void
+    openExternal(url: string): Promise<void>
     openPanel(panelId: string): void
     setPageContext(ctx: { subtitle?: string; details?: Record<string, string> } | null): void
     setStatusBar(

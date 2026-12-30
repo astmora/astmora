@@ -1,0 +1,13 @@
+schema_version: 1
+skill_id: news-studio
+version: 3.5.0
+origin: native
+base_sha256: sha256:4bfaeb59ecb1b895a89cf22efc209c6424937bd066868058c5b79b9415dc7bb0
+audit:
+  status: passed
+  auditor: intelligence-hub
+  audited_at: '2026-12-30T00:00:00Z'
+  static_scan_version: '1.0'
+  risk_level: low
+  findings_count: 0
+stale_trained_policy: fallback_generic

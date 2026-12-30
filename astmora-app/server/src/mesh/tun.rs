@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) enum ActiveTunHandle {
-    MeshOnly(MeshTunHandle),
+    MeshOnly(Arc<MeshTunHandle>),
     ExitStack {
         stack: ExitStackHandle,
         #[cfg(target_os = "linux")]
@@ -52,6 +52,20 @@ impl ActiveTunHandle {
         match self {
             Self::MeshOnly(h) => h.update_peers(peers).await,
             Self::ExitStack { stack, .. } => stack.update_peers(peers).await,
+        }
+    }
+
+    pub(super) fn tun_handle(&self) -> &Arc<MeshTunHandle> {
+        match self {
+            Self::MeshOnly(h) => h,
+            Self::ExitStack { stack, .. } => stack.tun_handle(),
+        }
+    }
+
+    pub(super) async fn set_hubnet_policy(&self, enabled: bool, allow_inbound: bool) {
+        match self {
+            Self::MeshOnly(h) => h.set_hubnet_policy(enabled, allow_inbound).await,
+            Self::ExitStack { stack, .. } => stack.set_hubnet_policy(enabled, allow_inbound).await,
         }
     }
 
@@ -632,8 +646,17 @@ impl MeshManager {
             };
             handle.update_peers(&peers).await;
             self.inner.lock().await.tun_exit_last_error = None;
-            ActiveTunHandle::MeshOnly(handle)
+            ActiveTunHandle::MeshOnly(Arc::new(handle))
         };
+
+        let hubnet_cfg = self.network.hubnet_config();
+        let hubnet_inbound = self.network.hubnet_allow_inbound();
+        active_handle
+            .set_hubnet_policy(hubnet_cfg.enabled, hubnet_inbound)
+            .await;
+        self.network
+            .dns_resolver()
+            .set_tun_handle(Some(Arc::downgrade(active_handle.tun_handle())));
 
         // Re-check persisted intent and connection state right before installing the handle:
         // if the user disabled TUN or logged out while TUN open/Netlink was in flight, tear it

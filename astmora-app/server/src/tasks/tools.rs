@@ -97,8 +97,7 @@ impl ToolProvider for TaskToolProvider {
     fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
         if name == "work_task" {
             Some(
-                HubToolScope::MAIN_DECISION
-                    | HubToolScope::OPS_BRAIN
+                HubToolScope::OPS_BRAIN
                     | HubToolScope::FORK_RESEARCH
                     | HubToolScope::FORK_ACTION
                     | HubToolScope::FORK_FORGE
@@ -139,12 +138,12 @@ impl ToolProvider for TaskToolProvider {
 
         let out = match action.as_str() {
             "create" => {
-                let Some(title) = req_str(arguments, "title") else {
-                    return Some(ToolExecutionOutput::err("work_task(create) requires `title`"));
+                let Some(title) = resolve_task_title(arguments, &["title", "name", "summary", "goal"]) else {
+                    return Some(ToolExecutionOutput::err("work_task(create) requires `title` (or `goal`)"));
                 };
                 let steps = parse_steps_arg(arguments);
                 let input = CreateWorkTaskInput {
-                    title: title.to_owned(),
+                    title,
                     goal: req_str(arguments, "goal").map(ToOwned::to_owned),
                     acceptance_criteria: req_str(arguments, "acceptance_criteria")
                         .map(ToOwned::to_owned),
@@ -315,13 +314,13 @@ impl ToolProvider for TaskToolProvider {
                         "work_task(spawn_subtask) requires `parent_task_id`",
                     ));
                 };
-                let Some(title) = req_str(arguments, "title") else {
+                let Some(title) = resolve_task_title(arguments, &["title", "name", "summary", "goal"]) else {
                     return Some(ToolExecutionOutput::err(
-                        "work_task(spawn_subtask) requires `title`",
+                        "work_task(spawn_subtask) requires `title` (or `goal`)",
                     ));
                 };
                 let input = CreateWorkTaskInput {
-                    title: title.to_owned(),
+                    title,
                     goal: req_str(arguments, "goal").map(ToOwned::to_owned),
                     kind: req_str(arguments, "kind").map(ToOwned::to_owned),
                     source: Some("chat".to_owned()),
@@ -356,9 +355,9 @@ impl ToolProvider for TaskToolProvider {
                         "work_task(add_retrospective) requires `task_id`",
                     ));
                 };
-                let Some(title) = req_str(arguments, "title") else {
+                let Some(title) = resolve_task_title(arguments, &["title", "summary", "detail"]) else {
                     return Some(ToolExecutionOutput::err(
-                        "work_task(add_retrospective) requires `title`",
+                        "work_task(add_retrospective) requires `title` (or `detail`)",
                     ));
                 };
                 let input = AddRetrospectiveInput {
@@ -367,7 +366,7 @@ impl ToolProvider for TaskToolProvider {
                         .or_else(|| req_str(arguments, "kind"))
                         .map(ToOwned::to_owned),
                     severity: req_str(arguments, "severity").map(ToOwned::to_owned),
-                    title: title.to_owned(),
+                    title,
                     detail: req_str(arguments, "detail").map(ToOwned::to_owned),
                     evidence: arguments.get("evidence").cloned(),
                     auto_captured: false,
@@ -475,46 +474,53 @@ impl ToolProvider for TaskToolProvider {
     }
 }
 
+fn resolve_task_title(args: &Value, keys: &[&str]) -> Option<String> {
+    for &key in keys {
+        if let Some(raw) = req_str(args, key) {
+            let first_line = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(raw);
+            let compact: String = first_line.chars().take(80).collect();
+            if !compact.trim().is_empty() {
+                return Some(compact);
+            }
+        }
+    }
+    None
+}
+
 fn def_work_task() -> ToolDefinition {
     ToolDefinition {
         name: "work_task".into(),
-        description: "统一任务与工单中心工具：将多步业务交付、故障修复或系统改进封装为结构化任务卡（含任务标题、拆解步骤、每步执行对象 current_window/ephemeral_window/delegate_agent、关联子任务、流转链路与问题总结复盘）。单轮简单问答不要建卡；凡需多步推进、开临时窗口/隔离 worktree、委派其他智能体或产出可验收交付物时，先 create 建卡再 dispatch_step 推进。在研发机模式下，智能中枢审阅隔离 worktree 后可调用 merge_to_dev 拍板合入本地开发分支 dev 完成本地闭环（严禁触碰 main 与 git push，main 合并与正式发版由主人拍板）。".into(),
+        description: "统一任务中心：封装多步交付/修复/改进为结构化任务卡（建卡 `create`、拆步 `plan_steps`、派步 `dispatch_step`、子任务、复盘、`merge_to_dev` 本地合入 dev 禁碰 main/push、`discard_worktree`、结案）。单轮简单问答不要建卡。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "create",
-                        "get",
-                        "list",
-                        "plan_steps",
-                        "update_step",
-                        "dispatch_step",
-                        "spawn_subtask",
-                        "add_retrospective",
-                        "merge_to_dev",
-                        "discard_worktree",
-                        "complete",
-                        "cancel"
+                        "create", "get", "list", "plan_steps", "update_step",
+                        "dispatch_step", "spawn_subtask", "add_retrospective",
+                        "merge_to_dev", "discard_worktree", "complete", "cancel"
                     ]
                 },
-                "task_id": { "type": "string", "description": "任务卡 ID（tsk_...）或短号（T-12）" },
-                "parent_task_id": { "type": "string", "description": "关联父任务 ID（用于派生子任务）" },
-                "parent_step_id": { "type": "string", "description": "关联父步骤 ID" },
-                "blocks_parent": { "type": "boolean", "description": "该子任务未完成前是否阻塞父步骤" },
-                "step_id": { "type": "string", "description": "步骤 ID（stp_...）" },
-                "title": { "type": "string", "description": "任务、步骤或复盘条目简短标题" },
-                "goal": { "type": "string", "description": "任务完整目标描述" },
-                "acceptance_criteria": { "type": "string", "description": "明确验收标准" },
+                "task_id": { "type": "string", "description": "任务卡 ID（tsk_.../T-12）" },
+                "parent_task_id": { "type": "string" },
+                "parent_step_id": { "type": "string" },
+                "blocks_parent": { "type": "boolean" },
+                "step_id": { "type": "string" },
+                "title": { "type": "string" },
+                "goal": { "type": "string" },
+                "acceptance_criteria": { "type": "string" },
                 "kind": { "type": "string", "enum": ["delivery", "bugfix", "evolution", "ops"] },
                 "priority": { "type": "string", "enum": ["p0", "p1", "p2", "p3"] },
                 "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
-                "owner_agent_id": { "type": "string", "description": "负责该任务的智能体 ID" },
+                "owner_agent_id": { "type": "string" },
                 "work_dir": { "type": "string" },
                 "steps": {
                     "type": "array",
-                    "description": "拆解的执行步骤列表",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -523,7 +529,7 @@ fn def_work_task() -> ToolDefinition {
                             "executor_kind": { "type": "string", "enum": ["current_window", "ephemeral_window", "delegate_agent"] },
                             "target_agent_id": { "type": "string" },
                             "executor_role": { "type": "string", "enum": ["research", "action", "forge", "general", "brain_ops"] },
-                            "use_worktree": { "type": "boolean", "description": "需要隔离改代码并进入一键 Diff 验收时设 true" },
+                            "use_worktree": { "type": "boolean" },
                             "depends_on": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["title"]
@@ -537,8 +543,8 @@ fn def_work_task() -> ToolDefinition {
                 "status": { "type": "string" },
                 "bound_session_id": { "type": "string" },
                 "bound_worktree_id": { "type": "string" },
-                "worktree_id": { "type": "string", "description": "隔离 worktree ID（用于 merge_to_dev / discard_worktree）" },
-                "rework_note": { "type": "string", "description": "打回重修意见（用于 discard_worktree）" },
+                "worktree_id": { "type": "string" },
+                "rework_note": { "type": "string" },
                 "output_summary": { "type": "string" },
                 "verification_summary": { "type": "string" },
                 "error_message": { "type": "string" },
@@ -555,5 +561,30 @@ fn def_work_task() -> ToolDefinition {
             },
             "required": ["action"]
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_task_title_falls_back_from_title_to_name_summary_and_goal() {
+        assert_eq!(
+            resolve_task_title(&json!({"title": "Fix bug", "goal": "Longer goal"}), &["title", "name", "summary", "goal"]),
+            Some("Fix bug".to_owned())
+        );
+        assert_eq!(
+            resolve_task_title(&json!({"goal": "Add clamp function\nDetails..."}), &["title", "name", "summary", "goal"]),
+            Some("Add clamp function".to_owned())
+        );
+        assert_eq!(
+            resolve_task_title(&json!({"name": "Refactor CLI"}), &["title", "name", "summary", "goal"]),
+            Some("Refactor CLI".to_owned())
+        );
+        assert_eq!(
+            resolve_task_title(&json!({"summary": "  "}), &["title", "name", "summary", "goal"]),
+            None
+        );
     }
 }

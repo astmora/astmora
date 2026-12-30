@@ -104,7 +104,7 @@ impl AcpCatalog {
         let (codex_program, codex_transport, codex_effective_args) = match resolve_codex_acp_bin() {
             Some(acp_bin) => (Some(acp_bin), AcpTransport::AcpStdio, codex_args),
             None => (
-                resolve_env_or_path("ASTMORA_CODEX_BIN", &["codex"]),
+                resolve_codex_cli_bin(),
                 AcpTransport::CodexExecJson,
                 env_args("ASTMORA_ACP_CODEX_ARGS"),
             ),
@@ -683,7 +683,132 @@ fn resolve_env_or_path(env_var: &str, binaries: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn prefer_managed_acp_runtime() -> bool {
+    matches!(
+        std::env::var("ASTMORA_RUNTIME_PREFER_MANAGED")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn parse_simple_semver(raw: &str) -> (u32, u32, u32) {
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn managed_runtime_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for env_key in ["ASTMORA_DATA_DIR", "ASTMORA_NEXT_DATA_DIR"] {
+        if let Some(raw) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(raw);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(raw) = std::env::var_os("ASTMORA_HOME").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(raw).join("data");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if let Some(home) = home_dir() {
+        let dot = home.join(".astmora").join("data");
+        if !dirs.contains(&dot) {
+            dirs.push(dot);
+        }
+        #[cfg(windows)]
+        {
+            let local = home
+                .join("AppData")
+                .join("Local")
+                .join("astmora")
+                .join("data");
+            if !dirs.contains(&local) {
+                dirs.push(local);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(local_app).join("astmora").join("data");
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Resolves the newest `.ready` managed ACP binary installed by Astmora under
+/// `<data_dir>/runtimes/acp/<tool_name>/v*/bin/<binary_name>(.exe)`.
+pub fn resolve_managed_acp_binary_in(
+    data_dir: &Path,
+    tool_name: &str,
+    binary_name: &str,
+) -> Option<PathBuf> {
+    let root = data_dir.join("runtimes").join("acp").join(tool_name);
+    let entries = std::fs::read_dir(&root).ok()?;
+    let mut candidates: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir.join(".ready").is_file() {
+            continue;
+        }
+        if let Some(bin) = find_in_dir(&dir.join("bin"), binary_name)
+            .or_else(|| find_in_dir(&dir, binary_name))
+        {
+            candidates.push((parse_simple_semver(&name), bin));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+fn resolve_managed_acp_binary(tool_name: &str, binary_name: &str) -> Option<PathBuf> {
+    for data_dir in managed_runtime_data_dirs() {
+        if let Some(bin) = resolve_managed_acp_binary_in(&data_dir, tool_name, binary_name) {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+pub fn resolve_codex_cli_bin() -> Option<PathBuf> {
+    if prefer_managed_acp_runtime() {
+        if let Some(bin) = resolve_managed_acp_binary("codex", "codex") {
+            return Some(bin);
+        }
+    }
+    if let Some(path) = resolve_env_or_path("ASTMORA_CODEX_BIN", &["codex"]) {
+        return Some(path);
+    }
+    resolve_managed_acp_binary("codex", "codex")
+}
+
 pub fn resolve_codex_acp_bin() -> Option<PathBuf> {
+    if prefer_managed_acp_runtime() {
+        if let Some(bin) = resolve_managed_acp_binary("codex-acp", "codex-acp") {
+            return Some(bin);
+        }
+    }
     if let Some(path) = resolve_env_or_path("ASTMORA_ACP_CODEX_BIN", &["codex-acp"]) {
         return Some(path);
     }
@@ -692,7 +817,7 @@ pub fn resolve_codex_acp_bin() -> Option<PathBuf> {
             return Some(bin);
         }
     }
-    None
+    resolve_managed_acp_binary("codex-acp", "codex-acp")
 }
 
 fn zed_registry_dirs(agent_name: &str) -> Vec<PathBuf> {
@@ -837,9 +962,9 @@ pub(crate) fn resolve_mcp_stdio_bridge_bin() -> Option<PathBuf> {
 /// Unwrap an npm-generated `.cmd` wrapper (`"%dp0%\...\claude.exe"` or
 /// `"%dp0%\...\codex.js"`) into a direct `(program, prefix_args)` tuple so Windows spawns do not
 /// go through `cmd.exe /C`, avoiding JSON/`&` shell-quoting mangling.
-/// Unwrap an npm-generated `.cmd` wrapper (`"%dp0%\...\claude.exe"` or
-/// `"%dp0%\...\codex.js"`) into a direct `(program, prefix_args)` tuple so Windows spawns do not
-/// go through `cmd.exe /C`, avoiding JSON/`&` shell-quoting mangling.
+/// For `@openai/codex/bin/codex.js`, resolves one step further directly to the vendored native
+/// `codex.exe` when present, eliminating Node.js wrapper startup latency and orphan child leaks
+/// on Windows cancellation.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn unwrap_windows_npm_cmd_shim(
     shim_path: &Path,
@@ -878,6 +1003,9 @@ pub(crate) fn unwrap_windows_npm_cmd_shim(
             return Some((target, Vec::new()));
         }
         if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+            if let Some(native_exe) = unwrap_windows_codex_js_to_native_exe(&target) {
+                return Some((native_exe, Vec::new()));
+            }
             let node_bin = [parent.join("node.exe"), parent.join("node")]
                 .into_iter()
                 .find(|p| p.is_file())
@@ -887,6 +1015,71 @@ pub(crate) fn unwrap_windows_npm_cmd_shim(
                     std_node.is_file().then(|| std_node.to_path_buf())
                 })?;
             return Some((node_bin, vec![target.to_string_lossy().into_owned()]));
+        }
+    }
+    None
+}
+
+/// Resolve `@openai/codex/bin/codex.js` directly to its vendored Windows native `codex.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn unwrap_windows_codex_js_to_native_exe(script_path: &Path) -> Option<PathBuf> {
+    let file_name = script_path.file_name()?.to_str()?;
+    if !file_name.eq_ignore_ascii_case("codex.js") {
+        return None;
+    }
+    let bin_dir = script_path.parent()?;
+    if !bin_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+    {
+        return None;
+    }
+    let pkg_root = bin_dir.parent()?;
+    let candidates: &[(&str, &str)] = if cfg!(target_arch = "aarch64") {
+        &[
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+        ]
+    } else {
+        &[
+            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        ]
+    };
+    for (pkg_leaf, triple) in candidates {
+        // 1. Nested optional dependency: `<pkg_root>/node_modules/@openai/codex-win32-*/vendor/<triple>/bin/codex.exe`
+        let nested = pkg_root
+            .join("node_modules")
+            .join("@openai")
+            .join(pkg_leaf)
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        if nested.is_file() {
+            return Some(nested);
+        }
+        // 2. Hoisted sibling optional dependency: `<pkg_root>/../codex-win32-*/vendor/<triple>/bin/codex.exe`
+        if let Some(scope_dir) = pkg_root.parent() {
+            let hoisted = scope_dir
+                .join(pkg_leaf)
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe");
+            if hoisted.is_file() {
+                return Some(hoisted);
+            }
+        }
+        // 3. Direct bundled vendor directory: `<pkg_root>/vendor/<triple>/bin/codex.exe`
+        let bundled = pkg_root
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        if bundled.is_file() {
+            return Some(bundled);
         }
     }
     None
@@ -1168,5 +1361,79 @@ mod tests {
             |_| true,
         );
         assert_eq!(plan_normal, WindowsServiceEnvBridge::default());
+    }
+
+    #[test]
+    fn unwrap_windows_codex_cmd_shim_resolves_directly_to_native_codex_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let npm_dir = tmp.path();
+        let shim = npm_dir.join("codex.cmd");
+        let codex_js = npm_dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.js");
+        let native_exe = npm_dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("node_modules")
+            .join("@openai")
+            .join("codex-win32-x64")
+            .join("vendor")
+            .join("x86_64-pc-windows-msvc")
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(codex_js.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(native_exe.parent().unwrap()).unwrap();
+        std::fs::write(&codex_js, "// codex launcher").unwrap();
+        std::fs::write(&native_exe, "MZ").unwrap();
+
+        let cmd_content =
+            "@ECHO off\r\n\"%dp0%\\node.exe\" \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        let (exe, prefix) = unwrap_windows_npm_cmd_shim(&shim, cmd_content)
+            .expect("should unwrap codex.cmd directly to native codex.exe");
+        assert_eq!(exe, native_exe);
+        assert!(prefix.is_empty(), "native codex.exe needs no node prefix args");
+
+        // Also supports hoisted `@openai/codex-win32-x64` sibling layout.
+        std::fs::remove_file(&native_exe).unwrap();
+        let hoisted_exe = npm_dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex-win32-x64")
+            .join("vendor")
+            .join("x86_64-pc-windows-msvc")
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(hoisted_exe.parent().unwrap()).unwrap();
+        std::fs::write(&hoisted_exe, "MZ").unwrap();
+        let (exe2, prefix2) = unwrap_windows_npm_cmd_shim(&shim, cmd_content)
+            .expect("should unwrap hoisted native codex.exe");
+        assert_eq!(exe2, hoisted_exe);
+        assert!(prefix2.is_empty());
+    }
+
+    #[test]
+    fn resolve_managed_acp_binary_prefers_highest_ready_semver() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let bin_name = if cfg!(windows) { "codex.exe" } else { "codex" };
+
+        let v1 = data_dir.join("runtimes/acp/codex/v0.170.0");
+        let v2 = data_dir.join("runtimes/acp/codex/v0.180.0");
+        let v3_unready = data_dir.join("runtimes/acp/codex/v0.190.0");
+        for d in [&v1, &v2, &v3_unready] {
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin").join(bin_name), b"bin").unwrap();
+        }
+        std::fs::write(v1.join(".ready"), "0.170.0\n").unwrap();
+        std::fs::write(v2.join(".ready"), "0.180.0\n").unwrap();
+        // v3_unready intentionally lacks `.ready` marker and must be ignored.
+
+        let resolved = resolve_managed_acp_binary_in(data_dir, "codex", "codex")
+            .expect("should resolve v0.180.0");
+        assert_eq!(resolved, v2.join("bin").join(bin_name));
     }
 }

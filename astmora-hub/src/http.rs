@@ -32,6 +32,7 @@ use crate::{
         gateway as gateway_http,
         groups as groups_http,
         mesh_groups::{self as mesh_groups_http, InviteRateLimiter},
+        store_packages as store_packages_http,
     },
     auth::{
         authenticate_device_signature, authenticate_session, constant_time_eq_secret,
@@ -136,6 +137,7 @@ const ALLOWED_SCOPES: &[&str] = &[
 pub struct AppState {
     pub store: Arc<dyn HubStore>,
     pub blobs: Arc<dyn BlobStore>,
+    pub store_packages_dir: std::path::PathBuf,
     pub max_file_bytes: usize,
     pub replay_cache: NonceReplayCache,
     pub bell_hub: EventBellHub,
@@ -145,6 +147,7 @@ pub struct AppState {
     pub oauth: Arc<OAuthService>,
     pub require_email_register: bool,
     pub default_billing: astmora_mesh::proto::BillingPublicInfo,
+    pub default_hubnet: astmora_mesh::proto::HubNetConfig,
     pub default_gateway: crate::store::GatewayBridgeConfig,
     pub gateway_http: reqwest::Client,
     pub gateway: crate::gateway::state::GatewayState,
@@ -283,11 +286,34 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/devices/{node_id}", patch(patch_device))
         .route("/api/v1/devices/{node_id}/ip", patch(set_device_mesh_ip))
+        .route("/api/v1/devices/{node_id}/domain", patch(set_device_mesh_domain))
         .route("/api/v1/devices/compact-ips", post(compact_mesh_ips))
         .route("/api/v1/devices/{node_id}/revoke", post(revoke_device))
         .route("/api/v1/nodes", get(list_nodes))
         .route("/api/v1/nodes/self/addr", put(publish_self_addr))
         .route("/api/v1/nodes/{node_id}/addr", get(resolve_node_addr))
+        .route("/api/v1/hubnet/resolve", get(resolve_hubnet_peer))
+        .route(
+            "/api/v1/hubnet/apps",
+            get(list_hub_market_apps).post(submit_hub_market_app),
+        )
+        .route("/api/v1/hubnet/apps/{id}", delete(withdraw_hub_market_app))
+        .route(
+            "/api/v1/hubnet/packages",
+            get(store_packages_http::list_hub_store_packages)
+                .post(store_packages_http::upload_hub_store_package)
+                .layer(DefaultBodyLimit::max(
+                    store_packages_http::MAX_STORE_PACKAGE_BYTES + 256 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/hubnet/packages/{app_id}/{version}/download",
+            get(store_packages_http::download_hub_store_package),
+        )
+        .route(
+            "/api/v1/hubnet/packages/{id}",
+            delete(store_packages_http::withdraw_hub_store_package),
+        )
         // Device Mesh Groups (Multi-Group Server-Managed Mesh)
         .route(
             "/api/v1/mesh-groups",
@@ -333,8 +359,48 @@ pub fn build_router(state: AppState) -> Router {
             delete(admin_http::admin_delete_device),
         )
         .route(
+            "/api/v1/admin/devices/{node_id}/name",
+            patch(admin_http::admin_rename_device),
+        )
+        .route(
             "/api/v1/admin/devices/{node_id}/ip",
             patch(admin_http::admin_set_device_mesh_ip),
+        )
+        .route(
+            "/api/v1/admin/devices/{node_id}/domain",
+            patch(admin_http::admin_set_device_mesh_domain),
+        )
+        .route(
+            "/api/v1/admin/hubnet",
+            get(admin_http::admin_get_hubnet_config).put(admin_http::admin_update_hubnet_config),
+        )
+        .route(
+            "/api/v1/admin/market-apps",
+            get(admin_http::admin_list_market_apps),
+        )
+        .route(
+            "/api/v1/admin/market-apps/{id}/review",
+            patch(admin_http::admin_review_market_app),
+        )
+        .route(
+            "/api/v1/admin/market-apps/{id}",
+            delete(admin_http::admin_delete_market_app),
+        )
+        .route(
+            "/api/v1/admin/store-packages",
+            get(store_packages_http::admin_list_store_packages),
+        )
+        .route(
+            "/api/v1/admin/store-packages/{id}/review",
+            patch(store_packages_http::admin_review_store_package),
+        )
+        .route(
+            "/api/v1/admin/store-packages/{id}/download",
+            get(store_packages_http::admin_download_store_package),
+        )
+        .route(
+            "/api/v1/admin/store-packages/{id}",
+            delete(store_packages_http::admin_delete_store_package),
         )
         .route(
             "/api/v1/admin/devices/{node_id}/revoke",
@@ -839,6 +905,11 @@ async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
         .await
         .unwrap_or_default();
     let billing = billing_http::resolve_billing_config(&state).await;
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
     let auth_providers = AuthProvidersInfo {
         password: true,
         email_code: state.mailer.is_configured(),
@@ -865,6 +936,7 @@ async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
         web_remote_url: state.web_remote.enabled().then(|| {
             format!("{}/remote", state.public_hub_url.trim_end_matches('/'))
         }),
+        hubnet,
     })
 }
 
@@ -1729,6 +1801,7 @@ pub(crate) fn device_to_view(d: DeviceRecord) -> DeviceView {
         account_auth_kind: None,
         name: d.name,
         mesh_ip: d.mesh_ip,
+        mesh_domain: d.mesh_domain,
         legacy_device_id: d.legacy_device_id,
         machine_id: d.machine_id,
         os: d.os,
@@ -1994,8 +2067,12 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
             NodeSummary {
                 node_id: item.device.node_id,
                 account_id: item.device.account_id,
+                account_handle: None,
+                account_display_name: None,
+                account_avatar_url: None,
                 name: item.device.name,
                 mesh_ip: item.device.mesh_ip,
+                mesh_domain: item.device.mesh_domain,
                 direct_addrs: item.direct_addrs,
                 relay_url: item.relay_url,
                 os: item.device.os,
@@ -2032,8 +2109,12 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                 NodeSummary {
                     node_id: item.device.node_id,
                     account_id: item.device.account_id,
+                    account_handle: None,
+                    account_display_name: None,
+                    account_avatar_url: None,
                     name: item.device.name,
                     mesh_ip: item.device.mesh_ip,
+                    mesh_domain: item.device.mesh_domain,
                     direct_addrs: item.direct_addrs,
                     relay_url: item.relay_url,
                     os: item.device.os,
@@ -2081,8 +2162,12 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                 NodeSummary {
                     node_id: peer_dev.node_id,
                     account_id: peer_dev.account_id,
+                    account_handle: None,
+                    account_display_name: None,
+                    account_avatar_url: None,
                     name: peer_dev.name,
                     mesh_ip: peer_dev.mesh_ip,
+                    mesh_domain: peer_dev.mesh_domain,
                     direct_addrs,
                     relay_url,
                     os: peer_dev.os,
@@ -2107,9 +2192,13 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                 NodeSummary {
                     node_id: item.device.node_id,
                     account_id: item.device.account_id,
+                    account_handle: None,
+                    account_display_name: None,
+                    account_avatar_url: None,
                     name: item.device.name,
                     // Privacy invariant: unrelated chat-group peers do NOT receive virtual/LAN/WAN IPs.
                     mesh_ip: None,
+                    mesh_domain: None,
                     direct_addrs: Vec::new(),
                     relay_url: None,
                     os: item.device.os,
@@ -2127,6 +2216,26 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
     }
 
     let mut nodes: Vec<NodeSummary> = by_id.into_values().collect();
+    let mut acct_cache: HashMap<String, Option<crate::store::AccountRecord>> = HashMap::new();
+    for node in &mut nodes {
+        if node.account_id.is_empty() {
+            continue;
+        }
+        if !acct_cache.contains_key(&node.account_id) {
+            let rec = state
+                .store
+                .get_account_by_id(&node.account_id)
+                .await
+                .ok()
+                .flatten();
+            acct_cache.insert(node.account_id.clone(), rec);
+        }
+        if let Some(Some(acct)) = acct_cache.get(&node.account_id) {
+            node.account_handle = Some(acct.handle.clone());
+            node.account_display_name = acct.display_name.clone();
+            node.account_avatar_url = acct.avatar_url.clone();
+        }
+    }
     nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.node_id.cmp(&b.node_id)));
     Ok(Json(NodeListResponse { nodes }))
 }
@@ -2245,7 +2354,18 @@ async fn resolve_node_addr(
             .shares_active_group(&requester.node_id, &target.node_id)
             .await?
     };
-    if !is_trusted_peer && !is_group_only {
+    let is_hubnet_reachable = if is_trusted_peer || is_group_only {
+        false
+    } else {
+        let hubnet = state
+            .store
+            .get_hubnet_config(&state.default_hubnet)
+            .await
+            .unwrap_or_else(|_| state.default_hubnet.clone());
+        hubnet.enabled
+            && astmora_mesh::proto::capabilities_hubnet_allow_inbound(&target.capabilities)
+    };
+    if !is_trusted_peer && !is_group_only && !is_hubnet_reachable {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "not authorized to resolve target node address",
@@ -2310,7 +2430,7 @@ async fn patch_device(
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
 
-    let (actor_account_id, _) =
+    let (actor_account_id, actor_node_id) =
         authenticate_account_or_device(&state, &method, &pq, &headers, &bytes).await?;
     let target = state
         .store
@@ -2325,10 +2445,54 @@ async fn patch_device(
     }
 
     let body: PatchDeviceRequest = parse_json(&bytes)?;
+    let validated_name = match body.name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "device name is empty"));
+            }
+            if trimmed.chars().count() > 64 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "device name exceeds 64 characters",
+                ));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "device name contains control characters",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let prev_name = target.name.clone();
     let updated = state
         .store
-        .update_device_metadata(&target_node_id, body.name, body.capabilities)
+        .update_device_metadata(&target_node_id, validated_name, body.capabilities)
         .await?;
+    if updated.name != prev_name {
+        let _ = state
+            .store
+            .write_audit_log(
+                actor_node_id.as_deref(),
+                "device.rename",
+                &updated.node_id,
+                json!({
+                    "from": prev_name,
+                    "to": updated.name,
+                }),
+            )
+            .await;
+        notify_account_and_mesh_peers(
+            &state,
+            &actor_account_id,
+            &[updated.node_id.clone()],
+            "device_renamed",
+        )
+        .await;
+    }
     Ok(Json(device_to_view(updated)))
 }
 
@@ -2417,6 +2581,375 @@ async fn set_device_mesh_ip(
         device: device_to_view(updated),
         swapped_device: swapped.map(device_to_view),
     }))
+}
+
+async fn set_device_mesh_domain(
+    State(state): State<AppState>,
+    Path(target_node_id): Path<String>,
+    req: Request,
+) -> Result<Json<DeviceView>, ApiError> {
+    let method = req.method().as_str().to_owned();
+    let pq = path_and_query_from_req(&req);
+    let headers = req.headers().clone();
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
+
+    let (actor_account_id, actor_node_id) =
+        authenticate_account_or_device(&state, &method, &pq, &headers, &bytes).await?;
+    let body: astmora_mesh::proto::SetDeviceMeshDomainRequest = parse_json(&bytes)?;
+
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
+    let claiming = body
+        .mesh_domain
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if claiming && !hubnet.allow_self_claim_domain {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "当前 Hub 已关闭设备自助申请私网域名，请联系管理员分配",
+        ));
+    }
+
+    let updated = state
+        .store
+        .set_device_mesh_domain(
+            &target_node_id,
+            body.mesh_domain.as_deref(),
+            Some(&actor_account_id),
+            false,
+        )
+        .await?;
+
+    let _ = state
+        .store
+        .write_audit_log(
+            actor_node_id.as_deref(),
+            "device.set_mesh_domain",
+            &updated.node_id,
+            json!({ "mesh_domain": updated.mesh_domain }),
+        )
+        .await;
+
+    notify_account_and_mesh_peers(
+        &state,
+        &actor_account_id,
+        &[updated.node_id.clone()],
+        "mesh_domain_updated",
+    )
+    .await;
+
+    Ok(Json(
+        device_to_view_with_account(state.store.as_ref(), updated).await,
+    ))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct HubNetResolveQuery {
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+}
+
+async fn resolve_hubnet_peer(
+    State(state): State<AppState>,
+    Query(query): Query<HubNetResolveQuery>,
+    req: Request,
+) -> Result<Json<astmora_mesh::proto::HubNetResolveResponse>, ApiError> {
+    let method = req.method().as_str().to_owned();
+    let pq = path_and_query_from_req(&req);
+    let headers = req.headers().clone();
+
+    let requester = authenticate_device_signature(
+        state.store.as_ref(),
+        &state.replay_cache,
+        &method,
+        &pq,
+        &headers,
+        &[],
+    )
+    .await?;
+
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
+    if !hubnet.enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "当前 Hub 未开启全局私网（HubNet）",
+        ));
+    }
+
+    // Normalize optional domain parameter (strip trailing `.<suffix>` and extract rightmost
+    // wildcard device label if caller sent a full FQDN such as `api.las-test.mora`).
+    let normalized_domain = query.domain.as_deref().and_then(|raw| {
+        let lower = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(label) =
+            astmora_mesh::proto::extract_wildcard_device_label(&lower, &hubnet.domain_suffix)
+        {
+            return Some(label.to_owned());
+        }
+        lower.rsplit('.').next().map(str::to_owned)
+    });
+    let normalized_ip = query.ip.as_deref().and_then(|raw| {
+        let trimmed = raw.trim();
+        let parsed: std::net::Ipv4Addr = trimmed.parse().ok()?;
+        astmora_mesh::proto::is_astmora_mesh_ip(parsed).then(|| parsed.to_string())
+    });
+    let normalized_node_id = query
+        .node_id
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let is_node_id_verify = normalized_domain.is_none()
+        && normalized_ip.is_none()
+        && normalized_node_id.is_some();
+
+    let Some(found) = state
+        .store
+        .resolve_hubnet_device(
+            normalized_domain.as_deref(),
+            normalized_ip.as_deref(),
+            normalized_node_id.as_deref(),
+            Utc::now(),
+        )
+        .await?
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "未找到匹配的全局私网设备",
+        ));
+    };
+
+    let Some(mesh_ip) = found.device.mesh_ip.clone() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "目标设备尚未分配私网 IP",
+        ));
+    };
+
+    let is_trusted = requester.account_id == found.device.account_id
+        || state
+            .store
+            .shares_active_mesh_group(&requester.node_id, &found.device.node_id)
+            .await?;
+    let target_allow_inbound =
+        astmora_mesh::proto::capabilities_hubnet_allow_inbound(&found.device.capabilities);
+
+    if !is_trusted && !target_allow_inbound && !is_node_id_verify {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "未找到匹配的全局私网设备",
+        ));
+    }
+
+    // For inbound anti-spoofing `node_id` verification against a personal device that does not
+    // advertise HubNet inbound, never leak its LAN/WAN direct_addrs or relay_url.
+    let expose_endpoints = is_trusted || target_allow_inbound;
+    let acct = state
+        .store
+        .get_account_by_id(&found.device.account_id)
+        .await
+        .ok()
+        .flatten();
+
+    Ok(Json(astmora_mesh::proto::HubNetResolveResponse {
+        node_id: found.device.node_id,
+        name: found.device.name,
+        mesh_ip,
+        mesh_domain: found.device.mesh_domain,
+        account_id: Some(found.device.account_id),
+        account_handle: acct.as_ref().map(|a| a.handle.clone()),
+        account_display_name: acct.as_ref().and_then(|a| a.display_name.clone()),
+        account_avatar_url: acct.as_ref().and_then(|a| a.avatar_url.clone()),
+        online: found.online,
+        direct_addrs: if expose_endpoints {
+            found.direct_addrs
+        } else {
+            Vec::new()
+        },
+        relay_url: if expose_endpoints {
+            found.relay_url
+        } else {
+            None
+        },
+        hubnet_allow_inbound: target_allow_inbound,
+    }))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct HubMarketAppsQuery {
+    #[serde(default)]
+    mine: Option<String>,
+}
+
+async fn list_hub_market_apps(
+    State(state): State<AppState>,
+    Query(query): Query<HubMarketAppsQuery>,
+    req: Request,
+) -> Result<Json<astmora_mesh::proto::HubMarketAppsResponse>, ApiError> {
+    let method = req.method().as_str().to_owned();
+    let pq = path_and_query_from_req(&req);
+    let headers = req.headers().clone();
+
+    let requester = authenticate_device_signature(
+        state.store.as_ref(),
+        &state.replay_cache,
+        &method,
+        &pq,
+        &headers,
+        &[],
+    )
+    .await?;
+
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
+    if !hubnet.enabled {
+        return Ok(Json(astmora_mesh::proto::HubMarketAppsResponse {
+            apps: Vec::new(),
+            hubnet,
+        }));
+    }
+
+    let include_mine = matches!(
+        query.mine.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    );
+    let viewer = include_mine.then_some(requester.account_id.as_str());
+    let apps = state
+        .store
+        .list_hub_market_apps(viewer, false, None, &hubnet.domain_suffix, Utc::now())
+        .await?;
+    Ok(Json(astmora_mesh::proto::HubMarketAppsResponse {
+        apps,
+        hubnet,
+    }))
+}
+
+async fn submit_hub_market_app(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<(StatusCode, Json<astmora_mesh::proto::HubMarketAppView>), ApiError> {
+    let method = req.method().as_str().to_owned();
+    let pq = path_and_query_from_req(&req);
+    let headers = req.headers().clone();
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
+
+    let requester = authenticate_device_signature(
+        state.store.as_ref(),
+        &state.replay_cache,
+        &method,
+        &pq,
+        &headers,
+        &bytes,
+    )
+    .await?;
+
+    let hubnet = state
+        .store
+        .get_hubnet_config(&state.default_hubnet)
+        .await
+        .unwrap_or_else(|_| state.default_hubnet.clone());
+    if !hubnet.enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "当前 Hub 未开启全局私网（HubNet），暂不支持提交组网应用市场",
+        ));
+    }
+    if requester
+        .mesh_domain
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "提交到 Hub 组网市场前，请先为本机认领一个全局私网域名（如 my-pc.mora）",
+        ));
+    }
+
+    let payload: astmora_mesh::proto::SubmitHubMarketAppRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let view = state
+        .store
+        .submit_hub_market_app(
+            &requester.account_id,
+            &requester.node_id,
+            &payload,
+            &hubnet.domain_suffix,
+            Utc::now(),
+        )
+        .await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            Some(&requester.node_id),
+            "hubnet.market_app.submitted",
+            &view.id,
+            json!({
+                "plugin_id": view.plugin_id,
+                "subdomain": view.subdomain,
+                "name": view.name,
+                "review_status": view.review_status,
+            }),
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn withdraw_hub_market_app(
+    State(state): State<AppState>,
+    Path(app_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let method = req.method().as_str().to_owned();
+    let pq = path_and_query_from_req(&req);
+    let headers = req.headers().clone();
+
+    let requester = authenticate_device_signature(
+        state.store.as_ref(),
+        &state.replay_cache,
+        &method,
+        &pq,
+        &headers,
+        &[],
+    )
+    .await?;
+
+    state
+        .store
+        .delete_hub_market_app(&app_id, Some(&requester.account_id))
+        .await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            Some(&requester.node_id),
+            "hubnet.market_app.withdrawn",
+            &app_id,
+            json!({}),
+        )
+        .await;
+    Ok(Json(json!({ "ok": true, "id": app_id })))
 }
 
 async fn notify_account_and_mesh_peers(
