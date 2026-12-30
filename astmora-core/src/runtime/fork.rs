@@ -219,10 +219,35 @@ pub(super) struct ForkRegistry {
     inner: Arc<Mutex<ForkRegistryState>>,
 }
 
+const DEFAULT_MAX_CONCURRENT_FORKS_SPECIALIST: usize = 4;
+const DEFAULT_MAX_CONCURRENT_FORKS_HUB: usize = 8;
+
+fn max_concurrent_forks_for_agent(is_hub: bool) -> usize {
+    if let Ok(raw) = std::env::var("ASTMORA_MAX_CONCURRENT_FORKS_PER_AGENT") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 32);
+        }
+    }
+    if is_hub {
+        DEFAULT_MAX_CONCURRENT_FORKS_HUB
+    } else {
+        DEFAULT_MAX_CONCURRENT_FORKS_SPECIALIST
+    }
+}
+
 impl ForkRegistry {
     pub fn register_started(&self, record: ForkRunRecord) {
         let mut guard = self.inner.lock().expect("fork registry poisoned");
         guard.records.insert(record.session_id.clone(), record);
+    }
+
+    pub fn running_count_for_agent(&self, agent_id: &str) -> usize {
+        let guard = self.inner.lock().expect("fork registry poisoned");
+        guard
+            .records
+            .values()
+            .filter(|r| r.agent_id == agent_id && r.status == ForkRunStatus::Running)
+            .count()
     }
 
     pub fn record_explicit_merge(&self, session_id: &str, merge: ExplicitBranchMerge) {
@@ -757,6 +782,16 @@ impl Runtime {
             .get("background")
             .and_then(Value::as_bool)
             .unwrap_or(default_bg);
+        if background {
+            let running_now = self.forks.running_count_for_agent(&agent.id);
+            let limit = max_concurrent_forks_for_agent(agent.is_hub);
+            if running_now >= limit {
+                return ToolExecutionOutput::err(format!(
+                    "concurrent fork limit reached: agent `{}` already has {running_now}/{limit} running background forks. Wait for existing forks to finish/merge (or check `session_status`) before spawning more parallel branches.",
+                    agent.id
+                ));
+            }
+        }
         let callback = args
             .get("callback")
             .and_then(Value::as_bool)
@@ -6370,5 +6405,40 @@ mod tests {
         )
         .expect("empty fix");
         assert!(!empty_fix.needs_fix);
+    }
+
+    #[test]
+    fn fork_registry_counts_only_running_forks_per_agent() {
+        use super::{ForkRegistry, ForkRunRecord, ForkRunStatus};
+
+        let reg = ForkRegistry::default();
+        let now = Utc::now();
+        for (sid, aid, st) in [
+            ("fork-1", "proj-a", ForkRunStatus::Running),
+            ("fork-2", "proj-a", ForkRunStatus::Running),
+            ("fork-3", "proj-a", ForkRunStatus::Completed),
+            ("fork-4", "proj-a", ForkRunStatus::Failed),
+            ("fork-5", "proj-b", ForkRunStatus::Running),
+        ] {
+            reg.register_started(ForkRunRecord {
+                session_id: sid.to_owned(),
+                agent_id: aid.to_owned(),
+                parent_session_id: "main".to_owned(),
+                engine: "api".to_owned(),
+                capability: None,
+                goal: "test".to_owned(),
+                background: true,
+                callback: true,
+                keep_open: false,
+                status: st,
+                summary: None,
+                error: None,
+                started_at: now,
+                finished_at: None,
+            });
+        }
+        assert_eq!(reg.running_count_for_agent("proj-a"), 2);
+        assert_eq!(reg.running_count_for_agent("proj-b"), 1);
+        assert_eq!(reg.running_count_for_agent("proj-c"), 0);
     }
 }
