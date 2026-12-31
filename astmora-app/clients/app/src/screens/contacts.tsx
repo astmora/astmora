@@ -23,6 +23,11 @@ import { AgentPluginSelector } from '@/components/plugins/agent-plugin-selector'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { highlightCode, type HighlightStyle } from '@/lib/highlight'
 import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/lib/categories'
+import {
+  buildProjectLabelMap,
+  collectProjectTeams,
+  resolveAgentProjectTeam,
+} from '@/lib/project-badges'
 import { cleanDisplayPath } from '@/lib/utils'
 import {
   createEmpoweredAgent,
@@ -94,6 +99,7 @@ function ContactList() {
   const queryClient = useQueryClient()
   const [query, setQuery] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('all')
+  const [projectFilter, setProjectFilter] = useState('all')
   const [creating, setCreating] = useState(false)
   const [spawningBp, setSpawningBp] = useState('')
   const [spawnError, setSpawnError] = useState('')
@@ -154,18 +160,41 @@ function ContactList() {
     return set
   }, [agents.data, blueprints])
 
+  const projectLabelMap = useMemo(
+    () => buildProjectLabelMap(agents.data ?? []),
+    [agents.data],
+  )
+
+  const projectTeams = useMemo(
+    () => collectProjectTeams(agents.data ?? [], { includeArchived: true }),
+    [agents.data],
+  )
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return sortAgents(agents.data ?? []).filter((item) => {
       const slug = normalizeCategorySlug(item.category)
       if (categoryFilter !== 'all' && slug !== categoryFilter) return false
+      const team = resolveAgentProjectTeam(item, projectLabelMap)
+      if (projectFilter !== 'all' && team?.slug !== projectFilter) return false
       if (!needle) return true
-      return [agentTitle(item), item.name, item.nickname, item.roleName, item.id, slug, categoryLabel(slug), ...item.ownedProjects]
+      return [
+        agentTitle(item),
+        item.name,
+        item.nickname,
+        item.roleName,
+        item.id,
+        slug,
+        categoryLabel(slug),
+        team?.label ?? '',
+        team?.slug ?? '',
+        ...item.ownedProjects,
+      ]
         .join(' ')
         .toLowerCase()
         .includes(needle)
     })
-  }, [agents.data, query, categoryFilter, deviceNameById])
+  }, [agents.data, query, categoryFilter, projectFilter, projectLabelMap, deviceNameById])
 
   const visibleBlueprints = useMemo(() => {
     if (categoryFilter === 'all') return blueprints
@@ -404,6 +433,41 @@ function ContactList() {
               })}
             </div>
           )}
+          {/* Project-team badge filter pills */}
+          {projectTeams.length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center gap-1.5" role="group" aria-label="按项目组筛选智能体">
+              <button
+                type="button"
+                onClick={() => setProjectFilter('all')}
+                className={`inline-flex h-6.5 items-center gap-1 rounded-full border px-2.5 text-xs transition-colors ${
+                  projectFilter === 'all'
+                    ? 'border-brand/30 bg-brand/12 font-medium text-brand dark:border-brand-bright/30 dark:bg-brand/20 dark:text-brand-bright'
+                    : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
+                }`}
+              >
+                <span>全部项目组</span>
+              </button>
+              {projectTeams.map((team) => {
+                const active = projectFilter === team.slug
+                return (
+                  <button
+                    key={team.slug}
+                    type="button"
+                    onClick={() => setProjectFilter(active ? 'all' : team.slug)}
+                    className={`inline-flex h-6.5 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors ${
+                      active
+                        ? team.tone.activeFilterClass
+                        : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
+                    }`}
+                  >
+                    <span className={`size-1.5 shrink-0 rounded-full ${team.tone.dotClass}`} />
+                    <span>{team.label}</span>
+                    <span className="tabular-nums opacity-75">{team.count}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
           {agents.isLoading && <p className="px-1 text-sm text-muted-foreground">正在读取…</p>}
           {agents.isError && (
             <div className="flex items-center gap-2 px-1 text-sm text-destructive">
@@ -446,6 +510,10 @@ function ContactList() {
                     (item.status === 'running' ? '正在忙' : item.status === 'failed' ? '出错了' : '待命')
                   const statusLabelText =
                     item.status === 'running' ? '运行中' : item.status === 'failed' ? '异常' : '待命'
+                  const projectTeam =
+                    item.id === 'intelligence-hub'
+                      ? null
+                      : resolveAgentProjectTeam(item, projectLabelMap)
                   return (
                     <li
                       key={item.id}
@@ -478,11 +546,21 @@ function ContactList() {
                               <span className="truncate font-mono text-[11px] text-muted-foreground">
                                 {item.id}
                               </span>
-                              {item.ownedProjects.length > 0 && (
-                                <span className="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                                  {item.ownedProjects[0].replace(/^projects\//, '')}
+                              {projectTeam ? (
+                                <span
+                                  title={`项目组：${projectTeam.label}（${projectTeam.slug}）`}
+                                  className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${projectTeam.tone.badgeClass}`}
+                                >
+                                  <span className={`size-1.5 rounded-full ${projectTeam.tone.dotClass}`} />
+                                  <span>{projectTeam.label}</span>
                                 </span>
-                              )}
+                              ) : item.ownedProjects.length > 0 ? (
+                                <span className="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                                  {item.ownedProjects.length > 1
+                                    ? `跨 ${item.ownedProjects.length} 个项目`
+                                    : item.ownedProjects[0].replace(/^projects\//, '')}
+                                </span>
+                              ) : null}
                               {deviceLabel && (
                                 <span
                                   className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-tight font-medium ${

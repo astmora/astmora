@@ -133,15 +133,23 @@ function defaultScreenStates() {
     error: "网络异常重试兜底"
   };
 }
-function lintPrdBlocks(blocks) {
+function lintPrdBlocks(blocks, screens = [], platform = "") {
   const vagueRe = /美观|好看|流畅|快速|体验好|高可用|稳定|简洁大方|合适|酌情|尽量|大约|可能|尽快/;
   const givenRe = /Given/i;
   const whenRe = /When/i;
   const thenRe = /Then/i;
   const ruleRe = /权限|校验|超时|回滚|锁|幂等|重试|快照/;
   const edgeRe = /提示|Toast|弹窗|回滚|重试|置灰/;
+  const isHeadless = ["cli", "api", "backend", "service", "worker", "library"].includes(String(platform || "").trim().toLowerCase());
+  const screenLinkedBlockIds = new Set();
+  for (const sc of screens || []) {
+    for (const bid of sc?.linkedBlockIds || []) {
+      if (bid) screenLinkedBlockIds.add(String(bid));
+    }
+  }
   const updatedBlocks = blocks.map((block) => {
     let auditNote = null;
+    const hasLinkedScreen = isHeadless || (Array.isArray(block.screenIds) && block.screenIds.length > 0) || screenLinkedBlockIds.has(String(block.id));
     const text = `${block.title || ""} ${block.content || ""}`;
     if (vagueRe.test(text)) {
       const matched = text.match(vagueRe)?.[0] || "模糊词";
@@ -151,7 +159,7 @@ function lintPrdBlocks(blocks) {
         suggestion: "改为可量化指标或明确交互约束（如首屏 LCP < 1.5s、标题最多 2 行省略）。",
         resolved: false
       };
-    } else if (!block.screenIds || block.screenIds.length === 0) {
+    } else if (!hasLinkedScreen) {
       auditNote = {
         severity: "high",
         message: "该 PRD 条目未绑定任何画布页面，存在 UI 漏画或开发漏实现风险。",
@@ -2470,7 +2478,7 @@ class StudioRepo {
     const epic = ws.epics.find((e) => e.id === epicId);
     if (!epic)
       throw httpErr(404, `Epic not found: ${epicId}`);
-    const lint = lintPrdBlocks(epic.prdBlocks);
+    const lint = lintPrdBlocks(epic.prdBlocks, epic.screens, ws.project?.platform || "");
     const now = nowIso();
     for (const b of lint.updatedBlocks) {
       this.db.prepare("UPDATE prd_blocks SET audit_note_json = ?, updated_at = ? WHERE project_id = ? AND epic_id = ? AND id = ?").run(b.auditNote ? JSON.stringify(b.auditNote) : null, now, projectId, epicId, b.id);
@@ -5294,7 +5302,40 @@ import fs3 from "node:fs";
 import path4 from "node:path";
 
 // src/mcp.mjs
-var PROJECT_ID_DESC = "Studio 项目 ID 或绑定的 Astmora project_id（省略则取首个活跃项目）";
+var PROJECT_ID_DESC_READ = "Studio 项目 ID 或绑定的 Astmora project_id（只读接口可省略：省略=最近更新项目，仅限只读）";
+var PROJECT_ID_DESC_WRITE = "Studio 项目 ID 或绑定的 Astmora project_id（写接口必填；未传直接拒绝，禁止默认落到最近更新的项目）";
+var PROJECT_ID_DESC = PROJECT_ID_DESC_READ;
+var PROJECT_SCOPED_WRITE_METHODS = new Set([
+  "studio_batch_upsert_test_cases",
+  "studio_upsert_test_case",
+  "studio_batch_record_test_results",
+  "studio_record_test_result",
+  "studio_upsert_bug",
+  "studio_upsert_prd_block",
+  "studio_batch_upsert_prd_blocks",
+  "studio_upsert_work_item",
+  "studio_upsert_story",
+  "studio_create_test_run"
+]);
+function explicitProjectCandidate(args) {
+  return String(args?.project_id || args?.projectId || args?.studio_project_id || "").trim();
+}
+function requireExplicitProjectId(repo, workspaceId, args) {
+  const raw = explicitProjectCandidate(args);
+  if (!raw) {
+    throw httpErr(400, "必须显式传 project_id，禁止默认落到最近更新的项目");
+  }
+  return repo.resolveProjectId(workspaceId, raw);
+}
+function withResolvedProject(repo, projectId, payload) {
+  const row = repo.db.prepare("SELECT id, name, astmora_project_id FROM projects WHERE id = ? AND deleted_at IS NULL").get(projectId);
+  return {
+    ...payload,
+    projectId,
+    projectName: row?.name || "",
+    astmoraProjectId: row?.astmora_project_id || ""
+  };
+}
 var EPIC_ID_DESC = "迭代 Epic ID（省略则取该项目的默认活跃迭代）";
 var CLI_METHODS = [
   { name: "studio_list_projects", description: "列出 Astmora Studio 全部项目空间的摘要（含绑定 Astmora ID、迭代数、PRD/屏数/图钉数）。", inputSchema: { type: "object", properties: {} } },
@@ -5337,9 +5378,9 @@ var CLI_METHODS = [
     description: "在指定项目迭代下新增或更新 PRD 块；更新已有条目会自动将关联画布页面与 Story 标脏并 SSE 实时刷新前端。",
     inputSchema: {
       type: "object",
-      required: ["id", "kind", "title", "content"],
+      required: ["project_id", "id", "kind", "title", "content"],
       properties: {
-        project_id: { type: "string", description: PROJECT_ID_DESC },
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
         epic_id: { type: "string", description: EPIC_ID_DESC },
         id: { type: "string" },
         kind: { type: "string", enum: ["feature", "rule", "edge_case", "acceptance", "rfc"] },
@@ -5444,9 +5485,9 @@ var CLI_METHODS = [
     description: "新增或更新指定项目迭代的研发看板 Story 任务卡片（todo / in_progress / in_review / done）。",
     inputSchema: {
       type: "object",
-      required: ["id"],
+      required: ["project_id", "id"],
       properties: {
-        project_id: { type: "string", description: PROJECT_ID_DESC },
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
         epic_id: { type: "string", description: EPIC_ID_DESC },
         id: { type: "string" },
         title: { type: "string" },
@@ -5490,9 +5531,9 @@ var CLI_METHODS = [
     description: "新增或更新一条测试用例及其执行结果（untested / passed / failed / blocked）。",
     inputSchema: {
       type: "object",
-      required: ["id"],
+      required: ["project_id", "id"],
       properties: {
-        project_id: { type: "string", description: PROJECT_ID_DESC },
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
         epic_id: { type: "string", description: EPIC_ID_DESC },
         id: { type: "string" },
         title: { type: "string" },
@@ -5514,9 +5555,9 @@ var CLI_METHODS = [
     description: "提交或推进一条 Bug 缺陷单（支持自动在画布页面上扎 Bug 钉；关单时自动关闭关联图钉）。",
     inputSchema: {
       type: "object",
-      required: ["id"],
+      required: ["project_id", "id"],
       properties: {
-        project_id: { type: "string", description: PROJECT_ID_DESC },
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
         epic_id: { type: "string", description: EPIC_ID_DESC },
         id: { type: "string" },
         title: { type: "string" },
@@ -5535,7 +5576,7 @@ var CLI_METHODS = [
     }
   },
   { name: "studio_list_work_items", description: "列出项目级统一工作项（支持按 item_type / cycle_id / module_id 过滤）。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string" }, cycle_id: { type: "string" }, module_id: { type: "string" }, item_type: { type: "string", enum: ["story", "bug", "task", "sub_item"] } } } },
-  { name: "studio_upsert_work_item", description: "新增或更新统一工作项（story / bug / task / sub_item），支持挂载到 Cycle、Module、Parent 与 PRD/画布。", inputSchema: { type: "object", required: ["id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string" }, cycle_id: { type: "string" }, module_id: { type: "string" }, parent_id: { type: "string" }, id: { type: "string" }, item_type: { type: "string", enum: ["story", "bug", "task", "sub_item"] }, title: { type: "string" }, description: { type: "string" }, status: { type: "string" }, priority: { type: "string" }, assignee: { type: "string" }, due_date: { type: "string" } } } },
+  { name: "studio_upsert_work_item", description: "新增或更新统一工作项（story / bug / task / sub_item），支持挂载到 Cycle、Module、Parent 与 PRD/画布。", inputSchema: { type: "object", required: ["project_id", "id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC_WRITE }, epic_id: { type: "string" }, cycle_id: { type: "string" }, module_id: { type: "string" }, parent_id: { type: "string" }, id: { type: "string" }, item_type: { type: "string", enum: ["story", "bug", "task", "sub_item"] }, title: { type: "string" }, description: { type: "string" }, status: { type: "string" }, priority: { type: "string" }, assignee: { type: "string" }, due_date: { type: "string" } } } },
   { name: "studio_link_work_items", description: "建立两个工作项之间的阻塞/关联/重复关系（blocks / blocked_by / relates_to / duplicate）。", inputSchema: { type: "object", required: ["source_id", "target_id", "relation_type"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, source_id: { type: "string" }, target_id: { type: "string" }, relation_type: { type: "string", enum: ["blocks", "blocked_by", "relates_to", "duplicate"] } } } },
   { name: "studio_list_intake", description: "列出项目分诊收件箱（Intake）中的所有待处理反馈与线索。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC } } } },
   { name: "studio_create_intake", description: "向项目 Intake 收件箱投递一条新需求线索或缺陷反馈。", inputSchema: { type: "object", required: ["title"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, title: { type: "string" }, description: { type: "string" }, priority: { type: "string" }, linked_screen_id: { type: "string" } } } },
@@ -5545,8 +5586,13 @@ var CLI_METHODS = [
   { name: "studio_list_modules", description: "列出项目的长期功能模块（Modules）。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC } } } },
   { name: "studio_upsert_module", description: "创建或更新项目的功能模块（Module）。", inputSchema: { type: "object", required: ["name"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, id: { type: "string" }, name: { type: "string" }, description: { type: "string" }, lead: { type: "string" }, status: { type: "string" } } } },
   { name: "studio_list_test_suites", description: "列出项目测试目录树（TestSuite）。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC } } } },
-  { name: "studio_create_test_run", description: "创建独立的测试回归执行批次（TestRun），保留每次回归历史。", inputSchema: { type: "object", required: ["name"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, test_plan_id: { type: "string" }, name: { type: "string" }, environment: { type: "string" } } } },
-  { name: "studio_record_test_result", description: "记录某个测试批次（TestRun）中某条用例的执行结果。", inputSchema: { type: "object", required: ["test_run_id", "test_case_id", "status"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, test_run_id: { type: "string" }, test_case_id: { type: "string" }, status: { type: "string", enum: ["untested", "passed", "failed", "blocked"] }, notes: { type: "string" }, linked_bug_id: { type: "string" } } } },
+  { name: "studio_create_test_run", description: "创建独立的测试回归执行批次（TestRun），保留每次回归历史。", inputSchema: { type: "object", required: ["project_id", "name"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC_WRITE }, epic_id: { type: "string", description: EPIC_ID_DESC }, test_plan_id: { type: "string" }, name: { type: "string" }, environment: { type: "string" } } } },
+  { name: "studio_list_test_runs", description: "列出项目的全部测试回归批次（TestRun）及通过率统计，供中枢与 QA 查阅历史实跑证据。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC } } } },
+  { name: "studio_get_test_run", description: "查询单个测试批次（TestRun）的完整逐条用例结果、实跑证据 notes 与关联 Bug。", inputSchema: { type: "object", required: ["test_run_id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, test_run_id: { type: "string" } } } },
+  { name: "studio_batch_upsert_prd_blocks", description: "批量新增或更新 PRD 需求块（一次 RPC 写入多条 feature/rule/edge_case/acceptance，大幅提升立项效率）。", inputSchema: { type: "object", required: ["project_id", "blocks"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC_WRITE }, epic_id: { type: "string", description: EPIC_ID_DESC }, blocks: { type: "array", items: { type: "object" } } } } },
+  { name: "studio_record_test_result", description: "记录某个测试批次（TestRun）中某条用例的执行结果。", inputSchema: { type: "object", required: ["project_id", "test_run_id", "test_case_id", "status"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC_WRITE }, test_run_id: { type: "string" }, test_case_id: { type: "string" }, status: { type: "string", enum: ["untested", "passed", "failed", "blocked"] }, notes: { type: "string" }, linked_bug_id: { type: "string" } } } },
+  { name: "studio_batch_upsert_test_cases", description: "批量新增或更新测试用例（一次 RPC 写入多条用例，大幅降低 QA 拆解用例轮次与耗时）。", inputSchema: { type: "object", required: ["project_id", "items"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC_WRITE }, epic_id: { type: "string", description: EPIC_ID_DESC }, items: { type: "array", description: "测试用例数组，每项结构同 studio_upsert_test_case", items: { type: "object" } } } } },
+  { name: "studio_batch_record_test_results", description: "批量记录某个测试批次（TestRun）中多条用例的实跑结果与证据（一次 RPC 写完几十条用例，避免逐条调用超时）。", inputSchema: { type: "object", required: ["project_id", "test_run_id", "results"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC_WRITE }, test_run_id: { type: "string" }, results: { type: "array", items: { type: "object", required: ["test_case_id", "status"], properties: { test_case_id: { type: "string" }, status: { type: "string", enum: ["untested", "passed", "failed", "blocked"] }, notes: { type: "string" }, linked_bug_id: { type: "string" } } } } } } },
   { name: "studio_search", description: "使用全库 FTS5 索引跨模块检索 PRD、屏幕、工作项、测试用例与接口契约。", inputSchema: { type: "object", required: ["query"], properties: { project_id: { type: "string" }, query: { type: "string" }, limit: { type: "number" } } } },
   { name: "studio_undo_agent_run", description: "按 agent_run_id 一键回滚某次 Agent 批量操作产生的所有变更。", inputSchema: { type: "object", required: ["agent_run_id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, agent_run_id: { type: "string" } } } },
   { name: "studio_ingest_ci_report", description: "上报 CI 自动化单测/E2E 报告（支持 JSON 或 junit_xml 原生解析）并写入 QA 发布门禁。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string" }, suite_name: { type: "string" }, branch: { type: "string" }, commit_sha: { type: "string" }, total_count: { type: "number" }, passed_count: { type: "number" }, failed_count: { type: "number" }, coverage_pct: { type: "number" }, junit_xml: { type: "string" } } } },
@@ -5558,11 +5604,14 @@ var CLI_METHODS = [
   { name: "studio_get_traceability_matrix", description: "获取指定迭代的端到端需求追溯矩阵 (RTM)：每个 PRD 块对应的画布页面、研发工单、API 接口、测试用例与覆盖缺口。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC } } } },
   { name: "studio_reorder_work_items", description: "批量更新工作项在看板/列表中的人工排序（ordered_ids 数组）。", inputSchema: { type: "object", required: ["ordered_ids"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, ordered_ids: { type: "array", items: { type: "string" } } } } },
   { name: "studio_reorder_prd_blocks", description: "批量调整迭代中 PRD 规格块的目录顺序（ordered_ids 数组）。", inputSchema: { type: "object", required: ["ordered_ids"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, ordered_ids: { type: "array", items: { type: "string" } } } } },
-  { name: "studio_rollback_screen", description: "将指定画布原型屏幕一键回滚到某个历史修订版本（target_version）。", inputSchema: { type: "object", required: ["screen_id", "target_version"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, screen_id: { type: "string" }, target_version: { type: "number" } } } }
+  { name: "studio_rollback_screen", description: "将指定画布原型屏幕一键回滚到某个历史修订版本（target_version）。", inputSchema: { type: "object", required: ["screen_id", "target_version"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, screen_id: { type: "string" }, target_version: { type: "number" } } } },
+  { name: "studio_trigger_workflow_event", description: "向 Astmora 产研流转总线发送阶段交接事件（如立项冻结、评审通过、提测、Bug 通知、QA 通过），自动路由给项目专属智能体组。", inputSchema: { type: "object", required: ["event_type"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, event_type: { type: "string", enum: ["project.initiated", "prd.snapshot_frozen", "prd.changed_stale", "review.approved", "dev.ready_for_qa", "bug.created", "bug.reopened", "qa.passed"] }, summary: { type: "string" }, ref_id: { type: "string" }, bounce_count: { type: "number" }, pm_agent_id: { type: "string" }, has_ui: { type: "boolean" } } } }
 ];
 async function dispatchStudioTool(repo, actor, name, args = {}) {
   const wsId = actor?.workspaceId || repo.defaultWorkspaceId();
-  const pid = () => repo.resolveProjectId(wsId, args.project_id || args.projectId);
+  const pid = () => PROJECT_SCOPED_WRITE_METHODS.has(name)
+    ? requireExplicitProjectId(repo, wsId, args)
+    : repo.resolveProjectId(wsId, explicitProjectCandidate(args) || undefined);
   const eid = (p) => repo.resolveEpicId(p, args.epic_id || args.epicId);
   switch (name) {
     case "studio_list_projects":
@@ -5609,7 +5658,14 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
     case "studio_upsert_prd_block": {
       const p = pid();
       const e = eid(p);
-      return { block: repo.upsertPrdBlock(actor, p, e, args) };
+      return withResolvedProject(repo, p, { epicId: e, block: repo.upsertPrdBlock(actor, p, e, args) });
+    }
+    case "studio_batch_upsert_prd_blocks": {
+      const p = pid();
+      const e = eid(p);
+      const rawBlocks = Array.isArray(args.blocks) ? args.blocks : Array.isArray(args.items) ? args.items : [];
+      const blocks = rawBlocks.map((b) => repo.upsertPrdBlock(actor, p, b.epic_id || b.epicId || e, b));
+      return withResolvedProject(repo, p, { ok: true, epicId: e, count: blocks.length, blocks });
     }
     case "studio_delete_prd_block": {
       const p = pid();
@@ -5664,13 +5720,13 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
     case "studio_upsert_story": {
       const p = pid();
       const e = eid(p);
-      return {
+      return withResolvedProject(repo, p, {
         workItem: repo.upsertWorkItem(actor, p, {
           ...args,
           epicId: e,
           itemType: "story"
         })
-      };
+      });
     }
     case "studio_upsert_api_spec": {
       const p = pid();
@@ -5701,12 +5757,12 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
       const e = eid(p);
       const list = repo.listTestCases(p, e);
       const passed = list.filter((t) => t.status === "passed").length;
-      return { testCases: list, passRatio: list.length ? Math.round(passed / list.length * 100) : 0 };
+      return withResolvedProject(repo, p, { epicId: e, testCases: list, passRatio: list.length ? Math.round(passed / list.length * 100) : 0 });
     }
     case "studio_upsert_test_case": {
       const p = pid();
       const e = eid(p);
-      return { testCase: repo.upsertTestCase(actor, p, { ...args, epicId: e }) };
+      return withResolvedProject(repo, p, { epicId: e, testCase: repo.upsertTestCase(actor, p, { ...args, epicId: e }) });
     }
     case "studio_generate_test_cases_from_prd": {
       const p = pid();
@@ -5736,7 +5792,7 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
         });
         linkedPinId = pin.id;
       }
-      return {
+      return withResolvedProject(repo, p, {
         bug: repo.upsertWorkItem(actor, p, {
           ...args,
           epicId: e,
@@ -5745,22 +5801,22 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
           linkedScreenIds: args.linkedScreenId ? [args.linkedScreenId] : undefined,
           linkedPinId
         })
-      };
+      });
     }
     case "studio_list_work_items": {
       const p = pid();
-      return {
+      return withResolvedProject(repo, p, {
         workItems: repo.listWorkItems(p, {
           epicId: args.epic_id || args.epicId,
           cycleId: args.cycle_id || args.cycleId,
           moduleId: args.module_id || args.moduleId,
           itemType: args.item_type || args.itemType
         })
-      };
+      });
     }
     case "studio_upsert_work_item": {
       const p = pid();
-      return {
+      return withResolvedProject(repo, p, {
         workItem: repo.upsertWorkItem(actor, p, {
           id: args.id,
           epicId: args.epic_id ?? args.epicId,
@@ -5776,7 +5832,7 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
           startDate: args.start_date ?? args.startDate,
           dueDate: args.due_date ?? args.dueDate
         })
-      };
+      });
     }
     case "studio_link_work_items":
       return { relation: repo.addRelation(actor, pid(), args.source_id, args.target_id, args.relation_type) };
@@ -5818,22 +5874,75 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
       return { module: repo.upsertModule(actor, pid(), args) };
     case "studio_list_test_suites":
       return { suites: repo.listTestSuites(pid()) };
-    case "studio_create_test_run":
-      return repo.createTestRun(actor, pid(), {
+    case "studio_create_test_run": {
+      const p = pid();
+      return withResolvedProject(repo, p, repo.createTestRun(actor, p, {
         epicId: args.epic_id,
         testPlanId: args.test_plan_id,
         name: args.name,
         environment: args.environment || "staging"
+      }));
+    }
+    case "studio_list_test_runs": {
+      const p = pid();
+      const runs = repo.listTestRuns(p).map((run) => {
+        const results = repo.getTestRunResults(run.id);
+        const passed = results.filter((r) => r.status === "passed").length;
+        const failed = results.filter((r) => r.status === "failed").length;
+        const blocked = results.filter((r) => r.status === "blocked").length;
+        const untested = results.filter((r) => r.status === "untested").length;
+        return {
+          ...run,
+          total: results.length,
+          passed,
+          failed,
+          blocked,
+          untested,
+          passRatio: results.length ? Math.round(passed / results.length * 100) : 0
+        };
       });
-    case "studio_record_test_result":
-      return {
-        result: repo.recordTestRunResult(actor, pid(), args.test_run_id, {
+      return { projectId: p, runs };
+    }
+    case "studio_get_test_run": {
+      const p = pid();
+      const runId = args.test_run_id || args.testRunId || args.id;
+      const run = repo.listTestRuns(p).find((r) => r.id === runId);
+      if (!run) throw Object.assign(new Error(`TestRun not found: ${runId}`), { status: 404 });
+      const results = repo.getTestRunResults(run.id);
+      const passed = results.filter((r) => r.status === "passed").length;
+      const failed = results.filter((r) => r.status === "failed").length;
+      return { run, total: results.length, passed, failed, results };
+    }
+    case "studio_record_test_result": {
+      const p = pid();
+      return withResolvedProject(repo, p, {
+        result: repo.recordTestRunResult(actor, p, args.test_run_id, {
           testCaseId: args.test_case_id,
           status: args.status,
           notes: args.notes || "",
           linkedBugId: args.linked_bug_id || null
         })
-      };
+      });
+    }
+    case "studio_batch_upsert_test_cases": {
+      const p = pid();
+      const e = eid(p);
+      const rawItems = Array.isArray(args.items) ? args.items : Array.isArray(args.test_cases) ? args.test_cases : [];
+      const testCases = rawItems.map((item) => repo.upsertTestCase(actor, p, { ...item, epicId: item.epic_id || item.epicId || e }));
+      return withResolvedProject(repo, p, { ok: true, count: testCases.length, testCases });
+    }
+    case "studio_batch_record_test_results": {
+      const p = pid();
+      const runId = args.test_run_id || args.testRunId;
+      const rawResults = Array.isArray(args.results) ? args.results : Array.isArray(args.items) ? args.items : [];
+      const recorded = rawResults.map((item) => repo.recordTestRunResult(actor, p, runId, {
+        testCaseId: item.test_case_id || item.testCaseId,
+        status: item.status,
+        notes: item.notes || "",
+        linkedBugId: item.linked_bug_id || item.linkedBugId || null
+      }));
+      return withResolvedProject(repo, p, { ok: true, test_run_id: runId, count: recorded.length, results: recorded });
+    }
     case "studio_search":
       return {
         hits: repo.search(args.query, args.project_id ? pid() : null, args.limit || 30, actor?.workspaceId)
@@ -5904,6 +6013,23 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
         screen: repo.rollbackScreen(actor, p, eid(p), args.screen_id || args.screenId, args.target_version ?? args.targetVersion)
       };
     }
+    case "studio_trigger_workflow_event": {
+      const p = pid();
+      const ws = repo.getWorkspace(p);
+      const delivered = await notifyAstmoraWorkflow(repo, args.event_type, {
+        studio_project_id: p,
+        project_name: ws?.project?.name || "",
+        astmora_project_id: ws?.project?.astmoraProjectId || "",
+        project_slug: ws?.project?.astmoraProjectId || "",
+        pm_agent_id: args.pm_agent_id || args.pmAgentId || "",
+        has_ui: typeof args.has_ui === "boolean" ? args.has_ui : undefined,
+        summary: args.summary || "",
+        ref_id: args.ref_id || "",
+        bounce_count: Number(args.bounce_count || 0),
+        actor: actor?.actorName || "studio"
+      });
+      return { ok: true, event_type: args.event_type, studio_project_id: p, delivered };
+    }
     default:
       throw Object.assign(new Error(`未知的 CLI 协同方法: ${name}`), { status: 400 });
   }
@@ -5913,6 +6039,8 @@ var READ_ONLY_STUDIO_METHODS = new Set([
   "health",
   "ping",
   "studio_list_projects",
+  "studio_list_test_runs",
+  "studio_get_test_run",
   "studio_get_project",
   "studio_list_epics",
   "studio_list_prd_blocks",
@@ -7068,9 +7196,109 @@ var staticDir = args["static-dir"] || process.env.ASTMORA_STUDIO_STATIC_DIR || [
 var seedDemoEnv = args["seed-demo"] ?? process.env.ASTMORA_PLUGIN_CFG_SEED_DEMO ?? "false";
 var shouldSeedDemo = String(seedDemoEnv).toLowerCase() === "true" || String(seedDemoEnv) === "1";
 fs4.mkdirSync(dataDir, { recursive: true });
+async function notifyAstmoraWorkflow(repo2, eventType, extraPayload = {}) {
+  const baseUrl = (process.env.ASTMORA_SERVER_URL || "").trim().replace(/\/+$/, "");
+  if (!baseUrl) return { sent: false, reason: "no_astmora_server_url" };
+  try {
+    const bodyObj = {
+      event_type: eventType,
+      dispatch_mode: "tactical",
+      plugin_id: "astmora-studio",
+      timestamp: nowIso(),
+      ...extraPayload
+    };
+    const raw = JSON.stringify(bodyObj);
+    const headers = { "Content-Type": "application/json" };
+    const secret = (process.env.ASTMORA_PLUGIN_SECRET_ASTMORA_STUDIO || "").trim();
+    if (secret) {
+      const sig = crypto.createHmac("sha256", secret).update(raw).digest("hex");
+      headers["X-Astmora-Signature-256"] = `sha256=${sig}`;
+    }
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 4000);
+    const resp = await fetch(`${baseUrl}/api/plugins/external/astmora-studio/events`, {
+      method: "POST",
+      headers,
+      body: raw,
+      signal: ctrl.signal
+    });
+    clearTimeout(t);
+    const text = await resp.text().catch(() => "");
+    return { sent: resp.ok, status: resp.status, body: text.slice(0, 240) };
+  } catch (err) {
+    return { sent: false, error: String(err?.message || err) };
+  }
+}
+
+function attachAstmoraWorkflowBridge(repo2) {
+  const recentBridgeEvents = new Map();
+  const shouldEmitBridge = (eventType, projId, windowMs = 20000) => {
+    const key = `${eventType}:${projId}`;
+    const now = Date.now();
+    const prev = recentBridgeEvents.get(key) || 0;
+    if (now - prev < windowMs) return false;
+    recentBridgeEvents.set(key, now);
+    return true;
+  };
+  repo2.events.on("change", (ev) => {
+    if (!ev || !ev.projectId) return;
+    let proj;
+    try {
+      proj = repo2.db.prepare("SELECT id, name, astmora_project_id, repo_path FROM projects WHERE id = ?").get(ev.projectId);
+    } catch {
+      return;
+    }
+    if (!proj || !proj.astmora_project_id) return;
+    const base = {
+      studio_project_id: proj.id,
+      project_name: proj.name,
+      astmora_project_id: proj.astmora_project_id,
+      project_slug: proj.astmora_project_id,
+      repo_path: proj.repo_path || "",
+      entity_type: ev.entityType,
+      entity_id: ev.entityId,
+      summary: ev.summary || ""
+    };
+    if (ev.entityType === "snapshot" && ev.action === "create") {
+      if (shouldEmitBridge("prd.snapshot_frozen", proj.id, 15000)) {
+        void notifyAstmoraWorkflow(repo2, "prd.snapshot_frozen", base);
+      }
+    } else if (ev.entityType === "prd_block" && ev.action === "update") {
+      try {
+        const staleScreens = repo2.db.prepare("SELECT id, title FROM screens WHERE project_id = ? AND stale = 1 AND deleted_at IS NULL").all(proj.id);
+        const staleItems = repo2.db.prepare("SELECT id, title, item_type FROM work_items WHERE project_id = ? AND stale = 1 AND deleted_at IS NULL").all(proj.id);
+        if ((staleScreens.length > 0 || staleItems.length > 0) && shouldEmitBridge("prd.changed_stale", proj.id, 20000)) {
+          void notifyAstmoraWorkflow(repo2, "prd.changed_stale", {
+            ...base,
+            stale_screens: staleScreens,
+            stale_work_items: staleItems
+          });
+        }
+      } catch {}
+    } else if (ev.entityType === "work_item" && (ev.action === "create" || ev.action === "update")) {
+      try {
+        const wi = repo2.db.prepare("SELECT id, item_type, title, status, priority FROM work_items WHERE project_id = ? AND id = ?").get(proj.id, ev.entityId);
+        if (wi && wi.item_type === "bug" && (wi.status === "active" || wi.status === "confirmed" || wi.status === "todo" || wi.status === "open")) {
+          const evName = ev.action === "create" ? "bug.created" : "bug.reopened";
+          if (shouldEmitBridge(`${evName}:${wi.id}`, proj.id, 15000)) {
+            void notifyAstmoraWorkflow(repo2, evName, {
+              ...base,
+              bug_id: wi.id,
+              bug_title: wi.title,
+              bug_status: wi.status,
+              priority: wi.priority
+            });
+          }
+        }
+      } catch {}
+    }
+  });
+}
+
 var repo = new StudioRepo(dataDir);
 var boundPort = port;
 attachRepoExtensions(repo, () => boundPort);
+attachAstmoraWorkflowBridge(repo);
 if (shouldSeedDemo) {
   const seeded = repo.seedDemoIfEmpty(repo.localActor());
   if (seeded > 0) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { baseDisplayName, cleanAgentName, displayName, subtitle } from './src/people.ts'
+import { baseDisplayName, cleanAgentName, displayName, hubDisplayName, subtitle } from './src/people.ts'
 
 function makeAgent(overrides = {}) {
   return {
@@ -53,4 +53,20 @@ test('specialist nickname keeps device suffix formatting and cleanAgentName stri
   assert.equal(displayName(specialist), '码农一号 - MacBook')
   assert.equal(cleanAgentName(specialist), '码农一号')
   assert.equal(subtitle(specialist), '研发专家')
+})
+
+test('hubDisplayName resolves renamed hub agent and falls back to 智能中枢', () => {
+  assert.equal(hubDisplayName(undefined), '智能中枢')
+  assert.equal(hubDisplayName([]), '智能中枢')
+  assert.equal(
+    hubDisplayName([
+      makeAgent({ id: 'coder-1', name: '研发专家' }),
+      makeAgent({ id: 'intelligence-hub', name: '傻妞' }),
+    ]),
+    '傻妞',
+  )
+  assert.equal(
+    hubDisplayName([makeAgent({ id: 'intelligence-hub', name: '智能中枢', nickname: '傻妞' })]),
+    '傻妞',
+  )
 })

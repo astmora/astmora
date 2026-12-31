@@ -219,10 +219,35 @@ pub(super) struct ForkRegistry {
     inner: Arc<Mutex<ForkRegistryState>>,
 }
 
+const DEFAULT_MAX_CONCURRENT_FORKS_SPECIALIST: usize = 4;
+const DEFAULT_MAX_CONCURRENT_FORKS_HUB: usize = 8;
+
+fn max_concurrent_forks_for_agent(is_hub: bool) -> usize {
+    if let Ok(raw) = std::env::var("ASTMORA_MAX_CONCURRENT_FORKS_PER_AGENT") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 32);
+        }
+    }
+    if is_hub {
+        DEFAULT_MAX_CONCURRENT_FORKS_HUB
+    } else {
+        DEFAULT_MAX_CONCURRENT_FORKS_SPECIALIST
+    }
+}
+
 impl ForkRegistry {
     pub fn register_started(&self, record: ForkRunRecord) {
         let mut guard = self.inner.lock().expect("fork registry poisoned");
         guard.records.insert(record.session_id.clone(), record);
+    }
+
+    pub fn running_count_for_agent(&self, agent_id: &str) -> usize {
+        let guard = self.inner.lock().expect("fork registry poisoned");
+        guard
+            .records
+            .values()
+            .filter(|r| r.agent_id == agent_id && r.status == ForkRunStatus::Running)
+            .count()
     }
 
     pub fn record_explicit_merge(&self, session_id: &str, merge: ExplicitBranchMerge) {
@@ -757,6 +782,16 @@ impl Runtime {
             .get("background")
             .and_then(Value::as_bool)
             .unwrap_or(default_bg);
+        if background {
+            let running_now = self.forks.running_count_for_agent(&agent.id);
+            let limit = max_concurrent_forks_for_agent(agent.is_hub);
+            if running_now >= limit {
+                return ToolExecutionOutput::err(format!(
+                    "concurrent fork limit reached: agent `{}` already has {running_now}/{limit} running background forks. Wait for existing forks to finish/merge (or check `session_status`) before spawning more parallel branches.",
+                    agent.id
+                ));
+            }
+        }
         let callback = args
             .get("callback")
             .and_then(Value::as_bool)
@@ -1027,12 +1062,15 @@ impl Runtime {
 
         // Synchronous inline fork execution (blocks current main turn until finished).
         let pre_run_max_seq = child.entries.last().map(|e| e.seq).unwrap_or(0);
+        // Re-read agent.json so a plugin mounted after the parent session was created
+        // authorizes the child; a disk read failure keeps the parent snapshot.
+        let agent = self.fresh_agent(agent);
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
         let sync_exec = async {
             match engine {
                 SessionEngine::Api => self
                     .run_session_loop(
-                        agent,
+                        &agent,
                         child,
                         &effective_goal,
                         Vec::new(),
@@ -1047,7 +1085,7 @@ impl Runtime {
                     .map_err(|e| e.to_string()),
                 SessionEngine::Acp { agent_id: acp_id } => {
                     self.run_acp_fork(
-                        agent,
+                        &agent,
                         &child,
                         &acp_id,
                         capability.as_deref(),
@@ -1098,7 +1136,7 @@ impl Runtime {
             && std::env::var("ASTMORA_DIFF_CRITIC_ENABLED").ok().as_deref() != Some("0");
         if critic_enabled {
             self.maybe_run_independent_diff_critic(
-                agent,
+                &agent,
                 &sid,
                 goal,
                 &cwd,
@@ -1170,7 +1208,7 @@ impl Runtime {
                 );
                 let _ = self
                     .finalize_fork_merge(
-                        agent,
+                        &agent,
                         &parent.id,
                         &sid,
                         resolved_role.unwrap_or(HubForkRole::General),
@@ -1248,7 +1286,7 @@ impl Runtime {
                 );
                 let _ = self
                     .finalize_fork_merge(
-                        agent,
+                        &agent,
                         &parent.id,
                         &sid,
                         resolved_role.unwrap_or(HubForkRole::General),
@@ -1638,6 +1676,10 @@ impl Runtime {
         default_merge_mode: BranchMergeMode,
         timeout_secs: Option<u64>,
     ) {
+        // Re-read agent.json at execution time: the snapshot was taken when the parent
+        // session opened, so a plugin appended afterwards would otherwise stay unauthorized
+        // for the whole child session. A failed disk read falls back to that snapshot.
+        let agent = self.fresh_agent(&agent);
         let sid = child.id.clone();
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
         let bg_exec = async {
@@ -5534,6 +5576,14 @@ impl Runtime {
         );
     }
 
+    /// Latest on-disk `AgentConfig` for `snapshot.id`, falling back to the session snapshot
+        /// when the file is missing or unreadable. Fork execution must not run against the
+        /// config captured when the parent session was created: `has_plugin` (and therefore
+        /// plugin credential authorization) reads only the in-memory `plugins` list.
+    fn fresh_agent(&self, snapshot: &AgentConfig) -> AgentConfig {
+        self.agents.get(&snapshot.id).unwrap_or_else(|_| snapshot.clone())
+    }
+
     fn acp_remote_scratch_dir(&self) -> std::path::PathBuf {
         let dir = self.agents.paths().data_dir().join("acp-remote-scratch");
         let _ = std::fs::create_dir_all(&dir);
@@ -6355,5 +6405,40 @@ mod tests {
         )
         .expect("empty fix");
         assert!(!empty_fix.needs_fix);
+    }
+
+    #[test]
+    fn fork_registry_counts_only_running_forks_per_agent() {
+        use super::{ForkRegistry, ForkRunRecord, ForkRunStatus};
+
+        let reg = ForkRegistry::default();
+        let now = Utc::now();
+        for (sid, aid, st) in [
+            ("fork-1", "proj-a", ForkRunStatus::Running),
+            ("fork-2", "proj-a", ForkRunStatus::Running),
+            ("fork-3", "proj-a", ForkRunStatus::Completed),
+            ("fork-4", "proj-a", ForkRunStatus::Failed),
+            ("fork-5", "proj-b", ForkRunStatus::Running),
+        ] {
+            reg.register_started(ForkRunRecord {
+                session_id: sid.to_owned(),
+                agent_id: aid.to_owned(),
+                parent_session_id: "main".to_owned(),
+                engine: "api".to_owned(),
+                capability: None,
+                goal: "test".to_owned(),
+                background: true,
+                callback: true,
+                keep_open: false,
+                status: st,
+                summary: None,
+                error: None,
+                started_at: now,
+                finished_at: None,
+            });
+        }
+        assert_eq!(reg.running_count_for_agent("proj-a"), 2);
+        assert_eq!(reg.running_count_for_agent("proj-b"), 1);
+        assert_eq!(reg.running_count_for_agent("proj-c"), 0);
     }
 }

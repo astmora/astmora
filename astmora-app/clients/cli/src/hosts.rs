@@ -250,12 +250,13 @@ pub fn infer_endpoint_kind(url: &str) -> (&'static str, &'static str) {
     ("public", "公网")
 }
 
-pub async fn resolve_best_endpoint(
+/// Probe every candidate endpoint concurrently (`GET {url}/health`, 1.5s timeout) and
+/// return **all** reachable ones, keeping input order (no ranking applied).
+pub async fn probe_endpoints(
     endpoints: &[SavedEndpoint],
-    last_working: Option<&str>,
-) -> Result<ResolvedEndpoint, String> {
+) -> Result<Vec<ResolvedEndpoint>, String> {
     if endpoints.is_empty() {
-        return Err("该主机没有可用候选地址".into());
+        return Ok(Vec::new());
     }
 
     let client = reqwest::Client::builder()
@@ -282,12 +283,19 @@ pub async fn resolve_best_endpoint(
     });
 
     let results = join_all(futs).await;
-    let mut reachable: Vec<ResolvedEndpoint> = results.into_iter().flatten().collect();
-    if reachable.is_empty() {
-        let tried: Vec<&str> = endpoints.iter().map(|e| e.url.as_str()).collect();
-        return Err(format!("无法连上任何候选地址：{}", tried.join(", ")));
-    }
+    Ok(results.into_iter().flatten().collect())
+}
 
+/// Rank already-reachable endpoints (tier → latency → stickiness to `last_working`)
+/// and return the best one, or `None` when nothing is reachable.
+pub fn pick_best_endpoint(
+    reachable: Vec<ResolvedEndpoint>,
+    last_working: Option<&str>,
+) -> Option<ResolvedEndpoint> {
+    if reachable.is_empty() {
+        return None;
+    }
+    let mut reachable = reachable;
     reachable.sort_by_key(|r| {
         let same_last_bonus = if last_working == Some(r.url.as_str()) {
             0u8
@@ -296,7 +304,25 @@ pub async fn resolve_best_endpoint(
         };
         (tier_rank(&r.kind), r.latency_ms, same_last_bonus)
     });
-    Ok(reachable.into_iter().next().unwrap())
+    reachable.into_iter().next()
+}
+
+pub async fn resolve_best_endpoint(
+    endpoints: &[SavedEndpoint],
+    last_working: Option<&str>,
+) -> Result<ResolvedEndpoint, String> {
+    if endpoints.is_empty() {
+        return Err("该主机没有可用候选地址".into());
+    }
+
+    let reachable = probe_endpoints(endpoints).await?;
+    if reachable.is_empty() {
+        let tried: Vec<&str> = endpoints.iter().map(|e| e.url.as_str()).collect();
+        return Err(format!("无法连上任何候选地址：{}", tried.join(", ")));
+    }
+
+    pick_best_endpoint(reachable, last_working)
+        .ok_or_else(|| "无法连上任何候选地址".to_owned())
 }
 
 pub async fn fetch_daemon_info(base: &str) -> Result<DaemonInfoView, String> {

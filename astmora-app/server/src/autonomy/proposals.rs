@@ -982,6 +982,7 @@ mod tests {
             owned_projects: owned.iter().map(|s| (*s).to_owned()).collect(),
             collab_peers: Vec::new(),
             system_prompt: None,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

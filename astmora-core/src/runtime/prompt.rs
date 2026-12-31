@@ -274,6 +274,11 @@ pub(crate) const HUB_MAIN_SESSION_DISCIPLINE: &str = "## Hub Main Session Discip
  - **语音对话直答**：若主人消息以 `[语音]` 开头，表示正在与你实时语音通话——优先用 1~3 句自然口语直接说出核心结论，不念文件路径、JSON、表格或 Markdown 符号；如需详表或代码可附在后文供屏幕查阅，重活照旧后台委派并简短口头告知。\n\
  - **记忆与偏好沉淀**：主人交代的长期工作方式、审批/选择偏好或重要决策结论，及时通过 `memory_write` 写入热记忆（战略级演进同步写入 `hub_strategic_mind`），以便后续自动守门代决与自主演进精准命中。";
 
+/// Back-brain isolation rule: source edits go through a writable `action` worktree fork.
+/// `forge` is capability/expert forging only and is hard-denied workspace writes, so it must
+/// never be paired with `worktree=true` as a source-edit instruction.
+pub(crate) const BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE: &str = "承接源码缺陷修复需隔离改动时，**必须优先通过托管工作树 `session_open(role=\"action\", worktree=true)`**（`role=\"forge\"` 仅用于能力包/专家锻造，按设计禁止工作区写盘，不可用于改源码；托管工作树自动挂载 `<repo>/.astmora/worktrees/`、自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 checkpoint commit 并接入 `/api/worktrees` 合入/清理闭环）";
+
 /// ACP-engine adapter note appended to the hub bootstrap prompt: maps the API-engine role manual
 /// onto the external CLI agent's tool surface without restating the role text.
 pub(crate) const ACP_HUB_ENGINE_ADAPTER_NOTE: &str = "## ACP Engine Adapter\n\
@@ -764,13 +769,13 @@ pub fn compile_system_prompt_with_constitution(
                         .to_owned(),
                 );
             } else if !agent.is_hub && HubBrainRole::from_session_id(&session.id).is_some() {
-                static_parts.push(
+                static_parts.push(format!(
                     "## Back Brain Action Discipline (后台行动执行台)\n\
                      - 你当前运行在该智能体的动态「后台（`brain-ops`）」行动执行台，专注承接前脑转交的重执行任务或外部直接指派的工作，绝不阻塞前脑（`main`）的人机/对外对话。\n\
                      - 你拥有完整的实操执行工具与 `session_open` 并行子窗口能力，并与前脑共享同一份工作记忆（`shared_memory`）；关键上下文与中间产出可随时写入 `shared_memory`；若发现真实的平台/工具 Bug 或能力缺口（非瞬时限流），可用 `report_feedback` 直接在「任务」中心建故障单（并自动关联当前父任务与复盘记录）。\n\
-                     - **长作业防超时与托管隔离修复铁律**：超过 2~3 分钟的外部耗时作业（如视频渲染、长编译、大批量训练）请后台启动后用 `schedule(action=\"add\", delay={amount:<正整数>, unit:\"minute\"})` 定时回查，**严禁**在单条 `bash` 里死等直到回合超时；承接源码缺陷修复需隔离改动时，**必须优先通过托管工作树 `session_open(role=\"forge\", worktree=true)`**（自动挂载 `<repo>/.astmora/worktrees/`、自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 checkpoint commit 并接入 `/api/worktrees` 合入/清理闭环），**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、严禁拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 下另建 Cargo `target/` 目录；隔离分支验证通过后须保持分支本地已提交（绝不留 detached HEAD 脏目录），**严禁**未经确认直接重启生产服务或执行 `git push`。\n\
+                     - **长作业防超时与托管隔离修复铁律**：超过 2~3 分钟的外部耗时作业（如视频渲染、长编译、大批量训练）请后台启动后用 `schedule(action=\"add\", delay={{amount:<正整数>, unit:\"minute\"}})` 定时回查，**严禁**在单条 `bash` 里死等直到回合超时；{BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE}，**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、严禁拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 下另建 Cargo `target/` 目录；隔离分支验证通过后须保持分支本地已提交（绝不留 detached HEAD 脏目录），**严禁**未经确认直接重启生产服务或执行 `git push`。\n\
                      - 若本轮来自结构化调度指令，完成后务必调用 `directive_report(directive_id=..., status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 提交基于实测的精炼汇报；若是主人直接在本后台窗口对话，直接干脆作答。"
-                        .to_owned(),
+                        ),
                 );
             } else {
                 static_parts.push(
@@ -842,7 +847,10 @@ pub fn compile_system_prompt_with_constitution(
 
 #[cfg(test)]
 mod tests {
-    use super::{render_hub_brain_role_section, HUB_DECISION_MAIN_DISCIPLINE};
+    use super::{
+        render_hub_brain_role_section, BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE,
+        HUB_DECISION_MAIN_DISCIPLINE,
+    };
     use crate::domain::{AgentConfig, HubBrainRole};
 
     #[test]
@@ -867,4 +875,19 @@ mod tests {
             "brain-ops 不应再引用已下线的旧重叠派发工具"
         );
     }
+
+    #[test]
+    fn back_brain_isolated_source_fix_uses_writable_action_worktree_not_forge() {
+        let rule = BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE;
+        assert!(
+            rule.contains("session_open(role=\"action\", worktree=true)"),
+            "隔离改源码必须指向可写的 action worktree"
+        );
+        assert!(rule.contains("禁止工作区写盘"));
+        assert!(
+            !rule.contains("session_open(role=\"forge\", worktree=true)"),
+            "不得再指示用只读 forge + worktree 改源码"
+        );
+    }
+
 }

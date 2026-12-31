@@ -23,6 +23,7 @@ import {
   getHubAutonomy,
   getHubBrains,
   getHubGatekeeper,
+  listAgents,
   listGroups,
   listHubDecisions,
   pollFeedbackGroup,
@@ -38,6 +39,7 @@ import {
   type HubBrainStatus,
   type HubGatekeeperPolicy,
 } from '@/api'
+import { hubDisplayName } from '@/people'
 import {
   Dialog,
   DialogContent,
@@ -230,6 +232,14 @@ export function HubGatekeeperDialog({
     staleTime: 15_000,
   })
 
+  const agentsQuery = useQuery({
+    queryKey: ['agents'],
+    queryFn: listAgents,
+    enabled: open,
+    staleTime: 30_000,
+    retry: false,
+  })
+
   const [evolutionMessage, setEvolutionMessage] = useState('')
   const [feedbackGroupMessage, setFeedbackGroupMessage] = useState('')
 
@@ -399,8 +409,13 @@ export function HubGatekeeperDialog({
   const availableCloudGroups = (groupsQuery.data?.groups ?? []).filter(
     (g) => !g.id.startsWith('lgrp_'),
   )
+  const hubName = hubDisplayName(agentsQuery.data)
+  const fallbackBrains: HubBrainStatus[] = FALLBACK_BRAINS.map((brain) => ({
+    ...brain,
+    label: hubName,
+  }))
   const decisions = decisionsQuery.data?.items ?? []
-  const brains = brainsQuery.data?.brains ?? autonomy?.brains ?? FALLBACK_BRAINS
+  const brains = brainsQuery.data?.brains ?? autonomy?.brains ?? fallbackBrains
   const forks = brainsQuery.data?.forks ?? []
   const liveBranches = brainsQuery.data?.live_branches ?? []
   const ephemeralWorkers = brainsQuery.data?.ephemeral_workers ?? []
@@ -458,7 +473,7 @@ export function HubGatekeeperDialog({
         <DialogHeader className="border-b border-border px-5 py-4">
           <DialogTitle className="flex items-center gap-2 text-base">
             <ShieldCheck size={17} className="text-link" />
-            <span>智能中枢</span>
+            <span>{hubName}</span>
           </DialogTitle>
           <DialogDescription className="text-xs">
             手机、电脑、语音和多个窗口里聊的都是同一个助手，记忆自动互通；同时处理多件事互不卡顿，后台维护也不会打扰对话。
@@ -652,7 +667,7 @@ export function HubGatekeeperDialog({
                               type="text"
                               aria-label={`${brain.label}模型覆盖`}
                               value={draftVal}
-                              placeholder="跟随中枢默认模型"
+                              placeholder={`跟随${hubName}默认模型`}
                               disabled={autonomyPatchMutation.isPending}
                               onChange={(e) =>
                                 setModelDrafts((curr) => ({
@@ -695,7 +710,7 @@ export function HubGatekeeperDialog({
 
               <div className="space-y-1.5 rounded-lg border border-border/60 bg-background/50 p-2.5">
                 <div className="text-[11px] font-medium text-muted-foreground">
-                  分支角色模型覆盖（可选，留空跟随中枢默认）
+                  分支角色模型覆盖（可选，留空跟随{hubName}默认）
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {FORK_ROLE_MODEL_FIELDS.map(({ key, label }) => (
@@ -708,7 +723,7 @@ export function HubGatekeeperDialog({
                         type="text"
                         aria-label={`${label}模型覆盖`}
                         value={modelDrafts[key] ?? ''}
-                        placeholder="跟随中枢默认模型"
+                        placeholder={`跟随${hubName}默认模型`}
                         disabled={autonomyPatchMutation.isPending}
                         onChange={(e) =>
                           setModelDrafts((curr) => ({

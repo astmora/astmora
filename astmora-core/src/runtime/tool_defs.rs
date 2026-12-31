@@ -947,7 +947,7 @@ fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
 fn def_codemode() -> ToolDefinition {
     ToolDefinition {
         name: "codemode".into(),
-        description: "Run sandboxed QuickJS script orchestrating `tools.read/glob/grep/symbols/bash/write/edit/apply_patch` and parallel `tools.batch([{tool,args}])`, filtering large results locally before returning (`return` / `text()` / `store()` / `load()`). Ideal for multi-file analysis & batch inspection.".into(),
+        description: "Run sandboxed QuickJS script orchestrating `tools.read/glob/grep/symbols/bash/write/edit/apply_patch` and parallel `tools.batch([{tool,args}])`, filtering large results locally before returning (`return` / `text()` / `store()` / `load()`). Ideal for multi-file analysis & batch inspection. `code` must be raw parseable JavaScript source (do not pass a JSON object or a markdown code fence).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -962,7 +962,7 @@ fn def_codemode() -> ToolDefinition {
 fn def_codemode_readonly() -> ToolDefinition {
     ToolDefinition {
         name: "codemode".into(),
-        description: "PREFERRED for 2+ file/anchor code audits: run read-only QuickJS with `tools.batch([{tool:'grep',args:{...}}])` then `tools.read({path,start_line,end_line})` to finish multi-hop lookups in 1 round (write/edit/bash forbidden). Example: `const [g1,g2]=tools.batch([{tool:'grep',args:{pattern:'foo',path:'src'}},{tool:'grep',args:{pattern:'bar',path:'src'}}]); return {g1,g2};`".into(),
+        description: "PREFERRED for 2+ file/anchor code audits: run read-only QuickJS with `tools.batch([{tool:'grep',args:{...}}])` then `tools.read({path,start_line,end_line})` to finish multi-hop lookups in 1 round (write/edit/bash forbidden). Example: `const [g1,g2]=tools.batch([{tool:'grep',args:{pattern:'foo',path:'src'}},{tool:'grep',args:{pattern:'bar',path:'src'}}]); return {g1,g2};` `code` must be raw parseable JavaScript source (do not pass a JSON object or a markdown code fence).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1557,16 +1557,24 @@ fn def_capability_forge() -> ToolDefinition {
 fn def_agent_foundry() -> ToolDefinition {
     ToolDefinition {
         name: "agent_foundry".into(),
-        description: "Hub meta-tool: list/inspect agents, spawn new specialist agents (`create` or `create_from_blueprint`), incrementally sync an existing specialist with an upgraded blueprint (`sync_from_blueprint`), hot-patch plugins/skills without restart (`patch_capabilities`), update config (`update`), or retire derived agents with zero domain asset loss (`retire`).".into(),
+        description: "Hub meta-tool: list/inspect agents, spawn specialists (`create` / `create_from_blueprint`), provision an isolated software project team (`provision_project_team`: Lead + Read-Only QA + optional Read-Only UI bound to Studio & shared methodology skills), archive/unarchive single agents or entire project teams (`archive` / `unarchive` / `archive_project_team` / `unarchive_project_team` / `list_project_teams`), hot-patch plugins/skills (`patch_capabilities`), update config (`update`), or retire derived agents (`retire`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "inspect", "create", "create_from_blueprint", "sync_from_blueprint", "patch_capabilities", "update", "retire"],
+                    "enum": ["list", "inspect", "create", "create_from_blueprint", "sync_from_blueprint", "patch_capabilities", "update", "retire", "archive", "unarchive", "provision_project_team", "archive_project_team", "unarchive_project_team", "list_project_teams"],
                     "description": "Foundry operation."
                 },
                 "agent_id": { "type": "string", "description": "Target specialist agent ID (slug like 'mijia-lead', 'video-producer')." },
+                "project_slug": { "type": "string", "description": "For `provision_project_team` / `archive_project_team` / `unarchive_project_team`: project slug (e.g. 'mobile-mall', 'order-portal')." },
+                "project_name": { "type": "string", "description": "For `provision_project_team`: human-readable project name." },
+                "studio_project_id": { "type": "string", "description": "For `provision_project_team`: bound `astmora-studio` project ID (single source of truth for PRD/Canvas/QA/Bugs)." },
+                "has_ui": { "type": "boolean", "description": "For `provision_project_team`: whether to include a dedicated read-only `proj-<slug>-ui` designer agent (default true)." },
+                "pm_agent_id": { "type": "string", "description": "For `provision_project_team`: domain product expert agent ID (e.g. 'pm-ecommerce', 'pm-software') to include in collab_peers." },
+                "lead_engine": { "type": "string", "description": "For `provision_project_team`: execution engine for the project lead ('api' or 'acp:codex' / 'acp:claude')." },
+                "lead_model": { "type": "string", "description": "For `provision_project_team`: model for the project lead (default 'auto')." },
+                "archived": { "type": "boolean", "description": "For `update`: archive/hibernate or wake up a non-hub agent." },
                 "blueprint_id": { "type": "string", "description": "Blueprint ID for `create_from_blueprint` or optional override for `sync_from_blueprint`." },
                 "sync_prompt": { "type": "boolean", "description": "For `sync_from_blueprint`: also refresh the agent's `system_prompt` from the blueprint (default false to preserve custom role tuning)." },
                 "name": { "type": "string", "description": "Display name." },

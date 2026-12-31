@@ -5,6 +5,11 @@ import {
   isSystemCreatedWindow,
   type WindowLike,
 } from './chat-chrome.ts'
+import {
+  buildProjectLabelMap,
+  resolveAgentProjectTeam,
+  type AgentProjectTeamBadge,
+} from './project-badges.ts'
 
 export type RecentSessionAgentLike = {
   id: string
@@ -12,6 +17,8 @@ export type RecentSessionAgentLike = {
   nickname?: string
   roleName?: string
   status?: string
+  archived?: boolean
+  ownedProjects?: string[]
   updatedAt?: string
   workspace?: string
   windows?: Array<WindowLike & { id: string; title?: string | null; status?: string | null }>
@@ -34,7 +41,10 @@ export type CleanRecentSession = {
 export type AgentDirectoryEntry = {
   agentId: string
   label: string
+  /** Role-focused short label when paired with a `projectTeam` badge (e.g. `专职 QA`). */
+  compactLabel: string
   roleName: string
+  projectTeam: AgentProjectTeamBadge | null
   isHub: boolean
   running: boolean
   pendingDecision: boolean
@@ -324,15 +334,20 @@ export function buildAgentDirectoryEntries(
   agents: ReadonlyArray<RecentSessionAgentLike>,
   options: {
     includeSystem?: boolean
+    includeArchived?: boolean
     runningOnly?: boolean
     query?: string
+    projectSlug?: string
     pendingSessionKeys?: ReadonlySet<string>
   } = {},
 ): AgentDirectorySnapshot {
   const includeSystem = options.includeSystem ?? false
+  const includeArchived = options.includeArchived ?? false
   const runningOnly = options.runningOnly ?? false
   const needle = (options.query ?? '').trim().toLowerCase()
+  const projectSlugFilter = (options.projectSlug ?? '').trim().toLowerCase()
   const pendingKeys = options.pendingSessionKeys
+  const projectLabelMap = buildProjectLabelMap(agents)
 
   const hubId =
     agents.find((a) => a.id === 'intelligence-hub')?.id ?? agents[0]?.id ?? 'intelligence-hub'
@@ -342,8 +357,11 @@ export function buildAgentDirectoryEntries(
 
   for (const agent of agents) {
     const isHub = agent.id === hubId
+    if (!isHub && agent.archived && !includeArchived) continue
     const label = resolveAgentDisplayLabel(agent)
     const roleName = (agent.roleName || '').trim()
+    const projectTeam = isHub ? null : resolveAgentProjectTeam(agent, projectLabelMap)
+    const compactLabel = projectTeam?.roleSuffix || label
     const rawWindows = agent.windows ?? []
 
     let mainWin: CleanRecentSession | null = null
@@ -416,8 +434,13 @@ export function buildAgentDirectoryEntries(
 
     if (runningOnly && !isAgentRunning && !isAgentPending) continue
 
+    if (!isHub && projectSlugFilter && projectTeam?.slug !== projectSlugFilter) continue
+
     if (needle) {
-      const agentMatches = `${label} ${agent.id} ${roleName}`.toLowerCase().includes(needle)
+      const agentMatches =
+        `${label} ${agent.id} ${roleName} ${projectTeam?.label ?? ''} ${projectTeam?.slug ?? ''}`
+          .toLowerCase()
+          .includes(needle)
       const matchedWindows = allWindows.filter((w) => w.title.toLowerCase().includes(needle))
       if (!agentMatches && matchedWindows.length === 0) continue
     }
@@ -425,7 +448,9 @@ export function buildAgentDirectoryEntries(
     const entry: AgentDirectoryEntry = {
       agentId: agent.id,
       label,
+      compactLabel,
       roleName,
+      projectTeam,
       isHub,
       running: isAgentRunning,
       pendingDecision: isAgentPending,

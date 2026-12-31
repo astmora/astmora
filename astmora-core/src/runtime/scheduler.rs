@@ -383,7 +383,7 @@ impl Runtime {
         let agents = self.agents.list()?;
         let mut triggered = 0usize;
         for agent in agents {
-            if agent.trigger != TriggerMode::ConditionProbe {
+            if agent.is_archived() || agent.trigger != TriggerMode::ConditionProbe {
                 continue;
             }
             if !self
@@ -460,7 +460,7 @@ impl Runtime {
         let agents = self.agents.list()?;
         let mut fired = 0usize;
         for agent in agents {
-            if agent.trigger != TriggerMode::ProactivePulse {
+            if agent.is_archived() || agent.trigger != TriggerMode::ProactivePulse {
                 continue;
             }
             if self.is_session_active(&agent.id, MAIN_SESSION_ID) {

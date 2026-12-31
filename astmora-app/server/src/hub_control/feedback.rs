@@ -488,6 +488,37 @@ impl FeedbackStore {
                     .ok_or_else(|| format!("deduplicated feedback missing: {id}"))?;
                 return Ok(FeedbackSubmitOutcome::Deduplicated { record: rec });
             }
+
+            // 2b. System 0-Token detectors scan a 6h rolling telemetry window. Once a systemic
+            // fingerprint has been resolved/dismissed, suppress re-opening within 6h unless the
+            // caller explicitly verified a fresh post-resolution wave (`post_resolution_wave=true`).
+            let post_resolution_wave = input
+                .evidence
+                .as_ref()
+                .and_then(|v| v.get("post_resolution_wave"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_system && !post_resolution_wave {
+                let resolved_cooldown_cutoff = (now - chrono::Duration::hours(6)).to_rfc3339();
+                let recently_resolved_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM feedback_triage_records
+                         WHERE fingerprint = ?1
+                           AND status IN ('resolved', 'dismissed')
+                           AND julianday(COALESCE(NULLIF(TRIM(resolved_at), ''), last_seen_at)) >= julianday(?2)
+                         ORDER BY julianday(COALESCE(NULLIF(TRIM(resolved_at), ''), last_seen_at)) DESC
+                         LIMIT 1",
+                        params![fingerprint, resolved_cooldown_cutoff],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("query resolved feedback cooldown: {e}"))?;
+                if let Some(id) = recently_resolved_id {
+                    let rec = get_feedback_locked(&conn, &id)?
+                        .ok_or_else(|| format!("cooldown feedback missing: {id}"))?;
+                    return Ok(FeedbackSubmitOutcome::Deduplicated { record: rec });
+                }
+            }
         }
 
         // 3. Per-agent hourly rate cap for non-owner, non-system, non-P0 reports.
@@ -764,16 +795,36 @@ fn get_feedback_locked(conn: &Connection, id: &str) -> Result<Option<FeedbackRec
     .map_err(|e| format!("query feedback {id}: {e}"))
 }
 
+/// Returns the latest `resolved_at` (or `last_seen_at`) timestamp for a fingerprint that was
+/// already resolved/dismissed, so 0-Token telemetry scanners never re-open stale pre-resolution
+/// errors inside the 6-hour rolling lookback window.
+fn latest_resolved_cutoff_for_fingerprint(conn: &Connection, normalized_fp: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT COALESCE(NULLIF(TRIM(resolved_at), ''), last_seen_at)
+         FROM feedback_triage_records
+         WHERE fingerprint = ?1
+           AND status IN ('resolved', 'dismissed')
+         ORDER BY julianday(COALESCE(NULLIF(TRIM(resolved_at), ''), last_seen_at)) DESC
+         LIMIT 1",
+        params![normalized_fp],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
 /// Pure 0-Token detector scanning recent 6h telemetry for systemic platform defects and
 /// repeated tool-error bursts worthy of entering 「问题与优化反馈群」:
 /// 1. Cross-agent systemic tool defect (`>=2` distinct non-hub agents hitting the same
-///    `(tool_name, error_code)` with `>=3` total errors, excluding `file_not_found` and
-///    transient infra jitter).
+///    `(tool_name, error_code)` with `>=3` total errors, excluding `file_not_found`, expected
+///    `read_only` security-policy denials, cancelled turns, and transient infra jitter).
 /// 2. Repeated `tool_error_burst` friction events (`>=2` bursts and `>=4` total hits on a
 ///    non-system session for the same agent within 6h).
 ///
-/// Returned inputs are still gated by `FeedbackStore::submit_with_guards` (24h fingerprint dedup
-/// + noise filter), so repeated scans never spam the feedback group or re-wake the hub LLM.
+/// For any fingerprint already `resolved`/`dismissed`, only telemetry strictly newer than
+/// `resolved_at` is counted, eliminating 10-minute duplicate re-triage loops without blinding
+/// genuine new post-resolution waves.
 pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedbackInput> {
     let Ok(conn) = db.lock() else {
         return Vec::new();
@@ -800,6 +851,11 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
           AND session_id NOT LIKE 'evolve-%'
           AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
           AND COALESCE(error_code, '') NOT IN ('file_not_found', 'edit_not_found')
+          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%security policy denied%'
+          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
+          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
+          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
+          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'
         GROUP BY name, err_code
         HAVING COUNT(DISTINCT agent_id) >= 2 AND COUNT(*) >= 3
         ORDER BY err_cnt DESC
@@ -815,9 +871,60 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
                 r.get::<_, String>(5).unwrap_or_default(),
             ))
         }) {
-            for (tool_name, err_code, err_cnt, agent_cnt, agents_csv, sample_out) in
+            for (tool_name, err_code, mut err_cnt, mut agent_cnt, mut agents_csv, mut sample_out) in
                 rows.filter_map(Result::ok)
             {
+                let raw_fp = format!("systemic:tool:{tool_name}:{err_code}");
+                let norm_fp = normalize_fingerprint(Some(&raw_fp), "bug", "");
+                let mut post_resolution_wave = false;
+                if let Some(resolved_at) = latest_resolved_cutoff_for_fingerprint(&conn, &norm_fp) {
+                    let post_row = conn
+                        .query_row(
+                            "SELECT COUNT(*), COUNT(DISTINCT agent_id),
+                                    COALESCE(GROUP_CONCAT(DISTINCT agent_id), ''),
+                                    COALESCE(MAX(output_summary_json), '')
+                             FROM trace_spans
+                             WHERE kind = 'tool_exec'
+                               AND status != 'ok'
+                               AND agent_id != 'intelligence-hub'
+                               AND name = ?1
+                               AND COALESCE(NULLIF(TRIM(error_code), ''), 'tool_error') = ?2
+                               AND julianday(created_at) > julianday(?3)
+                               AND julianday(created_at) >= julianday('now', '-6 hours')
+                               AND session_id NOT LIKE 'mind-%'
+                               AND session_id NOT LIKE 'bg-%'
+                               AND session_id NOT LIKE 'compact-%'
+                               AND session_id NOT LIKE 'evolve-%'
+                               AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
+                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%security policy denied%'
+                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
+                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
+                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
+                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'",
+                            params![tool_name, err_code, resolved_at],
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, String>(3)?,
+                                ))
+                            },
+                        )
+                        .ok();
+                    match post_row {
+                        Some((new_errs, new_agents, new_csv, new_sample))
+                            if new_agents >= 2 && new_errs >= 3 =>
+                        {
+                            err_cnt = new_errs;
+                            agent_cnt = new_agents;
+                            agents_csv = new_csv;
+                            sample_out = new_sample;
+                            post_resolution_wave = true;
+                        }
+                        _ => continue,
+                    }
+                }
                 let sample_excerpt: String = sample_out.chars().take(360).collect();
                 if is_transient_infra_noise(&tool_name, &sample_excerpt).is_some() {
                     continue;
@@ -831,7 +938,7 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
                     detail,
                     category: Some("bug".to_owned()),
                     severity: Some("p1".to_owned()),
-                    fingerprint: Some(format!("systemic:tool:{tool_name}:{err_code}")),
+                    fingerprint: Some(raw_fp),
                     project: Some("astmora".to_owned()),
                     evidence: Some(json!({
                         "signal": "cross_agent_systemic_tool_error",
@@ -839,6 +946,7 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
                         "error_code": err_code,
                         "affected_agents": agents_csv,
                         "total_errors_6h": err_cnt,
+                        "post_resolution_wave": post_resolution_wave,
                     })),
                     reporter_agent_id: "system".to_owned(),
                     reporter_name: "系统 0-Token 诊断".to_owned(),
@@ -861,6 +969,8 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
           AND session_id NOT LIKE 'compact-%'
           AND session_id NOT LIKE 'evolve-%'
           AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
+          AND LOWER(COALESCE(detail_json, '')) NOT LIKE '%security policy denied%'
+          AND LOWER(COALESCE(detail_json, '')) NOT LIKE '%read_only%'
         GROUP BY agent_id
         HAVING COUNT(*) >= 2 AND COALESCE(SUM(count), 0) >= 4
         ORDER BY total_hits DESC
@@ -874,7 +984,50 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
                 r.get::<_, String>(3).unwrap_or_default(),
             ))
         }) {
-            for (agent_id, burst_cnt, total_hits, sample_detail) in rows.filter_map(Result::ok) {
+            for (agent_id, mut burst_cnt, mut total_hits, mut sample_detail) in
+                rows.filter_map(Result::ok)
+            {
+                let raw_fp = format!("systemic:burst:{agent_id}");
+                let norm_fp = normalize_fingerprint(Some(&raw_fp), "friction", "");
+                let mut post_resolution_wave = false;
+                if let Some(resolved_at) = latest_resolved_cutoff_for_fingerprint(&conn, &norm_fp) {
+                    let post_row = conn
+                        .query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(count), 0), COALESCE(MAX(detail_json), '')
+                             FROM session_friction_events
+                             WHERE kind = 'tool_error_burst'
+                               AND agent_id = ?1
+                               AND julianday(created_at) > julianday(?2)
+                               AND julianday(created_at) >= julianday('now', '-6 hours')
+                               AND session_id NOT LIKE 'mind-%'
+                               AND session_id NOT LIKE 'bg-%'
+                               AND session_id NOT LIKE 'compact-%'
+                               AND session_id NOT LIKE 'evolve-%'
+                               AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
+                               AND LOWER(COALESCE(detail_json, '')) NOT LIKE '%security policy denied%'
+                               AND LOWER(COALESCE(detail_json, '')) NOT LIKE '%read_only%'",
+                            params![agent_id, resolved_at],
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
+                            },
+                        )
+                        .ok();
+                    match post_row {
+                        Some((new_bursts, new_hits, new_sample))
+                            if new_bursts >= 2 && new_hits >= 4 =>
+                        {
+                            burst_cnt = new_bursts;
+                            total_hits = new_hits;
+                            sample_detail = new_sample;
+                            post_resolution_wave = true;
+                        }
+                        _ => continue,
+                    }
+                }
                 let sample_excerpt: String = sample_detail.chars().take(360).collect();
                 if is_transient_infra_noise(&agent_id, &sample_excerpt).is_some() {
                     continue;
@@ -888,13 +1041,14 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
                     detail,
                     category: Some("friction".to_owned()),
                     severity: Some("p2".to_owned()),
-                    fingerprint: Some(format!("systemic:burst:{agent_id}")),
+                    fingerprint: Some(raw_fp),
                     project: None,
                     evidence: Some(json!({
                         "signal": "tool_error_burst_6h",
                         "agent_id": agent_id,
                         "burst_count_6h": burst_cnt,
                         "total_hits_6h": total_hits,
+                        "post_resolution_wave": post_resolution_wave,
                     })),
                     reporter_agent_id: "system".to_owned(),
                     reporter_name: "系统 0-Token 诊断".to_owned(),
@@ -1128,12 +1282,13 @@ mod tests {
             .any(|c| c.fingerprint.as_deref() == Some("systemic:burst:comfyui-lead")));
 
         // Verify submitting the same candidates twice deduplicates cleanly with 0 duplicate tickets.
-        let store = FeedbackStore::from_shared(db).unwrap();
+        let store = FeedbackStore::from_shared(db.clone()).unwrap();
+        let mut accepted_ids = Vec::new();
         for c in candidates.clone() {
-            assert!(matches!(
-                store.submit_with_guards(c).unwrap(),
-                FeedbackSubmitOutcome::Accepted { .. }
-            ));
+            match store.submit_with_guards(c).unwrap() {
+                FeedbackSubmitOutcome::Accepted { record } => accepted_ids.push(record.id),
+                other => panic!("expected Accepted, got {other:?}"),
+            }
         }
         for c in candidates {
             assert!(matches!(
@@ -1141,5 +1296,67 @@ mod tests {
                 FeedbackSubmitOutcome::Deduplicated { .. }
             ));
         }
+
+        // Once resolved, re-scanning the SAME pre-resolution 6h telemetry must return 0 candidates
+        // (eliminating 10-minute duplicate re-triage loops).
+        for id in &accepted_ids {
+            store
+                .update_triage(id, Some("L1_rule"), Some("resolved"), None, None, Some("ok"))
+                .unwrap();
+        }
+        let after_resolve = detect_systemic_feedback_candidates(&db);
+        assert!(
+            after_resolve.is_empty(),
+            "resolved fingerprints must not re-fire on stale telemetry: {after_resolve:?}"
+        );
+
+        // Expected `read_only` security-policy denials and cancelled delegated turns must never
+        // be misclassified as cross-agent platform bugs.
+        {
+            let conn = db.lock().unwrap();
+            let future_ts = (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+            for aid in ["proj-qa-a", "proj-qa-b", "proj-qa-b"] {
+                conn.execute(
+                    "INSERT INTO trace_spans (agent_id, session_id, kind, name, status, error_code, output_summary_json, created_at)
+                     VALUES (?1, 'brain-ops', 'tool_exec', 'pty', 'error', 'exec_nonzero', '{\"error\":\"security policy denied pty (read_only)\"}', ?2)",
+                    params![aid, future_ts],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO trace_spans (agent_id, session_id, kind, name, status, error_code, output_summary_json, created_at)
+                     VALUES (?1, 'main', 'tool_exec', 'collab_send', 'error', 'tool_error', '{\"error\":\"turn cancelled by caller\"}', ?2)",
+                    params![aid, future_ts],
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            detect_systemic_feedback_candidates(&db).is_empty(),
+            "read_only policy denials and cancelled turns must be excluded"
+        );
+
+        // A genuinely NEW post-resolution wave (> resolved_at) DOES re-detect and accept cleanly.
+        {
+            let conn = db.lock().unwrap();
+            let future_ts = (Utc::now() + chrono::Duration::seconds(10)).to_rfc3339();
+            for (aid, sid) in [
+                ("comfyui-lead", "brain-ops"),
+                ("comfyui-lead", "brain-ops"),
+                ("proj-astmora", "brain-ops"),
+            ] {
+                conn.execute(
+                    "INSERT INTO trace_spans (agent_id, session_id, kind, name, status, error_code, output_summary_json, created_at)
+                     VALUES (?1, ?2, 'tool_exec', 'bash', 'error', 'exec_nonzero', '{\"error\":\"real post-fix regression\"}', ?3)",
+                    params![aid, sid, future_ts],
+                )
+                .unwrap();
+            }
+        }
+        let wave = detect_systemic_feedback_candidates(&db);
+        assert_eq!(wave.len(), 1, "expected fresh post-resolution wave: {wave:?}");
+        assert!(matches!(
+            store.submit_with_guards(wave[0].clone()).unwrap(),
+            FeedbackSubmitOutcome::Accepted { .. }
+        ));
     }
 }

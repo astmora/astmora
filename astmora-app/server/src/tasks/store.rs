@@ -1653,6 +1653,15 @@ impl WorkTaskStore {
                 json!({ "from": existing.status, "to": next_status }),
             );
             if next_status == "done" {
+                conn.execute(
+                    "UPDATE work_task_steps
+                     SET status = 'done',
+                         finished_at = COALESCE(finished_at, ?2),
+                         updated_at = ?2
+                     WHERE task_id = ?1 AND status IN ('pending', 'running')",
+                    params![&existing.id, &now],
+                )
+                .map_err(|e| format!("settle steps on task done: {e}"))?;
                 if let Some(ref pstep_id) = existing.parent_step_id {
                     let _ = conn.execute(
                         "UPDATE work_task_steps
@@ -1665,6 +1674,16 @@ impl WorkTaskStore {
                 if let Some(ref pid) = existing.parent_task_id {
                     let _ = Self::recompute_task_status_locked(&conn, pid, &HashSet::new());
                 }
+            } else if next_status == "cancelled" {
+                conn.execute(
+                    "UPDATE work_task_steps
+                     SET status = 'skipped',
+                         finished_at = COALESCE(finished_at, ?2),
+                         updated_at = ?2
+                     WHERE task_id = ?1 AND status IN ('pending', 'running')",
+                    params![&existing.id, &now],
+                )
+                .map_err(|e| format!("settle steps on task cancel: {e}"))?;
             }
         }
 
@@ -2088,6 +2107,45 @@ impl WorkTaskStore {
         conn.query_row(&sql, params![wid], row_to_step)
             .optional()
             .map_err(|e| format!("find step by worktree: {e}"))
+    }
+
+    /// Fallback lookup when a `delegate_agent` step (e.g. `proj-astmora` fixing an evolution/bugfix
+    /// ticket) spawned a background fork worktree and reported `directive_report(done)` before the
+    /// fork finished: finds the most recent unbound `delegate_agent` step for that agent within
+    /// the last 2 hours so the completed `ReadyForReview` worktree still enters Hub review -> `dev`.
+    pub fn find_recent_unbound_delegate_step_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<WorkTaskStepRecord>, String> {
+        let aid = agent_id.trim();
+        if aid.is_empty() {
+            return Ok(None);
+        }
+        let cutoff = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "work_tasks sqlite mutex poisoned")?;
+        let sql = format!(
+            "SELECT {SELECT_STEP_COLS}
+             FROM work_task_steps s
+             WHERE s.executor_kind = 'delegate_agent'
+               AND s.target_agent_id = ?1
+               AND (s.bound_worktree_id IS NULL OR s.bound_worktree_id = '')
+               AND s.status IN ('running', 'pending', 'done')
+               AND s.updated_at >= ?2
+               AND EXISTS (
+                   SELECT 1 FROM work_tasks t
+                   WHERE t.id = s.task_id
+                     AND t.kind IN ('evolution', 'bugfix')
+                     AND t.status != 'cancelled'
+               )
+             ORDER BY s.updated_at DESC
+             LIMIT 1"
+        );
+        conn.query_row(&sql, params![aid, cutoff], row_to_step)
+            .optional()
+            .map_err(|e| format!("find recent unbound delegate step: {e}"))
     }
 
     /// Finds the most recent active task originated from or bound to `session_id` (used to auto-link
@@ -2667,6 +2725,52 @@ impl WorkTaskStore {
         Ok(report)
     }
 
+    fn complete_preceding_triage_steps_locked(
+        conn: &Connection,
+        task_id: &str,
+        before_seq: i64,
+        summary: Option<&str>,
+        now: &str,
+    ) -> Result<usize, String> {
+        let note = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("中枢已完成分诊并转交后续执行步骤");
+        let changed = conn
+            .execute(
+                "UPDATE work_task_steps
+                 SET status = 'done',
+                     output_summary = CASE WHEN TRIM(output_summary) = '' THEN ?3 ELSE output_summary END,
+                     finished_at = COALESCE(finished_at, ?4),
+                     updated_at = ?4
+                 WHERE task_id = ?1
+                   AND seq < ?2
+                   AND status = 'pending'
+                   AND target_agent_id = ?5
+                   AND use_worktree = 0",
+                params![task_id, before_seq, note, now, HUB_AGENT_ID],
+            )
+            .map_err(|e| format!("complete preceding triage steps: {e}"))?;
+        Ok(changed)
+    }
+
+    /// Auto-completes any preceding Hub triage step (`seq < before_seq`, `status == 'pending'`,
+    /// `target_agent_id == intelligence-hub`, `use_worktree == 0`) so downstream fix/merge steps
+    /// do not leave the task permanently stuck in `running`.
+    pub fn complete_preceding_triage_steps(
+        &self,
+        task_id: &str,
+        before_seq: i64,
+        summary: Option<&str>,
+    ) -> Result<usize, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "work_tasks sqlite mutex poisoned")?;
+        Self::complete_preceding_triage_steps_locked(&conn, task_id, before_seq, summary, &now)
+    }
+
     /// Startup / maintenance recovery for orphaned `running` task steps and tasks whose backing
     /// session, directive, or autonomy job is no longer active (e.g. after a server restart or
     /// worker timeout) so finished/crashed items never linger indefinitely in `running`.
@@ -2716,12 +2820,16 @@ impl WorkTaskStore {
             .is_some_and(|st| matches!(st.as_str(), "queued" | "running" | "verifying"))
         };
 
-        let stale_steps: Vec<(String, String, Option<String>, Option<String>)> = {
+        // Never touch steps belonging to already-terminal (`done`/`cancelled`) tasks.
+        let stale_steps: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, task_id, bound_directive_id, bound_job_id
-                     FROM work_task_steps
-                     WHERE status = 'running' AND updated_at < ?1",
+                    "SELECT s.id, s.task_id, s.bound_directive_id, s.bound_job_id, s.bound_worktree_id
+                     FROM work_task_steps s
+                     JOIN work_tasks t ON t.id = s.task_id
+                     WHERE s.status = 'running'
+                       AND s.updated_at < ?1
+                       AND t.status NOT IN ('done', 'cancelled')",
                 )
                 .map_err(|e| format!("query stale running steps: {e}"))?;
             let rows = stmt
@@ -2731,6 +2839,7 @@ impl WorkTaskStore {
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|e| format!("map stale running steps: {e}"))?;
@@ -2739,10 +2848,33 @@ impl WorkTaskStore {
 
         let mut touched_tasks: HashSet<String> = HashSet::new();
         let mut recovered = 0usize;
-        for (step_id, task_id, dir_id, job_id) in stale_steps {
+        for (step_id, task_id, dir_id, job_id, wt_id) in stale_steps {
             if dir_id.as_deref().is_some_and(&directive_is_live)
                 || job_id.as_deref().is_some_and(&job_is_live)
             {
+                continue;
+            }
+            if wt_id.as_deref().is_some_and(|w| ready_worktrees.contains(w)) {
+                let _ = conn.execute(
+                    "UPDATE work_task_steps
+                     SET status = 'review',
+                         updated_at = ?2
+                     WHERE id = ?1",
+                    params![step_id, now_str],
+                );
+                let _ = Self::append_event_locked(
+                    &conn,
+                    &task_id,
+                    Some(&step_id),
+                    "step_recovered_to_review",
+                    "system",
+                    "task-center",
+                    "任务中心",
+                    "检测到隔离分支改动已就绪，自动恢复为待验收",
+                    json!({ "recovered_at": now_str, "worktree_id": wt_id }),
+                );
+                touched_tasks.insert(task_id);
+                recovered += 1;
                 continue;
             }
             let _ = conn.execute(
@@ -2798,6 +2930,57 @@ impl WorkTaskStore {
             if touched_tasks.contains(&task_id) {
                 continue;
             }
+            let steps = Self::list_steps_locked(&conn, &task_id).unwrap_or_default();
+            // 1) If a ready-for-review worktree exists on any non-done step, promote to review.
+            let mut promoted_ready = false;
+            for step in &steps {
+                if step.status != "done"
+                    && step
+                        .bound_worktree_id
+                        .as_deref()
+                        .is_some_and(|w| ready_worktrees.contains(w))
+                {
+                    let _ = conn.execute(
+                        "UPDATE work_task_steps SET status = 'review', updated_at = ?2 WHERE id = ?1",
+                        params![&step.id, &now_str],
+                    );
+                    promoted_ready = true;
+                }
+            }
+            if promoted_ready {
+                let _ = Self::recompute_task_status_locked(&conn, &task_id, ready_worktrees);
+                recovered += 1;
+                continue;
+            }
+
+            // 2) If all downstream work is already done and only a preceding Hub triage step was
+            //    left `pending`, auto-close the triage step so the task settles to `done` cleanly.
+            let max_done_seq = steps
+                .iter()
+                .filter(|s| s.status == "done")
+                .map(|s| s.seq)
+                .max();
+            let pending_steps: Vec<&WorkTaskStepRecord> =
+                steps.iter().filter(|s| s.status == "pending").collect();
+            if let Some(done_seq) = max_done_seq {
+                if !pending_steps.is_empty()
+                    && pending_steps.iter().all(|s| {
+                        s.seq < done_seq && s.target_agent_id == HUB_AGENT_ID && !s.use_worktree
+                    })
+                {
+                    let _ = Self::complete_preceding_triage_steps_locked(
+                        &conn,
+                        &task_id,
+                        done_seq,
+                        None,
+                        &now_str,
+                    );
+                    let _ = Self::recompute_task_status_locked(&conn, &task_id, ready_worktrees);
+                    recovered += 1;
+                    continue;
+                }
+            }
+
             let _ = conn.execute(
                 "UPDATE work_tasks
                  SET status = 'blocked',
@@ -3015,5 +3198,242 @@ mod tests {
         let fresh_after = store.get_task_detail(&fresh.task.id).unwrap().unwrap();
         assert_eq!(fresh_after.task.status, "running");
         assert_eq!(fresh_after.steps[0].status, "running");
+    }
+
+    #[test]
+    fn discard_cleanup_note_keeps_done_step_while_rework_reopens_it() {
+        let db = open_shared_in_memory().unwrap();
+        let store = WorkTaskStore::open(db).unwrap();
+        let created = store
+            .create_task(CreateWorkTaskInput {
+                title: "已合入后清理分支".into(),
+                steps: vec![CreateWorkTaskStepInput {
+                    title: "实现并合入".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let (_, done_task) = store
+            .update_step(
+                &created.steps[0].id,
+                UpdateWorkTaskStepInput {
+                    status: Some("done".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "agent",
+                "proj-astmora",
+                "Astmora 专家",
+                None,
+            )
+            .unwrap();
+        assert_eq!(done_task.status, "done");
+        assert_eq!(
+            store
+                .get_task_detail(&created.task.id)
+                .unwrap()
+                .unwrap()
+                .steps[0]
+                .status,
+            "done"
+        );
+
+        // Cleanup audit only: a non-empty discard note must not reopen the step.
+        store
+            .append_event(
+                &created.task.id,
+                Some(&created.steps[0].id),
+                "worktree_discarded",
+                "user",
+                "owner",
+                "主人",
+                "已丢弃隔离分支 `wt-merged`：清理已合入分支",
+                serde_json::json!({ "worktree_id": "wt-merged", "intent": "cleanup" }),
+            )
+            .unwrap();
+        let after_cleanup = store.get_task_detail(&created.task.id).unwrap().unwrap();
+        assert_eq!(after_cleanup.steps[0].status, "done");
+        assert_eq!(after_cleanup.task.status, "done");
+        assert!(after_cleanup
+            .events
+            .iter()
+            .any(|e| e.event_type == "worktree_discarded"));
+
+        let (_, reopened) = store
+            .update_step(
+                &created.steps[0].id,
+                UpdateWorkTaskStepInput {
+                    status: Some("pending".into()),
+                    error_message: Some("审查不通过".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "user",
+                "owner",
+                "主人",
+                Some("已丢弃分支并打回重修"),
+            )
+            .unwrap();
+        let after_rework = store.get_task_detail(&created.task.id).unwrap().unwrap();
+        // A single pending step (nothing else done/running) aggregates to queued,
+        // which is still an open rework — not the previous done status.
+        assert_eq!(after_rework.steps[0].status, "pending");
+        assert_eq!(after_rework.steps[0].error_message, "审查不通过");
+        assert_eq!(reopened.status, "queued");
+        assert_eq!(after_rework.task.status, "queued");
+        assert_ne!(after_rework.task.status, "done");
+    }
+
+    #[test]
+    fn stale_recovery_preserves_done_tasks_promotes_ready_worktrees_and_closes_triage_steps() {
+        let db = open_shared_in_memory().unwrap();
+        let store = WorkTaskStore::open(db.clone()).unwrap();
+
+        // 1) Closing a task as `done` settles dangling `running` / `pending` steps and
+        //    stale recovery must NEVER revert a `done` task back into `blocked`.
+        let t_done = store
+            .create_task(CreateWorkTaskInput {
+                title: "已完结任务不可回滚".into(),
+                steps: vec![
+                    CreateWorkTaskStepInput {
+                        title: "中枢分诊与根因排查".into(),
+                        target_agent_id: Some(HUB_AGENT_ID.into()),
+                        use_worktree: Some(false),
+                        ..Default::default()
+                    },
+                    CreateWorkTaskStepInput {
+                        title: "专家修复".into(),
+                        target_agent_id: Some("proj-astmora".into()),
+                        use_worktree: Some(true),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_step(
+                &t_done.steps[1].id,
+                UpdateWorkTaskStepInput {
+                    status: Some("running".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "agent",
+                "proj-astmora",
+                "专家",
+                None,
+            )
+            .unwrap();
+        store
+            .update_task(
+                &t_done.task.id,
+                UpdateWorkTaskInput {
+                    status: Some("done".into()),
+                    ..Default::default()
+                },
+                "agent",
+                HUB_AGENT_ID,
+                "中枢",
+            )
+            .unwrap();
+
+        // 2) Stale running step with a ReadyForReview worktree recovers to `review`, not `blocked`.
+        let t_ready = store
+            .create_task(CreateWorkTaskInput {
+                title: "分支已就绪应恢复待验收".into(),
+                steps: vec![CreateWorkTaskStepInput {
+                    title: "隔离修复".into(),
+                    target_agent_id: Some("proj-astmora".into()),
+                    use_worktree: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_step(
+                &t_ready.steps[0].id,
+                UpdateWorkTaskStepInput {
+                    status: Some("running".into()),
+                    bound_worktree_id: Some("fork-ready-1".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "agent",
+                "proj-astmora",
+                "专家",
+                None,
+            )
+            .unwrap();
+
+        // 3) Legacy card stuck in `running` because Step #1 Hub triage stayed `pending` while
+        //    Step #2 fix is already `done` recovers cleanly to `done` (not `blocked`).
+        let t_triage = store
+            .create_task(CreateWorkTaskInput {
+                title: "前置分诊遗留未关".into(),
+                steps: vec![
+                    CreateWorkTaskStepInput {
+                        title: "中枢分诊与根因排查".into(),
+                        target_agent_id: Some(HUB_AGENT_ID.into()),
+                        use_worktree: Some(false),
+                        ..Default::default()
+                    },
+                    CreateWorkTaskStepInput {
+                        title: "专家修复".into(),
+                        target_agent_id: Some("proj-astmora".into()),
+                        use_worktree: Some(true),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_step(
+                &t_triage.steps[1].id,
+                UpdateWorkTaskStepInput {
+                    status: Some("done".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "agent",
+                HUB_AGENT_ID,
+                "中枢",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_task(&t_triage.task.id).unwrap().unwrap().status,
+            "running"
+        );
+
+        // Age timestamps so recovery considers all of them stale.
+        {
+            let old = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE work_tasks SET updated_at = ?1", params![&old])
+                .unwrap();
+            conn.execute("UPDATE work_task_steps SET updated_at = ?1", params![&old])
+                .unwrap();
+        }
+
+        let mut ready_wts = HashSet::new();
+        ready_wts.insert("fork-ready-1".to_owned());
+        let recovered = store.recover_stale_running_tasks(20, &ready_wts).unwrap();
+        assert!(recovered >= 2);
+
+        let d_done = store.get_task_detail(&t_done.task.id).unwrap().unwrap();
+        assert_eq!(d_done.task.status, "done");
+        assert!(d_done.steps.iter().all(|s| s.status == "done"));
+
+        let d_ready = store.get_task_detail(&t_ready.task.id).unwrap().unwrap();
+        assert_eq!(d_ready.task.status, "review");
+        assert_eq!(d_ready.steps[0].status, "review");
+
+        let d_triage = store.get_task_detail(&t_triage.task.id).unwrap().unwrap();
+        assert_eq!(d_triage.task.status, "done");
+        assert!(d_triage.steps.iter().all(|s| s.status == "done"));
     }
 }

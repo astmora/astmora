@@ -21,7 +21,7 @@ authors:
 icon: folder-kanban
 description: 全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成项目总览、需求收件箱、结构化
   PRD 审批/立项目标/Mermaid 流程图与需求追溯矩阵 RTM、高保真 4 态交互原型画布（一键 PRD 转原型 / 可视化积木拼装 / 实时 Design Token 换肤 / 可点击热点跳转与沉浸演示）、多视图工作项看板/表格/日历/甘特、Cycles
-  冲刺燃尽与复盘、API 调试与 Mock 网关、4 层 QA 发布门禁、Git/CI/运维闭环以及 50 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。
+  冲刺燃尽与复盘、API 调试与 Mock 网关、4 层 QA 发布门禁、Git/CI/运维闭环以及 50+ 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。
 ui:
   url: ${runtime.proxy_url}/
   title: 项目管理

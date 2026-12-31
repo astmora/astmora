@@ -53,6 +53,10 @@ const SPECIALIST_REFLECT_GLOBAL_SPACING: Duration = Duration::from_secs(120);
 const MAX_OPS_HEAL_ATTEMPTS_PER_JOB: u32 = 2;
 const COMPANION_FAIL_BACKOFF_BASE_SECS: u64 = 300;
 const COMPANION_FAIL_BACKOFF_MAX_SECS: u64 = 3600;
+/// Suppress identical `(event_type, slug, studio_project_id)` Studio webhooks arriving within
+/// 30s (e.g., automatic `studio_create_snapshot` hook immediately followed by an explicit PM
+/// `studio_trigger_workflow_event` call).
+const STUDIO_EVENT_DEDUP_WINDOW: Duration = Duration::from_secs(30);
 
 fn companion_failure_backoff_secs(consecutive_failures: u32) -> u64 {
     if consecutive_failures == 0 {
@@ -80,6 +84,10 @@ pub type FeedbackEscalator =
 pub type ProposalNotifier = Arc<dyn Fn(&EvolutionProposalRecord) + Send + Sync>;
 
 pub type FeedbackGroupPoller = Arc<dyn Fn() + Send + Sync>;
+
+/// Callback to broadcast Studio software-delivery milestones into the project's dedicated
+/// `local_chat` collaboration group (`[project:<slug>]`).
+pub type ProjectGroupNotifier = Arc<dyn Fn(String, String, String, Value) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AutonomyKernel {
@@ -128,12 +136,16 @@ struct AutonomyInner {
     ops_heal_state: Mutex<HashMap<String, (u32, Instant)>>,
     /// Suspended jobs already escalated to human via L2 AttentionBus notice (deduped).
     escalated_suspended_jobs: Mutex<HashSet<String>>,
+    /// Recent Studio workflow event timestamps keyed by `(event_type, slug, studio_project_id)`.
+    studio_event_dedup: Mutex<HashMap<(String, String, String), Instant>>,
     evolve_consecutive_failures: AtomicU32,
     directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
+    queued_directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
     router_quota_probe: std::sync::RwLock<Option<RouterQuotaProbe>>,
     feedback_escalator: std::sync::RwLock<Option<FeedbackEscalator>>,
     proposal_notifier: std::sync::RwLock<Option<ProposalNotifier>>,
     feedback_group_poller: std::sync::RwLock<Option<FeedbackGroupPoller>>,
+    project_group_notifier: std::sync::RwLock<Option<ProjectGroupNotifier>>,
 }
 
 struct JobLeaseGuard {
@@ -214,12 +226,15 @@ impl AutonomyKernel {
                 started_at: Instant::now(),
                 ops_heal_state: Mutex::new(HashMap::new()),
                 escalated_suspended_jobs: Mutex::new(HashSet::new()),
+                studio_event_dedup: Mutex::new(HashMap::new()),
                 evolve_consecutive_failures: AtomicU32::new(0),
                 directive_dispatcher: std::sync::RwLock::new(None),
+                queued_directive_dispatcher: std::sync::RwLock::new(None),
                 router_quota_probe: std::sync::RwLock::new(None),
                 feedback_escalator: std::sync::RwLock::new(None),
                 proposal_notifier: std::sync::RwLock::new(None),
                 feedback_group_poller: std::sync::RwLock::new(None),
+                project_group_notifier: std::sync::RwLock::new(None),
             }),
         })
     }
@@ -237,6 +252,32 @@ impl AutonomyKernel {
     pub fn attach_feedback_group_poller(&self, poller: FeedbackGroupPoller) {
         if let Ok(mut guard) = self.inner.feedback_group_poller.write() {
             *guard = Some(poller);
+        }
+    }
+
+    pub fn attach_project_group_notifier(&self, notifier: ProjectGroupNotifier) {
+        if let Ok(mut guard) = self.inner.project_group_notifier.write() {
+            *guard = Some(notifier);
+        }
+    }
+
+    fn notify_project_group(&self, project_slug: &str, sender: &str, body: &str, payload: Value) {
+        if project_slug.trim().is_empty() {
+            return;
+        }
+        if let Some(cb) = self
+            .inner
+            .project_group_notifier
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            cb(
+                project_slug.to_owned(),
+                sender.to_owned(),
+                body.to_owned(),
+                payload,
+            );
         }
     }
 
@@ -515,6 +556,13 @@ impl AutonomyKernel {
             &self.inner.proposals,
         )?;
         if !force && !opportunities.has_any_opportunity {
+            // Advance scanned chat/span watermarks even when no high-leverage opportunity was
+            // found so the background pump never spin-loops every cooldown tick on the same rows.
+            self.settle_patrol_watermarks(&json!({
+                "max_harvested_span_id": opportunities.base_digest.max_harvested_span_id,
+                "max_harvested_chat_seq": opportunities.base_digest.max_harvested_chat_seq,
+                "golden_job_ids": opportunities.base_digest.golden_job_ids,
+            }));
             return Ok(json!({
                 "ok": true,
                 "dispatched": false,
@@ -636,6 +684,15 @@ impl AutonomyKernel {
         }
     }
 
+    /// Attaches a non-dropping queued dispatcher used for explicit software-delivery stage
+    /// handoffs (`astmora-studio` events) so handoffs are queued cleanly even when the target
+    /// agent (`intelligence-hub` / QA / Lead) is momentarily busy with another turn.
+    pub fn attach_queued_directive_dispatcher(&self, dispatcher: DirectiveDispatcher) {
+        if let Ok(mut guard) = self.inner.queued_directive_dispatcher.write() {
+            *guard = Some(dispatcher);
+        }
+    }
+
     pub fn attach_router_quota_probe(&self, probe: RouterQuotaProbe) {
         if let Ok(mut guard) = self.inner.router_quota_probe.write() {
             *guard = Some(probe);
@@ -712,6 +769,26 @@ impl AutonomyKernel {
             .read()
             .ok()
             .and_then(|g| g.clone())?;
+        Some(cb(input))
+    }
+
+    fn dispatch_via_queued_bus(
+        &self,
+        input: crate::hub_control::CreateDirectiveInput,
+    ) -> Option<Result<Option<crate::hub_control::HubDirectiveRecord>, String>> {
+        let cb = self
+            .inner
+            .queued_directive_dispatcher
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                self.inner
+                    .directive_dispatcher
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+            })?;
         Some(cb(input))
     }
 
@@ -1216,17 +1293,37 @@ impl AutonomyKernel {
                             tokio::spawn(async move {
                                 match k.trigger_backbrain_patrol(trigger, false).await {
                                     Ok(res) => {
-                                        k.inner
-                                            .evolve_consecutive_failures
-                                            .store(0, Ordering::Relaxed);
-                                        tracing::info!(
-                                            trigger,
-                                            dispatched = res
-                                                .get("dispatched")
-                                                .and_then(serde_json::Value::as_bool)
-                                                .unwrap_or(false),
-                                            "autonomy v3 dispatched dynamic evolution to back-brain"
-                                        );
+                                        let dispatched = res
+                                            .get("dispatched")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false);
+                                        let reason = res
+                                            .get("reason")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("");
+                                        if dispatched {
+                                            k.inner
+                                                .evolve_consecutive_failures
+                                                .store(0, Ordering::Relaxed);
+                                            tracing::info!(
+                                                trigger,
+                                                dispatched = true,
+                                                "autonomy v3 dispatched dynamic evolution to back-brain"
+                                            );
+                                        } else {
+                                            let streak = k
+                                                .inner
+                                                .evolve_consecutive_failures
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                + 1;
+                                            tracing::debug!(
+                                                trigger,
+                                                dispatched = false,
+                                                reason,
+                                                backoff_streak = streak,
+                                                "autonomy v3 dynamic evolution patrol skipped (backing off)"
+                                            );
+                                        }
                                     }
                                     Err(err) => {
                                         let streak = k
@@ -2314,13 +2411,17 @@ impl AutonomyKernel {
         }
     }
 
-    /// Dispatch: wakes `brain-ops` for external plugin events requiring multi-step queuing.
+    /// Dispatch: wakes `brain-ops` (or the bound project-team agent for `astmora-studio`
+    /// software-delivery lifecycle events) for external plugin events.
     pub async fn dispatch_tactical_event(
         &self,
         plugin_id: &str,
         event_type: &str,
         payload: &Value,
     ) -> Result<String, String> {
+        if plugin_id.eq_ignore_ascii_case("astmora-studio") {
+            return self.dispatch_studio_delivery_event(event_type, payload).await;
+        }
         let prompt = format!(
             r#"你是 Astmora 智能中枢的后台 (`brain-ops`)。
 外部插件 `{plugin_id}` 推送了事件 `{event_type}`，负载如下：
@@ -2349,6 +2450,280 @@ impl AutonomyKernel {
             BRAIN_OPS_SESSION_ID,
             &format!("Plugin Event: {plugin_id}/{event_type}"),
             prompt,
+            Duration::from_secs(120),
+        )
+        .await
+    }
+
+    /// Deterministic software-delivery event router for `astmora-studio`:
+    /// routes PRD snapshots, stale change notifications, QA reviews, dev handoffs, bugs (with
+    /// >=3 bounce escalation), and QA pass notices directly to the physically isolated project
+    /// team (`proj-<slug>`, `proj-<slug>-qa`, `proj-<slug>-ui`) or Hub.
+    async fn dispatch_studio_delivery_event(
+        &self,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<String, String> {
+        let raw_slug = payload
+            .get("project_slug")
+            .or_else(|| payload.get("astmora_project_id"))
+            .or_else(|| payload.get("astmoraProjectId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let slug = raw_slug
+            .strip_prefix("projects/")
+            .unwrap_or(raw_slug)
+            .strip_prefix("proj-")
+            .unwrap_or(raw_slug.strip_prefix("projects/").unwrap_or(raw_slug))
+            .to_ascii_lowercase();
+        let studio_pid = payload
+            .get("studio_project_id")
+            .or_else(|| payload.get("projectId"))
+            .or_else(|| payload.get("project_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Ok(mut dedup) = self.inner.studio_event_dedup.lock() {
+            let now = Instant::now();
+            dedup.retain(|_, ts| now.saturating_duration_since(*ts) < STUDIO_EVENT_DEDUP_WINDOW);
+            let key = (
+                event_type.to_owned(),
+                slug.clone(),
+                studio_pid.to_owned(),
+            );
+            if dedup.contains_key(&key) {
+                return Ok(format!(
+                    "deduplicated studio event `{event_type}` for `{}` within {}s window",
+                    if slug.is_empty() { studio_pid } else { &slug },
+                    STUDIO_EVENT_DEDUP_WINDOW.as_secs()
+                ));
+            }
+            dedup.insert(key, now);
+        }
+        let bounce_count = payload
+            .get("bounce_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let lead_id = (!slug.is_empty()).then(|| format!("proj-{slug}"));
+        let qa_id = (!slug.is_empty()).then(|| format!("proj-{slug}-qa"));
+        let ui_id = (!slug.is_empty()).then(|| format!("proj-{slug}-ui"));
+        let agent_exists = |id: &Option<String>| {
+            id.as_deref()
+                .and_then(|aid| self.inner.runtime.agents().get(aid).ok())
+                .is_some_and(|a| !a.is_archived())
+        };
+
+        let pm_hint = payload
+            .get("pm_agent_id")
+            .or_else(|| payload.get("pmAgentId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let pm_arg = if pm_hint.is_empty() {
+            "pm_agent_id=\"pm-software|pm-ecommerce|pm-business-ops（按所属领域匹配，可自动拉入项目群）\"".to_owned()
+        } else {
+            format!("pm_agent_id=\"{pm_hint}\"")
+        };
+
+        let (target_agent, title, instruction) = match event_type {
+            "project.initiated" | "prd.snapshot_frozen" => {
+                if agent_exists(&qa_id) {
+                    (
+                        qa_id.clone().unwrap(),
+                        format!("立项用例拆解：{slug}"),
+                        format!(
+                            "项目管理 Studio（`{studio_pid}`）已冻结 PRD 基线快照，请立即执行测试左移：\n\
+                             1. 调用 `studio_list_prd_blocks` / `studio_get_project` 精读需求；\n\
+                             2. 列出模糊点或边界疑问与需求方/产品对齐；\n\
+                             3. 使用 `studio_generate_test_cases_from_prd` 与 `studio_upsert_test_case` 完善覆盖正常流/异常流/边界条件的测试用例，提交需求方评审。"
+                        ),
+                    )
+                } else {
+                    (
+                        HUB_AGENT_ID.to_owned(),
+                        format!("立项建项目组：{}", if slug.is_empty() { studio_pid } else { &slug }),
+                        format!(
+                            "项目管理 Studio（`{studio_pid}`）已冻结立项 PRD，但尚未发现对应活跃项目组。\n\
+                             请调用 `agent_foundry(action=\"provision_project_team\", project_slug=..., project_name=..., studio_project_id=\"{studio_pid}\", has_ui=..., {pm_arg})` 创建专属项目组与项目协同群；\n\
+                             建组后并行派发：① QA 按 AC 拆解完整测试用例；② 有 UI 时先调用 `studio_list_stale_items` 并将**全部**标脏画布（`staleScreens` 全量清单，不可遗漏）一并交由项目 UI 刷新消脏。"
+                        ),
+                    )
+                }
+            }
+            "prd.changed_stale" => {
+                let target = if agent_exists(&qa_id) {
+                    qa_id.clone().unwrap()
+                } else {
+                    HUB_AGENT_ID.to_owned()
+                };
+                (
+                    target,
+                    format!("需求变更同步更新用例：{slug}"),
+                    format!(
+                        "Studio 项目 `{studio_pid}` 上游 PRD 发生变更并已将下游标为 `stale`。\n\
+                         1. 调用 `studio_list_stale_items` 与 `studio_list_prd_blocks` 核对变更点；\n\
+                         2. 增量更新受影响的测试用例（如有 UI 屏幕标脏，同时提醒 `{}` 刷新活原型），并提交需求方确认变更用例。",
+                        ui_id.as_deref().unwrap_or("项目 UI")
+                    ),
+                )
+            }
+            "review.approved" => {
+                let target = if agent_exists(&lead_id) {
+                    lead_id.clone().unwrap()
+                } else {
+                    HUB_AGENT_ID.to_owned()
+                };
+                (
+                    target,
+                    format!("评审通过开始研发：{slug}"),
+                    format!(
+                        "Studio 项目 `{studio_pid}` 的测试用例与原型已通过需求方评审！\n\
+                         1. 调用 `studio_export_handoff_markdown` 与 `studio_list_test_cases` 拉取完整研发契约；\n\
+                         2. 按需拆分子窗口（`fork_session` + `git worktree`）并行编码并跑通全部自测；\n\
+                         3. 自测全绿后更新 Studio WorkItem 状态，并触发 `dev.ready_for_qa` 交由 `{}` 独立黑盒验证。",
+                        qa_id.as_deref().unwrap_or("项目 QA")
+                    ),
+                )
+            }
+            "dev.ready_for_qa" => {
+                let target = if agent_exists(&qa_id) {
+                    qa_id.clone().unwrap()
+                } else {
+                    HUB_AGENT_ID.to_owned()
+                };
+                (
+                    target,
+                    format!("提测独立黑盒验收：{slug}"),
+                    format!(
+                        "项目负责人已自测通过并提测（Studio 项目 `{studio_pid}`）。\n\
+                         1. 严守 `read_only` 红线（禁止改业务源码），**禁止用 `bash`/`pty` 试跑测试命令**（会被只读策略拒）；\n\
+                         2. 第一步直接调用 `sandbox_verify(command=\"...\", repo_dir=...)` 在零污染一次性隔离副本中独立运行全量测试、自定义边界探针或浏览器 E2E，拿到可复查退出码、`repo_head`、`source_repo_untouched=true` 与实跑输出（无需委派开发代跑）；\n\
+                         3. 调用 `studio_create_test_run` 创建独立验收轮次，对照 `studio_list_test_cases` 写入带实跑证据的 `studio_record_test_result`；\n\
+                         4. 发现缺陷调用 `studio_upsert_bug` 建 Bug 单打回 `{}`；全部通过则触发 `qa.passed` 请需求方终验。",
+                        lead_id.as_deref().unwrap_or("项目负责人")
+                    ),
+                )
+            }
+            "bug.created" | "bug.reopened" => {
+                if bounce_count >= 3 {
+                    (
+                        HUB_AGENT_ID.to_owned(),
+                        format!("Bug 连续打回 ≥3 次升级人工介入：{slug}"),
+                        format!(
+                            "Studio 项目 `{studio_pid}` 有 Bug 连续打回 {bounce_count} 次未收口，触发熔断机制。请汇总复现路径与历史修法，提请主人拍板决策，避免开发与 QA 死循环空耗。"
+                        ),
+                    )
+                } else {
+                    let target = if agent_exists(&lead_id) {
+                        lead_id.clone().unwrap()
+                    } else {
+                        HUB_AGENT_ID.to_owned()
+                    };
+                    (
+                        target,
+                        format!("修复缺陷单：{slug}"),
+                        format!(
+                            "Studio 项目 `{studio_pid}` 收到新/重开缺陷单，请立即调用 `studio_list_bugs` 读取复现步骤，在隔离分支修复并补充回归单测，自测通过后更新 Bug 状态为 `resolved` 并触发 `dev.ready_for_qa` 请 `{}` 复测。",
+                            qa_id.as_deref().unwrap_or("项目 QA")
+                        ),
+                    )
+                }
+            }
+            "qa.passed" => (
+                HUB_AGENT_ID.to_owned(),
+                format!("QA 验证通过，请需求方终验：{slug}"),
+                format!(
+                    "Studio 项目 `{studio_pid}` 已通过专职 QA 独立实测验收！请调用 `studio_get_project` 与 `studio_list_test_cases` 汇总通过率、实测证据与预览入口，向主人发出正式业务验收请求。"
+                ),
+            ),
+            _ => (
+                HUB_AGENT_ID.to_owned(),
+                format!("Studio 协作事件：astmora-studio/{event_type}"),
+                format!(
+                    "项目管理 Studio 推送了事件 `{event_type}`，请结合项目 `{studio_pid}` 当前状态路由给对应角色推进。"
+                ),
+            ),
+        };
+
+        let full_goal = format!(
+            "{instruction}\n\n### 事件上下文（Studio SSOT）\n```json\n{}\n```\n完成后请调用 `directive_report(status=\"done\", summary=...)` 回传结果。",
+            serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_owned())
+        );
+
+        if !slug.is_empty() {
+            let stage_badge = match event_type {
+                "project.initiated" | "prd.snapshot_frozen" => "📐 立项与需求基线冻结",
+                "prd.changed_stale" => "⚠️ 需求变更（下游已标脏 stale）",
+                "review.approved" => "✅ 用例与原型评审通过，进入研发",
+                "dev.ready_for_qa" => "🧪 研发自测通过，已提测",
+                "bug.created" | "bug.reopened" => {
+                    if bounce_count >= 3 {
+                        "🚨 Bug 连续打回 ≥3 次（熔断升级人工拍板）"
+                    } else {
+                        "🐛 新建/重开缺陷单"
+                    }
+                }
+                "qa.passed" => "🎉 QA 黑盒实测全绿，等待需求方终验",
+                _ => "📣 项目管理 Studio 协作事件",
+            };
+            let group_body = format!(
+                "**{stage_badge}**\n\
+                 - 阶段任务：{title}\n\
+                 - 自动派发给：`@{target_agent}`\n\
+                 - Studio 项目：`{}`\n\n\
+                 > {instruction}",
+                if studio_pid.is_empty() {
+                    "-"
+                } else {
+                    studio_pid
+                }
+            );
+            self.notify_project_group(
+                &slug,
+                "项目管理 Studio",
+                &group_body,
+                json!({
+                    "kind": "studio_delivery_event",
+                    "event_type": event_type,
+                    "project_slug": slug,
+                    "studio_project_id": studio_pid,
+                    "target_agent": target_agent,
+                    "bounce_count": bounce_count,
+                }),
+            );
+        }
+
+        if let Some(bus_res) = self.dispatch_via_queued_bus(crate::hub_control::CreateDirectiveInput {
+            agent_id: Some(target_agent.clone()),
+            target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+            title: title.clone(),
+            goal: full_goal.clone(),
+            context: Some(json!({
+                "plugin_id": "astmora-studio",
+                "event_type": event_type,
+                "project_slug": slug,
+                "studio_project_id": studio_pid,
+            })),
+            priority: Some(72),
+            source: Some("studio_delivery_workflow".to_owned()),
+        }) {
+            return match bus_res {
+                Ok(Some(rec)) => Ok(format!(
+                    "routed studio event `{event_type}` -> `{target_agent}` (directive `{}`)",
+                    rec.id
+                )),
+                Ok(None) => Ok(format!(
+                    "queued/busy: `{target_agent}` already active for `{event_type}`"
+                )),
+                Err(err) => Err(err),
+            };
+        }
+
+        // Fallback when no DirectiveBus is attached
+        self.run_hub_mind_turn(
+            BRAIN_OPS_SESSION_ID,
+            &title,
+            full_goal,
             Duration::from_secs(120),
         )
         .await

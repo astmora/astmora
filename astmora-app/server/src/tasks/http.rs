@@ -401,7 +401,7 @@ async fn discard_task_worktree(
 ) -> impl IntoResponse {
     let force = body.as_ref().and_then(|Json(b)| b.force).unwrap_or(false);
     let note = body.as_ref().and_then(|Json(b)| b.rework_note.as_deref());
-    match svc.discard_task_worktree(&id, &wt_id, force, note) {
+    match svc.discard_task_worktree(&id, &wt_id, force, note, None) {
         Ok(res) => (StatusCode::OK, Json(res)),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }

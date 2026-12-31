@@ -37,6 +37,30 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Explicit rework vs a cleanup-only discard note. Only `rework_note` reopens a step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscardIntent {
+    pub rework_note: Option<String>,
+    pub cleanup_note: Option<String>,
+}
+
+/// `rework_note` is the only rework signal. `note`/`summary` are audit text and
+/// are ignored when an explicit rework note is present.
+pub(crate) fn classify_discard_args(args: &Value) -> DiscardIntent {
+    let rework_note = req_str(args, "rework_note").map(ToOwned::to_owned);
+    let cleanup_note = if rework_note.is_some() {
+        None
+    } else {
+        req_str(args, "note")
+            .or_else(|| req_str(args, "summary"))
+            .map(ToOwned::to_owned)
+    };
+    DiscardIntent {
+        rework_note,
+        cleanup_note,
+    }
+}
+
 fn json_out<T: serde::Serialize>(v: T) -> ToolExecutionOutput {
     ToolExecutionOutput::ok_json(serde_json::to_value(v).unwrap_or_else(|_| json!({})))
 }
@@ -434,10 +458,14 @@ impl ToolProvider for TaskToolProvider {
                         "work_task(discard_worktree) requires `worktree_id`",
                     ));
                 };
-                let note = req_str(arguments, "rework_note")
-                    .or_else(|| req_str(arguments, "note"))
-                    .or_else(|| req_str(arguments, "summary"));
-                match self.service.discard_task_worktree(task_id, wt_id, true, note) {
+                let intent = classify_discard_args(arguments);
+                match self.service.discard_task_worktree(
+                    task_id,
+                    wt_id,
+                    true,
+                    intent.rework_note.as_deref(),
+                    intent.cleanup_note.as_deref(),
+                ) {
                     Ok(res) => json_out(res),
                     Err(e) => ToolExecutionOutput::err(e),
                 }
@@ -586,5 +614,27 @@ mod tests {
             resolve_task_title(&json!({"summary": "  "}), &["title", "name", "summary", "goal"]),
             None
         );
+    }
+
+    #[test]
+    fn classify_discard_args_keeps_cleanup_notes_out_of_rework() {
+        let cleanup = classify_discard_args(&json!({"note": "清理已合入分支"}));
+        assert_eq!(cleanup.rework_note, None);
+        assert_eq!(cleanup.cleanup_note.as_deref(), Some("清理已合入分支"));
+
+        let summary = classify_discard_args(&json!({"summary": "说明"}));
+        assert_eq!(summary.rework_note, None);
+        assert_eq!(summary.cleanup_note.as_deref(), Some("说明"));
+
+        let rework = classify_discard_args(&json!({
+            "rework_note": "审查不通过，补测试",
+            "note": "这条说明不能当成返工"
+        }));
+        assert_eq!(rework.rework_note.as_deref(), Some("审查不通过，补测试"));
+        assert_eq!(rework.cleanup_note, None);
+
+        let empty = classify_discard_args(&json!({}));
+        assert_eq!(empty.rework_note, None);
+        assert_eq!(empty.cleanup_note, None);
     }
 }

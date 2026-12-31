@@ -160,8 +160,9 @@ test('HubGatekeeperDialog exposes back-brain evolution patrol, proposals, and ro
   assert.match(gatekeeperDialogSource, /记忆与经验进化（客户端模式）/)
   assert.match(gatekeeperDialogSource, /跨端问题反馈群/)
   assert.match(gatekeeperDialogSource, /立即巡检建单/)
-  assert.match(gatekeeperDialogSource, /后脑巡检/)
-  assert.match(gatekeeperDialogSource, /后脑待拍板建设建议/)
+  assert.match(gatekeeperDialogSource, /hubDisplayName/)
+  assert.match(gatekeeperDialogSource, /检查一次/)
+  assert.match(gatekeeperDialogSource, /待你确认的优化建议/)
   assert.match(gatekeeperDialogSource, /查看证据与行动方案/)
 })
 
@@ -226,21 +227,21 @@ test('hub fixed back brain window stays pinned and hides close X button', () => 
 
   assert.equal(
     classifySystemInjectedMessage('[主脑调度指令 · `dir_1`]\n标题：测试\n目标：调研')?.badge,
-    '主脑指令',
+    '任务派发',
   )
   assert.equal(
     classifySystemInjectedMessage('[事件 · 执行脑回报汇总]\n以下 1 项待汇报')?.badge,
-    '执行脑汇报',
+    '后台任务汇报',
   )
   const digestSingle = classifySystemInjectedMessage(
     '[事件 · 执行脑回报汇总]\n以下 1 项后台执行脑结果待你向主人消化汇报：\n- [后台 · failed] **系统异常自动自愈巡检** (`dir_abc123`)\n  执行失败：model not found: <default>',
   )
-  assert.equal(digestSingle?.badge, '执行脑汇报')
+  assert.equal(digestSingle?.badge, '后台任务汇报')
   assert.equal(digestSingle?.preview, '[后台 · failed] 系统异常自动自愈巡检')
   const digestBatch = classifySystemInjectedMessage(
     '[事件 · 执行脑回报汇总]\n以下 5 项后台执行脑结果待你向主人消化汇报：\n- [后台 · done] **添加项目负责人** (`dir_xyz789`)\n- [后台 · done] **巡检完成** (`dir_xyz790`)',
   )
-  assert.equal(digestBatch?.badge, '执行脑汇报')
+  assert.equal(digestBatch?.badge, '后台任务汇报')
   assert.equal(digestBatch?.preview, '[后台 · done] 添加项目负责人 等 5 项')
   const wakeMeta = classifySystemInjectedMessage(
     '[Scheduled Wake · 一次性定时唤醒 · 2026-12-15 22:22:19 +08:00 · id=sched_729fd7fb78]\n兜底检查任务状态。',
@@ -351,10 +352,11 @@ test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and fol
 
   const res = buildFlatWindowTabs(open, archived, 'fork-chat-nested', 'intelligence-hub')
 
-  // `main` first, fixed `brain-ops` (`后台`) second even with legacy parentSessionId, then running/newest top-level tabs.
+  // Default: `brain-ops` (and its folded bg/job/fork children) stays hidden from the top tab bar
+  // while the user is chatting in normal windows.
   assert.deepEqual(
     res.tabs.map((t) => t.window.id),
-    ['main', 'brain-ops', 'group-1', 'chat-a', 'wecom-group-2', 'fork-orphan'],
+    ['main', 'group-1', 'chat-a', 'wecom-group-2', 'fork-orphan'],
   )
   assert.equal(res.tabs[0].isMain, true)
   assert.equal(res.tabs[0].isBackBrain, false)
@@ -364,12 +366,24 @@ test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and fol
   )
   assert.equal(res.tabs[0].runningChildCount, 1)
 
-  assert.equal(res.tabs[1].isBackBrain, true)
+  assert.equal(res.backBrainTab?.isBackBrain, true)
   assert.deepEqual(
-    res.tabs[1].children.map((c) => `${c.item.id}@${c.depth}`),
+    res.backBrainTab?.children.map((c) => `${c.item.id}@${c.depth}`),
     ['bg-evolve-proposer-1@1', 'job-job_abc-a1@1', 'fork-back@1'],
   )
-  assert.equal(res.tabs[1].runningChildCount, 3)
+  assert.equal(res.backBrainTab?.runningChildCount, 3)
+
+  // When actively inspecting `brain-ops` or one of its children, the tab appears right after `main`.
+  const inspectingBackBrain = buildFlatWindowTabs(open, archived, 'brain-ops', 'intelligence-hub')
+  assert.deepEqual(
+    inspectingBackBrain.tabs.map((t) => t.window.id),
+    ['main', 'brain-ops', 'group-1', 'chat-a', 'wecom-group-2', 'fork-orphan'],
+  )
+  assert.equal(inspectingBackBrain.tabs[1].isBackBrain, true)
+  const inspectingBackChild = buildFlatWindowTabs(open, archived, 'fork-back', 'intelligence-hub')
+  assert.equal(inspectingBackChild.tabs[1].window.id, 'brain-ops')
+  assert.equal(inspectingBackChild.tabs[1].activeChild?.item.id, 'fork-back')
+
   assert.match(messagesSource, /清理空闲/)
 
   const groupTab = res.tabs.find((t) => t.window.id === 'group-1')
@@ -431,16 +445,17 @@ test('chat composer no longer renders plugin shortcut buttons inline', () => {
   assert.doesNotMatch(messagesSource, /composer-plugin:/)
 })
 
-test('HubBrainsFloatingPill scopes forks and brains to activeSessionId so blank windows do not show main tasks', () => {
+test('HubBrainsFloatingPill shares single-brain activity across chat windows and scopes non-chat windows to activeSessionId', () => {
   const pillSource = readFileSync(
     new URL('./src/components/home/hub-brains-pill.tsx', import.meta.url),
     'utf8',
   )
   assert.match(pillSource, /function forkBelongsToSession/)
-  assert.match(pillSource, /isMainSession\s*=\s*!normalizedSession/)
-  assert.match(pillSource, /isBackBrainSession\s*=\s*normalizedSession === 'brain-ops'/)
+  assert.match(pillSource, /isMainSession\s*=/)
+  assert.match(pillSource, /isPrimaryBrainSession\s*=\s*normalizedSession === 'brain-ops'/)
+  assert.match(pillSource, /isChatWindow\s*=/)
   assert.match(pillSource, /parent_session_id/)
-  assert.match(pillSource, /const scopedForks = allForks\.filter/)
-  assert.match(pillSource, /const scopedBrains = isMainSession \|\| isBackBrainSession \? allBrains : \[\]/)
+  assert.match(pillSource, /const scopedForks = isChatWindow\s*\?\s*allForks\s*:\s*allForks\.filter/)
+  assert.match(pillSource, /const scopedBrains = isChatWindow \? allBrains : \[\]/)
   assert.doesNotMatch(pillSource, /data\?\.active_count/)
 })

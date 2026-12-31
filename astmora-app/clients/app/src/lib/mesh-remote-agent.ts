@@ -109,7 +109,7 @@ export function summarizeRemoteToolArgs(args: unknown): string {
 
 export function formatRemoteSessionLabel(item: RemoteAgentSessionItem): string {
   if (item.id === 'main') return '主会话 (main)'
-  if (item.id === 'brain-ops') return '智能中枢'
+  if (item.id === 'brain-ops') return '后台记录'
   const explicit = item.title?.trim() || item.goal?.trim() || ''
   if (explicit && explicit !== item.id) return explicit
   if (item.id.startsWith('chat-')) return `会话 ${item.id.slice(5, 11)}`

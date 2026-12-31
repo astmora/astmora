@@ -1597,6 +1597,226 @@ impl GroupManager {
         Ok(ev)
     }
 
+    /// Idempotently creates or syncs a dedicated local project-team collaboration group
+    /// (`local_chat`) tagged `[project:<slug>]`, joins all project team agents (`lead`, `qa`,
+    /// optional `ui`, optional domain `pm`, plus `intelligence-hub`), and posts an onboarding
+    /// kickoff card when freshly created.
+    pub async fn ensure_project_team_group(
+        &self,
+        project_slug: &str,
+        project_name: &str,
+        studio_project_id: &str,
+        repo_dir: &str,
+        member_agent_ids: &[String],
+    ) -> Result<GroupView, String> {
+        let slug = project_slug.trim().to_ascii_lowercase();
+        if slug.is_empty() {
+            return Err("project_slug cannot be empty".to_owned());
+        }
+        let tag = format!("[project:{slug}]");
+        let display_name = if project_name.trim().is_empty() {
+            slug.clone()
+        } else {
+            project_name.trim().to_owned()
+        };
+        let group_title = format!("「{display_name}」项目组协同群");
+        let mut dedup_members: Vec<String> = Vec::new();
+        for raw in member_agent_ids {
+            let aid = raw.trim();
+            if !aid.is_empty() && !dedup_members.iter().any(|x| x == aid) {
+                dedup_members.push(aid.to_owned());
+            }
+        }
+        if !dedup_members.iter().any(|x| x == "intelligence-hub") {
+            dedup_members.push("intelligence-hub".to_owned());
+        }
+
+        let store = self.local_store();
+        let existing = store
+            .list_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|g| g.description.contains(&tag));
+
+        if let Some(grp) = existing {
+            let rt = self.attached_runtime();
+            let device_label = self.local_device_label().await;
+            let current_ids: std::collections::HashSet<String> = store
+                .list_agents(&grp.id, &device_label)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.agent_id)
+                .collect();
+            for aid in &dedup_members {
+                if current_ids.contains(aid) {
+                    continue;
+                }
+                let (aname, desc) = rt
+                    .as_ref()
+                    .and_then(|r| r.agents().get(aid).ok())
+                    .map(|c| (c.display_name().to_owned(), c.description))
+                    .unwrap_or_else(|| (aid.clone(), String::new()));
+                let _ = store.add_agent(&grp.id, aid, &aname, None, &desc, &device_label);
+            }
+            self.emit_signal("updated", &grp.id, Some(grp.latest_seq));
+            return store.get_group(&grp.id);
+        }
+
+        let studio_hint = if studio_project_id.trim().is_empty() {
+            "（待绑定 Studio 项目）".to_owned()
+        } else {
+            format!("Studio: {}", studio_project_id.trim())
+        };
+        let desc = format!(
+            "{tag} 项目「{display_name}」专属产研协同群（{studio_hint}）· 成员物理隔离，共性走共享方法论 Skill"
+        );
+        let grp = self
+            .create_local_group(
+                &group_title,
+                &desc,
+                GroupKind::LocalChat,
+                None,
+                None,
+                &dedup_members,
+            )
+            .await?;
+
+        let roster_mentions: Vec<String> = dedup_members
+            .iter()
+            .map(|aid| format!("`@{aid}`"))
+            .collect();
+        let welcome = format!(
+            "🎉 **项目组「{display_name}」已正式建群开张**\n\
+             - 项目标识：`{slug}`\n\
+             - 项目管理 Studio：`{}`\n\
+             - 独立代码仓库：`{}`\n\
+             - 群内协作成员：{}\n\n\
+             本群将实时同步 Studio 的立项快照、需求变更（`stale`）、评审结果、提测、Bug 与验收通知；你也可以随时直接 `@` 任意成员讨论需求、看原型、查用例或提 Bug。",
+            if studio_project_id.trim().is_empty() {
+                "-"
+            } else {
+                studio_project_id.trim()
+            },
+            if repo_dir.trim().is_empty() {
+                "-"
+            } else {
+                repo_dir.trim()
+            },
+            roster_mentions.join(" · ")
+        );
+        let _ = self
+            .post_local_notice_to_group_id(
+                &grp.id,
+                "智能中枢",
+                &welcome,
+                json!({
+                    "event_type": "project_group.created",
+                    "project_slug": slug,
+                    "studio_project_id": studio_project_id,
+                    "repo_dir": repo_dir,
+                }),
+            )
+            .await;
+
+        store.get_group(&grp.id)
+    }
+
+    async fn post_local_notice_to_group_id(
+        &self,
+        gid: &str,
+        sender_name: &str,
+        body: &str,
+        payload: Value,
+    ) -> Result<GroupEventView, String> {
+        let req = PostGroupEventRequest {
+            kind: EVENT_MESSAGE.to_owned(),
+            task_id: None,
+            body: body.to_owned(),
+            payload,
+            mentions: Vec::new(),
+            artifact: None,
+        };
+        let store = self.local_store();
+        let mut ev = store.post_event(gid, LOCAL_NODE_ID, sender_name, &req)?;
+        self.enrich_events_with_files(gid, std::slice::from_mut(&mut ev))
+            .await;
+        self.emit_message_signal_from_event(gid, &ev, LOCAL_NODE_ID, false)
+            .await;
+        Ok(ev)
+    }
+
+    /// Posts a structured delivery status update into the project's `[project:<slug>]` local
+    /// group chat (auto-creating the group from the project's active agents if missing) and pushes
+    /// live WS updates to clients WITHOUT triggering runaway inter-agent loops.
+    pub async fn post_project_team_notice(
+        &self,
+        project_slug: &str,
+        sender_name: &str,
+        body: &str,
+        payload: Value,
+    ) -> Result<Option<GroupEventView>, String> {
+        let slug = project_slug.trim().to_ascii_lowercase();
+        if slug.is_empty() {
+            return Ok(None);
+        }
+        let tag = format!("[project:{slug}]");
+        let store = self.local_store();
+        let mut group_id = store
+            .list_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|g| g.description.contains(&tag))
+            .map(|g| g.id);
+
+        if group_id.is_none() {
+            if let Some(rt) = self.attached_runtime() {
+                let owned_key = format!("projects/{slug}");
+                let prefix = format!("proj-{slug}");
+                let members: Vec<String> = rt
+                    .agents()
+                    .list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| {
+                        !a.is_hub
+                            && (a.owned_projects.iter().any(|p| p.eq_ignore_ascii_case(&owned_key))
+                                || a.id == prefix
+                                || a.id.starts_with(&format!("{prefix}-")))
+                    })
+                    .map(|a| a.id)
+                    .collect();
+                if !members.is_empty() {
+                    let pname = payload
+                        .get("project_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&slug);
+                    let studio_pid = payload
+                        .get("studio_project_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let repo_dir = payload
+                        .get("repo_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Ok(grp) = self
+                        .ensure_project_team_group(&slug, pname, studio_pid, repo_dir, &members)
+                        .await
+                    {
+                        group_id = Some(grp.id);
+                    }
+                }
+            }
+        }
+
+        let Some(gid) = group_id else {
+            return Ok(None);
+        };
+        let ev = self
+            .post_local_notice_to_group_id(&gid, sender_name, body, payload)
+            .await?;
+        Ok(Some(ev))
+    }
+
     fn local_store(&self) -> LocalGroupStore {
         self.local_store
             .lock()
@@ -4797,6 +5017,9 @@ impl GroupManager {
             let Ok(agent_cfg) = runtime.agents().get(&ga.agent_id) else {
                 continue;
             };
+            if agent_cfg.is_archived() {
+                continue;
+            }
             let settings = self
                 .enhanced_store()
                 .get_agent_settings(group_id, &ga.agent_id)
@@ -9046,6 +9269,86 @@ impl RuntimeHook for GroupRuntimeHook {
 
         ToolHookDecision::Allow(arguments.clone())
     }
+
+    async fn after_tool_call(
+        &self,
+        _ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+        output: astmora_core::runtime::ToolExecutionOutput,
+    ) -> astmora_core::runtime::ToolExecutionOutput {
+        if name == "agent_foundry" && output.ok {
+            let action = arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if action == "provision_project_team" {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&output.content) {
+                    let slug = parsed
+                        .get("project_slug")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let pname = parsed
+                        .get("project_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(slug);
+                    let studio_pid = parsed
+                        .get("studio_project_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let repo_dir = parsed
+                        .get("repo_dir")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mut members: Vec<String> = Vec::new();
+                    if let Some(team) = parsed.get("team") {
+                        for k in ["lead", "qa", "ui", "pm"] {
+                            if let Some(id) = team.get(k).and_then(Value::as_str) {
+                                if !id.is_empty() {
+                                    members.push(id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if !slug.is_empty() && !members.is_empty() {
+                        let _ = self
+                            .groups
+                            .ensure_project_team_group(slug, pname, studio_pid, repo_dir, &members)
+                            .await;
+                    }
+                }
+            } else if action == "archive_project_team" || action == "unarchive_project_team" {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&output.content) {
+                    let slug = parsed
+                        .get("project_slug")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !slug.is_empty() {
+                        let archived = action == "archive_project_team";
+                        let body = if archived {
+                            "📦 **项目组已归档休眠**\n成员已暂停自动响应与定时任务；群内沟通记录永久留档，后续启动二期迭代时随时可一键唤醒。"
+                        } else {
+                            "🌅 **项目组已唤醒**\n所有项目组角色已恢复在线协作状态，可以继续需求讨论、研发与验收。"
+                        };
+                        let _ = self
+                            .groups
+                            .post_project_team_notice(
+                                slug,
+                                "智能中枢",
+                                body,
+                                json!({
+                                    "event_type": if archived { "project_team.archived" } else { "project_team.unarchived" },
+                                    "project_slug": slug,
+                                }),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        output
+    }
 }
 
 fn tool_def_group_list() -> ToolDefinition {
@@ -9841,5 +10144,79 @@ mod tests {
         let end_sig = sig_rx.try_recv().expect("end typing signal");
         assert_eq!(end_sig.typing, Some(false));
         assert!(end_sig.tool_preview.is_none());
+    }
+
+    #[tokio::test]
+    async fn project_team_group_is_idempotent_and_receives_studio_notices() {
+        let mgr = in_memory_group_manager();
+        let members = vec![
+            "proj-demo-app".to_owned(),
+            "proj-demo-app-qa".to_owned(),
+            "pm-software".to_owned(),
+        ];
+        let g1 = mgr
+            .ensure_project_team_group(
+                "demo-app",
+                "演示商城",
+                "proj-studio-001",
+                "/tmp/projects/demo-app",
+                &members,
+            )
+            .await
+            .expect("create project group");
+        assert_eq!(g1.name, "「演示商城」项目组协同群");
+        assert!(g1.description.contains("[project:demo-app]"));
+
+        // Re-running with an added UI agent must reuse the same group ID and add the missing member.
+        let mut members_v2 = members.clone();
+        members_v2.push("proj-demo-app-ui".to_owned());
+        let g2 = mgr
+            .ensure_project_team_group(
+                "demo-app",
+                "演示商城",
+                "proj-studio-001",
+                "/tmp/projects/demo-app",
+                &members_v2,
+            )
+            .await
+            .expect("sync project group");
+        assert_eq!(g1.id, g2.id, "must reuse existing project group");
+
+        let roster = mgr.local_store().list_agents(&g1.id, "本机").unwrap();
+        let ids: Vec<String> = roster.into_iter().map(|a| a.agent_id).collect();
+        for expected in [
+            "proj-demo-app",
+            "proj-demo-app-qa",
+            "proj-demo-app-ui",
+            "pm-software",
+            "intelligence-hub",
+        ] {
+            assert!(
+                ids.iter().any(|id| id == expected),
+                "missing expected project group member `{expected}` in {ids:?}"
+            );
+        }
+
+        // Studio delivery milestone notice lands cleanly in the same group.
+        let ev = mgr
+            .post_project_team_notice(
+                "demo-app",
+                "项目管理 Studio",
+                "**✅ 用例与原型评审通过，进入研发**",
+                json!({"event_type": "review.approved", "project_slug": "demo-app"}),
+            )
+            .await
+            .expect("post notice")
+            .expect("expected event");
+        assert_eq!(ev.group_id, g1.id);
+        let page = mgr.local_store().list_events(&g1.id, 0, 20).unwrap();
+        let messages: Vec<&GroupEventView> = page
+            .events
+            .iter()
+            .filter(|e| e.kind == EVENT_MESSAGE)
+            .collect();
+        assert_eq!(messages.len(), 2, "welcome card + milestone notice");
+        assert!(messages[0].body.contains("已正式建群开张"));
+        assert!(messages[1].body.contains("用例与原型评审通过"));
     }
 }

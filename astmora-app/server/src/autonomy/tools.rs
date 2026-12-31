@@ -19,6 +19,7 @@ use super::{
     jobs::{EnqueueJobInput, JobFilter, JobLane, JobStatus},
     proposals::SubmitProposalInput,
     pump::AutonomyKernel,
+    qa_sandbox::{def_sandbox_verify, exec_sandbox_verify_tool},
 };
 
 pub const AUTONOMY_TOOL_PROVIDER_ID: &str = "autonomy_v3";
@@ -83,7 +84,7 @@ impl ToolProvider for AutonomyToolProvider {
                 def_hub_fitness(),
             ]
         } else {
-            vec![def_queue_suggest_long_term()]
+            vec![def_queue_suggest_long_term(), def_sandbox_verify()]
         }
     }
 
@@ -94,13 +95,13 @@ impl ToolProvider for AutonomyToolProvider {
             }
             "hub_queue" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
             "hub_evolve" | "hub_fitness" => Some(HubToolScope::OPS_BRAIN),
-            "queue_suggest_long_term" => Some(HubToolScope::NONE),
+            "queue_suggest_long_term" | "sandbox_verify" => Some(HubToolScope::NONE),
             _ => None,
         }
     }
 
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
-        if name == "hub_fitness" {
+        if name == "hub_fitness" || name == "sandbox_verify" {
             return ToolSafetyClass::ReadOnlySpeculative;
         }
         if name == "hub_evolve" {
@@ -156,6 +157,9 @@ impl ToolProvider for AutonomyToolProvider {
                 Some(out)
             }
             "queue_suggest_long_term" => Some(self.exec_suggest_long_term(ctx, arguments)),
+            "sandbox_verify" => Some(
+                exec_sandbox_verify_tool(self.kernel.workspace_root(), ctx, arguments).await,
+            ),
             _ => None,
         }
     }

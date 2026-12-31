@@ -1204,7 +1204,7 @@ fn evaluate_bash_security(
                 assessment.reason
             } else {
                 format!(
-                    "command `{}` is not on the `read_only` allowlist",
+                    "command `{}` is not on the `read_only` allowlist. If your tool surface provides `sandbox_verify(command=..., repo_dir=..., timeout_secs=...)`, run python3/node/pytest/playwright/curl test commands directly in a one-shot /tmp isolated copy (source_repo_untouched check, zero source-repo edits) instead of delegating to a developer. To compare against a historical revision, `git worktree add --detach <a /tmp path>` is the read_only-allowed way to build an isolated copy.",
                     preview_cmd(trimmed)
                 )
             },
@@ -4103,6 +4103,51 @@ mod tests {
         ));
         assert!(!is_strictly_readonly_shell_command(
             "curl -o /tmp/out.bin https://example.com/file"
+        ));
+    }
+
+    /// A read_only denial must point the agent at the two legal escapes instead of a dead end:
+    /// `sandbox_verify` (conditional — core cannot know whether the app mounted it) and the
+    /// already-allowlisted `git worktree add` into /tmp. The allowlist itself must not widen.
+    #[test]
+    fn readonly_denial_reason_points_at_sandbox_verify_and_isolated_worktree() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = ws.join(".data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let ro = SecurityPolicy::read_only();
+        match evaluate_tool_security(
+            &ro,
+            "bash",
+            &json!({"command": "python3 -m pytest tests"}),
+            &ws,
+            &ws,
+            &data,
+        ) {
+            GuardVerdict::Deny { reason, .. } => {
+                assert!(reason.contains("read_only"), "{reason}");
+                assert!(reason.contains("sandbox_verify"), "{reason}");
+                assert!(reason.contains("worktree add"), "{reason}");
+                // The hint must stay conditional: core cannot see whether the app mounted it.
+                assert!(reason.contains("If your tool surface provides"), "{reason}");
+            }
+            other => panic!("expected Deny for pytest under read_only, got {other:?}"),
+        }
+
+        // The hint must not have widened the allowlist: the command is still denied, and the
+        // previously-allowed isolated worktree path is still allowed.
+        assert!(matches!(
+            evaluate_tool_security(
+                &ro,
+                "bash",
+                &json!({"command": "git worktree add --detach /tmp/retest-hint HEAD"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
         ));
     }
 }

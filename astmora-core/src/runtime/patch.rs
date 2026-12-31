@@ -208,7 +208,7 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     {
         let end_idx = lines
             .iter()
-            .rposition(|l| l.trim() == END_PATCH_MARKER)
+            .rposition(|l| is_end_patch_marker(l))
             .ok_or_else(|| "invalid patch: missing `*** End Patch` footer".to_owned())?;
         if end_idx <= begin_idx {
             return Err(
@@ -217,7 +217,7 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
         }
         (begin_idx + 1, end_idx)
     } else if let Some(first_op_idx) = lines.iter().position(|l| is_file_header(l)) {
-        let end_idx = match lines.iter().rposition(|l| l.trim() == END_PATCH_MARKER) {
+        let end_idx = match lines.iter().rposition(|l| is_end_patch_marker(l)) {
             Some(end_idx) if end_idx <= first_op_idx => {
                 return Err(
                     "invalid patch: `*** End Patch` appears before file operations".to_owned(),
@@ -246,7 +246,7 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
         }
 
         if let Some(rest) = line.strip_prefix(ADD_FILE_PREFIX) {
-            let path = rest.trim().to_owned();
+            let path = clean_header_path(rest).to_owned();
             if path.is_empty() {
                 return Err(format!(
                     "invalid patch at line {}: `*** Add File:` requires a file path",
@@ -280,7 +280,7 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
         }
 
         if let Some(rest) = line.strip_prefix(DELETE_FILE_PREFIX) {
-            let path = rest.trim().to_owned();
+            let path = clean_header_path(rest).to_owned();
             if path.is_empty() {
                 return Err(format!(
                     "invalid patch at line {}: `*** Delete File:` requires a file path",
@@ -293,7 +293,7 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
         }
 
         if let Some(rest) = line.strip_prefix(UPDATE_FILE_PREFIX) {
-            let path = rest.trim().to_owned();
+            let path = clean_header_path(rest).to_owned();
             if path.is_empty() {
                 return Err(format!(
                     "invalid patch at line {}: `*** Update File:` requires a file path",
@@ -305,7 +305,7 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
             let mut move_to = None;
             if i < body.len() {
                 if let Some(dest) = body[i].trim_end().strip_prefix(MOVE_TO_PREFIX) {
-                    let dest_trimmed = dest.trim().to_owned();
+                    let dest_trimmed = clean_header_path(dest).to_owned();
                     if dest_trimmed.is_empty() {
                         return Err(format!(
                             "invalid patch at line {}: `*** Move to:` requires a destination path",
@@ -446,7 +446,23 @@ fn is_file_header(line: &str) -> bool {
     trimmed.starts_with(ADD_FILE_PREFIX)
         || trimmed.starts_with(DELETE_FILE_PREFIX)
         || trimmed.starts_with(UPDATE_FILE_PREFIX)
-        || trimmed == END_PATCH_MARKER
+        || is_end_patch_marker(line)
+}
+
+/// `*** End Patch` optionally followed by trailing `*` and/or whitespace.
+/// Models frequently emit `*** End Patch ***`; treat those variants as the same
+/// boundary without relaxing to arbitrary `***`-prefixed lines.
+fn is_end_patch_marker(line: &str) -> bool {
+    match line.trim().strip_prefix(END_PATCH_MARKER) {
+        Some(rest) => rest.trim().chars().all(|c| c == '*'),
+        None => false,
+    }
+}
+
+/// Strip trailing `***` and whitespace that models append after header paths,
+/// so `*** Update File: src/a.rs ***` never resolves to a file literally named `src/a.rs ***`.
+fn clean_header_path(rest: &str) -> &str {
+    rest.trim().trim_end_matches('*').trim_end()
 }
 
 fn next_non_empty_is_boundary(body: &[&str], mut idx: usize) -> bool {
@@ -1405,5 +1421,86 @@ mod tests {
             root,
         );
         assert!(!reversed.ok);
+    }
+
+    #[test]
+    fn accepts_end_patch_marker_with_trailing_stars() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("demo.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        let patch = "*** Update File: demo.rs\n@@\n-pub fn val() -> i32 { 1 }\n+pub fn val() -> i32 { 2 }\n*** End Patch ***";
+        let out = execute_apply_patch(&json!({ "patch": patch }), root);
+        assert!(
+            out.ok,
+            "trailing-star end marker should parse: {}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("demo.rs")).unwrap(),
+            "pub fn val() -> i32 { 2 }\n"
+        );
+    }
+
+    #[test]
+    fn strips_trailing_stars_from_header_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("demo.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        let patch = "*** Begin Patch\n*** Update File: demo.rs ***\n@@\n-pub fn val() -> i32 { 1 }\n+pub fn val() -> i32 { 2 }\n*** End Patch";
+        let out = execute_apply_patch(&json!({ "patch": patch }), root);
+        assert!(
+            out.ok,
+            "header path with trailing stars should apply: {}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("demo.rs")).unwrap(),
+            "pub fn val() -> i32 { 2 }\n"
+        );
+        assert!(
+            !root.join("demo.rs ***").exists(),
+            "must never create a file whose name keeps the trailing stars"
+        );
+    }
+
+    #[test]
+    fn plain_end_patch_marker_still_parses() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("demo.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        let plain = "*** Begin Patch\n*** Update File: demo.rs\n@@\n-pub fn val() -> i32 { 1 }\n+pub fn val() -> i32 { 2 }\n*** End Patch";
+        let out = execute_apply_patch(&json!({ "patch": plain }), root);
+        assert!(out.ok, "plain end marker must keep working: {}", out.content);
+
+        let indented = "*** Begin Patch\n*** Update File: demo.rs\n@@\n-pub fn val() -> i32 { 2 }\n+pub fn val() -> i32 { 3 }\n   *** End Patch";
+        let out2 = execute_apply_patch(&json!({ "patch": indented }), root);
+        assert!(
+            out2.ok,
+            "leading-whitespace end marker must keep working: {}",
+            out2.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("demo.rs")).unwrap(),
+            "pub fn val() -> i32 { 3 }\n"
+        );
+    }
+
+    #[test]
+    fn still_rejects_invalid_hunk_lines() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("demo.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        let patch = "*** Begin Patch\n*** Update File: demo.rs\n@@\n-pub fn val() -> i32 { 1 }\n+pub fn val() -> i32 { 2 }\nbogus line\n*** End Patch";
+        let out = execute_apply_patch(&json!({ "patch": patch }), root);
+        assert!(!out.ok, "invalid hunk line must still be rejected");
+        assert!(
+            out.content.contains("invalid hunk line"),
+            "unexpected error: {}",
+            out.content
+        );
     }
 }

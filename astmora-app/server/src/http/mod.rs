@@ -448,6 +448,26 @@ fn build_router_with_evolution_mode(
         state.workspace_root.clone(),
     )
     .expect("initialize autonomy v3 kernel");
+    {
+        let groups_for_project_notice = groups.clone();
+        autonomy_kernel.attach_project_group_notifier(std::sync::Arc::new(
+            move |slug, sender, body, payload| {
+                let g = groups_for_project_notice.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = g
+                        .post_project_team_notice(&slug, &sender, &body, payload)
+                        .await
+                    {
+                        tracing::warn!(
+                            project_slug = %slug,
+                            error = %err,
+                            "failed to post Studio delivery notice to project group chat"
+                        );
+                    }
+                });
+            },
+        ));
+    }
     state
         .runtime
         .register_tool_provider(std::sync::Arc::new(
@@ -1974,6 +1994,15 @@ fn llm_and_agent_routes() -> Router<AppState> {
         .route("/api/agent", get(list_agents).post(create_agent))
         .route("/api/agent/models", get(list_agent_models))
         .route("/api/agent/{id}", get(get_agent).delete(retire_agent))
+        .route("/api/agent/{id}/archive", post(archive_agent))
+        .route("/api/agent/{id}/unarchive", post(unarchive_agent))
+        .route("/api/projects/teams", get(list_project_teams))
+        .route("/api/projects/provision-team", post(provision_project_team))
+        .route("/api/projects/{slug}/archive", post(archive_project_team))
+        .route(
+            "/api/projects/{slug}/unarchive",
+            post(unarchive_project_team),
+        )
         .route(
             "/api/agent/{id}/avatar",
             get(get_agent_avatar)
@@ -2998,6 +3027,7 @@ async fn create_agent(
             .system_prompt
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
+        archived: false,
         created_at: now,
         updated_at: now,
     };
@@ -3537,6 +3567,147 @@ async fn retire_agent(
     let summary = state.runtime.retire_agent(&id, None).await?;
     if let Some(Extension(groups)) = groups {
         groups.spawn_account_mesh_all_reconcile(true);
+    }
+    Ok(Json(summary))
+}
+
+async fn archive_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_agent_archived(&id, true, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(summary))
+}
+
+async fn unarchive_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_agent_archived(&id, false, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(summary))
+}
+
+async fn list_project_teams(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .list_project_teams()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(summary))
+}
+
+async fn provision_project_team(
+    State(state): State<AppState>,
+    groups: Option<Extension<GroupManager>>,
+    Json(spec): Json<astmora_core::runtime::ProvisionProjectTeamSpec>,
+) -> Result<Json<Value>, ApiError> {
+    let mut summary = state
+        .runtime
+        .provision_project_team(spec, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    if let Some(Extension(groups)) = groups {
+        let slug = summary
+            .get("project_slug")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let pname = summary
+            .get("project_name")
+            .and_then(Value::as_str)
+            .unwrap_or(slug);
+        let studio_pid = summary
+            .get("studio_project_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let repo_dir = summary
+            .get("repo_dir")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut members: Vec<String> = Vec::new();
+        if let Some(team) = summary.get("team") {
+            for k in ["lead", "qa", "ui", "pm"] {
+                if let Some(id) = team.get(k).and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        members.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        if !slug.is_empty() && !members.is_empty() {
+            match groups
+                .ensure_project_team_group(slug, pname, studio_pid, repo_dir, &members)
+                .await
+            {
+                Ok(grp) => {
+                    if let Some(obj) = summary.as_object_mut() {
+                        obj.insert("group".to_owned(), json!(grp));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(project_slug = %slug, %err, "failed to create project team group chat");
+                }
+            }
+        }
+        groups.spawn_account_mesh_all_reconcile(true);
+    }
+    Ok(Json(summary))
+}
+
+async fn archive_project_team(
+    State(state): State<AppState>,
+    groups: Option<Extension<GroupManager>>,
+    Path(slug): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_project_team_archived(&slug, true, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    if let Some(Extension(groups)) = groups {
+        let _ = groups
+            .post_project_team_notice(
+                &slug,
+                "智能中枢",
+                "📦 **项目组已归档休眠**\n成员已暂停自动响应与定时任务；群内沟通记录永久留档，后续启动二期迭代时随时可一键唤醒。",
+                json!({
+                    "event_type": "project_team.archived",
+                    "project_slug": slug,
+                }),
+            )
+            .await;
+    }
+    Ok(Json(summary))
+}
+
+async fn unarchive_project_team(
+    State(state): State<AppState>,
+    groups: Option<Extension<GroupManager>>,
+    Path(slug): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state
+        .runtime
+        .set_project_team_archived(&slug, false, None)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    if let Some(Extension(groups)) = groups {
+        let _ = groups
+            .post_project_team_notice(
+                &slug,
+                "智能中枢",
+                "🌅 **项目组已唤醒**\n所有项目组角色已恢复在线协作状态，可以继续需求讨论、研发与验收。",
+                json!({
+                    "event_type": "project_team.unarchived",
+                    "project_slug": slug,
+                }),
+            )
+            .await;
     }
     Ok(Json(summary))
 }
@@ -5658,7 +5829,7 @@ async fn discard_worktree(
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
     if let Ok(Some(step)) = task_center.store().find_step_by_worktree(&id) {
         let discarded = task_center
-            .discard_task_worktree(&step.task_id, &id, force, None)
+            .discard_task_worktree(&step.task_id, &id, force, None, None)
             .map_err(map_git_op_error)?;
         return Ok(Json(json!({
             "ok": true,

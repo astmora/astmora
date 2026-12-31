@@ -928,6 +928,7 @@ impl HubControlService {
         );
         kernel.set_evolution_mode(self.evolution_mode());
         kernel.attach_directive_dispatcher(self.directive_dispatcher());
+        kernel.attach_queued_directive_dispatcher(self.queued_directive_dispatcher());
         kernel.attach_router_quota_probe(self.router_quota_probe());
         kernel.attach_feedback_escalator(self.feedback_escalator());
         kernel.attach_proposal_notifier(self.proposal_notifier());
@@ -1606,7 +1607,7 @@ impl HubControlService {
                 let triage_previously_failed = record.status == "open"
                     && record.resolution_summary.trim().starts_with("执行失败：");
                 let should_retry_triage =
-                    triage_previously_failed && matches!(record.hit_count, 2 | 5) && {
+                    triage_previously_failed && matches!(record.hit_count, 2 | 5 | 10 | 20) && {
                         let active = self.0.directives.list_active_directives().unwrap_or_default();
                         !active.iter().any(|d| {
                             d.context
@@ -1648,7 +1649,7 @@ impl HubControlService {
                     if let Ok(Some(wt_task)) =
                         tc.store().get_task_by_legacy_ref(&format!("fb:{}", record.id))
                     {
-                        let note = if matches!(record.hit_count, 2 | 5 | 10) {
+                        let note = if matches!(record.hit_count, 2 | 5 | 10 | 20) {
                             Some(format!(
                                 "24h 内同类问题累计复发 {} 次（{}）",
                                 record.hit_count,
@@ -1788,7 +1789,7 @@ impl HubControlService {
                             detail: clean_goal.map(ToOwned::to_owned),
                             executor_kind: Some("delegate_agent".to_owned()),
                             target_agent_id: Some(assignee.to_owned()),
-                            executor_role: Some("forge".to_owned()),
+                            executor_role: Some("action".to_owned()),
                             use_worktree: Some(true),
                             ..Default::default()
                         }],
@@ -1798,6 +1799,11 @@ impl HubControlService {
                         "智能中枢 · 后台",
                     ) {
                         if let Some(last_step) = steps.last() {
+                            let _ = tc.store().complete_preceding_triage_steps(
+                                &wt_task.id,
+                                last_step.seq,
+                                Some(summary.trim()),
+                            );
                             let ready_wt = tc.ready_worktree_ids();
                             let _ = tc.store().update_step(
                                 &last_step.id,
@@ -1811,7 +1817,7 @@ impl HubControlService {
                                 "agent",
                                 HUB_AGENT_ID,
                                 "智能中枢 · 后台",
-                                Some(&format!("已分诊直派 `{assignee}` 后脑执行（指令 `{}`）", d.id)),
+                                Some(&format!("已分诊直派 `{assignee}` 执行（指令 `{}`）", d.id)),
                             );
                         }
                     }
@@ -1864,10 +1870,27 @@ impl HubControlService {
                         artifacts.join(", ")
                     )
                 };
+                let ready_wt = tc.ready_worktree_ids();
+                let has_pending_worktree_step = next_st == "done"
+                    && tc
+                        .store()
+                        .get_task_detail(&wt_task.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|detail| {
+                            detail.steps.iter().any(|s| {
+                                s.status == "review"
+                                    || (s.status == "running" && s.bound_worktree_id.is_some())
+                                    || (s.status != "done"
+                                        && s.bound_worktree_id
+                                            .as_deref()
+                                            .is_some_and(|w| ready_wt.contains(w)))
+                            })
+                        });
                 let _ = tc.store().update_task(
                     &wt_task.id,
                     crate::tasks::UpdateWorkTaskInput {
-                        status: Some(next_st.to_owned()),
+                        status: (!has_pending_worktree_step).then(|| next_st.to_owned()),
                         summary: Some(full_summary),
                         ..Default::default()
                     },
@@ -2091,7 +2114,9 @@ impl HubControlService {
     }
 
     /// Returns a cycle-safe (`Weak`) callback that ALWAYS enqueues explicit task/review directives
-    /// onto the target brain's directive queue (never silently dropping when the brain is busy).
+    /// onto the target brain's directive queue (never silently dropping when the brain is busy),
+    /// while coalescing identical already-`queued` `studio_delivery_workflow` directives for the
+    /// same `(agent_id, title)` so burst PRD edits never pile up redundant queued passes.
     pub fn queued_directive_dispatcher(
         &self,
     ) -> Arc<dyn Fn(CreateDirectiveInput) -> Result<Option<HubDirectiveRecord>, String> + Send + Sync>
@@ -2101,7 +2126,30 @@ impl HubControlService {
             let Some(inner) = weak.upgrade() else {
                 return Err("hub control service dropped".to_owned());
             };
-            HubControlService(inner).dispatch_directive(input).map(Some)
+            let svc = HubControlService(inner);
+            if input.source.as_deref() == Some("studio_delivery_workflow") {
+                let aid = input
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(HUB_AGENT_ID);
+                let title = input.title.trim();
+                if let Ok(queued) = svc.0.directives.list_directives_for_agent(
+                    Some(aid),
+                    Some(input.target_brain.as_str()),
+                    Some("queued"),
+                    50,
+                ) {
+                    if let Some(existing) = queued
+                        .into_iter()
+                        .find(|d| d.source == "studio_delivery_workflow" && d.title.trim() == title)
+                    {
+                        return Ok(Some(existing));
+                    }
+                }
+            }
+            svc.dispatch_directive(input).map(Some)
         })
     }
 
@@ -3503,7 +3551,7 @@ impl HubControlService {
         } else {
             let origin_note = if dir.source == "hub_direct" {
                 if is_feedback_fix {
-                    "本任务由智能中枢从「问题与优化反馈群」分诊后直派到你的后脑行动台。请高效率收敛：前 8~10 轮并行批量读完关键代码即进入修改，需要隔离改源码时**必须通过托管 worktree `session_open(role=\"forge\", worktree=true)`**（自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 commit 并进入 `/api/worktrees` 审查/合入/清理闭环），**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 另建独立 `target/` 编译目录；只跑聚焦 crate/模块单测验证（避免全仓库反复重编），**严禁未经主人确认直接重启生产服务或执行 `git push`**；完成后通过 `directive_report` 提交精确改文件列表、托管 `worktree_id`/分支与 commit SHA、实测命令与结果摘要，系统将自动回群结案并通知主人验收合入上线。"
+                    FEEDBACK_FIX_ISOLATED_SOURCE_NOTE
                 } else {
                     "本任务由智能中枢直接指派到你的后脑行动台，跳过前脑对话窗；完成后调用 `directive_report` 汇报，结果将自动回流中枢汇总。"
                 }
@@ -3712,6 +3760,11 @@ impl HubControlService {
                 .0
                 .runtime
                 .is_session_active(agent_id, MAIN_SESSION_ID)
+            || (agent_id != HUB_AGENT_ID
+                && self
+                    .0
+                    .runtime
+                    .is_session_active(agent_id, BRAIN_OPS_SESSION_ID))
         {
             return;
         }
@@ -5171,6 +5224,20 @@ mod tests {
     }
 
     #[test]
+    fn feedback_fix_origin_note_routes_source_edits_to_writable_action_worktree() {
+        let note = super::FEEDBACK_FIX_ISOLATED_SOURCE_NOTE;
+        assert!(
+            note.contains("session_open(role=\"action\", worktree=true)"),
+            "反馈修复派单必须指向可写的 action worktree"
+        );
+        assert!(note.contains("禁止工作区写盘"));
+        assert!(
+            !note.contains("session_open(role=\"forge\", worktree=true)"),
+            "不得再指示用只读 forge + worktree 改源码"
+        );
+    }
+
+    #[test]
     fn resolve_directive_timeout_secs_grants_adequate_budgets() {
         // Default policy cycle_timeout_secs = 300s
         assert_eq!(super::resolve_directive_timeout_secs(300, true, "main", false), 300);
@@ -5610,6 +5677,10 @@ fn directive_anomaly_fingerprint(rec: &HubDirectiveRecord) -> Option<String> {
     }
     Some(compute_sensor_anomaly_fingerprint(&items))
 }
+
+/// Feedback-fix origin note: isolated source edits must use a writable `action` worktree.
+/// `forge` denies workspace writes by design and must not be instructed to edit source.
+const FEEDBACK_FIX_ISOLATED_SOURCE_NOTE: &str = "本任务由智能中枢从「问题与优化反馈群」分诊后直派到你的后脑行动台。请高效率收敛：前 8~10 轮并行批量读完关键代码即进入修改，需要隔离改源码时**必须通过托管 worktree `session_open(role=\"action\", worktree=true)`**（`role=\"forge\"` 仅用于能力包/专家锻造，按设计禁止工作区写盘，不可用于改源码；托管 worktree 自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 commit 并进入 `/api/worktrees` 审查/合入/清理闭环），**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 另建独立 `target/` 编译目录；只跑聚焦 crate/模块单测验证（避免全仓库反复重编），**严禁未经主人确认直接重启生产服务或执行 `git push`**；完成后通过 `directive_report` 提交精确改文件列表、托管 `worktree_id`/分支与 commit SHA、实测命令与结果摘要，系统将自动回群结案并通知主人验收合入上线。";
 
 /// Computes the execution timeout budget for a claimed back-brain directive:
 /// - Hub general ops/patrol: `policy_timeout_secs` clamped to `[60, 900]`
