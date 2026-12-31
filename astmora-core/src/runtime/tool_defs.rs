@@ -904,11 +904,12 @@ fn bash_shell_description_prefix() -> &'static str {
 
 fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
     let prefix = bash_shell_description_prefix();
+    let batch_hint = "Do NOT use `bash` to serially run `grep`/`rg`/`sed`/`cat`/`head`/`tail`/`find`/`ls` for file inspection. For 2 or more independent read-only lookups, emit concurrent native `read`/`grep`/`symbols`/`glob` calls in the SAME turn; reserve `bash` for builds, tests, git, and compound commands.";
     if include_credentials {
         return ToolDefinition {
             name: "bash".into(),
             description: format!(
-                "{prefix} Pass `credentials: [\"<cred_id>\"]` to inject saved vault secrets as child-only env vars with automatic redaction. Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated)."
+                "{prefix} {batch_hint} Pass `credentials: [\"<cred_id>\"]` to inject saved vault secrets as child-only env vars with automatic redaction. Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated)."
             ),
             parameters: json!({
                 "type": "object",
@@ -930,7 +931,7 @@ fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
     ToolDefinition {
         name: "bash".into(),
         description: format!(
-            "{prefix} Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated)."
+            "{prefix} {batch_hint} Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated)."
         ),
         parameters: json!({
             "type": "object",

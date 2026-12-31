@@ -1059,6 +1059,49 @@ impl Runtime {
                 .await?;
         }
 
+        if state.allowed_tools.contains("read") || state.allowed_tools.contains("grep") {
+            if let Some(serial_nudge) = state
+                .friction
+                .evaluate_serial_bash_nudge(&state.agent.effective_category())
+            {
+                let nudge_time = Utc::now();
+                let nudge_seq = self.archive.append(&NewHistoryEntry {
+                    agent_id: &state.agent.id,
+                    session_id: &state.session.id,
+                    session_kind: state.session.kind,
+                    role: MessageRole::User,
+                    content: serial_nudge,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: nudge_time,
+                })?;
+                *state.session = self
+                    .sessions
+                    .append_entries(
+                        &state.agent.id,
+                        &state.session.id,
+                        vec![SessionEntry {
+                            seq: nudge_seq,
+                            role: MessageRole::User,
+                            content: serial_nudge.to_owned(),
+                            thinking: None,
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_path: None,
+                            tool_paths: Vec::new(),
+                            responses_output: Vec::new(),
+                            created_at: nudge_time,
+                        }],
+                    )
+                    .await?;
+            }
+        }
+
         if let Some(remaining_secs) = should_inject_wall_budget_warning(
             state.turn_started_at.elapsed().as_secs(),
             state.wall_budget_secs,
