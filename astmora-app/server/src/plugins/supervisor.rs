@@ -1775,14 +1775,15 @@ mod restart_lock_tests {
         let script = root.join("fake-server.py");
         std::fs::write(
             &script,
-            "#!/usr/bin/env python3\n\
-import http.server, socketserver, sys\n\
-class H(http.server.BaseHTTPRequestHandler):\n\
-    def do_GET(self):\n\
-        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n\
-    def log_message(self, *a): pass\n\
-socketserver.TCPServer.allow_reuse_address = True\n\
-socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n",
+            r#"#!/usr/bin/env python3
+import http.server, socketserver, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+"#,
         )
         .unwrap();
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
