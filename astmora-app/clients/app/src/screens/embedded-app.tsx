@@ -27,12 +27,13 @@ import { SidebarTrigger } from '@/components/ui/sidebar'
 import {
   activateSidebarEmbedInstance,
   dropSidebarEmbedInstance,
+  entryKeyFromAppRouteSearch,
   findSidebarNavItemByKey,
   parseSidebarEntryKey,
   resetSidebarEmbedPool,
   updateSidebarEmbedInstance,
   useSidebarEmbedPoolState,
-  type SidebarPluginNavItem,
+  type SidebarAppNavItem,
 } from '@/lib/sidebar-nav'
 import { registerPageContextOverride } from '@/lib/page-context'
 import { useIsTabActive, useTabRouteSearch } from '@/lib/tab-route-context'
@@ -55,7 +56,7 @@ function ensureEmbedPoolSpaceReset() {
 }
 
 function resolveNavItemUrl(
-  item: SidebarPluginNavItem,
+  item: SidebarAppNavItem,
   networkMode: 'auto' | 'lan' | 'wan',
 ): { url: string; viaLan: boolean } {
   const fakeApp = {
@@ -69,7 +70,8 @@ export function EmbeddedAppScreen() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const isRouteActive = useIsTabActive()
-  const { id: entryKey = '' } = useTabRouteSearch('/ext')
+  const appSearch = useTabRouteSearch('/app')
+  const entryKey = entryKeyFromAppRouteSearch(appSearch)
   const poolState = useSidebarEmbedPoolState()
   const [editingPluginModalOpen, setEditingPluginModalOpen] = useState(false)
   const [editingAppModalOpen, setEditingAppModalOpen] = useState(false)
@@ -103,7 +105,7 @@ export function EmbeddedAppScreen() {
 
   const activePluginRecord = useMemo(
     () =>
-      activeItem?.source === 'plugin'
+      activeItem?.source === 'app'
         ? plugins.find((p) => p.manifest.id === activeItem.sourceId) ?? null
         : null,
     [activeItem, plugins],
@@ -111,7 +113,7 @@ export function EmbeddedAppScreen() {
 
   const activeAppRecord = useMemo(
     () =>
-      activeItem?.source === 'app'
+      activeItem?.source === 'web'
         ? appItems.find((a) => a.id === activeItem.sourceId) ?? null
         : null,
     [activeItem, appItems],
@@ -141,7 +143,7 @@ export function EmbeddedAppScreen() {
     ) {
       return
     }
-    return registerPageContextOverride(`embedded-ext:${activeItem.entryKey}`, {
+    return registerPageContextOverride(`embedded-app:${activeItem.entryKey}`, {
       title: activeItem.title,
       subtitle: '外部浏览器导航应用',
       details: activeItem.url ? { '应用网址': activeItem.url } : undefined,
@@ -154,7 +156,7 @@ export function EmbeddedAppScreen() {
       !activeItem ||
       activeItem.uiKind === 'html' ||
       activeItem.uiKind === 'native' ||
-      (activeItem.source === 'plugin' && activeItem.url.startsWith('/api/plugins/')) ||
+      (activeItem.source === 'app' && activeItem.url.startsWith('/api/plugins/')) ||
       !resolvedTarget ||
       activeItem.openMode !== 'embed'
     ) {
@@ -228,8 +230,8 @@ export function EmbeddedAppScreen() {
   }, [])
 
   const handleOpenSettings = useCallback(
-    (item: SidebarPluginNavItem) => {
-      if (item.source === 'plugin') {
+    (item: SidebarAppNavItem) => {
+      if (item.source === 'app') {
         void navigate({
           to: '/apps',
           search: { section: 'workbench', app: item.sourceId },
@@ -298,7 +300,7 @@ export function EmbeddedAppScreen() {
                 {entryKey ? '该应用已停用或不存在' : '尚未选择工作台应用'}
               </p>
               <p className="text-xs leading-5 text-muted-foreground">
-                {parsedKey?.source === 'plugin'
+                {parsedKey?.source === 'app'
                   ? `工作台应用「${parsedKey.sourceId}」可能已停用、被卸载或尚未配置有效入口。`
                   : '你可以在「应用中心」安装工作台应用、自建交互应用，或将常用网页固定到左侧导航栏。'}
               </p>
@@ -310,7 +312,7 @@ export function EmbeddedAppScreen() {
                   void navigate({
                     to: '/apps',
                     search:
-                      parsedKey?.source === 'plugin'
+                      parsedKey?.source === 'app'
                         ? { section: 'workbench', app: parsedKey.sourceId }
                         : { view: 'store' },
                   })
@@ -318,7 +320,7 @@ export function EmbeddedAppScreen() {
                 className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
               >
                 <Puzzle size={13} />
-                <span>{parsedKey?.source === 'plugin' ? '前往应用配置' : '逛应用商店'}</span>
+                <span>{parsedKey?.source === 'app' ? '前往应用配置' : '逛应用商店'}</span>
               </button>
               <button
                 type="button"
@@ -335,14 +337,14 @@ export function EmbeddedAppScreen() {
     )
   }
 
-  if (activeItem.source === 'plugin' && activeItem.uiKind === 'native') {
+  if (activeItem.source === 'app' && activeItem.uiKind === 'native') {
     return (
       <AppErrorBoundary
         scope="plugin"
         label={activeItem.title}
         resetKeys={[activeItem.entryKey, activeItem.uiModule]}
         onOpenSettings={() => handleOpenSettings(activeItem)}
-        onGoHome={() => void navigate({ to: '/home' })}
+        onGoHome={() => void navigate({ to: '/', search: { agent: '', window: '' } })}
       >
         <PluginNativeModulePane
           pluginId={activeItem.sourceId}
@@ -374,14 +376,14 @@ export function EmbeddedAppScreen() {
     )
   }
 
-  if (activeItem.source === 'plugin' && activeItem.uiKind === 'html') {
+  if (activeItem.source === 'app' && activeItem.uiKind === 'html') {
     return (
       <AppErrorBoundary
         scope="plugin"
         label={activeItem.title}
         resetKeys={[activeItem.entryKey]}
         onOpenSettings={() => handleOpenSettings(activeItem)}
-        onGoHome={() => void navigate({ to: '/home' })}
+        onGoHome={() => void navigate({ to: '/', search: { agent: '', window: '' } })}
       >
         <PluginHtmlSandboxPane
           pluginId={activeItem.sourceId}
@@ -421,7 +423,7 @@ export function EmbeddedAppScreen() {
   }
 
   if (
-    activeItem.source === 'plugin' &&
+    activeItem.source === 'app' &&
     activeItem.uiKind === 'url' &&
     activeItem.url.startsWith('/api/plugins/') &&
     activeItem.openMode === 'embed'
@@ -432,7 +434,7 @@ export function EmbeddedAppScreen() {
         label={activeItem.title}
         resetKeys={[activeItem.entryKey, activeItem.url]}
         onOpenSettings={() => handleOpenSettings(activeItem)}
-        onGoHome={() => void navigate({ to: '/home' })}
+        onGoHome={() => void navigate({ to: '/', search: { agent: '', window: '' } })}
       >
         <PluginAppFramePane
           pluginId={activeItem.sourceId}
@@ -584,12 +586,12 @@ export function EmbeddedAppScreen() {
                   >
                     <RotateCcw size={13} />
                   </button>
-                  {((instMeta.source === 'plugin' && activePluginRecord?.manifest.origin === 'custom') ||
-                    (instMeta.source === 'app' && activeAppRecord)) && (
+                  {((instMeta.source === 'app' && activePluginRecord?.manifest.origin === 'custom') ||
+                    (instMeta.source === 'web' && activeAppRecord)) && (
                     <button
                       type="button"
                       onClick={() => {
-                        if (instMeta.source === 'plugin') setEditingPluginModalOpen(true)
+                        if (instMeta.source === 'app') setEditingPluginModalOpen(true)
                         else setEditingAppModalOpen(true)
                       }}
                       title="修改名称、链接、图标或打开方式"
@@ -602,12 +604,12 @@ export function EmbeddedAppScreen() {
                   <button
                     type="button"
                     onClick={() => handleOpenSettings(instMeta)}
-                    title={instMeta.source === 'plugin' ? '查看插件详情与高级参数' : '在应用中管理'}
+                    title={instMeta.source === 'app' ? '查看应用详情与高级参数' : '在应用中管理'}
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                   >
                     <Settings2 size={12.5} />
                     <span className="hidden xl:inline">
-                      {instMeta.source === 'plugin' ? '插件详情' : '管理'}
+                      {instMeta.source === 'app' ? '应用详情' : '管理'}
                     </span>
                   </button>
                 </div>

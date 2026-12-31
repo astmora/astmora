@@ -34,15 +34,20 @@ test('resolveRoutePageContext resolves native routes and query details', () => {
   assert.equal(projCtx.details['项目'], 'astmora')
   assert.equal(projCtx.details['子页'], 'board')
 
-  const extCtx = resolveRoutePageContext('/ext', { id: 'plugin:comfyui-workflow' }, 'ComfyUI 创作台')
-  assert.equal(extCtx.routeKind, 'embedded-app')
-  assert.equal(extCtx.title, 'ComfyUI 创作台')
-  assert.equal(extCtx.details['工作台应用'], 'plugin:comfyui-workflow')
+  const appCtx = resolveRoutePageContext('/app', { id: 'comfyui-workflow' }, 'ComfyUI 创作台')
+  assert.equal(appCtx.routeKind, 'embedded-app')
+  assert.equal(appCtx.title, 'ComfyUI 创作台')
+  assert.equal(appCtx.details['工作台应用'], 'comfyui-workflow')
+
+  const webCtx = resolveRoutePageContext('/app', { id: 'app_github', type: 'web' }, 'GitHub')
+  assert.equal(webCtx.routeKind, 'embedded-app')
+  assert.equal(webCtx.title, 'GitHub')
+  assert.equal(webCtx.details['固定网页'], 'app_github')
 })
 
 test('page context store merges embedded webview override and cleans up on unregister', () => {
   resetPageContextForTests()
-  syncRoutePageContext('/ext', { id: 'plugin:comfyui-workflow' })
+  syncRoutePageContext('/app', { id: 'comfyui-workflow' })
   assert.equal(getActivePageContext().embedded, null)
 
   const unregister = registerPageContextOverride('embedded-webview:a900001', {
@@ -72,7 +77,7 @@ test('page context store merges embedded webview override and cleans up on unreg
 })
 
 test('formatWorkbenchPagePrompt injects current page metadata and CDP browser context', () => {
-  const ctx = resolveRoutePageContext('/ext', { id: 'plugin:comfyui-workflow' }, 'ComfyUI 创作台')
+  const ctx = resolveRoutePageContext('/app', { id: 'comfyui-workflow' }, 'ComfyUI 创作台')
   ctx.embedded = {
     tabId: 'a900001',
     cdpTabId: 'cdp-42',
@@ -132,11 +137,16 @@ test('resolveDefaultAgentForPage automatically binds ComfyUI page to comfyui-lea
     { id: 'proj-astmora', name: 'Astmora 项目负责人', ownedProjects: ['astmora'] },
   ]
 
-  const comfyCtx = resolveRoutePageContext('/ext', { id: 'plugin:comfyui-workflow' }, 'ComfyUI 创作台')
-  assert.equal(pageBindingKey(comfyCtx), 'ext:plugin:comfyui-workflow')
+  const comfyCtx = resolveRoutePageContext('/app', { id: 'comfyui-workflow' }, 'ComfyUI 创作台')
+  assert.equal(pageBindingKey(comfyCtx), 'app:comfyui-workflow')
   const comfyBind = resolveDefaultAgentForPage(comfyCtx, agents, 'intelligence-hub')
   assert.equal(comfyBind?.agentId, 'comfyui-lead')
-  assert.equal(comfyBind?.boundBy, 'plugin')
+  assert.equal(comfyBind?.boundBy, 'app')
+
+  const webCtx = resolveRoutePageContext('/app', { id: 'comfyui-workflow', type: 'web' }, 'External')
+  assert.equal(pageBindingKey(webCtx), 'web:comfyui-workflow')
+  const webBind = resolveDefaultAgentForPage(webCtx, agents, 'intelligence-hub')
+  assert.equal(webBind?.agentId, 'intelligence-hub')
 
   const projCtx = resolveRoutePageContext('/projects', { project: 'astmora' })
   assert.equal(pageBindingKey(projCtx), 'project:astmora')
@@ -163,7 +173,7 @@ test('resolveDefaultAgentForPage automatically binds ComfyUI page to comfyui-lea
 })
 
 test('splitInjectedPageContext separates workbench page header from clean user question', () => {
-  const ctx = resolveRoutePageContext('/ext', { id: 'plugin:comfyui-workflow' }, 'ComfyUI 创作台')
+  const ctx = resolveRoutePageContext('/app', { id: 'comfyui-workflow' }, 'ComfyUI 创作台')
   const formatted = formatWorkbenchPagePrompt({
     question: '检查当前模型列表',
     pageContext: ctx,

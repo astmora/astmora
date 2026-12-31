@@ -25,8 +25,10 @@ const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 test('resolveKeepAliveRouteKey classifies all keep-alive routes and excludes redirect/unknown paths', () => {
   assert.equal(resolveKeepAliveRouteKey('/'), '/')
   assert.equal(resolveKeepAliveRouteKey(''), '/')
-  assert.equal(resolveKeepAliveRouteKey('/home'), '/home')
+  assert.equal(resolveKeepAliveRouteKey('/home'), null)
   assert.equal(resolveKeepAliveRouteKey('/apps'), '/apps')
+  assert.equal(resolveKeepAliveRouteKey('/app'), '/app')
+  assert.equal(resolveKeepAliveRouteKey('/ext'), null)
   assert.equal(resolveKeepAliveRouteKey('/files'), '/files')
   assert.equal(resolveKeepAliveRouteKey('/settings'), '/settings')
   assert.equal(resolveKeepAliveRouteKey('/contacts'), '/contacts')
@@ -53,11 +55,18 @@ test('validateRouteSearchForKey preserves per-route sanitization and defaults', 
     launch: 'app-1',
     group: 'work',
   })
+  assert.deepEqual(validateRouteSearchForKey('/app', { id: 'astmora-studio' }), {
+    id: 'astmora-studio',
+  })
+  assert.deepEqual(validateRouteSearchForKey('/app', { id: 'app_gh', type: 'web' }), {
+    id: 'app_gh',
+    type: 'web',
+  })
 })
 
 test('upsertKeepAliveSlot preserves existing array order and evicts only oldest inactive slots', () => {
   let slots = []
-  const routes = ['/', '/home', '/apps', '/files', '/library', '/settings', '/contacts']
+  const routes = ['/', '/tasks', '/apps', '/files', '/library', '/settings', '/contacts']
   routes.forEach((route, i) => {
     slots = upsertKeepAliveSlot(
       slots,
@@ -78,20 +87,20 @@ test('upsertKeepAliveSlot preserves existing array order and evicts only oldest 
   assert.equal(slots.some((s) => s.routeKey === '/contacts'), true)
 
   // Updating an existing slot preserves its index in the array (no DOM reorder)
-  const homeIdxBefore = slots.findIndex((s) => s.routeKey === '/home')
+  const tasksIdxBefore = slots.findIndex((s) => s.routeKey === '/tasks')
   slots = upsertKeepAliveSlot(
     slots,
     {
-      key: 'tab-1::/home',
+      key: 'tab-1::/tasks',
       tabId: 'tab-1',
-      routeKey: '/home',
-      pathname: '/home',
+      routeKey: '/tasks',
+      pathname: '/tasks',
       search: {},
       lastActiveAt: 99,
     },
     MAX_KEEP_ALIVE_SLOTS,
   )
-  assert.equal(slots.findIndex((s) => s.routeKey === '/home'), homeIdxBefore)
+  assert.equal(slots.findIndex((s) => s.routeKey === '/tasks'), tasksIdxBefore)
 
   // Closing a tab prunes all of its slots
   assert.deepEqual(pruneKeepAliveSlotsForTab(slots, 'tab-1'), [])
@@ -103,16 +112,16 @@ test('switching between desktop tabs keeps both routes mounted and closing a tab
   assert.equal(firstTab.pathname, '/apps')
   assert.equal(getWorkspaceTabsState().keepAliveSlots.length, 1)
 
-  // Create second tab (/home)
-  const created = createWorkspaceTab('/home')
+  // Create second tab (/ — unified command center & messages)
+  const created = createWorkspaceTab('/')
   clearPendingWorkspaceNav(created.navToken)
-  syncActiveTabLocation('/home', {})
+  syncActiveTabLocation('/', {})
 
   let state = getWorkspaceTabsState()
   assert.equal(state.tabs.length, 2)
   assert.equal(state.activeId, created.tab.id)
   assert.equal(state.keepAliveSlots.length, 2)
-  assert.equal(state.activeSlotKey, `${created.tab.id}::/home`)
+  assert.equal(state.activeSlotKey, `${created.tab.id}::/`)
   assert.ok(state.keepAliveSlots.some((s) => s.key === `${firstTab.id}::/apps`))
 
   // Switch back to first tab (/apps): both slots stay alive and active slot flips immediately
@@ -133,10 +142,10 @@ test('switching between desktop tabs keeps both routes mounted and closing a tab
   assert.equal(state.keepAliveSlots.length, 1)
   assert.equal(state.keepAliveSlots[0].tabId, firstTab.id)
 
-  // Closing the last remaining tab lands cleanly on /home (指挥台)
+  // Closing the last remaining tab lands cleanly on / (指挥台)
   const lastClose = closeWorkspaceTab(firstTab.id)
-  assert.equal(lastClose.navigateTo?.pathname, '/home')
-  assert.equal(getWorkspaceTabsState().tabs[0].pathname, '/home')
+  assert.equal(lastClose.navigateTo?.pathname, '/')
+  assert.equal(getWorkspaceTabsState().tabs[0].pathname, '/')
   assert.equal(getWorkspaceTabsState().tabs[0].title, '指挥台')
 })
 
@@ -157,13 +166,13 @@ test('sidebar navigation inside one tab keeps prior route alive and rapid tab sw
   assert.equal(state.keepAliveSlots.length, 2)
 
   // Pending tab switch ignores stale router location until target lands
-  const created = createWorkspaceTab('/home')
-  // Stale location '/apps' arriving before navigate('/home') settles must NOT overwrite new tab
+  const created = createWorkspaceTab('/')
+  // Stale location '/apps' arriving before navigate('/') settles must NOT overwrite new tab
   syncActiveTabLocation('/apps', {})
-  assert.equal(getWorkspaceTabsState().tabs.find((t) => t.id === created.tab.id)?.pathname, '/home')
-  // Once '/home' arrives, pending nav clears cleanly
-  syncActiveTabLocation('/home', {})
-  assert.equal(getWorkspaceTabsState().activeSlotKey, `${created.tab.id}::/home`)
+  assert.equal(getWorkspaceTabsState().tabs.find((t) => t.id === created.tab.id)?.pathname, '/')
+  // Once '/' arrives, pending nav clears cleanly
+  syncActiveTabLocation('/', {})
+  assert.equal(getWorkspaceTabsState().activeSlotKey, `${created.tab.id}::/`)
 })
 
 test('ensureWorkspaceTabsInitialized resets cleanly on space switch', () => {
@@ -175,7 +184,7 @@ test('ensureWorkspaceTabsInitialized resets cleanly on space switch', () => {
   resetWorkspaceTabs('/home', {})
   const afterReset = getWorkspaceTabsState()
   assert.equal(afterReset.tabs.length, 1)
-  assert.equal(afterReset.tabs[0].pathname, '/home')
+  assert.equal(afterReset.tabs[0].pathname, '/')
   assert.equal(afterReset.keepAliveSlots.length, 1)
 })
 
@@ -197,6 +206,7 @@ test('all route screens read tab-scoped search and main mounts KeepAliveOutlet w
     './src/screens/contacts.tsx',
     './src/screens/plugins.tsx',
     './src/screens/apps.tsx',
+    './src/screens/embedded-app.tsx',
   ]) {
     const src = read(screenFile)
     assert.doesNotMatch(src, /useSearch\(\{/, `${screenFile} must use useTabRouteSearch instead of strict useSearch`)

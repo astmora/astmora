@@ -47,8 +47,9 @@ export type AppsRouteSearch = {
   create?: 'app'
 }
 
-export type ExtRouteSearch = {
+export type AppRouteSearch = {
   id?: string
+  type?: 'web'
 }
 
 export type TasksRouteSearch = {
@@ -58,10 +59,9 @@ export type TasksRouteSearch = {
 
 export type RouteSearchMap = {
   '/': MessagesRouteSearch
-  '/home': HomeRouteSearch
   '/tasks': TasksRouteSearch
   '/apps': AppsRouteSearch
-  '/ext': ExtRouteSearch
+  '/app': AppRouteSearch
   '/contacts': ContactsRouteSearch
   '/credentials': Record<string, never>
   '/triggers': Record<string, never>
@@ -177,9 +177,15 @@ export function validatePluginsSearch(search: Record<string, unknown>): PluginsR
   }
 }
 
-export function validateExtSearch(search: Record<string, unknown>): ExtRouteSearch {
+export function isAppRoutePath(pathname: string): boolean {
+  const trimmed = pathname.trim()
+  return trimmed === '/app' || trimmed.startsWith('/app/')
+}
+
+export function validateAppSearch(search: Record<string, unknown>): AppRouteSearch {
   const id = typeof search.id === 'string' ? search.id.trim() : ''
-  return id && /^(plugin|app):[A-Za-z0-9._-]{1,128}$/.test(id) ? { id } : {}
+  if (!id || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) return {}
+  return search.type === 'web' ? { id, type: 'web' } : { id }
 }
 
 export function validateSettingsSearch(search: Record<string, unknown>): SettingsRouteSearch {
@@ -242,10 +248,9 @@ export function validateTasksSearch(search: Record<string, unknown>): TasksRoute
 export function resolveKeepAliveRouteKey(pathname: string): KeepAliveRouteKey | null {
   const trimmed = pathname.trim()
   if (trimmed === '' || trimmed === '/') return '/'
-  if (trimmed === '/home' || trimmed.startsWith('/home/')) return '/home'
   if (trimmed === '/tasks' || trimmed.startsWith('/tasks/')) return '/tasks'
   if (trimmed === '/apps' || trimmed.startsWith('/apps/')) return '/apps'
-  if (trimmed === '/ext' || trimmed.startsWith('/ext/')) return '/ext'
+  if (isAppRoutePath(trimmed)) return '/app'
   if (trimmed === '/contacts' || trimmed.startsWith('/contacts/')) return '/contacts'
   if (trimmed === '/credentials' || trimmed.startsWith('/credentials/')) return '/credentials'
   if (trimmed === '/triggers' || trimmed.startsWith('/triggers/')) return '/triggers'
@@ -274,8 +279,6 @@ export function validateRouteSearchForKey<K extends KeepAliveRouteKey>(
   switch (routeKey) {
     case '/':
       return validateMessagesSearch(record) as RouteSearchMap[K]
-    case '/home':
-      return validateHomeSearch(record) as RouteSearchMap[K]
     case '/tasks':
       return validateTasksSearch(record) as RouteSearchMap[K]
     case '/contacts':
@@ -288,8 +291,8 @@ export function validateRouteSearchForKey<K extends KeepAliveRouteKey>(
       return validateFilesSearch(record) as RouteSearchMap[K]
     case '/apps':
       return validateAppsSearch(record) as RouteSearchMap[K]
-    case '/ext':
-      return validateExtSearch(record) as RouteSearchMap[K]
+    case '/app':
+      return validateAppSearch(record) as RouteSearchMap[K]
     default:
       return {} as RouteSearchMap[K]
   }

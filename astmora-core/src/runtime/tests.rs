@@ -2242,6 +2242,66 @@ async fn background_schedule_runs_isolated_session_and_cleans_hot_file() {
 }
 
 #[tokio::test]
+async fn schedule_add_warns_when_host_disables_agent_scheduler() {
+    let tmp = tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+
+    let agents = AgentStore::new(paths.clone());
+    let hub = agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::open(paths.db_path()).unwrap();
+    let memory = MemoryStore::open(paths.clone()).unwrap();
+    let tasks = HubTaskStore::open(paths.clone()).unwrap();
+    let caps = CapabilityRegistry::new(tmp.path().join("caps"));
+
+    let runtime = Runtime::with_custom_client(
+        Arc::new(ScriptedLlm::new(vec![])),
+        AcpRuntime::default(),
+        "mock",
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        &workspace,
+    );
+
+    assert!(runtime.is_agent_scheduler_running());
+    assert!(!runtime.is_standby());
+
+    runtime.set_scheduler_disabled_by_host(true);
+    assert!(!runtime.is_agent_scheduler_running());
+    // Must not perturb standby / blue-green takeover state.
+    assert!(!runtime.is_standby());
+
+    let out = runtime.exec_schedule(
+        &hub,
+        &json!({
+            "action": "add",
+            "target": "background",
+            "cron": "0 * * * *",
+            "content": "小时播报测试"
+        }),
+        None,
+    );
+    assert!(out.ok);
+    let parsed: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["scheduler_active"], json!(false));
+    assert!(
+        parsed["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ASTMORA_DEV_SCHEDULER=1"),
+        "expected scheduler-disabled warning, got: {parsed}"
+    );
+}
+
+#[tokio::test]
 async fn trigger_modes_respect_event_only_condition_probe_and_proactive_pulse() {
     let tmp = tempdir().unwrap();
     let workspace = tmp.path().join("ws");

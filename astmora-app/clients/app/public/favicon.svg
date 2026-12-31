@@ -1,67 +1,59 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
     <clipPath id="astClip"><path d="M 143.84,0.00 L 368.16,0.00 C 472.56,0.00 512.00,39.44 512.00,143.84 L 512.00,368.16 C 512.00,472.56 472.56,512.00 368.16,512.00 L 143.84,512.00 C 39.44,512.00 0.00,472.56 0.00,368.16 L 0.00,143.84 C 0.00,39.44 39.44,0.00 143.84,0.00 Z" /></clipPath>
-    <clipPath id="astCoreClip"><path d="M 252.00,208.81 Q 256.00,206.50 260.00,208.81 L 298.77,231.19 Q 302.77,233.50 302.77,238.12 L 302.77,282.88 Q 302.77,287.50 298.77,289.81 L 260.00,312.19 Q 256.00,314.50 252.00,312.19 L 213.23,289.81 Q 209.23,287.50 209.23,282.88 L 209.23,238.12 Q 209.23,233.50 213.23,231.19 Z" /></clipPath>
+    <clipPath id="astCoreClip"><path d="M 248.87,288.00 Q 256.00,274.00 263.13,288.00 L 303.99,368.23 Q 311.00,382.00 296.02,378.19 L 257.23,368.31 Q 256.00,368.00 254.77,368.31 L 215.98,378.19 Q 201.00,382.00 208.01,368.23 Z" /></clipPath>
     <linearGradient id="astBg" gradientUnits="userSpaceOnUse" x1="40" y1="0" x2="472" y2="512">
       <stop offset="0%" stop-color="#1E2226" />
       <stop offset="50%" stop-color="#111316" />
       <stop offset="100%" stop-color="#08090B" />
     </linearGradient>
-    <radialGradient id="astAmb" gradientUnits="userSpaceOnUse" cx="256" cy="260.5" r="245">
-      <stop offset="0%" stop-color="#2CE094" stop-opacity="0.18" />
-      <stop offset="52%" stop-color="#17704B" stop-opacity="0.05" />
+    <radialGradient id="astAmb" gradientUnits="userSpaceOnUse" cx="256" cy="334" r="235">
+      <stop offset="0%" stop-color="#2CE094" stop-opacity="0.17" />
+      <stop offset="55%" stop-color="#17704B" stop-opacity="0.04" />
       <stop offset="100%" stop-color="#08090B" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="astBgTop" gradientUnits="userSpaceOnUse" cx="256" cy="36" r="260">
+    <radialGradient id="astTop" gradientUnits="userSpaceOnUse" cx="256" cy="40" r="260">
       <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.07" />
       <stop offset="100%" stop-color="#000000" stop-opacity="0" />
     </radialGradient>
     <linearGradient id="astRim" gradientUnits="userSpaceOnUse" x1="256" y1="0" x2="256" y2="512">
       <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30" />
-      <stop offset="40%" stop-color="#94A3B8" stop-opacity="0.14" />
+      <stop offset="38%" stop-color="#94A3B8" stop-opacity="0.14" />
       <stop offset="100%" stop-color="#34D399" stop-opacity="0.22" />
     </linearGradient>
-    <linearGradient id="astFaceTop" gradientUnits="userSpaceOnUse" x1="140" y1="90" x2="372" y2="220">
+    <linearGradient id="astS1" gradientUnits="userSpaceOnUse" x1="106" y1="106" x2="274" y2="406">
       <stop offset="0%" stop-color="#FFFFFF" />
-      <stop offset="65%" stop-color="#F1F5F9" />
-      <stop offset="100%" stop-color="#D4DFEC" />
+      <stop offset="70%" stop-color="#F1F5F9" />
+      <stop offset="100%" stop-color="#CBD5E1" />
     </linearGradient>
-    <linearGradient id="astFaceLeft" gradientUnits="userSpaceOnUse" x1="110" y1="184" x2="250" y2="422">
-      <stop offset="0%" stop-color="#DCE6F0" />
-      <stop offset="55%" stop-color="#A8BACD" />
-      <stop offset="100%" stop-color="#76899F" />
+    <linearGradient id="astS2" gradientUnits="userSpaceOnUse" x1="276" y1="176" x2="412" y2="406">
+      <stop offset="0%" stop-color="#CBD5E1" />
+      <stop offset="55%" stop-color="#94A3B8" />
+      <stop offset="100%" stop-color="#64748B" />
     </linearGradient>
-    <linearGradient id="astFaceRight" gradientUnits="userSpaceOnUse" x1="262" y1="184" x2="402" y2="422">
-      <stop offset="0%" stop-color="#B0C0D4" />
-      <stop offset="55%" stop-color="#7E91A8" />
-      <stop offset="100%" stop-color="#52647A" />
+    <linearGradient id="astS3L" gradientUnits="userSpaceOnUse" x1="201" y1="274" x2="256" y2="382">
+      <stop offset="0%" stop-color="#A7F3D0" />
+      <stop offset="45%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
     </linearGradient>
-    <linearGradient id="astEmTop" gradientUnits="userSpaceOnUse" x1="208" y1="206.5" x2="304" y2="260.5">
-      <stop offset="0%" stop-color="#CCFFEA" />
-      <stop offset="100%" stop-color="#4CEBA6" />
-    </linearGradient>
-    <linearGradient id="astEmL" gradientUnits="userSpaceOnUse" x1="208" y1="233.5" x2="256" y2="314.5">
-      <stop offset="0%" stop-color="#38DC96" />
-      <stop offset="100%" stop-color="#0E8F5B" />
-    </linearGradient>
-    <linearGradient id="astEmR" gradientUnits="userSpaceOnUse" x1="256" y1="233.5" x2="304" y2="314.5">
-      <stop offset="0%" stop-color="#19B574" />
-      <stop offset="100%" stop-color="#065E3B" />
+    <linearGradient id="astS3R" gradientUnits="userSpaceOnUse" x1="256" y1="274" x2="311" y2="382">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="55%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#047857" />
     </linearGradient>
   </defs>
   <g clip-path="url(#astClip)">
     <rect width="512" height="512" fill="url(#astBg)" />
     <rect width="512" height="512" fill="url(#astAmb)" />
-    <rect width="512" height="512" fill="url(#astBgTop)" />
+    <rect width="512" height="512" fill="url(#astTop)" />
     <g>
-      <path d="M 403.22,338.57 Q 403.22,345.50 397.22,348.96 L 281.39,415.84 Q 266.39,424.50 266.39,407.18 L 266.39,330.54 Q 266.39,326.50 269.89,324.48 L 314.85,298.52 Q 318.35,296.50 318.35,292.46 L 318.35,240.54 Q 318.35,236.50 321.85,234.48 L 388.22,196.16 Q 403.22,187.50 403.22,204.82 Z" fill="url(#astFaceRight)" />
-      <path d="M 114.78,348.96 Q 108.78,345.50 108.78,338.57 L 108.78,204.82 Q 108.78,187.50 123.78,196.16 L 190.15,234.48 Q 193.65,236.50 193.65,240.54 L 193.65,292.46 Q 193.65,296.50 197.15,298.52 L 242.11,324.48 Q 245.61,326.50 245.61,330.54 L 245.61,407.18 Q 245.61,424.50 230.61,415.84 Z" fill="url(#astFaceLeft)" />
-      <path d="M 250.00,93.96 Q 256.00,90.50 262.00,93.96 L 377.83,160.84 Q 392.83,169.50 377.83,178.16 L 311.46,216.48 Q 307.96,218.50 304.46,216.48 L 259.50,190.52 Q 256.00,188.50 252.50,190.52 L 207.54,216.48 Q 204.04,218.50 200.54,216.48 L 134.17,178.16 Q 119.17,169.50 134.17,160.84 Z" fill="url(#astFaceTop)" />
+      <path d="M 296.96,148.55 Q 302.49,135.50 308.01,148.55 L 411.12,392.10 Q 417.00,406.00 401.91,406.00 L 354.96,406.00 Q 349.00,406.00 346.68,400.51 L 269.48,218.15 Q 268.49,215.81 269.48,213.48 Z" fill="url(#astS2)" />
+      <path d="M 219.68,111.49 Q 222.00,106.00 227.96,106.00 L 279.44,106.00 Q 290.00,106.00 285.88,115.73 L 165.32,400.51 Q 163.00,406.00 157.04,406.00 L 110.09,406.00 Q 95.00,406.00 100.88,392.10 Z" fill="url(#astS1)" />
+      <line x1="101.0" y1="397.0" x2="220.4" y2="115.0" stroke="#FFFFFF" stroke-opacity="0.68" stroke-width="2.2" stroke-linecap="round" />
     </g>
     <g clip-path="url(#astCoreClip)">
-      <polygon points="308.77,230.50 308.77,290.50 256.00,320.50 256.00,260.50" fill="url(#astEmR)" />
-      <polygon points="203.23,230.50 256.00,260.50 256.00,320.50 203.23,290.50" fill="url(#astEmL)" />
-      <polygon points="256.00,200.50 308.77,230.50 256.00,260.50 203.23,230.50" fill="url(#astEmTop)" />
+      <path d="M 248.87,288.00 Q 256.00,274.00 263.13,288.00 L 303.99,368.23 Q 311.00,382.00 296.02,378.19 L 257.23,368.31 Q 256.00,368.00 254.77,368.31 L 215.98,378.19 Q 201.00,382.00 208.01,368.23 Z" fill="url(#astS3R)" />
+      <polygon points="256,266 256,390 194,390" fill="url(#astS3L)" />
     </g>
     <path d="M 141.57,3.20 L 370.43,3.20 C 470.86,3.20 508.80,41.14 508.80,141.57 L 508.80,370.43 C 508.80,470.86 470.86,508.80 370.43,508.80 L 141.57,508.80 C 41.14,508.80 3.20,470.86 3.20,370.43 L 3.20,141.57 C 3.20,41.14 41.14,3.20 141.57,3.20 Z" fill="none" stroke="url(#astRim)" stroke-width="3.8" />
   </g>

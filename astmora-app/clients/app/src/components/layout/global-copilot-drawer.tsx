@@ -110,7 +110,7 @@ export function GlobalCopilotDrawer() {
       return {
         agentId: autoBinding.agentId,
         sessionId: 'main',
-        isAutoBound: autoBinding.boundBy === 'plugin' || autoBinding.boundBy === 'project',
+        isAutoBound: autoBinding.boundBy === 'app' || autoBinding.boundBy === 'project',
       }
     }
     return {
@@ -131,7 +131,7 @@ export function GlobalCopilotDrawer() {
       const displayName = agent.name || agent.id
       const isBoundSpecialist =
         autoBinding?.agentId === agent.id &&
-        (autoBinding.boundBy === 'plugin' || autoBinding.boundBy === 'project')
+        (autoBinding.boundBy === 'app' || autoBinding.boundBy === 'project')
       opts.push({
         key: `${agent.id}::main`,
         agentId: agent.id,
@@ -154,7 +154,7 @@ export function GlobalCopilotDrawer() {
         ...prev,
         [bindKey]: { agentId: nextAgentId, sessionId: nextSessionId || 'main' },
       }))
-      if (autoBinding?.boundBy !== 'plugin' && autoBinding?.boundBy !== 'project') {
+      if (autoBinding?.boundBy !== 'app' && autoBinding?.boundBy !== 'project') {
         writePreferredCollabAgentId(nextAgentId)
       }
       setLeaseError('')

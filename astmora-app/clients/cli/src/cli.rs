@@ -369,8 +369,8 @@ pub(crate) const HELP: &str = "\
   astmora desktop [设备] <status|screen|ui|input|clipboard|virtual|takeover> [--ai] [--save PATH]
   astmora phone [-d 设备] <devices|status|boost|screen|snapshot|action|steps|virtual|apps|app|url|clipboard|...> [--ai]
                           原生跨端控制电脑与 Android 手机（零外部依赖，可直接被外部 Agent 调用）
-  astmora skill <install|uninstall|list|print> [--target all|agents|claude|codex|cursor|opencode|pi] [--dir 目录]
-                          将内置 `astmora-device` Skill 安装到 Claude Code / Codex / Cursor / OpenCode / Pi 等外部 Agent
+  astmora skill <install|uninstall|list|print> [--target all|agents|claude|codex|grok|agy|gemini|cursor|opencode|pi] [--dir 目录]
+                          将内置 `astmora-device` Skill 安装到 Claude Code / Codex / Grok / AGY / Cursor / OpenCode / Pi 等外部 Agent
   astmora join [pair_uri|主机名|URL] [--name 别名] [--cwd 目录] [--read-only] [--sandbox]
                           接入模式：将本机全盘与本地 ACP (Claude/Codex) 接入中心主机
   astmora mode [host|join]
@@ -819,7 +819,7 @@ fn parse_skill(args: &mut impl Iterator<Item = String>) -> Result<Command, Strin
                     "--target" | "-t" => {
                         let v = args
                             .next()
-                            .ok_or_else(|| format!("{arg} 缺少目标名称（all/agents/claude/codex/cursor/opencode/pi）"))?;
+                            .ok_or_else(|| format!("{arg} 缺少目标名称（all/agents/claude/codex/grok/agy/gemini/cursor/opencode/pi）"))?;
                         targets.push(v);
                     }
                     "--dir" => {
@@ -835,7 +835,7 @@ fn parse_skill(args: &mut impl Iterator<Item = String>) -> Result<Command, Strin
                     "-h" | "--help" => return Ok(Command::Help),
                     other if other.starts_with('-') => {
                         return Err(format!(
-                            "未知参数 {other}（用法：astmora skill {sub} [--target all|agents|claude|codex|cursor|opencode|pi] [--dir 路径]）"
+                            "未知参数 {other}（用法：astmora skill {sub} [--target all|agents|claude/codex/grok/agy/gemini/cursor/opencode/pi] [--dir 路径]）"
                         ));
                     }
                     pos => {

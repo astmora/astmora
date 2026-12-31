@@ -129,6 +129,7 @@ export function MarkdownDocSection({
   error = '',
   compact = false,
   maxHeightClass,
+  topSlot,
 }: {
   title: string
   icon?: ReactNode
@@ -139,6 +140,7 @@ export function MarkdownDocSection({
   error?: string
   compact?: boolean
   maxHeightClass?: string
+  topSlot?: ReactNode
 }) {
   const [rawMode, setRawMode] = useState(false)
 
@@ -182,6 +184,8 @@ export function MarkdownDocSection({
           </div>
         )}
       </div>
+
+      {topSlot}
 
       <div className="p-4 md:p-5">
         {loading && !content ? (

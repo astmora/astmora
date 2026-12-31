@@ -1,11 +1,13 @@
 import { useSyncExternalStore } from 'react'
 
-export type SidebarNavSource = 'plugin' | 'app'
+import type { AppRouteSearch } from './route-search.ts'
+
+export type SidebarNavSource = 'app' | 'web'
 
 export type SidebarNavIconKind = 'auto' | 'favicon' | 'image' | 'lucide' | 'text'
 
-export type SidebarPluginNavItem = {
-  /** Globally unique entry key: `plugin:<pluginId>` or `app:<appItemId>` */
+export type SidebarAppNavItem = {
+  /** Globally unique entry key: `app:<appId>` (workbench app) or `web:<appItemId>` (pinned shortcut) */
   entryKey: string
   source: SidebarNavSource
   sourceId: string
@@ -188,15 +190,27 @@ export function parseSidebarEntryKey(
 ): { source: SidebarNavSource; sourceId: string } | null {
   if (!entryKey) return null
   const trimmed = entryKey.trim()
-  if (trimmed.startsWith('plugin:')) {
-    const sourceId = trimmed.slice('plugin:'.length).trim()
-    return sourceId ? { source: 'plugin', sourceId } : null
-  }
   if (trimmed.startsWith('app:')) {
     const sourceId = trimmed.slice('app:'.length).trim()
     return sourceId ? { source: 'app', sourceId } : null
   }
+  if (trimmed.startsWith('web:')) {
+    const sourceId = trimmed.slice('web:'.length).trim()
+    return sourceId ? { source: 'web', sourceId } : null
+  }
   return null
+}
+
+export function toAppRouteSearch(source: SidebarNavSource, sourceId: string): AppRouteSearch {
+  const id = sourceId.trim()
+  if (!id) return {}
+  return source === 'web' ? { id, type: 'web' } : { id }
+}
+
+export function entryKeyFromAppRouteSearch(search: { id?: unknown; type?: unknown }): string {
+  const id = typeof search.id === 'string' ? search.id.trim() : ''
+  if (!id) return ''
+  return makeSidebarEntryKey(search.type === 'web' ? 'web' : 'app', id)
 }
 
 /**
@@ -266,15 +280,15 @@ export function inferPluginIconSpec(rawIcon: string | undefined): {
 
 /**
  * Builds the ordered list of extended left-sidebar navigation items from:
- * 1. Enabled UI plugins declaring a valid `nav_entry` with `show_in_sidebar: true`
- * 2. Apps pinned to the left sidebar (`pin_to_sidebar: true`)
+ * 1. Enabled workbench apps declaring a valid `nav_entry` with `show_in_sidebar: true` (`app:<id>`)
+ * 2. Launchpad items pinned to the left sidebar (`pin_to_sidebar: true`, `web:<id>`)
  */
 export function buildSidebarNavItems(
   plugins: readonly PluginRecordLike[],
   appItems: readonly AppItemLike[] = [],
   options: { includeHiddenPlugins?: boolean } = {},
-): SidebarPluginNavItem[] {
-  const out: SidebarPluginNavItem[] = []
+): SidebarAppNavItem[] {
+  const out: SidebarAppNavItem[] = []
   const seen = new Set<string>()
 
   for (const rec of plugins) {
@@ -287,7 +301,7 @@ export function buildSidebarNavItems(
     const hasUrl = isSafeHttpUrl(nav.url)
     if (!hasNative && !hasHtml && !hasUrl) continue
 
-    const entryKey = makeSidebarEntryKey('plugin', rec.manifest.id)
+    const entryKey = makeSidebarEntryKey('app', rec.manifest.id)
     if (seen.has(entryKey)) continue
     seen.add(entryKey)
 
@@ -295,7 +309,7 @@ export function buildSidebarNavItems(
     const isBundledUi = hasNative || hasHtml
     out.push({
       entryKey,
-      source: 'plugin',
+      source: 'app',
       sourceId: rec.manifest.id,
       uiKind: hasNative ? 'native' : hasHtml ? 'html' : 'url',
       ...(hasNative
@@ -327,13 +341,13 @@ export function buildSidebarNavItems(
     if (item.kind === 'web' && !isSafeHttpUrl(item.target) && !isSafeHttpUrl(item.lan_url)) {
       continue
     }
-    const entryKey = makeSidebarEntryKey('app', item.id)
+    const entryKey = makeSidebarEntryKey('web', item.id)
     if (seen.has(entryKey)) continue
     seen.add(entryKey)
 
     out.push({
       entryKey,
-      source: 'app',
+      source: 'web',
       sourceId: item.id,
       uiKind: 'url',
       title: item.title || item.target,
@@ -357,20 +371,20 @@ export function findSidebarNavItemByKey(
   entryKey: string | undefined | null,
   plugins: readonly PluginRecordLike[],
   appItems: readonly AppItemLike[] = [],
-): SidebarPluginNavItem | null {
+): SidebarAppNavItem | null {
   if (!entryKey) return null
   const all = buildSidebarNavItems(plugins, appItems, { includeHiddenPlugins: true })
   const direct = all.find((item) => item.entryKey === entryKey)
   if (direct) return direct
 
-  // Also allow opening an unpinned web app directly by `app:<id>` if navigated via link/tab
+  // Also allow opening an unpinned web app directly by `web:<id>` if navigated via link/tab
   const parsed = parseSidebarEntryKey(entryKey)
-  if (parsed?.source === 'app') {
+  if (parsed?.source === 'web') {
     const matched = appItems.find((item) => item.id === parsed.sourceId)
     if (matched && matched.kind === 'web' && (isSafeHttpUrl(matched.target) || isSafeHttpUrl(matched.lan_url))) {
       return {
         entryKey,
-        source: 'app',
+        source: 'web',
         sourceId: matched.id,
         uiKind: 'url',
         title: matched.title || matched.target,
@@ -759,9 +773,9 @@ export function writeSidebarNavPrefs(
 }
 
 export function applySidebarNavOrder(
-  items: readonly SidebarPluginNavItem[],
+  items: readonly SidebarAppNavItem[],
   order: readonly string[],
-): SidebarPluginNavItem[] {
+): SidebarAppNavItem[] {
   if (order.length === 0 || items.length <= 1) return items.slice()
   const rank = new Map<string, number>()
   order.forEach((key, idx) => rank.set(key, idx))
@@ -772,7 +786,7 @@ export function applySidebarNavOrder(
 }
 
 export function moveSidebarNavEntry(
-  items: readonly SidebarPluginNavItem[],
+  items: readonly SidebarAppNavItem[],
   currentOrder: readonly string[],
   entryKey: string,
   delta: -1 | 1,
@@ -825,7 +839,7 @@ export function useSidebarNavPrefs(): SidebarNavPrefs {
 }
 
 export function moveSidebarNavItemOrder(
-  items: readonly SidebarPluginNavItem[],
+  items: readonly SidebarAppNavItem[],
   entryKey: string,
   delta: -1 | 1,
 ): void {

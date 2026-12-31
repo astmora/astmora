@@ -41,7 +41,12 @@ import { APPS_QUERY_KEY, fetchAppsState } from '@/components/apps/api'
 import { openCommandMenu } from '@/components/command-menu'
 import { AstmoraLogo } from '@/components/icons/astmora-icons'
 import { fetchPlugins } from '@/components/plugins/api'
-import { buildSidebarNavItems } from '@/lib/sidebar-nav'
+import { isAppRoutePath } from '@/lib/route-search'
+import {
+  buildSidebarNavItems,
+  entryKeyFromAppRouteSearch,
+  makeSidebarEntryKey,
+} from '@/lib/sidebar-nav'
 import {
   invokeDesktopQuit,
   triggerUpdateCheckDialog,
@@ -87,7 +92,7 @@ function routeIcon(pathname: string) {
   if (pathname.startsWith('/tasks')) return ClipboardList
   if (pathname.startsWith('/apps')) return LayoutGrid
   if (pathname.startsWith('/remote-control')) return MonitorPlay
-  if (pathname.startsWith('/ext')) return AppWindow
+  if (isAppRoutePath(pathname)) return AppWindow
   if (pathname.startsWith('/contacts')) return Users
   if (pathname.startsWith('/files')) return Folder
   if (pathname.startsWith('/world')) return Globe
@@ -105,24 +110,37 @@ function routeDisplayInfo(
   pathname: string,
   search: Record<string, unknown>,
   agentNames: Map<string, string>,
-  extTitles?: Map<string, string>,
+  appTitles?: Map<string, string>,
   sessionTitles?: Map<string, string>,
 ): { title: string; agentId?: string } {
   if (pathname === '/' || pathname === '') {
     const agentId = typeof search.agent === 'string' ? search.agent.trim() : ''
+    const windowId = typeof search.window === 'string' ? search.window.trim() : ''
     const file = typeof search.file === 'string' ? search.file.trim() : ''
     if (file) {
       const base = file.split('/').pop() || file
       return { title: base, agentId: agentId || undefined }
     }
-    if (agentId) {
-      const gid = parseGroupChatId(agentId)
-      if (gid) {
-        return { title: agentNames.get(agentId) || `群聊 ${gid.slice(0, 8)}` }
-      }
-      return { title: agentNames.get(agentId) || agentId, agentId }
+    if (agentId === '__service_notices__') {
+      return { title: '服务通知' }
     }
-    return { title: '消息工作台' }
+    if (agentId === '__launcher__' || !agentId) {
+      return { title: '指挥台' }
+    }
+    const gid = parseGroupChatId(agentId)
+    if (gid) {
+      return { title: agentNames.get(agentId) || `群聊 ${gid.slice(0, 8)}` }
+    }
+    const agentLabel = agentNames.get(agentId) || agentId
+    const winKey = windowId && windowId !== 'main' ? `${agentId}::${windowId}` : ''
+    const sessionTitle = winKey ? sessionTitles?.get(winKey) : undefined
+    return {
+      title:
+        sessionTitle && sessionTitle !== agentLabel
+          ? `${agentLabel} · ${sessionTitle}`
+          : agentLabel,
+      agentId,
+    }
   }
   if (pathname.startsWith('/home')) {
     const groupId = typeof search.group === 'string' ? search.group.trim() : ''
@@ -144,13 +162,13 @@ function routeDisplayInfo(
   }
   if (pathname.startsWith('/apps')) return { title: '应用' }
   if (pathname.startsWith('/remote-control')) return { title: '远程控制' }
-  if (pathname.startsWith('/ext')) {
-    const id = typeof search.id === 'string' ? search.id.trim() : ''
-    if (id && extTitles?.has(id)) {
-      return { title: extTitles.get(id) || '导航应用' }
+  if (isAppRoutePath(pathname)) {
+    const entryKey = entryKeyFromAppRouteSearch(search)
+    if (entryKey && appTitles?.has(entryKey)) {
+      return { title: appTitles.get(entryKey) || '工作台应用' }
     }
-    const fallback = id.includes(':') ? id.slice(id.indexOf(':') + 1) : id
-    return { title: fallback || '导航应用' }
+    const appId = typeof search.id === 'string' ? search.id.trim() : ''
+    return { title: appId || '工作台应用' }
   }
   if (pathname.startsWith('/contacts')) {
     const agentId = typeof search.agent === 'string' ? search.agent.trim() : ''
@@ -219,7 +237,7 @@ export function DesktopTitlebar({
     retry: false,
   })
 
-  const extTitleMap = useMemo(() => {
+  const appTitleMap = useMemo(() => {
     const map = new Map<string, string>()
     const items = buildSidebarNavItems(
       pluginsQuery.data?.plugins ?? [],
@@ -230,7 +248,7 @@ export function DesktopTitlebar({
       map.set(item.entryKey, item.title)
     }
     for (const app of appsQuery.data?.items ?? []) {
-      map.set(`app:${app.id}`, app.title || app.target)
+      map.set(makeSidebarEntryKey('web', app.id), app.title || app.target)
     }
     return map
   }, [appsQuery.data?.items, pluginsQuery.data?.plugins])
@@ -270,7 +288,7 @@ export function DesktopTitlebar({
   const currentSearch = useMemo(() => normalizeWorkspaceSearch(location.search), [location.search])
 
   ensureWorkspaceTabsInitialized(location.pathname, currentSearch, (p, s) =>
-    routeDisplayInfo(p, s, agentNameMap, extTitleMap, sessionTitleMap),
+    routeDisplayInfo(p, s, agentNameMap, appTitleMap, sessionTitleMap),
   )
   const tabsState = useWorkspaceTabsState()
   const [maximized, setMaximized] = useState(false)
@@ -312,9 +330,9 @@ export function DesktopTitlebar({
   // Refresh live agent / group / sidebar-plugin display names in tab titles without altering route state
   useEffect(() => {
     refreshWorkspaceTabTitles((p, s) =>
-      routeDisplayInfo(p, s, agentNameMap, extTitleMap, sessionTitleMap),
+      routeDisplayInfo(p, s, agentNameMap, appTitleMap, sessionTitleMap),
     )
-  }, [agentNameMap, extTitleMap, sessionTitleMap, tabsState.tabs])
+  }, [agentNameMap, appTitleMap, sessionTitleMap, tabsState.tabs])
 
   // Show a subtle indicator when a newer desktop release is detected in background
   useEffect(() => {
@@ -383,15 +401,15 @@ export function DesktopTitlebar({
   )
 
   const createNewTab = useCallback(() => {
-    const res = createWorkspaceTab('/home', (p, s) =>
-      routeDisplayInfo(p, s, agentNameMap, extTitleMap, sessionTitleMap),
+    const res = createWorkspaceTab('/', (p, s) =>
+      routeDisplayInfo(p, s, agentNameMap, appTitleMap, sessionTitleMap),
     )
     void Promise.resolve(
-      navigate({ to: res.tab.pathname as never, search: {} as never }),
+      navigate({ to: res.tab.pathname as never, search: { agent: '', window: '' } as never }),
     ).finally(() => {
       if (res.navToken) clearPendingWorkspaceNav(res.navToken)
     })
-  }, [agentNameMap, extTitleMap, navigate, sessionTitleMap])
+  }, [agentNameMap, appTitleMap, navigate, sessionTitleMap])
 
   const closeTab = useCallback(
     (tabId: string) => {
@@ -461,11 +479,7 @@ export function DesktopTitlebar({
   })
 
   const handleToggleRightWorkbench = () => {
-    const isStandaloneHomeChat =
-      location.pathname.startsWith('/home') &&
-      typeof currentSearch.agent === 'string' &&
-      currentSearch.agent.trim().length > 0
-    if (location.pathname !== '/' && location.pathname !== '' && !isStandaloneHomeChat) {
+    if (location.pathname !== '/' && location.pathname !== '') {
       void navigate({ to: '/' as never, search: { agent: '', window: '' } as never })
       window.setTimeout(() => {
         window.dispatchEvent(new CustomEvent('astmora:toggle-right-workbench'))
@@ -494,7 +508,7 @@ export function DesktopTitlebar({
           title="Astmora 指挥台"
           aria-label="Astmora 指挥台"
           onClick={() => {
-            void navigate({ to: '/home' as never, search: {} as never })
+            void navigate({ to: '/' as never, search: { agent: '', window: '' } as never })
           }}
           className="inline-flex size-7 items-center justify-center rounded-md text-foreground/90 transition-colors hover:bg-sidebar-accent hover:text-foreground"
         >
@@ -604,26 +618,18 @@ export function DesktopTitlebar({
         <button
           type="button"
           title={
-            location.pathname.startsWith('/home')
+            location.pathname === '/' || location.pathname === ''
               ? sidebarOpen
                 ? '收起会话栏'
                 : '展开会话栏'
-              : location.pathname === '/' || location.pathname === ''
-                ? sidebarOpen
-                  ? '收起消息列表'
-                  : '展开消息列表'
-                : '打开消息工作台'
+              : '打开指挥台与消息'
           }
           aria-label={
-            location.pathname.startsWith('/home')
+            location.pathname === '/' || location.pathname === ''
               ? sidebarOpen
                 ? '收起会话栏'
                 : '展开会话栏'
-              : location.pathname === '/' || location.pathname === ''
-                ? sidebarOpen
-                  ? '收起消息列表'
-                  : '展开消息列表'
-                : '打开消息工作台'
+              : '打开指挥台与消息'
           }
           onClick={onToggleSidebar}
           className={`inline-flex size-7 items-center justify-center rounded-md transition-colors ${

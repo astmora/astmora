@@ -89,7 +89,7 @@ function sanitizeId(raw) {
   return out;
 }
 function escapeHtml(s) {
-  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function truncateChars(s, maxChars) {
   const arr = Array.from(String(s ?? ""));
@@ -134,7 +134,7 @@ function defaultScreenStates() {
   };
 }
 function lintPrdBlocks(blocks) {
-  const vagueRe = /美观|好看|流畅|快速|体验好|高可用|稳定|简洁大方/;
+  const vagueRe = /美观|好看|流畅|快速|体验好|高可用|稳定|简洁大方|合适|酌情|尽量|大约|可能|尽快/;
   const givenRe = /Given/i;
   const whenRe = /When/i;
   const thenRe = /Then/i;
@@ -142,10 +142,12 @@ function lintPrdBlocks(blocks) {
   const edgeRe = /提示|Toast|弹窗|回滚|重试|置灰/;
   const updatedBlocks = blocks.map((block) => {
     let auditNote = null;
-    if (vagueRe.test(block.content || "")) {
+    const text = `${block.title || ""} ${block.content || ""}`;
+    if (vagueRe.test(text)) {
+      const matched = text.match(vagueRe)?.[0] || "模糊词";
       auditNote = {
         severity: "medium",
-        message: "检测到不可量化形容词（如“美观/快速/流畅”），研发与测试无法验收。",
+        message: `检测到不可量化描述「${matched}」，研发与测试无法直接验收。`,
         suggestion: "改为可量化指标或明确交互约束（如首屏 LCP < 1.5s、标题最多 2 行省略）。",
         resolved: false
       };
@@ -154,6 +156,13 @@ function lintPrdBlocks(blocks) {
         severity: "high",
         message: "该 PRD 条目未绑定任何画布页面，存在 UI 漏画或开发漏实现风险。",
         suggestion: "绑定到对应画布屏幕，后续修改将自动触发 Stale 提醒。",
+        resolved: false
+      };
+    } else if ((block.content || "").trim().length < 15) {
+      auditNote = {
+        severity: "low",
+        message: "规格描述过短（< 15 字），缺少足够上下文。",
+        suggestion: "补充触发条件、边界异常与可验证的预期结果。",
         resolved: false
       };
     } else if (block.kind === "acceptance" && !(givenRe.test(block.content || "") && whenRe.test(block.content || "") && thenRe.test(block.content || ""))) {
@@ -185,7 +194,7 @@ function lintPrdBlocks(blocks) {
         resolved: false
       };
     }
-    return auditNote ? { ...block, auditNote } : { ...block };
+    return { ...block, auditNote };
   });
   const issueCount = updatedBlocks.filter((b) => b.auditNote && !b.auditNote.resolved).length;
   const summary = issueCount > 0 ? `规则体检完成：发现 ${issueCount} 处待优化项，已挂载到对应 PRD 段落（可交由 Astmora Agent 修复）。` : "规则体检全部通过：无空洞描述、无孤立需求，所有条目符合交付规范！";
@@ -288,11 +297,21 @@ function buildFallbackLiveHtml(title, route, summary, viewport, customSections, 
     <span class="top-pill">活原型</span>
   </header>
   <nav class="tab-strip" data-inspect="screen-tabs">
-    <button class="tab-btn active" onclick="window.__studioTab(this)">主流程视图</button>
-    <button class="tab-btn" onclick="window.__studioTab(this)">关联规则 (${linked.length})</button>
-    <button class="tab-btn" onclick="window.__studioTab(this)">异常兜底态</button>
+    <button class="tab-btn active" onclick="window.__studioTab(this, 'main')">主流程视图</button>
+    <button class="tab-btn" onclick="window.__studioTab(this, 'rules')">关联规则 (${linked.length})</button>
+    <button class="tab-btn" onclick="window.__studioTab(this, 'states')">异常兜底态</button>
   </nav>
-  <main class="body-wrap">${noteBlock}${mainBody}${linkedCard}</main>
+  <main class="body-wrap">
+    <div data-tab-panel="main" style="display:flex;flex-direction:column;gap:10px">${noteBlock}${mainBody}${linkedCard}</div>
+    <div data-tab-panel="rules" style="display:none;flex-direction:column;gap:10px">
+      ${linkedCard || '<section class="card"><div class="card-title">暂未绑定 PRD 规格块</div><div class="rule-desc">请在 PRD 工作台将该屏幕与需求块关联，修改时会自动同步标脏。</div></section>'}
+    </div>
+    <div data-tab-panel="states" style="display:none;flex-direction:column;gap:10px">
+      <section class="card"><div class="card-head"><span class="card-title">空态 (Empty)</span><span class="chip">Empty</span></div><div class="rule-desc">暂无数据，提供主操作引导按钮与快速创建入口。</div></section>
+      <section class="card"><div class="card-head"><span class="card-title">加载态 (Loading)</span><span class="chip">Skeleton</span></div><div class="rule-desc">骨架屏占位，首屏数据超时 &gt; 5s 展示重试操作。</div></section>
+      <section class="card"><div class="card-head"><span class="card-title">异常态 (Error)</span><span class="chip">Fallback</span></div><div class="rule-desc">网络异常或权限受限时保留输入草稿并展示可恢复提示。</div></section>
+    </div>
+  </main>
   <footer class="footer-bar" data-inspect="screen-footer">
     <span>状态：已同步 PRD 基线</span>
     <button class="pill-btn" onclick="window.__studioToast('操作已提交（Idempotency-Key 校验通过）')">执行主操作</button>
@@ -300,7 +319,7 @@ function buildFallbackLiveHtml(title, route, summary, viewport, customSections, 
   <div id="studio-toast"></div>
   <script>
     window.__studioToast = function(msg) { var el = document.getElementById('studio-toast'); if (!el) return; el.textContent = msg; el.style.display = 'block'; clearTimeout(window.__t); window.__t = setTimeout(function(){ el.style.display = 'none'; }, 1800); };
-    window.__studioTab = function(btn) { document.querySelectorAll('.tab-btn').forEach(function(b){ b.classList.remove('active'); }); btn.classList.add('active'); };
+    window.__studioTab = function(btn, panel) { document.querySelectorAll('.tab-btn').forEach(function(b){ b.classList.remove('active'); }); btn.classList.add('active'); document.querySelectorAll('[data-tab-panel]').forEach(function(p){ p.style.display = p.getAttribute('data-tab-panel') === panel ? 'flex' : 'none'; }); };
     window.__studioFilter = function(q) { var kw = (q || '').toLowerCase(); document.querySelectorAll('[data-filter-item]').forEach(function(el){ el.style.display = !kw || el.textContent.toLowerCase().includes(kw) ? '' : 'none'; }); };
   </script>
 </div>`;
@@ -347,22 +366,178 @@ function deriveTestCasesFromPrd(projectId, epicId, blocks, existingCases) {
   }
   return out;
 }
-function computeGateMetrics(prdBlocks, workItems, testCases) {
+function computeGateMetrics(prdBlocks, workItems, testCases, latestCi = null) {
   const prds = prdBlocks || [];
   const prdApprovedRatio = prds.length ? Math.round(prds.filter((b) => b.status === "approved").length / prds.length * 100) : 100;
   const stories = (workItems || []).filter((w) => w.itemType === "story" || w.itemType === "task");
   const storyDoneRatio = stories.length ? Math.round(stories.filter((s) => s.status === "done").length / stories.length * 100) : 100;
   const tcs = testCases || [];
-  const testPassRatio = tcs.length ? Math.round(tcs.filter((t) => t.status === "passed").length / tcs.length * 100) : 0;
+  const testPassRatio = tcs.length ? Math.round(tcs.filter((t) => t.status === "passed").length / tcs.length * 100) : 100;
   const openBugs = (workItems || []).filter((w) => w.itemType === "bug" && w.status !== "closed");
   const openBlockerBugs = openBugs.filter((b) => b.severity === "blocker" || b.severity === "critical").length;
+  const latestCiPassRatio = latestCi && latestCi.totalCount > 0 ? Math.round(latestCi.passedCount / latestCi.totalCount * 100) : latestCi ? latestCi.status === "passed" ? 100 : 0 : null;
   return {
     prdApprovedRatio,
     storyDoneRatio,
     testPassRatio,
     openBlockerBugs,
-    openTotalBugs: openBugs.length
+    openTotalBugs: openBugs.length,
+    latestCiStatus: latestCi?.status || null,
+    latestCiPassRatio,
+    latestCiCoveragePct: latestCi?.coveragePct ?? null
   };
+}
+function extractWorkItemRefs(text) {
+  const src = String(text || "");
+  const closingRefs = new Set;
+  const mentionRefs = new Set;
+  const closeRe = /(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|修复|解决|关闭)\s*(?:#|\[)?([A-Z]{2,6}-[A-Za-z0-9_-]+)\]?/gi;
+  let m;
+  while ((m = closeRe.exec(src)) !== null) {
+    const id = m[1].toUpperCase();
+    closingRefs.add(id);
+    mentionRefs.add(id);
+  }
+  const refRe = /(?:#|\[)((?:WI|BUG|ST|SUB|TSK)-[A-Za-z0-9_-]+)\]?/gi;
+  while ((m = refRe.exec(src)) !== null) {
+    mentionRefs.add(m[1].toUpperCase());
+  }
+  return {
+    mentionRefs: Array.from(mentionRefs),
+    closingRefs: Array.from(closingRefs)
+  };
+}
+function decodeXmlEntities(s) {
+  return String(s || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+}
+function parseXmlAttrs(attrStr) {
+  const attrs = {};
+  const re = /([A-Za-z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m;
+  while ((m = re.exec(attrStr || "")) !== null) {
+    attrs[m[1]] = decodeXmlEntities(m[2] ?? m[3] ?? "");
+  }
+  return attrs;
+}
+function parseJunitXml(xmlText) {
+  const xml = String(xmlText || "");
+  const suiteMatch = xml.match(/<testsuite\b([^>]*)>/i);
+  const rootAttrs = parseXmlAttrs(suiteMatch?.[1] || "");
+  const suiteName = rootAttrs.name || "JUnit Suite";
+  let totalCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+  let durationSec = 0;
+  const failedTests = [];
+  const caseRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/gi;
+  let cm;
+  while ((cm = caseRe.exec(xml)) !== null) {
+    totalCount += 1;
+    const attrs = parseXmlAttrs(cm[1]);
+    const inner = cm[2] || "";
+    const tSec = Number(attrs.time);
+    if (Number.isFinite(tSec) && tSec >= 0)
+      durationSec += tSec;
+    const fullName = attrs.classname ? `${attrs.classname} :: ${attrs.name || "case"}` : attrs.name || `case-${totalCount}`;
+    const failMatch = inner.match(/<(?:failure|error)\b([^>]*)>([\s\S]*?)<\/(?:failure|error)>/i) || inner.match(/<(?:failure|error)\b([^>]*)\/>/i);
+    if (failMatch) {
+      failedCount += 1;
+      const fAttrs = parseXmlAttrs(failMatch[1]);
+      const msg = fAttrs.message || decodeXmlEntities((failMatch[2] || "").trim()).slice(0, 400) || "Assertion failed";
+      failedTests.push({ name: fullName, message: msg });
+    } else if (/<skipped\b/i.test(inner)) {
+      skippedCount += 1;
+    }
+  }
+  if (totalCount === 0 && rootAttrs.tests) {
+    totalCount = Number(rootAttrs.tests) || 0;
+    failedCount = (Number(rootAttrs.failures) || 0) + (Number(rootAttrs.errors) || 0);
+    skippedCount = Number(rootAttrs.skipped) || 0;
+    durationSec = Number(rootAttrs.time) || 0;
+  }
+  const passedCount = Math.max(0, totalCount - failedCount - skippedCount);
+  return {
+    suiteName,
+    totalCount,
+    passedCount,
+    failedCount,
+    skippedCount,
+    durationMs: Math.round(durationSec * 1000),
+    status: failedCount > 0 ? "failed" : "passed",
+    failedTests
+  };
+}
+function buildReleaseChangelogMarkdown({ project, epic, workItems, gitLinks, latestCi, version }) {
+  const doneStories = (workItems || []).filter((w) => (w.itemType === "story" || w.itemType === "task") && w.status === "done");
+  const fixedBugs = (workItems || []).filter((w) => w.itemType === "bug" && (w.status === "resolved" || w.status === "closed"));
+  const approvedPrds = (epic?.prdBlocks || []).filter((b) => b.status === "approved");
+  const mergedPrs = (gitLinks || []).filter((g) => g.linkType === "pr");
+  const lines = [
+    `## ${version || "vNext"} — ${epic?.name || project?.name || "迭代发布"} (${nowIso().slice(0, 10)})`,
+    ""
+  ];
+  if (doneStories.length > 0) {
+    lines.push("### ✨ 新增功能与任务交付");
+    for (const st of doneStories) {
+      lines.push(`- **${st.id}** ${st.title}${st.assignee ? ` (@${st.assignee})` : ""}`);
+    }
+    lines.push("");
+  }
+  if (fixedBugs.length > 0) {
+    lines.push("### \uD83D\uDC1B 缺陷修复");
+    for (const b of fixedBugs) {
+      lines.push(`- **${b.id}** [${b.severity || "major"}] ${b.title}`);
+    }
+    lines.push("");
+  }
+  if (approvedPrds.length > 0) {
+    lines.push("### \uD83D\uDCC4 已定稿规格与技术方案");
+    for (const p of approvedPrds) {
+      lines.push(`- **${p.id}** (${p.kind}) ${p.title}`);
+    }
+    lines.push("");
+  }
+  if (mergedPrs.length > 0) {
+    lines.push("### \uD83D\uDD17 关联 PR / 代码变更");
+    for (const pr of mergedPrs.slice(0, 20)) {
+      lines.push(`- [${pr.refId}] ${pr.title || pr.branch} (${pr.status})${pr.url ? ` — ${pr.url}` : ""}`);
+    }
+    lines.push("");
+  }
+  if (latestCi) {
+    const passPct = latestCi.totalCount > 0 ? Math.round(latestCi.passedCount / latestCi.totalCount * 100) : 100;
+    const covPart = latestCi.coveragePct !== null && latestCi.coveragePct !== undefined ? ` · 覆盖率 ${latestCi.coveragePct}%` : "";
+    lines.push("### \uD83E\uDDEA CI 质量摘要");
+    lines.push(`- ${latestCi.suiteName}: **${latestCi.status.toUpperCase()}** (${latestCi.passedCount}/${latestCi.totalCount}, ${passPct}%${covPart})`);
+    lines.push("");
+  }
+  if (lines.length <= 2) {
+    lines.push("- 本次版本尚无标记为已完成的工作项或已修复缺陷。");
+  }
+  return lines.join(`
+`).trim();
+}
+function matchParameterizedPath(patternPath, actualPath) {
+  const pSegs = String(patternPath || "").split("?")[0].split("/").filter(Boolean);
+  const aSegs = String(actualPath || "").split("?")[0].split("/").filter(Boolean);
+  if (pSegs.length !== aSegs.length)
+    return null;
+  const params = {};
+  let paramCount = 0;
+  for (let i = 0;i < pSegs.length; i++) {
+    const ps = pSegs[i];
+    const as = aSegs[i];
+    if (ps.startsWith(":") && ps.length > 1) {
+      params[ps.slice(1)] = decodeURIComponent(as);
+      paramCount++;
+    } else if (ps.startsWith("{") && ps.endsWith("}") && ps.length > 2) {
+      params[ps.slice(1, -1)] = decodeURIComponent(as);
+      paramCount++;
+    } else if (ps !== as) {
+      return null;
+    }
+  }
+  return { matched: true, params, exact: paramCount === 0 };
 }
 function exportEpicHandoffMarkdown(project, epic) {
   const lines = [];
@@ -608,6 +783,9 @@ CREATE TABLE IF NOT EXISTS projects (
     repo_path TEXT NOT NULL DEFAULT '',
     tokens_json TEXT NOT NULL,
     user_roles_json TEXT NOT NULL DEFAULT '[]',
+    feature_flags_json TEXT NOT NULL DEFAULT '{}',
+    webhook_secret TEXT NOT NULL DEFAULT '',
+    deploy_webhook_url TEXT NOT NULL DEFAULT '',
     active_epic_id TEXT NOT NULL DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1,
     deleted_at TEXT,
@@ -787,6 +965,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     cycle_id TEXT,
     module_id TEXT,
     parent_id TEXT,
+    sort_order REAL NOT NULL DEFAULT 0,
     item_type TEXT NOT NULL DEFAULT 'story',
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
@@ -799,6 +978,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     estimate_hours REAL NOT NULL DEFAULT 4,
     branch_name TEXT,
     pr_url TEXT,
+    start_date TEXT,
     due_date TEXT,
     labels_json TEXT NOT NULL DEFAULT '[]',
     linked_block_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -964,6 +1144,8 @@ CREATE TABLE IF NOT EXISTS releases (
     status TEXT NOT NULL DEFAULT 'testing',
     notes TEXT NOT NULL DEFAULT '',
     gate_metrics_json TEXT NOT NULL,
+    deploy_status TEXT NOT NULL DEFAULT '',
+    deploy_response TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     PRIMARY KEY (project_id, id)
 );
@@ -1233,6 +1415,72 @@ CREATE TABLE IF NOT EXISTS test_case_api_links (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, test_case_id)
 );
+
+CREATE TABLE IF NOT EXISTS git_links (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    work_item_id TEXT NOT NULL,
+    link_type TEXT NOT NULL DEFAULT 'commit',
+    ref_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pushed',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_git_links_wi ON git_links(project_id, work_item_id, created_at);
+
+CREATE TABLE IF NOT EXISTS ci_reports (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    epic_id TEXT,
+    suite_name TEXT NOT NULL DEFAULT 'CI Pipeline',
+    branch TEXT NOT NULL DEFAULT '',
+    commit_sha TEXT NOT NULL DEFAULT '',
+    pipeline_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'passed',
+    total_count INTEGER NOT NULL DEFAULT 0,
+    passed_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    skipped_count INTEGER NOT NULL DEFAULT 0,
+    coverage_pct REAL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    failed_tests_json TEXT NOT NULL DEFAULT '[]',
+    triggered_by TEXT NOT NULL DEFAULT 'ci',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ci_reports_proj ON ci_reports(project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS cycle_retros (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    cycle_id TEXT NOT NULL,
+    went_well_json TEXT NOT NULL DEFAULT '[]',
+    to_improve_json TEXT NOT NULL DEFAULT '[]',
+    action_items_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(project_id, cycle_id)
+);
+
+CREATE TABLE IF NOT EXISTS api_request_history (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    api_request_id TEXT,
+    name TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL DEFAULT 'GET',
+    url TEXT NOT NULL DEFAULT '',
+    status_code INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    passed INTEGER NOT NULL DEFAULT 0,
+    request_json TEXT NOT NULL DEFAULT '{}',
+    response_json TEXT NOT NULL DEFAULT '{}',
+    executed_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_history_proj ON api_request_history(project_id, created_at DESC);
 `;
 
 // src/repo.mjs
@@ -1259,7 +1507,122 @@ class StudioRepo {
     this.events.setMaxListeners(128);
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec(SCHEMA_SQL);
+    this._runMigrations();
     this._ensureDefaultWorkspace();
+  }
+  _runMigrations() {
+    const wiCols = this.db.prepare("PRAGMA table_info(work_items)").all().map((c) => c.name);
+    if (!wiCols.includes("start_date")) {
+      this.db.exec("ALTER TABLE work_items ADD COLUMN start_date TEXT");
+    }
+    if (!wiCols.includes("sort_order")) {
+      this.db.exec("ALTER TABLE work_items ADD COLUMN sort_order REAL NOT NULL DEFAULT 0");
+    }
+    const projCols = this.db.prepare("PRAGMA table_info(projects)").all().map((c) => c.name);
+    if (!projCols.includes("feature_flags_json")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN feature_flags_json TEXT NOT NULL DEFAULT '{}'");
+    }
+    if (!projCols.includes("webhook_secret")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN webhook_secret TEXT NOT NULL DEFAULT ''");
+    }
+    if (!projCols.includes("deploy_webhook_url")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN deploy_webhook_url TEXT NOT NULL DEFAULT ''");
+    }
+    const relCols = this.db.prepare("PRAGMA table_info(releases)").all().map((c) => c.name);
+    if (!relCols.includes("deploy_status")) {
+      this.db.exec("ALTER TABLE releases ADD COLUMN deploy_status TEXT NOT NULL DEFAULT ''");
+    }
+    if (!relCols.includes("deploy_response")) {
+      this.db.exec("ALTER TABLE releases ADD COLUMN deploy_response TEXT NOT NULL DEFAULT ''");
+    }
+    const intakeCols = this.db.prepare("PRAGMA table_info(intake_items)").all().map((c) => c.name);
+    if (!intakeCols.includes("fingerprint")) {
+      this.db.exec("ALTER TABLE intake_items ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''");
+    }
+    if (!intakeCols.includes("occurrence_count")) {
+      this.db.exec("ALTER TABLE intake_items ADD COLUMN occurrence_count INTEGER NOT NULL DEFAULT 1");
+    }
+  }
+  _validateRepoPath(actor, nextRepoPath, currentRepoPath = "") {
+    const next = String(nextRepoPath ?? "").trim();
+    const cur = String(currentRepoPath ?? "").trim();
+    if (next === cur)
+      return next;
+    if (!actor?.canAdmin) {
+      throw httpErr(403, "仅空间管理员可配置或修改本地代码仓路径");
+    }
+    if (!next)
+      return "";
+    const resolved = path2.resolve(next);
+    const forbiddenRoots = ["/etc", "/proc", "/sys", "/root", "/dev", "/boot", "/var/run", "/private/etc"];
+    if (resolved === "/" || forbiddenRoots.some((root) => resolved === root || resolved.startsWith(`${root}${path2.sep}`))) {
+      throw httpErr(400, "不允许绑定系统敏感目录作为项目代码仓");
+    }
+    return resolved;
+  }
+  createNotification({ workspaceId, projectId = null, recipientId = "all", title, body = "", entityType = null, entityId = null }) {
+    if (!title)
+      return null;
+    const wsId = workspaceId || this.defaultWorkspaceId();
+    const id = newId("ntf");
+    const now = nowIso();
+    try {
+      this.db.prepare(`INSERT INTO notifications (id, workspace_id, project_id, recipient_id, title, body, entity_type, entity_id, read_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,NULL,?)`).run(id, wsId, projectId, recipientId || "all", String(title), String(body || ""), entityType, entityId, now);
+      this.events.emit("change", {
+        type: "studio_change",
+        source: "system",
+        workspaceId: wsId,
+        projectId: projectId || "",
+        epicId: null,
+        entityType: "notification",
+        entityId: id,
+        action: "create",
+        summary: title,
+        timestamp: now
+      });
+      return { id, workspaceId: wsId, projectId, recipientId: recipientId || "all", title, body, entityType, entityId, readAt: null, createdAt: now };
+    } catch {
+      return null;
+    }
+  }
+  recordCycleSnapshot(projectId, cycleId, snapshotDate = null) {
+    if (!projectId || !cycleId)
+      return;
+    const cycle = this.db.prepare("SELECT id, start_date, end_date FROM cycles WHERE project_id = ? AND id = ? AND deleted_at IS NULL").get(projectId, cycleId);
+    if (!cycle)
+      return;
+    const items = this.listWorkItems(projectId, { cycleId });
+    const remaining = items.filter((w) => w.status !== "done" && w.status !== "closed");
+    const remainingHours = Number(remaining.reduce((s, w) => s + Number(w.estimateHours || 0), 0).toFixed(1));
+    const date = (snapshotDate || nowIso().slice(0, 10)).slice(0, 10);
+    const now = nowIso();
+    this.db.prepare(`INSERT INTO cycle_snapshots (id, cycle_id, project_id, snapshot_date, total_items, remaining_items, remaining_hours, created_at)
+         VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT(cycle_id, snapshot_date) DO UPDATE SET
+           total_items=excluded.total_items,
+           remaining_items=excluded.remaining_items,
+           remaining_hours=excluded.remaining_hours,
+           created_at=excluded.created_at`).run(newId("csnap"), cycleId, projectId, date, items.length, remaining.length, remainingHours, now);
+  }
+  verifyBlobInWorkspace(workspaceId, sha256) {
+    const ws = workspaceId || this.defaultWorkspaceId();
+    const clean = String(sha256 || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(clean))
+      return false;
+    const inScreen = this.db.prepare(`SELECT 1 FROM screens s
+         JOIN projects p ON p.id = s.project_id
+         WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND s.deleted_at IS NULL
+           AND (s.html_blob_sha256 = ? OR s.image_blob_sha256 = ?)
+         LIMIT 1`).get(ws, clean, clean);
+    if (inScreen)
+      return true;
+    const inDrive = this.db.prepare(`SELECT 1 FROM drive_nodes d
+         JOIN projects p ON p.id = d.project_id
+         WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND d.deleted_at IS NULL
+           AND d.current_blob_sha256 = ?
+         LIMIT 1`).get(ws, clean);
+    return Boolean(inDrive);
   }
   defaultWorkspaceId() {
     return DEFAULT_LOCAL_WS_ID;
@@ -1433,15 +1796,15 @@ class StudioRepo {
     const ws = workspaceId || this.defaultWorkspaceId();
     const raw = String(candidate || "").trim();
     if (raw) {
-      const byId = this.db.prepare("SELECT id FROM projects WHERE id = ? AND deleted_at IS NULL").get(raw);
+      const byId = this.db.prepare("SELECT id FROM projects WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL").get(raw, ws);
       if (byId)
         return byId.id;
-      const byAstmora = this.db.prepare("SELECT id FROM projects WHERE astmora_project_id = ? AND deleted_at IS NULL").get(raw);
+      const byAstmora = this.db.prepare("SELECT id FROM projects WHERE astmora_project_id = ? AND workspace_id = ? AND deleted_at IS NULL").get(raw, ws);
       if (byAstmora)
         return byAstmora.id;
-      throw httpErr(404, `Project not found: ${raw}`);
+      throw httpErr(404, `Project not found in workspace: ${raw}`);
     }
-    const first = this.db.prepare("SELECT id FROM projects WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1").get(ws) || this.db.prepare("SELECT id FROM projects WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1").get();
+    const first = this.db.prepare("SELECT id FROM projects WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1").get(ws);
     if (!first)
       throw httpErr(404, "No active projects found");
     return first.id;
@@ -1478,6 +1841,9 @@ class StudioRepo {
       repoPath: r.repo_path || "",
       tokens: safeJsonParse(r.tokens_json, defaultTokens(r.platform)),
       userRoles: safeJsonParse(r.user_roles_json, defaultUserRoles()),
+      featureFlags: safeJsonParse(r.feature_flags_json, {}),
+      deployWebhookUrl: r.deploy_webhook_url || "",
+      hasWebhookSecret: Boolean(r.webhook_secret),
       activeEpicId: r.active_epic_id || epicRows[0]?.id || "",
       epicIds: epicRows.map((e) => e.id),
       version: Number(r.version || 1),
@@ -1523,7 +1889,7 @@ class StudioRepo {
       title: r.title,
       route: r.route || "",
       viewport: r.viewport || "mobile",
-      template: r.template || "live-html",
+      template: r.template === "upload-image" ? "uploaded-image" : r.template || "live-html",
       summary: r.summary || "",
       x: Number(r.x || 0),
       y: Number(r.y || 0),
@@ -1578,6 +1944,7 @@ class StudioRepo {
       cycleId: r.cycle_id || null,
       moduleId: r.module_id || null,
       parentId: r.parent_id || null,
+      sortOrder: Number(r.sort_order ?? 0),
       itemType: r.item_type || "story",
       title: r.title,
       description: r.description || "",
@@ -1590,6 +1957,7 @@ class StudioRepo {
       estimateHours: Number(r.estimate_hours ?? 4),
       branchName: r.branch_name || null,
       prUrl: r.pr_url || null,
+      startDate: r.start_date || null,
       dueDate: r.due_date || null,
       labels: safeJsonParse(r.labels_json, []),
       linkedBlockIds: safeJsonParse(r.linked_block_ids_json, []),
@@ -1694,6 +2062,8 @@ class StudioRepo {
       status: r.status,
       notes: r.notes || "",
       gateMetrics: safeJsonParse(r.gate_metrics_json, computeGateMetrics(prdBlocks, workItems, testCases)),
+      deployStatus: r.deploy_status || "",
+      deployResponse: r.deploy_response || "",
       createdAt: r.created_at
     }));
     const snapRows = this.db.prepare("SELECT * FROM prd_snapshots WHERE project_id = ? AND epic_id = ? ORDER BY created_at DESC").all(projectId, eid);
@@ -1731,7 +2101,7 @@ class StudioRepo {
   }
   listProjectSummaries(workspaceId) {
     const ws = workspaceId || this.defaultWorkspaceId();
-    const rows = this.db.prepare("SELECT * FROM projects WHERE (workspace_id = ? OR ? = 'ws-local-default') AND deleted_at IS NULL ORDER BY updated_at DESC").all(ws, ws);
+    const rows = this.db.prepare("SELECT * FROM projects WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC").all(ws);
     return rows.map((r) => {
       const tokens = safeJsonParse(r.tokens_json, defaultTokens(r.platform));
       const epics = this.db.prepare("SELECT id, name, status FROM epics WHERE project_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC").all(r.id);
@@ -1795,6 +2165,7 @@ class StudioRepo {
     const tokens = defaultTokens(platform, input.brandColor || "#20744a");
     const epicId = "epic-01-mvp";
     const wsId = actor?.workspaceId || this.defaultWorkspaceId();
+    const safeRepoPath = input.repoPath ? this._validateRepoPath(actor, input.repoPath, "") : "";
     this.db.prepare(`INSERT INTO projects (
           id, workspace_id, name, tagline, platform, status, visibility, astmora_project_id, repo_path,
           tokens_json, user_roles_json, active_epic_id, version, deleted_at, created_at, updated_at
@@ -1802,7 +2173,7 @@ class StudioRepo {
         ON CONFLICT(id) DO UPDATE SET
           name=excluded.name, tagline=excluded.tagline, platform=excluded.platform,
           astmora_project_id=excluded.astmora_project_id, repo_path=excluded.repo_path,
-          deleted_at=NULL, updated_at=excluded.updated_at`).run(id, wsId, name, input.tagline || "按项目维度沉淀 Design System，并按迭代 Epic 持续演进 PRD 与活原型", platform, "active", "workspace", input.astmoraProjectId || "", input.repoPath || "", JSON.stringify(tokens), JSON.stringify(defaultUserRoles()), epicId, now, now);
+          deleted_at=NULL, updated_at=excluded.updated_at`).run(id, wsId, name, input.tagline || "按项目维度沉淀 Design System，并按迭代 Epic 持续演进 PRD 与活原型", platform, "active", "workspace", input.astmoraProjectId || "", safeRepoPath, JSON.stringify(tokens), JSON.stringify(defaultUserRoles()), epicId, now, now);
     this.db.prepare(`INSERT OR IGNORE INTO epics (
           id, project_id, sort_order, name, summary, status, goals_json, non_goals_json,
           state_machine_mermaid, snapshots_json, version, deleted_at, created_at, updated_at
@@ -1821,20 +2192,6 @@ class StudioRepo {
           linked_block_ids_json, stale, stale_reason, html_blob_sha256, image_blob_sha256,
           states_json, custom_sections_json, revisions_json, version, deleted_at, created_at, updated_at
         ) VALUES ('scr-home',?,?,0,?,?,?,'live-html',?,80,80,'[]',0,NULL,?,NULL,?,NULL,?,1,NULL,?,?)`).run(id, epicId, `${name} 首页`, "/home", platform === "web-saas" ? "desktop" : "mobile", `${name} 核心业务入口`, htmlBlob.sha256, JSON.stringify(defaultScreenStates()), JSON.stringify([{ version: 1, note: "初始化首页原型", at: now }]), now, now);
-    for (const [fid, fname] of [
-      [`drv-${id}-design`, "设计稿与素材"],
-      [`drv-${id}-docs`, "需求与文档"],
-      [`drv-${id}-meetings`, "会议录音与纪要"]
-    ]) {
-      this.db.prepare(`INSERT OR IGNORE INTO drive_nodes (
-            id, project_id, parent_id, ancestor_path_json, node_type, name,
-            version_count, mime_type, size_bytes, created_by, version, created_at, updated_at
-          ) VALUES (?,?,NULL,'[]','folder',?,0,'inode/directory',0,?,1,?,?)`).run(fid, id, fname, actor?.actorName || "系统", now, now);
-    }
-    this.db.prepare(`INSERT OR IGNORE INTO chat_channels (id, project_id, name, topic, channel_type, created_by, created_at, updated_at)
-         VALUES (?,?, '产研协同', '项目需求、设计与研发同步频道', 'public', ?, ?, ?)`).run(`ch-${id}-general`, id, actor?.actorName || "系统", now, now);
-    this.db.prepare(`INSERT OR IGNORE INTO meeting_rooms (id, project_id, name, room_type, access, provider, auto_record, auto_transcribe, created_by, created_at, updated_at)
-         VALUES (?, ?, '产研评审室', 'video', 'open', 'mesh', 0, 0, ?, ?, ?)`).run(`room-${id}-review`, id, actor?.actorName || "系统", now, now);
     this.upsertSearchIndex("project", id, id, name, input.tagline || "");
     this.emitChange(actor, id, epicId, "project", id, "create", `创建项目「${name}」`);
     return this.getWorkspace(id);
@@ -1846,13 +2203,26 @@ class StudioRepo {
     if (expectedVersion !== undefined && expectedVersion !== null && Number(cur.version) !== Number(expectedVersion)) {
       throw httpErr(409, `Version conflict: expected ${expectedVersion}, current ${cur.version}`);
     }
+    const safeRepoPath = project.repoPath !== undefined ? this._validateRepoPath(actor, project.repoPath, cur.repo_path || "") : cur.repo_path;
+    let safeDeployUrl = cur.deploy_webhook_url || "";
+    if (project.deployWebhookUrl !== undefined) {
+      const nextUrl = String(project.deployWebhookUrl || "").trim();
+      if (nextUrl !== safeDeployUrl) {
+        if (!actor?.canAdmin)
+          throw httpErr(403, "仅空间管理员可配置发布部署 Webhook 地址");
+        if (nextUrl && !/^https?:\/\//i.test(nextUrl)) {
+          throw httpErr(400, "部署 Webhook 必须为 http:// 或 https:// 地址");
+        }
+        safeDeployUrl = nextUrl;
+      }
+    }
     const now = nowIso();
     const nextVersion = Number(cur.version || 1) + 1;
     this.db.prepare(`UPDATE projects SET
           name = ?, tagline = ?, platform = ?, status = ?, visibility = ?,
           astmora_project_id = ?, repo_path = ?, tokens_json = ?, user_roles_json = ?,
-          active_epic_id = ?, version = ?, updated_at = ?
-        WHERE id = ?`).run(project.name ?? cur.name, project.tagline ?? cur.tagline, project.platform ?? cur.platform, project.status ?? cur.status, project.visibility ?? cur.visibility, project.astmoraProjectId ?? cur.astmora_project_id, project.repoPath ?? cur.repo_path, JSON.stringify(project.tokens ?? safeJsonParse(cur.tokens_json, defaultTokens())), JSON.stringify(project.userRoles ?? safeJsonParse(cur.user_roles_json, defaultUserRoles())), project.activeEpicId ?? cur.active_epic_id, nextVersion, now, projectId);
+          feature_flags_json = ?, deploy_webhook_url = ?, active_epic_id = ?, version = ?, updated_at = ?
+        WHERE id = ?`).run(project.name ?? cur.name, project.tagline ?? cur.tagline, project.platform ?? cur.platform, project.status ?? cur.status, project.visibility ?? cur.visibility, project.astmoraProjectId ?? cur.astmora_project_id, safeRepoPath, JSON.stringify(project.tokens ?? safeJsonParse(cur.tokens_json, defaultTokens())), JSON.stringify(project.userRoles ?? safeJsonParse(cur.user_roles_json, defaultUserRoles())), JSON.stringify(project.featureFlags ?? safeJsonParse(cur.feature_flags_json, {})), safeDeployUrl, project.activeEpicId ?? cur.active_epic_id, nextVersion, now, projectId);
     this.upsertSearchIndex("project", projectId, projectId, project.name ?? cur.name, project.tagline ?? cur.tagline);
     this.emitChange(actor, projectId, null, "project", projectId, "update", `更新项目配置「${project.name ?? cur.name}」`);
     return this.getWorkspace(projectId);
@@ -1870,7 +2240,7 @@ class StudioRepo {
     const ws = this.createProject(actor, {
       id: "proj-astmora-demo",
       name: "Astmora 产研示范空间",
-      tagline: "开箱即用的本地产研空间 · PRD / 蓝湖活原型 / 多视图工作项 / 网盘 / 评审会议室",
+      tagline: "全流程 AI 协同产研工作台 · 需求 PRD / 交互活原型 / 多视图工作项 / API 联调 / QA 门禁",
       platform: "web-saas",
       brandColor: "#20744a",
       initialEpicName: "v1.0 核心主流程 (MVP)"
@@ -1882,7 +2252,13 @@ class StudioRepo {
       id: "FEAT-01",
       kind: "feature",
       title: "统一产研协同工作台",
-      content: "支持项目级 Design Tokens、结构化 PRD 审批、活原型画布与多视图研发看板联动。",
+      content: `### 背景目标
+打通从需求编写、交互原型评审、研发排期到自动化测试与发布门禁的全链路协同。
+
+### 核心能力
+- 项目级 Design Tokens 实时换肤与 4 态交互原型预览
+- 需求追溯矩阵 (RTM) 自动识别 PRD、画布、工单、用例覆盖缺口
+- [x] 支持 Astmora 账号免登多人实时协作`,
       priority: "P0",
       screenIds: ["scr-home"],
       status: "approved",
@@ -1892,7 +2268,12 @@ class StudioRepo {
       id: "AC-01",
       kind: "acceptance",
       title: "PRD 修改自动标脏下游原型与任务",
-      content: "Given 需求块已关联画布页面；When 更新 PRD 内容；Then 对应屏幕与 Story 自动标记 stale 并推送 SSE 刷新。",
+      content: `**Given** 需求块已关联画布页面与研发任务
+**When** 更新 PRD 内容并保存
+**Then** 对应屏幕与 Story 自动标记待同步 (stale) 并推送实时通知与刷新
+
+- [x] 画布卡片显示待同步角标
+- [ ] 精审弹窗内支持一键标为已同步`,
       priority: "P0",
       screenIds: ["scr-home"],
       status: "approved",
@@ -1901,15 +2282,15 @@ class StudioRepo {
     const mod = this.upsertModule(actor, pid, {
       id: "mod-core",
       name: "核心产研引擎",
-      description: "PRD / Canvas / WorkItems / QA 一体化核心模块",
+      description: "PRD / Canvas / WorkItems / API / QA 一体化核心模块",
       lead: "本地开发者",
       status: "active"
     });
     const cyc = this.upsertCycle(actor, pid, {
       id: "cyc-sprint-1",
       epicId: eid,
-      name: "Sprint 1 · 插件化落地",
-      description: "完成本地插件化安装与全模块闭环",
+      name: "Sprint 1 · 产研闭环落地",
+      description: "完成需求、原型、研发与发布门禁全流程闭环",
       status: "active",
       startDate: now.slice(0, 10),
       endDate: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10)
@@ -1920,8 +2301,8 @@ class StudioRepo {
       cycleId: cyc.id,
       moduleId: mod.id,
       itemType: "story",
-      title: "完成本地插件化安装与跨主机代理",
-      description: "支持从 Astmora 应用商店一键安装，自动托管运行并提供 41 个 Skill + CLI 协同命令。",
+      title: "完成产研协同工作台与 Skill + CLI 集成",
+      description: "支持从 Astmora 应用商店一键安装，自动托管运行并提供 **50 个** Skill + CLI 协同命令，打通 Git/CI/运维告警闭环。",
       role: "fullstack",
       priority: "P0",
       status: "in_progress",
@@ -1929,12 +2310,12 @@ class StudioRepo {
       estimateHours: 8,
       linkedBlockIds: ["FEAT-01"],
       linkedScreenIds: ["scr-home"],
-      checklist: ["零编译单文件 Node 后端", "Astmora 免登 SSO 与实时主题同步", "41 个 Skill + CLI 协同命令"]
+      checklist: ["零依赖单文件 Node 后端", "Astmora 免登 SSO 与实时主题同步", "50 个 Skill + CLI 协同命令"]
     });
     this.upsertIntake(actor, pid, {
       id: "in-001",
-      title: "支持将蓝湖原型批注一键转为缺陷工单",
-      description: "在画布定位图钉上点击转 Bug，自动关联屏幕和责任人。",
+      title: "支持将原型画布评审图钉一键转为缺陷工单",
+      description: "在原型精审定位图钉上点击转 Bug，自动关联屏幕、坐标与责任人。",
       source: "human",
       status: "pending",
       priority: "P1",
@@ -2107,7 +2488,11 @@ class StudioRepo {
     const existing = this.db.prepare("SELECT * FROM prd_blocks WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id);
     const before = existing ? this._rowToPrdBlock(existing) : null;
     const version = existing ? Number(existing.version || 1) + 1 : 1;
-    const sortOrder = block.sortOrder ?? existing?.sort_order ?? 0;
+    let sortOrder = block.sortOrder ?? existing?.sort_order;
+    if (sortOrder === undefined || sortOrder === null) {
+      const maxRow = this.db.prepare("SELECT COALESCE(MAX(sort_order), -1) m FROM prd_blocks WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL").get(projectId, epicId);
+      sortOrder = Number(maxRow?.m ?? -1) + 1;
+    }
     this.db.prepare(`INSERT INTO prd_blocks (
           id, project_id, epic_id, sort_order, kind, title, content, priority,
           screen_ids_json, status, checked, audit_note_json, review_note, approved_by, approved_at,
@@ -2121,18 +2506,33 @@ class StudioRepo {
           version=excluded.version, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, epicId, sortOrder, block.kind || existing?.kind || "feature", block.title ?? existing?.title ?? id, block.content ?? existing?.content ?? "", block.priority || existing?.priority || "P0", JSON.stringify(block.screenIds ?? safeJsonParse(existing?.screen_ids_json, [])), block.status || existing?.status || "draft", block.checked ? 1 : 0, block.auditNote ? JSON.stringify(block.auditNote) : existing?.audit_note_json ?? null, block.reviewNote ?? existing?.review_note ?? null, block.approvedBy ?? existing?.approved_by ?? null, block.approvedAt ?? existing?.approved_at ?? null, version, existing?.created_at || now, now);
     if (existing && (block.content !== existing.content || block.title !== existing.title)) {
       const reason = `上游 PRD [${id}] 已变更`;
+      let staleScreens = 0;
+      let staleItems = 0;
       const screenIds = new Set(block.screenIds ?? safeJsonParse(existing.screen_ids_json, []));
       for (const sRow of this.db.prepare("SELECT id, linked_block_ids_json FROM screens WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL").all(projectId, epicId)) {
         const linked = safeJsonParse(sRow.linked_block_ids_json, []);
         if (screenIds.has(sRow.id) || linked.includes(id)) {
           this.db.prepare("UPDATE screens SET stale = 1, stale_reason = ?, updated_at = ? WHERE project_id = ? AND epic_id = ? AND id = ?").run(reason, now, projectId, epicId, sRow.id);
+          staleScreens++;
         }
       }
-      for (const wRow of this.db.prepare("SELECT id, linked_block_ids_json FROM work_items WHERE project_id = ? AND deleted_at IS NULL").all(projectId)) {
+      for (const wRow of this.db.prepare("SELECT id, assignee, linked_block_ids_json FROM work_items WHERE project_id = ? AND deleted_at IS NULL").all(projectId)) {
         const linked = safeJsonParse(wRow.linked_block_ids_json, []);
         if (linked.includes(id)) {
           this.db.prepare("UPDATE work_items SET stale = 1, stale_reason = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(reason, now, projectId, wRow.id);
+          staleItems++;
         }
+      }
+      if (!opts.silent && (staleScreens > 0 || staleItems > 0)) {
+        this.createNotification({
+          workspaceId: actor?.workspaceId,
+          projectId,
+          recipientId: "all",
+          title: `PRD [${id}] 变更触发下游待同步`,
+          body: `${actor?.actorName || "成员"} 更新了「${block.title ?? existing.title}」，影响 ${staleScreens} 个画布屏与 ${staleItems} 项工作项`,
+          entityType: "prd_block",
+          entityId: id
+        });
       }
     }
     const saved = this._rowToPrdBlock(this.db.prepare("SELECT * FROM prd_blocks WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id));
@@ -2146,12 +2546,24 @@ class StudioRepo {
     const existing = this.db.prepare("SELECT * FROM prd_blocks WHERE project_id = ? AND epic_id = ? AND id = ? AND deleted_at IS NULL").get(projectId, epicId, blockId);
     if (!existing)
       throw httpErr(404, `PRD block not found: ${blockId}`);
+    const before = this._rowToPrdBlock(existing);
     const now = nowIso();
     const approvedBy = status === "approved" ? actor?.actorName || "本地开发者" : existing.approved_by;
     const approvedAt = status === "approved" ? now : existing.approved_at;
     this.db.prepare("UPDATE prd_blocks SET status=?, review_note=?, approved_by=?, approved_at=?, version=version+1, updated_at=? WHERE project_id=? AND epic_id=? AND id=?").run(status, reviewNote ?? existing.review_note, approvedBy, approvedAt, now, projectId, epicId, blockId);
     const saved = this._rowToPrdBlock(this.db.prepare("SELECT * FROM prd_blocks WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, blockId));
-    this.emitChange(actor, projectId, epicId, "prd_block", blockId, "status", `PRD [${blockId}] 状态变更 -> ${status}`);
+    if (status === "in_review" || status === "approved") {
+      this.createNotification({
+        workspaceId: actor?.workspaceId,
+        projectId,
+        recipientId: "all",
+        title: status === "approved" ? `PRD [${blockId}] 已审批定稿` : `PRD [${blockId}] 提交评审`,
+        body: `${actor?.actorName || "成员"} 将「${saved.title}」状态流转为 ${status}${reviewNote ? `：${reviewNote}` : ""}`,
+        entityType: "prd_block",
+        entityId: blockId
+      });
+    }
+    this.emitChange(actor, projectId, epicId, "prd_block", blockId, "status", `PRD [${blockId}] 状态变更 -> ${status}`, before, saved);
     return saved;
   }
   deletePrdBlock(actor, projectId, epicId, blockId) {
@@ -2196,9 +2608,18 @@ class StudioRepo {
         imgSha = this.blobs.put(parsed.buf, parsed.mime).sha256;
     }
     const version = existing ? Number(existing.version || 1) + 1 : 1;
+    const normalizedTemplate = screen.template === "upload-image" ? "uploaded-image" : screen.template || existing?.template || "live-html";
     const revisions = Array.isArray(screen.revisions) ? [...screen.revisions] : safeJsonParse(existing?.revisions_json, []);
-    if (revisionNote) {
-      revisions.push({ version, note: revisionNote, at: now });
+    const htmlChanged = Boolean(htmlSha && htmlSha !== existing?.html_blob_sha256);
+    if (revisionNote || htmlChanged) {
+      revisions.push({
+        version,
+        note: revisionNote || (existing ? "更新原型代码" : "创建初始原型"),
+        at: now,
+        htmlBlobSha256: htmlSha || null
+      });
+      if (revisions.length > 30)
+        revisions.splice(0, revisions.length - 30);
     }
     const stale = typeof screen.stale === "boolean" ? screen.stale ? 1 : 0 : 0;
     this.db.prepare(`INSERT INTO screens (
@@ -2213,13 +2634,122 @@ class StudioRepo {
           stale=excluded.stale, stale_reason=excluded.stale_reason,
           html_blob_sha256=excluded.html_blob_sha256, image_blob_sha256=excluded.image_blob_sha256,
           states_json=excluded.states_json, custom_sections_json=excluded.custom_sections_json,
-          revisions_json=excluded.revisions_json, version=excluded.version, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, epicId, screen.sortOrder ?? existing?.sort_order ?? 0, screen.title ?? existing?.title ?? id, screen.route ?? existing?.route ?? `/${id}`, screen.viewport || existing?.viewport || "mobile", screen.template || existing?.template || "live-html", screen.summary ?? existing?.summary ?? "", Number(screen.x ?? existing?.x ?? 80), Number(screen.y ?? existing?.y ?? 80), JSON.stringify(screen.linkedBlockIds ?? safeJsonParse(existing?.linked_block_ids_json, [])), stale, stale ? screen.staleReason ?? existing?.stale_reason ?? null : null, htmlSha, imgSha, JSON.stringify(screen.states ?? safeJsonParse(existing?.states_json, defaultScreenStates())), screen.customSections !== undefined ? JSON.stringify(screen.customSections) : existing?.custom_sections_json ?? null, JSON.stringify(revisions), version, existing?.created_at || now, now);
+          revisions_json=excluded.revisions_json, version=excluded.version, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, epicId, screen.sortOrder ?? existing?.sort_order ?? 0, screen.title ?? existing?.title ?? id, screen.route ?? existing?.route ?? `/${id}`, screen.viewport || existing?.viewport || "mobile", normalizedTemplate, screen.summary ?? existing?.summary ?? "", Number(screen.x ?? existing?.x ?? 80), Number(screen.y ?? existing?.y ?? 80), JSON.stringify(screen.linkedBlockIds ?? safeJsonParse(existing?.linked_block_ids_json, [])), stale, stale ? screen.staleReason ?? existing?.stale_reason ?? null : null, htmlSha, imgSha, JSON.stringify(screen.states ?? safeJsonParse(existing?.states_json, defaultScreenStates())), screen.customSections !== undefined ? JSON.stringify(screen.customSections) : existing?.custom_sections_json ?? null, JSON.stringify(revisions), version, existing?.created_at || now, now);
     const saved = this._rowToScreen(this.db.prepare("SELECT * FROM screens WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id));
     this.upsertSearchIndex("screen", id, projectId, saved.title, `${saved.route} ${saved.summary}`);
     if (!opts.silent) {
       this.emitChange(actor, projectId, epicId, "screen", id, existing ? "update" : "create", `更新画布屏幕「${saved.title}」`, before, saved);
     }
     return saved;
+  }
+  rollbackScreen(actor, projectId, epicId, screenId, targetVersion) {
+    const existing = this.db.prepare("SELECT * FROM screens WHERE project_id = ? AND epic_id = ? AND id = ? AND deleted_at IS NULL").get(projectId, epicId, screenId);
+    if (!existing)
+      throw httpErr(404, `Screen not found: ${screenId}`);
+    const cur = this._rowToScreen(existing);
+    const rev = (cur.revisions || []).find((r) => Number(r.version) === Number(targetVersion));
+    if (!rev)
+      throw httpErr(404, `Revision v${targetVersion} not found on screen ${screenId}`);
+    if (!rev.htmlBlobSha256)
+      throw httpErr(400, `Revision v${targetVersion} 没有可恢复的 HTML 快照`);
+    const html = this.blobs.getUtf8(rev.htmlBlobSha256);
+    if (!html)
+      throw httpErr(404, `Revision v${targetVersion} 快照内容缺失`);
+    return this.upsertScreen(actor, projectId, epicId, { ...cur, htmlCode: html, htmlBlobSha256: rev.htmlBlobSha256, stale: false, staleReason: null }, `回滚至 v${targetVersion}`);
+  }
+  reorderPrdBlocks(actor, projectId, epicId, orderedIds) {
+    if (!Array.isArray(orderedIds))
+      throw httpErr(400, "orderedIds must be an array");
+    const now = nowIso();
+    const stmt = this.db.prepare("UPDATE prd_blocks SET sort_order = ?, updated_at = ? WHERE project_id = ? AND epic_id = ? AND id = ?");
+    orderedIds.forEach((rawId, idx) => {
+      const id = typeof rawId === "string" ? rawId : rawId?.id;
+      if (!id)
+        return;
+      stmt.run(idx, now, projectId, epicId, String(id));
+    });
+    this.emitChange(actor, projectId, epicId, "prd_block", epicId, "reorder", `调整 ${orderedIds.length} 个 PRD 规格块顺序`);
+    return this.db.prepare("SELECT * FROM prd_blocks WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC").all(projectId, epicId).map((r) => this._rowToPrdBlock(r));
+  }
+  getEpicTraceability(projectId, epicId) {
+    const ws = this.getWorkspace(projectId);
+    const epic = ws.epics.find((e) => e.id === epicId);
+    if (!epic)
+      throw httpErr(404, `Epic not found: ${epicId}`);
+    const workItems = this.listWorkItems(projectId).filter((w) => w.itemType !== "sub_item");
+    const apiRequests = typeof this.listApiRequests === "function" ? this.listApiRequests(projectId) : [];
+    const testCases = this.listTestCases(projectId, epicId);
+    const openPinsByScreen = new Map;
+    for (const p of epic.pins) {
+      if (!p.resolved)
+        openPinsByScreen.set(p.screenId, (openPinsByScreen.get(p.screenId) || 0) + 1);
+    }
+    const linkedScreenIdSet = new Set;
+    const linkedWorkItemIdSet = new Set;
+    const rows = epic.prdBlocks.map((b) => {
+      const screens = epic.screens.filter((s) => (b.screenIds || []).includes(s.id) || (s.linkedBlockIds || []).includes(b.id)).map((s) => {
+        linkedScreenIdSet.add(s.id);
+        return {
+          id: s.id,
+          title: s.title,
+          route: s.route,
+          viewport: s.viewport,
+          stale: Boolean(s.stale),
+          openPins: openPinsByScreen.get(s.id) || 0
+        };
+      });
+      const items = workItems.filter((w) => (w.linkedBlockIds || []).includes(b.id)).map((w) => {
+        linkedWorkItemIdSet.add(w.id);
+        return {
+          id: w.id,
+          itemType: w.itemType,
+          title: w.title,
+          status: w.status,
+          priority: w.priority,
+          assignee: w.assignee,
+          stale: Boolean(w.stale)
+        };
+      });
+      const apis = apiRequests.filter((r) => r.linkedBlockId === b.id).map((r) => ({ id: r.id, method: r.method, name: r.name, url: r.url, status: r.status }));
+      const tests = testCases.filter((tc) => tc.linkedBlockId === b.id).map((tc) => ({ id: tc.id, title: tc.title, status: tc.status, priority: tc.priority }));
+      const gaps = [];
+      if (b.status !== "approved")
+        gaps.push("unapproved_prd");
+      if (screens.length === 0)
+        gaps.push("no_screen");
+      if (screens.some((s) => s.stale))
+        gaps.push("stale_screen");
+      if (items.length === 0)
+        gaps.push("no_work_item");
+      if (tests.length === 0)
+        gaps.push("no_test_case");
+      return {
+        blockId: b.id,
+        kind: b.kind,
+        title: b.title,
+        priority: b.priority,
+        status: b.status,
+        screens,
+        workItems: items,
+        apiRequests: apis,
+        testCases: tests,
+        gaps
+      };
+    });
+    const total = rows.length;
+    const summary = {
+      totalBlocks: total,
+      approvedBlocks: rows.filter((r) => r.status === "approved").length,
+      withScreens: rows.filter((r) => r.screens.length > 0).length,
+      withWorkItems: rows.filter((r) => r.workItems.length > 0).length,
+      withApis: rows.filter((r) => r.apiRequests.length > 0).length,
+      withTests: rows.filter((r) => r.testCases.length > 0).length,
+      fullyCovered: rows.filter((r) => r.screens.length > 0 && r.workItems.length > 0 && r.testCases.length > 0).length,
+      staleCount: rows.filter((r) => r.screens.some((s) => s.stale) || r.workItems.some((w) => w.stale)).length,
+      orphanScreens: epic.screens.filter((s) => !linkedScreenIdSet.has(s.id)).map((s) => ({ id: s.id, title: s.title, route: s.route })),
+      orphanWorkItems: workItems.filter((w) => w.epicId === epicId && !linkedWorkItemIdSet.has(w.id)).slice(0, 20).map((w) => ({ id: w.id, title: w.title, status: w.status, itemType: w.itemType }))
+    };
+    return { projectId, epicId, epicName: epic.name, summary, rows };
   }
   deleteScreen(actor, projectId, epicId, screenId) {
     const now = nowIso();
@@ -2229,19 +2759,23 @@ class StudioRepo {
   }
   upsertEdge(actor, projectId, epicId, edge, opts = {}) {
     const id = edge.id || `edge-${edge.source}-${edge.target}`;
+    const existing = this.db.prepare("SELECT * FROM flow_edges WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id);
+    const before = existing ? this._rowToEdge(existing) : null;
     this.db.prepare(`INSERT INTO flow_edges (id, project_id, epic_id, source, target, label, condition)
          VALUES (?,?,?,?,?,?,?)
          ON CONFLICT(project_id, epic_id, id) DO UPDATE SET
            source=excluded.source, target=excluded.target, label=excluded.label, condition=excluded.condition`).run(id, projectId, epicId, edge.source, edge.target, edge.label || "", edge.condition || null);
     const saved = { id, projectId, epicId, source: edge.source, target: edge.target, label: edge.label || "", condition: edge.condition || null };
     if (!opts.silent) {
-      this.emitChange(actor, projectId, epicId, "edge", id, "upsert", `连线 ${edge.source} -> ${edge.target}`);
+      this.emitChange(actor, projectId, epicId, "edge", id, existing ? "update" : "create", `连线 ${edge.source} -> ${edge.target}`, before, saved);
     }
     return saved;
   }
   upsertPin(actor, projectId, epicId, pin, opts = {}) {
     const id = pin.id || newId("pin");
     const now = nowIso();
+    const existing = this.db.prepare("SELECT * FROM annotation_pins WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id);
+    const before = existing ? this._rowToPin(existing) : null;
     this.db.prepare(`INSERT INTO annotation_pins (
           id, project_id, epic_id, screen_id, x_percent, y_percent,
           author_role, author_name, selector, content, resolved, linked_bug_id, ai_applied_note, created_at
@@ -2252,7 +2786,7 @@ class StudioRepo {
           linked_bug_id=excluded.linked_bug_id, ai_applied_note=excluded.ai_applied_note`).run(id, projectId, epicId, pin.screenId, Number(pin.xPercent ?? 50), Number(pin.yPercent ?? 50), pin.authorRole || "pm", pin.authorName || actor?.actorName || "产品经理", pin.selector || null, pin.content || "", pin.resolved ? 1 : 0, pin.linkedBugId || null, pin.aiAppliedNote || null, pin.createdAt || now);
     const saved = this._rowToPin(this.db.prepare("SELECT * FROM annotation_pins WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id));
     if (!opts.silent) {
-      this.emitChange(actor, projectId, epicId, "pin", id, "upsert", `批注图钉：${saved.content.slice(0, 40)}`);
+      this.emitChange(actor, projectId, epicId, "pin", id, existing ? "update" : "create", `批注图钉：${saved.content.slice(0, 40)}`, before, saved);
     }
     return saved;
   }
@@ -2310,8 +2844,26 @@ class StudioRepo {
       sql += " AND item_type = ?";
       args.push(filters.itemType);
     }
-    sql += " ORDER BY updated_at DESC";
+    sql += " ORDER BY sort_order ASC, updated_at DESC";
     return this.db.prepare(sql).all(...args).map((r) => this._rowToWorkItem(r));
+  }
+  reorderWorkItems(actor, projectId, orderedItems) {
+    if (!Array.isArray(orderedItems))
+      throw httpErr(400, "orderedIds must be an array");
+    const now = nowIso();
+    const stmt = this.db.prepare("UPDATE work_items SET sort_order = ?, updated_at = ? WHERE project_id = ? AND id = ?");
+    let updated = 0;
+    orderedItems.forEach((entry, idx) => {
+      const id = typeof entry === "string" ? entry : entry?.id;
+      const order = typeof entry === "object" && entry && entry.sortOrder !== undefined ? Number(entry.sortOrder) : idx;
+      if (!id)
+        return;
+      const res = stmt.run(order, now, projectId, String(id));
+      if (res.changes > 0)
+        updated += 1;
+    });
+    this.emitChange(actor, projectId, null, "work_item", projectId, "reorder", `重排 ${updated} 个工作项顺序`);
+    return { updated };
   }
   getWorkItem(projectId, wid) {
     const r = this.db.prepare("SELECT * FROM work_items WHERE project_id = ? AND id = ? AND deleted_at IS NULL").get(projectId, wid);
@@ -2329,24 +2881,24 @@ class StudioRepo {
     const before = existing ? this._rowToWorkItem(existing) : null;
     const version = existing ? Number(existing.version || 1) + 1 : 1;
     this.db.prepare(`INSERT INTO work_items (
-          id, project_id, epic_id, cycle_id, module_id, parent_id, item_type,
+          id, project_id, epic_id, cycle_id, module_id, parent_id, sort_order, item_type,
           title, description, role, priority, severity, status, assignee, reporter,
-          estimate_hours, branch_name, pr_url, due_date, labels_json, linked_block_ids_json,
+          estimate_hours, branch_name, pr_url, start_date, due_date, labels_json, linked_block_ids_json,
           linked_screen_ids_json, linked_story_id, linked_pin_id, stale, stale_reason,
           checklist_json, repro_steps, resolution_note, version, deleted_at, created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)
         ON CONFLICT(project_id, id) DO UPDATE SET
           epic_id=excluded.epic_id, cycle_id=excluded.cycle_id, module_id=excluded.module_id,
-          parent_id=excluded.parent_id, item_type=excluded.item_type, title=excluded.title,
+          parent_id=excluded.parent_id, sort_order=excluded.sort_order, item_type=excluded.item_type, title=excluded.title,
           description=excluded.description, role=excluded.role, priority=excluded.priority,
           severity=excluded.severity, status=excluded.status, assignee=excluded.assignee,
           reporter=excluded.reporter, estimate_hours=excluded.estimate_hours, branch_name=excluded.branch_name,
-          pr_url=excluded.pr_url, due_date=excluded.due_date, labels_json=excluded.labels_json,
+          pr_url=excluded.pr_url, start_date=excluded.start_date, due_date=excluded.due_date, labels_json=excluded.labels_json,
           linked_block_ids_json=excluded.linked_block_ids_json, linked_screen_ids_json=excluded.linked_screen_ids_json,
           linked_story_id=excluded.linked_story_id, linked_pin_id=excluded.linked_pin_id,
           stale=excluded.stale, stale_reason=excluded.stale_reason, checklist_json=excluded.checklist_json,
           repro_steps=excluded.repro_steps, resolution_note=excluded.resolution_note,
-          version=excluded.version, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, item.epicId !== undefined ? item.epicId || null : existing?.epic_id ?? null, item.cycleId !== undefined ? item.cycleId || null : existing?.cycle_id ?? null, item.moduleId !== undefined ? item.moduleId || null : existing?.module_id ?? null, item.parentId !== undefined ? item.parentId || null : existing?.parent_id ?? null, item.itemType || existing?.item_type || "story", item.title ?? existing?.title ?? id, item.description ?? existing?.description ?? "", item.role || existing?.role || "fullstack", item.priority || existing?.priority || "P0", item.severity !== undefined ? item.severity || null : existing?.severity ?? null, item.status || existing?.status || (item.itemType === "bug" ? "active" : "todo"), item.assignee ?? existing?.assignee ?? "待认领", item.reporter ?? existing?.reporter ?? actor?.actorName ?? "", Number(item.estimateHours ?? existing?.estimate_hours ?? 4), item.branchName !== undefined ? item.branchName || null : existing?.branch_name ?? null, item.prUrl !== undefined ? item.prUrl || null : existing?.pr_url ?? null, item.dueDate !== undefined ? item.dueDate || null : existing?.due_date ?? null, JSON.stringify(item.labels ?? safeJsonParse(existing?.labels_json, [])), JSON.stringify(item.linkedBlockIds ?? safeJsonParse(existing?.linked_block_ids_json, [])), JSON.stringify(item.linkedScreenIds ?? safeJsonParse(existing?.linked_screen_ids_json, [])), item.linkedStoryId !== undefined ? item.linkedStoryId || null : existing?.linked_story_id ?? null, item.linkedPinId !== undefined ? item.linkedPinId || null : existing?.linked_pin_id ?? null, item.stale !== undefined ? item.stale ? 1 : 0 : existing?.stale ?? 0, item.staleReason !== undefined ? item.staleReason || null : existing?.stale_reason ?? null, JSON.stringify(item.checklist ?? safeJsonParse(existing?.checklist_json, [])), item.reproSteps ?? existing?.repro_steps ?? "", item.resolutionNote !== undefined ? item.resolutionNote || null : existing?.resolution_note ?? null, version, existing?.created_at || now, now);
+          version=excluded.version, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, item.epicId !== undefined ? item.epicId || null : existing?.epic_id ?? null, item.cycleId !== undefined ? item.cycleId || null : existing?.cycle_id ?? null, item.moduleId !== undefined ? item.moduleId || null : existing?.module_id ?? null, item.parentId !== undefined ? item.parentId || null : existing?.parent_id ?? null, Number(item.sortOrder ?? existing?.sort_order ?? 0), item.itemType || existing?.item_type || "story", item.title ?? existing?.title ?? id, item.description ?? existing?.description ?? "", item.role || existing?.role || "fullstack", item.priority || existing?.priority || "P0", item.severity !== undefined ? item.severity || null : existing?.severity ?? null, item.status || existing?.status || (item.itemType === "bug" ? "active" : "todo"), item.assignee ?? existing?.assignee ?? "待认领", item.reporter ?? existing?.reporter ?? actor?.actorName ?? "", Number(item.estimateHours ?? existing?.estimate_hours ?? 4), item.branchName !== undefined ? item.branchName || null : existing?.branch_name ?? null, item.prUrl !== undefined ? item.prUrl || null : existing?.pr_url ?? null, item.startDate !== undefined ? item.startDate || null : existing?.start_date ?? null, item.dueDate !== undefined ? item.dueDate || null : existing?.due_date ?? null, JSON.stringify(item.labels ?? safeJsonParse(existing?.labels_json, [])), JSON.stringify(item.linkedBlockIds ?? safeJsonParse(existing?.linked_block_ids_json, [])), JSON.stringify(item.linkedScreenIds ?? safeJsonParse(existing?.linked_screen_ids_json, [])), item.linkedStoryId !== undefined ? item.linkedStoryId || null : existing?.linked_story_id ?? null, item.linkedPinId !== undefined ? item.linkedPinId || null : existing?.linked_pin_id ?? null, item.stale !== undefined ? item.stale ? 1 : 0 : existing?.stale ?? 0, item.staleReason !== undefined ? item.staleReason || null : existing?.stale_reason ?? null, JSON.stringify(item.checklist ?? safeJsonParse(existing?.checklist_json, [])), item.reproSteps ?? existing?.repro_steps ?? "", item.resolutionNote !== undefined ? item.resolutionNote || null : existing?.resolution_note ?? null, version, existing?.created_at || now, now);
     if ((item.itemType === "bug" || existing?.item_type === "bug") && item.status === "closed") {
       const pinId = item.linkedPinId || existing?.linked_pin_id;
       if (pinId) {
@@ -2355,16 +2907,50 @@ class StudioRepo {
     }
     const saved = this.getWorkItem(projectId, id);
     this.upsertSearchIndex("work_item", id, projectId, saved.title, `${saved.description} ${saved.reproSteps}`);
+    if (existing?.cycle_id && existing.cycle_id !== saved.cycleId) {
+      this.recordCycleSnapshot(projectId, existing.cycle_id);
+    }
+    if (saved.cycleId) {
+      this.recordCycleSnapshot(projectId, saved.cycleId);
+    }
     if (!opts.silent) {
+      const assigneeChanged = saved.assignee && saved.assignee !== "待认领" && saved.assignee !== existing?.assignee && saved.assignee !== actor?.actorName && saved.assignee !== actor?.handle;
+      if (assigneeChanged) {
+        this.createNotification({
+          workspaceId: actor?.workspaceId,
+          projectId,
+          recipientId: saved.assignee,
+          title: `新指派工作项 [${id}]`,
+          body: `${actor?.actorName || "成员"} 将「${saved.title}」指派给了你`,
+          entityType: "work_item",
+          entityId: id
+        });
+      }
+      if (!existing && saved.itemType === "bug" && (saved.severity === "blocker" || saved.severity === "critical")) {
+        this.createNotification({
+          workspaceId: actor?.workspaceId,
+          projectId,
+          recipientId: "all",
+          title: `新增阻断级缺陷 [${id}]`,
+          body: `[${saved.severity}] ${saved.title}`,
+          entityType: "work_item",
+          entityId: id
+        });
+      }
       this.emitChange(actor, projectId, saved.epicId, "work_item", id, existing ? "update" : "create", `工作项 [${id}] ${saved.title}`, before, saved);
     }
     return saved;
   }
   deleteWorkItem(actor, projectId, wid) {
+    const existing = this.db.prepare("SELECT * FROM work_items WHERE project_id = ? AND id = ?").get(projectId, wid);
+    const before = existing ? this._rowToWorkItem(existing) : null;
     const now = nowIso();
     this.db.prepare("UPDATE work_items SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, wid);
     this.deleteSearchIndex("work_item", wid, projectId);
-    this.emitChange(actor, projectId, null, "work_item", wid, "delete", `删除工作项 ${wid}`);
+    if (existing?.cycle_id) {
+      this.recordCycleSnapshot(projectId, existing.cycle_id);
+    }
+    this.emitChange(actor, projectId, existing?.epic_id || null, "work_item", wid, "delete", `删除工作项 ${wid}`, before, null);
   }
   listRelations(projectId, wid) {
     return this.db.prepare("SELECT * FROM work_item_relations WHERE project_id = ? AND (source_id = ? OR target_id = ?) ORDER BY created_at DESC").all(projectId, wid, wid).map((r) => ({
@@ -2377,12 +2963,30 @@ class StudioRepo {
     }));
   }
   addRelation(actor, projectId, sourceId, targetId, relationType) {
+    if (!sourceId || !targetId || sourceId === targetId) {
+      throw httpErr(400, "无效的关联目标");
+    }
     const id = newId("rel");
     const now = nowIso();
     this.db.prepare(`INSERT OR IGNORE INTO work_item_relations (id, project_id, source_id, target_id, relation_type, created_at)
          VALUES (?,?,?,?,?,?)`).run(id, projectId, sourceId, targetId, relationType || "relates_to", now);
-    this.emitChange(actor, projectId, null, "work_item", sourceId, "link", `${sourceId} ${relationType} ${targetId}`);
-    return { id, projectId, sourceId, targetId, relationType: relationType || "relates_to", createdAt: now };
+    const saved = this.db.prepare("SELECT * FROM work_item_relations WHERE project_id = ? AND source_id = ? AND target_id = ? AND relation_type = ?").get(projectId, sourceId, targetId, relationType || "relates_to");
+    this.emitChange(actor, projectId, null, "work_item", sourceId, "link", `${sourceId} ${relationType || "relates_to"} ${targetId}`);
+    return saved ? {
+      id: saved.id,
+      projectId: saved.project_id,
+      sourceId: saved.source_id,
+      targetId: saved.target_id,
+      relationType: saved.relation_type,
+      createdAt: saved.created_at
+    } : { id, projectId, sourceId, targetId, relationType: relationType || "relates_to", createdAt: now };
+  }
+  deleteRelation(actor, projectId, relationId) {
+    const existing = this.db.prepare("SELECT * FROM work_item_relations WHERE project_id = ? AND id = ?").get(projectId, relationId);
+    if (!existing)
+      throw httpErr(404, `Relation not found: ${relationId}`);
+    this.db.prepare("DELETE FROM work_item_relations WHERE project_id = ? AND id = ?").run(projectId, relationId);
+    this.emitChange(actor, projectId, null, "work_item", existing.source_id, "unlink", `解除关联 ${existing.source_id} -> ${existing.target_id}`);
   }
   listModules(projectId) {
     return this.db.prepare("SELECT * FROM modules WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at ASC").all(projectId).map((r) => ({
@@ -2400,17 +3004,29 @@ class StudioRepo {
       updatedAt: r.updated_at
     }));
   }
-  upsertModule(actor, projectId, mod) {
+  upsertModule(actor, projectId, mod, opts = {}) {
     const now = nowIso();
     const id = mod.id ? String(mod.id).trim() : newId("mod");
-    const existing = this.db.prepare("SELECT * FROM modules WHERE id = ?").get(id);
+    const existing = this.db.prepare("SELECT * FROM modules WHERE project_id = ? AND id = ?").get(projectId, id);
+    const before = existing ? {
+      id: existing.id,
+      projectId: existing.project_id,
+      name: existing.name,
+      description: existing.description || "",
+      lead: existing.lead || "",
+      status: existing.status || "active",
+      startDate: existing.start_date || null,
+      targetDate: existing.target_date || null
+    } : null;
     this.db.prepare(`INSERT INTO modules (id, project_id, name, description, lead, status, start_date, target_date, version, deleted_at, created_at, updated_at)
          VALUES (?,?,?,?,?,?,?,?,1,NULL,?,?)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, description=excluded.description, lead=excluded.lead, status=excluded.status,
            start_date=excluded.start_date, target_date=excluded.target_date, version=version+1, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, mod.name || id, mod.description || "", mod.lead || "", mod.status || "active", mod.startDate || null, mod.targetDate || null, existing?.created_at || now, now);
     const saved = this.listModules(projectId).find((m) => m.id === id);
-    this.emitChange(actor, projectId, null, "module", id, existing ? "update" : "create", `模块「${saved.name}」`);
+    if (!opts.silent) {
+      this.emitChange(actor, projectId, null, "module", id, existing ? "update" : "create", `模块「${saved.name}」`, before, saved);
+    }
     return saved;
   }
   deleteModule(actor, projectId, mid) {
@@ -2434,10 +3050,20 @@ class StudioRepo {
       updatedAt: r.updated_at
     }));
   }
-  upsertCycle(actor, projectId, cycle) {
+  upsertCycle(actor, projectId, cycle, opts = {}) {
     const now = nowIso();
     const id = cycle.id ? String(cycle.id).trim() : newId("cyc");
-    const existing = this.db.prepare("SELECT * FROM cycles WHERE id = ?").get(id);
+    const existing = this.db.prepare("SELECT * FROM cycles WHERE project_id = ? AND id = ?").get(projectId, id);
+    const before = existing ? {
+      id: existing.id,
+      projectId: existing.project_id,
+      epicId: existing.epic_id || null,
+      name: existing.name,
+      description: existing.description || "",
+      status: existing.status || "active",
+      startDate: existing.start_date,
+      endDate: existing.end_date
+    } : null;
     const today = now.slice(0, 10);
     const twoWeeks = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
     this.db.prepare(`INSERT INTO cycles (id, project_id, epic_id, name, description, status, start_date, end_date, version, deleted_at, created_at, updated_at)
@@ -2446,7 +3072,10 @@ class StudioRepo {
            epic_id=excluded.epic_id, name=excluded.name, description=excluded.description, status=excluded.status,
            start_date=excluded.start_date, end_date=excluded.end_date, version=version+1, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, cycle.epicId || null, cycle.name || id, cycle.description || "", cycle.status || "active", cycle.startDate || today, cycle.endDate || twoWeeks, existing?.created_at || now, now);
     const saved = this.listCycles(projectId).find((c) => c.id === id);
-    this.emitChange(actor, projectId, saved.epicId, "cycle", id, existing ? "update" : "create", `迭代周期「${saved.name}」`);
+    this.recordCycleSnapshot(projectId, id);
+    if (!opts.silent) {
+      this.emitChange(actor, projectId, saved.epicId, "cycle", id, existing ? "update" : "create", `迭代周期「${saved.name}」`, before, saved);
+    }
     return saved;
   }
   deleteCycle(actor, projectId, cid) {
@@ -2455,39 +3084,70 @@ class StudioRepo {
     this.emitChange(actor, projectId, null, "cycle", cid, "delete", `删除迭代周期 ${cid}`);
   }
   cycleBurndown(projectId, cid) {
-    const cycle = this.db.prepare("SELECT * FROM cycles WHERE project_id = ? AND id = ?").get(projectId, cid);
+    const cycle = this.db.prepare("SELECT * FROM cycles WHERE project_id = ? AND id = ? AND deleted_at IS NULL").get(projectId, cid);
     if (!cycle)
       throw httpErr(404, `Cycle not found: ${cid}`);
     const items = this.listWorkItems(projectId, { cycleId: cid });
-    const totalHours = items.reduce((s, w) => s + Number(w.estimateHours || 0), 0);
+    const totalHours = Number(items.reduce((s, w) => s + Number(w.estimateHours || 0), 0).toFixed(1));
     const remainingItems = items.filter((w) => w.status !== "done" && w.status !== "closed");
-    const remainingHours = remainingItems.reduce((s, w) => s + Number(w.estimateHours || 0), 0);
-    const start = new Date(cycle.start_date || nowIso());
-    const end = new Date(cycle.end_date || nowIso());
-    const days = Math.max(1, Math.min(60, Math.round((end - start) / 86400000)));
+    const remainingHours = Number(remainingItems.reduce((s, w) => s + Number(w.estimateHours || 0), 0).toFixed(1));
+    const startStr = (cycle.start_date || nowIso()).slice(0, 10);
+    const endStr = (cycle.end_date || nowIso()).slice(0, 10);
     const todayStr = nowIso().slice(0, 10);
+    if (todayStr >= startStr && todayStr <= endStr) {
+      this.recordCycleSnapshot(projectId, cid, todayStr);
+    }
+    const start = new Date(`${startStr}T00:00:00Z`);
+    const end = new Date(`${endStr}T00:00:00Z`);
+    const days = Math.max(1, Math.min(60, Math.round((end - start) / 86400000)));
     const snapMap = new Map;
-    for (const s of this.db.prepare("SELECT * FROM cycle_snapshots WHERE cycle_id = ?").all(cid)) {
-      snapMap.set(s.snapshot_date, s);
+    for (const s of this.db.prepare("SELECT * FROM cycle_snapshots WHERE cycle_id = ? ORDER BY snapshot_date ASC").all(cid)) {
+      snapMap.set(String(s.snapshot_date).slice(0, 10), s);
     }
     const points = [];
+    let lastKnownItems = items.length;
+    let lastKnownHours = totalHours;
     for (let i = 0;i <= days; i++) {
       const d = new Date(start.getTime() + i * 86400000).toISOString().slice(0, 10);
       const idealHours = Number(Math.max(0, totalHours * (1 - i / days)).toFixed(1));
       const snap = snapMap.get(d);
-      points.push({
-        date: d,
-        totalItems: snap ? snap.total_items : items.length,
-        remainingItems: snap ? snap.remaining_items : d <= todayStr ? remainingItems.length : remainingItems.length,
-        remainingHours: snap ? Number(snap.remaining_hours) : remainingHours,
-        idealHours
-      });
+      if (snap) {
+        lastKnownItems = Number(snap.remaining_items);
+        lastKnownHours = Number(snap.remaining_hours);
+      }
+      if (d > todayStr) {
+        points.push({
+          date: d,
+          totalItems: items.length,
+          remainingItems: null,
+          remainingHours: null,
+          idealHours
+        });
+      } else if (d === todayStr) {
+        points.push({
+          date: d,
+          totalItems: items.length,
+          remainingItems: remainingItems.length,
+          remainingHours,
+          idealHours
+        });
+      } else {
+        points.push({
+          date: d,
+          totalItems: snap ? Number(snap.total_items) : items.length,
+          remainingItems: lastKnownItems,
+          remainingHours: lastKnownHours,
+          idealHours
+        });
+      }
     }
     return points;
   }
   rolloverCycle(actor, projectId, cid, targetCycleId) {
     const now = nowIso();
     const res = this.db.prepare("UPDATE work_items SET cycle_id = ?, updated_at = ? WHERE project_id = ? AND cycle_id = ? AND status NOT IN ('done','closed') AND deleted_at IS NULL").run(targetCycleId, now, projectId, cid);
+    this.recordCycleSnapshot(projectId, cid);
+    this.recordCycleSnapshot(projectId, targetCycleId);
     this.emitChange(actor, projectId, null, "cycle", cid, "rollover", `结转未完成工作项 -> ${targetCycleId}`);
     return Number(res.changes || 0);
   }
@@ -2503,16 +3163,30 @@ class StudioRepo {
       linkedWorkItemId: r.linked_work_item_id || null,
       linkedScreenId: r.linked_screen_id || null,
       reporter: r.reporter || "",
+      fingerprint: r.fingerprint || "",
+      occurrenceCount: Number(r.occurrence_count || 1),
       version: Number(r.version || 1),
       deletedAt: r.deleted_at || null,
       createdAt: r.created_at,
       updatedAt: r.updated_at
     }));
   }
-  upsertIntake(actor, projectId, item) {
+  upsertIntake(actor, projectId, item, opts = {}) {
     const now = nowIso();
     const id = item.id ? String(item.id).trim() : newId("in");
-    const existing = this.db.prepare("SELECT * FROM intake_items WHERE id = ?").get(id);
+    const existing = this.db.prepare("SELECT * FROM intake_items WHERE project_id = ? AND id = ?").get(projectId, id);
+    const before = existing ? {
+      id: existing.id,
+      projectId: existing.project_id,
+      title: existing.title,
+      description: existing.description || "",
+      source: existing.source || "human",
+      status: existing.status || "pending",
+      priority: existing.priority || "P1",
+      linkedWorkItemId: existing.linked_work_item_id || null,
+      linkedScreenId: existing.linked_screen_id || null,
+      reporter: existing.reporter || ""
+    } : null;
     this.db.prepare(`INSERT INTO intake_items (id, project_id, title, description, source, status, priority, linked_work_item_id, linked_screen_id, reporter, version, deleted_at, created_at, updated_at)
          VALUES (?,?,?,?,?,?,?,?,?,?,1,NULL,?,?)
          ON CONFLICT(id) DO UPDATE SET
@@ -2520,7 +3194,20 @@ class StudioRepo {
            priority=excluded.priority, linked_work_item_id=excluded.linked_work_item_id,
            linked_screen_id=excluded.linked_screen_id, reporter=excluded.reporter, version=version+1, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, item.title || id, item.description || "", item.source || "human", item.status || "pending", item.priority || "P1", item.linkedWorkItemId || null, item.linkedScreenId || null, item.reporter || actor?.actorName || "", existing?.created_at || now, now);
     const saved = this.listIntake(projectId).find((x) => x.id === id);
-    this.emitChange(actor, projectId, null, "intake", id, existing ? "update" : "create", `Intake「${saved.title}」`);
+    if (!opts.silent) {
+      if (!existing) {
+        this.createNotification({
+          workspaceId: actor?.workspaceId,
+          projectId,
+          recipientId: "all",
+          title: `新需求进入收件箱：${saved.title}`,
+          body: `由 ${saved.reporter || actor?.actorName || "成员"} 提交（${saved.priority}）`,
+          entityType: "intake",
+          entityId: id
+        });
+      }
+      this.emitChange(actor, projectId, null, "intake", id, existing ? "update" : "create", `Intake「${saved.title}」`, before, saved);
+    }
     return saved;
   }
   triageIntake(actor, projectId, iid, payload) {
@@ -2634,10 +3321,11 @@ class StudioRepo {
       }
     }
     const linkMap = this._apiLinkMap(projectId);
+    const before = existing ? this._rowToTestCase(existing, linkMap) : null;
     const saved = this._rowToTestCase(this.db.prepare("SELECT * FROM test_cases WHERE project_id = ? AND id = ?").get(projectId, id), linkMap);
     this.upsertSearchIndex("test_case", id, projectId, saved.title, `${saved.precondition} ${saved.expected}`);
     if (!opts.silent) {
-      this.emitChange(actor, projectId, epicId, "test_case", id, existing ? "update" : "create", `测试用例 [${id}] ${saved.title}`);
+      this.emitChange(actor, projectId, epicId, "test_case", id, existing ? "update" : "create", `测试用例 [${id}] ${saved.title}`, before, saved);
     }
     return saved;
   }
@@ -2752,17 +3440,73 @@ class StudioRepo {
     this.emitChange(actor, projectId, null, "test_run", runId, "record", `用例 ${payload.testCaseId} -> ${payload.status}`);
     return saved;
   }
-  createRelease(actor, projectId, epicId, payload) {
+  async createRelease(actor, projectId, epicId, payload) {
     const ws = this.getWorkspace(projectId);
     const epic = ws.epics.find((e) => e.id === epicId);
     if (!epic)
       throw httpErr(404, `Epic not found: ${epicId}`);
     const workItems = this.listWorkItems(projectId, { epicId });
-    const metrics = computeGateMetrics(epic.prdBlocks, workItems, epic.testCases);
+    const latestCi = typeof this.getLatestCiReport === "function" ? this.getLatestCiReport(projectId, epicId) : null;
+    const metrics = computeGateMetrics(epic.prdBlocks, workItems, epic.testCases, latestCi);
+    const status = String(payload.status || "testing");
+    const forceOverride = Boolean(payload.forceOverride);
+    const overrideReason = String(payload.overrideReason || "").trim();
+    if (status === "released" && metrics.openBlockerBugs > 0) {
+      if (!forceOverride || !overrideReason) {
+        throw httpErr(422, `发布门禁拦截：当前存在 ${metrics.openBlockerBugs} 个未关闭阻断级（blocker/critical）缺陷，无法直接放行；如需特批发布请勾选强制放行并填写特批原因`);
+      }
+      if (!actor?.canAdmin) {
+        throw httpErr(403, "仅空间管理员可强制越过发布门禁放行版本");
+      }
+    }
     const id = newId("rel");
     const now = nowIso();
-    this.db.prepare("INSERT INTO releases (id, project_id, epic_id, version_tag, title, status, notes, gate_metrics_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)").run(id, projectId, epicId, payload.version || "v1.0.0", payload.title || "提测单", payload.status || "testing", payload.notes || "", JSON.stringify(metrics), now);
-    const rel = { id, version: payload.version || "v1.0.0", title: payload.title || "提测单", status: payload.status || "testing", notes: payload.notes || "", gateMetrics: metrics, createdAt: now };
+    const versionTag = payload.version || "v1.0.0";
+    const notesParts = [String(payload.notes || "").trim()].filter(Boolean);
+    if (payload.autoChangelog && typeof this.generateEpicChangelog === "function") {
+      notesParts.push(this.generateEpicChangelog(projectId, epicId, versionTag));
+    }
+    if (forceOverride && overrideReason) {
+      notesParts.push(`[门禁特批放行 · ${actor?.actorName || "管理员"}] ${overrideReason}`);
+    }
+    const finalNotes = notesParts.join(`
+
+`);
+    let deployStatus = "";
+    let deployResponse = "";
+    if (status === "released" && payload.triggerDeploy && ws.project.deployWebhookUrl && typeof this.dispatchDeployWebhook === "function") {
+      const deployRes = await this.dispatchDeployWebhook(actor, projectId, {
+        releaseId: id,
+        epicId,
+        version: versionTag,
+        title: payload.title || "发布单",
+        notes: finalNotes,
+        gateMetrics: metrics
+      });
+      deployStatus = deployRes.status;
+      deployResponse = deployRes.detail;
+    }
+    this.db.prepare("INSERT INTO releases (id, project_id, epic_id, version_tag, title, status, notes, gate_metrics_json, deploy_status, deploy_response, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(id, projectId, epicId, versionTag, payload.title || "提测单", status, finalNotes, JSON.stringify(metrics), deployStatus, deployResponse, now);
+    const rel = {
+      id,
+      version: versionTag,
+      title: payload.title || "提测单",
+      status,
+      notes: finalNotes,
+      gateMetrics: metrics,
+      deployStatus,
+      deployResponse,
+      createdAt: now
+    };
+    this.createNotification({
+      workspaceId: actor?.workspaceId,
+      projectId,
+      recipientId: "all",
+      title: `版本发布单 ${rel.version} (${rel.status})`,
+      body: `${rel.title}${forceOverride ? ` · 特批放行：${overrideReason}` : ""}${deployStatus ? ` · 部署钩子: ${deployStatus}` : ""}`,
+      entityType: "release",
+      entityId: id
+    });
     this.emitChange(actor, projectId, epicId, "release", id, "create", `创建版本发布单 ${rel.version}`);
     return rel;
   }
@@ -2794,7 +3538,8 @@ class StudioRepo {
   createComment(actor, projectId, { entityType, entityId, body }) {
     const id = newId("cmt");
     const now = nowIso();
-    this.db.prepare("INSERT INTO entity_comments (id, project_id, entity_type, entity_id, author_id, author_name, author_type, body, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(id, projectId, entityType, entityId, actor?.actorId || "local-dev", actor?.actorName || "本地开发者", actor?.actorType || "human", body || "", now, now);
+    const cleanBody = String(body || "").trim();
+    this.db.prepare("INSERT INTO entity_comments (id, project_id, entity_type, entity_id, author_id, author_name, author_type, body, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(id, projectId, entityType, entityId, actor?.actorId || "local-dev", actor?.actorName || "本地开发者", actor?.actorType || "human", cleanBody, now, now);
     const saved = {
       id,
       projectId,
@@ -2803,64 +3548,37 @@ class StudioRepo {
       authorId: actor?.actorId || "local-dev",
       authorName: actor?.actorName || "本地开发者",
       authorType: actor?.actorType || "human",
-      body: body || "",
+      body: cleanBody,
       createdAt: now,
       updatedAt: now
     };
+    const recipients = new Set;
+    for (const m of cleanBody.matchAll(/@([A-Za-z0-9_.-]{2,48})/g)) {
+      if (m[1] && m[1] !== actor?.handle && m[1] !== actor?.actorId) {
+        recipients.add(m[1]);
+      }
+    }
+    if (entityType === "work_item") {
+      const wi = this.db.prepare("SELECT assignee, title FROM work_items WHERE project_id = ? AND id = ?").get(projectId, entityId);
+      if (wi?.assignee && wi.assignee !== "待认领" && wi.assignee !== actor?.actorName && wi.assignee !== actor?.handle) {
+        recipients.add(wi.assignee);
+      }
+    }
+    if (recipients.size === 0) {
+      recipients.add("all");
+    }
+    for (const rcpt of recipients) {
+      this.createNotification({
+        workspaceId: actor?.workspaceId,
+        projectId,
+        recipientId: rcpt,
+        title: `${saved.authorName} 评论了 ${entityType}:${entityId}`,
+        body: cleanBody.slice(0, 140),
+        entityType,
+        entityId
+      });
+    }
     this.emitChange(actor, projectId, null, "comment", id, "create", `发表评论`);
-    return saved;
-  }
-  listChannels(projectId) {
-    return this.db.prepare("SELECT * FROM chat_channels WHERE project_id = ? ORDER BY created_at ASC").all(projectId).map((r) => ({
-      id: r.id,
-      projectId: r.project_id,
-      name: r.name,
-      topic: r.topic || "",
-      channelType: r.channel_type || "public",
-      createdBy: r.created_by || "",
-      createdAt: r.created_at,
-      updatedAt: r.updated_at
-    }));
-  }
-  createChannel(actor, projectId, chan) {
-    const id = chan.id ? String(chan.id).trim() : newId("ch");
-    const now = nowIso();
-    this.db.prepare("INSERT INTO chat_channels (id, project_id, name, topic, channel_type, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, topic=excluded.topic, updated_at=excluded.updated_at").run(id, projectId, chan.name || "新频道", chan.topic || "", chan.channelType || "public", actor?.actorName || "本地开发者", now, now);
-    const saved = this.listChannels(projectId).find((c) => c.id === id);
-    this.emitChange(actor, projectId, null, "channel", id, "create", `创建频道 #${saved.name}`);
-    return saved;
-  }
-  listChannelMessages(projectId, cid) {
-    return this.db.prepare("SELECT * FROM chat_messages WHERE project_id = ? AND channel_id = ? ORDER BY created_at ASC").all(projectId, cid).map((r) => ({
-      id: r.id,
-      projectId: r.project_id,
-      channelId: r.channel_id,
-      authorId: r.author_id,
-      authorName: r.author_name,
-      authorType: r.author_type,
-      body: r.body,
-      linkedEntityType: r.linked_entity_type || null,
-      linkedEntityId: r.linked_entity_id || null,
-      createdAt: r.created_at
-    }));
-  }
-  sendChannelMessage(actor, projectId, cid, payload) {
-    const id = newId("msg");
-    const now = nowIso();
-    this.db.prepare("INSERT INTO chat_messages (id, project_id, channel_id, author_id, author_name, author_type, body, linked_entity_type, linked_entity_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(id, projectId, cid, actor?.actorId || "local-dev", actor?.actorName || "本地开发者", actor?.actorType || "human", payload.body || "", payload.linkedEntityType || null, payload.linkedEntityId || null, now);
-    const saved = {
-      id,
-      projectId,
-      channelId: cid,
-      authorId: actor?.actorId || "local-dev",
-      authorName: actor?.actorName || "本地开发者",
-      authorType: actor?.actorType || "human",
-      body: payload.body || "",
-      linkedEntityType: payload.linkedEntityType || null,
-      linkedEntityId: payload.linkedEntityId || null,
-      createdAt: now
-    };
-    this.emitChange(actor, projectId, null, "chat_message", id, "create", `频道消息`);
     return saved;
   }
   listActivity(projectId, limit = 50, actorType) {
@@ -2890,22 +3608,89 @@ class StudioRepo {
     }));
   }
   undoAgentRun(actor, projectId, runId) {
-    const events = this.db.prepare("SELECT * FROM activity_events WHERE project_id = ? AND agent_run_id = ? ORDER BY created_at DESC").all(projectId, runId);
+    const events = this.db.prepare("SELECT * FROM activity_events WHERE project_id = ? AND agent_run_id = ? ORDER BY created_at DESC, rowid DESC").all(projectId, runId);
     let reverted = 0;
     const now = nowIso();
     for (const ev of events) {
       const before = safeJsonParse(ev.diff_before_json, null);
-      if (ev.entity_type === "work_item") {
-        if (before)
+      const after = safeJsonParse(ev.diff_after_json, null);
+      const et = ev.entity_type;
+      if (et === "work_item") {
+        if (before) {
           this.upsertWorkItem(actor, projectId, before, { silent: true });
+        } else {
+          this.db.prepare("UPDATE work_items SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+          this.deleteSearchIndex("work_item", ev.entity_id, projectId);
+          if (after?.cycleId)
+            this.recordCycleSnapshot(projectId, after.cycleId);
+        }
+        reverted++;
+      } else if (et === "prd_block") {
+        const eid = before?.epicId || after?.epicId;
+        if (before && eid) {
+          this.upsertPrdBlock(actor, projectId, eid, before, { silent: true });
+          reverted++;
+        } else if (!before) {
+          this.db.prepare("UPDATE prd_blocks SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+          this.deleteSearchIndex("prd_block", ev.entity_id, projectId);
+          reverted++;
+        }
+      } else if (et === "screen") {
+        const eid = before?.epicId || after?.epicId;
+        if (before && eid) {
+          this.upsertScreen(actor, projectId, eid, before, "撤销 Agent 变更", { silent: true });
+          reverted++;
+        } else if (!before) {
+          this.db.prepare("UPDATE screens SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+          this.deleteSearchIndex("screen", ev.entity_id, projectId);
+          reverted++;
+        }
+      } else if (et === "cycle") {
+        if (before)
+          this.upsertCycle(actor, projectId, before, { silent: true });
         else
-          this.db.prepare("UPDATE work_items SET deleted_at = ? WHERE project_id = ? AND id = ?").run(now, projectId, ev.entity_id);
+          this.db.prepare("UPDATE cycles SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
         reverted++;
-      } else if (ev.entity_type === "prd_block" && before?.epicId) {
-        this.upsertPrdBlock(actor, projectId, before.epicId, before, { silent: true });
+      } else if (et === "module") {
+        if (before)
+          this.upsertModule(actor, projectId, before, { silent: true });
+        else
+          this.db.prepare("UPDATE modules SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
         reverted++;
-      } else if (ev.entity_type === "screen" && before?.epicId) {
-        this.upsertScreen(actor, projectId, before.epicId, before, "撤销 Agent 变更", { silent: true });
+      } else if (et === "intake") {
+        if (before)
+          this.upsertIntake(actor, projectId, before, { silent: true });
+        else
+          this.db.prepare("UPDATE intake_items SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+        reverted++;
+      } else if (et === "test_case") {
+        if (before)
+          this.upsertTestCase(actor, projectId, before, { silent: true });
+        else {
+          this.db.prepare("UPDATE test_cases SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+          this.deleteSearchIndex("test_case", ev.entity_id, projectId);
+        }
+        reverted++;
+      } else if (et === "api_request") {
+        if (before && typeof this.upsertApiRequest === "function") {
+          this.upsertApiRequest(actor, projectId, before, { silent: true });
+        } else {
+          this.db.prepare("UPDATE api_requests SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+        }
+        reverted++;
+      } else if (et === "pin") {
+        const eid = before?.epicId || after?.epicId;
+        if (before && eid)
+          this.upsertPin(actor, projectId, eid, before, { silent: true });
+        else
+          this.db.prepare("DELETE FROM annotation_pins WHERE project_id = ? AND id = ?").run(projectId, ev.entity_id);
+        reverted++;
+      } else if (et === "edge") {
+        const eid = before?.epicId || after?.epicId;
+        if (before && eid)
+          this.upsertEdge(actor, projectId, eid, before, { silent: true });
+        else
+          this.db.prepare("DELETE FROM flow_edges WHERE project_id = ? AND id = ?").run(projectId, ev.entity_id);
         reverted++;
       }
     }
@@ -2919,9 +3704,10 @@ class StudioRepo {
       ["prd_block", "SELECT id, title, deleted_at FROM prd_blocks WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["screen", "SELECT id, title, deleted_at FROM screens WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["test_case", "SELECT id, title, deleted_at FROM test_cases WHERE project_id = ? AND deleted_at IS NOT NULL"],
-      ["drive_node", "SELECT id, name AS title, deleted_at FROM drive_nodes WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["module", "SELECT id, name AS title, deleted_at FROM modules WHERE project_id = ? AND deleted_at IS NOT NULL"],
-      ["cycle", "SELECT id, name AS title, deleted_at FROM cycles WHERE project_id = ? AND deleted_at IS NOT NULL"]
+      ["cycle", "SELECT id, name AS title, deleted_at FROM cycles WHERE project_id = ? AND deleted_at IS NOT NULL"],
+      ["api_request", "SELECT id, name AS title, deleted_at FROM api_requests WHERE project_id = ? AND deleted_at IS NOT NULL"],
+      ["test_scenario", "SELECT id, name AS title, deleted_at FROM test_scenarios WHERE project_id = ? AND deleted_at IS NOT NULL"]
     ];
     for (const [entityType, sql] of tables) {
       for (const r of this.db.prepare(sql).all(projectId)) {
@@ -2936,7 +3722,6 @@ class StudioRepo {
       prd_block: "prd_blocks",
       screen: "screens",
       test_case: "test_cases",
-      drive_node: "drive_nodes",
       module: "modules",
       cycle: "cycles",
       api_request: "api_requests",
@@ -2949,19 +3734,42 @@ class StudioRepo {
     if (!tbl)
       throw httpErr(400, `Unsupported trash entityType: ${entityType}`);
     this.db.prepare(`UPDATE ${tbl} SET deleted_at = NULL, updated_at = ? WHERE project_id = ? AND id = ?`).run(nowIso(), projectId, entityId);
+    if (entityType === "work_item") {
+      const r = this.db.prepare("SELECT * FROM work_items WHERE project_id = ? AND id = ?").get(projectId, entityId);
+      if (r) {
+        this.upsertSearchIndex("work_item", entityId, projectId, r.title, `${r.description || ""} ${r.repro_steps || ""}`);
+        if (r.cycle_id)
+          this.recordCycleSnapshot(projectId, r.cycle_id);
+      }
+    } else if (entityType === "prd_block") {
+      const r = this.db.prepare("SELECT * FROM prd_blocks WHERE project_id = ? AND id = ?").get(projectId, entityId);
+      if (r)
+        this.upsertSearchIndex("prd_block", entityId, projectId, r.title, r.content || "");
+    } else if (entityType === "screen") {
+      const r = this.db.prepare("SELECT * FROM screens WHERE project_id = ? AND id = ?").get(projectId, entityId);
+      if (r)
+        this.upsertSearchIndex("screen", entityId, projectId, r.title, `${r.route || ""} ${r.summary || ""}`);
+    } else if (entityType === "test_case") {
+      const r = this.db.prepare("SELECT * FROM test_cases WHERE project_id = ? AND id = ?").get(projectId, entityId);
+      if (r)
+        this.upsertSearchIndex("test_case", entityId, projectId, r.title, `${r.precondition || ""} ${r.expected || ""}`);
+    }
     this.emitChange(actor, projectId, null, entityType, entityId, "restore", `从回收站恢复 ${entityType}:${entityId}`);
   }
-  search(q, projectId, limit = 30) {
+  search(q, projectId, limit = 30, workspaceId = null) {
     const clean = String(q || "").trim();
     if (!clean)
       return [];
     const cap = Math.min(100, Math.max(1, Number(limit) || 30));
+    const ws = workspaceId || this.defaultWorkspaceId();
     const hits = [];
-    try {
-      const ftsQ = clean.replace(/["']/g, " ").trim();
-      const sql = projectId ? "SELECT entity_type, entity_id, project_id, title, substr(body,1,160) AS snippet, updated_at FROM search_index WHERE project_id = ? AND search_index MATCH ? LIMIT ?" : "SELECT entity_type, entity_id, project_id, title, substr(body,1,160) AS snippet, updated_at FROM search_index WHERE search_index MATCH ? LIMIT ?";
-      const rows = projectId ? this.db.prepare(sql).all(projectId, `"${ftsQ}"`, cap) : this.db.prepare(sql).all(`"${ftsQ}"`, cap);
+    const seen = new Set;
+    const pushRows = (rows) => {
       for (const r of rows) {
+        const key = `${r.project_id}:${r.entity_type}:${r.entity_id}`;
+        if (seen.has(key))
+          continue;
+        seen.add(key);
         hits.push({
           entityType: r.entity_type,
           entityId: r.entity_id,
@@ -2970,29 +3778,64 @@ class StudioRepo {
           snippet: r.snippet || "",
           updatedAt: r.updated_at
         });
+        if (hits.length >= cap)
+          break;
       }
-    } catch {}
-    if (hits.length === 0) {
+    };
+    const hasCjk = /[\u4e00-\u9fff]/.test(clean);
+    if (!hasCjk) {
+      try {
+        const ftsQ = clean.replace(/["'*()]/g, " ").trim();
+        if (ftsQ) {
+          const sql = projectId ? `SELECT s.entity_type, s.entity_id, s.project_id, s.title, substr(s.body,1,160) AS snippet, s.updated_at
+               FROM search_index s
+               JOIN projects p ON p.id = s.project_id
+               WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND s.project_id = ? AND search_index MATCH ?
+               LIMIT ?` : `SELECT s.entity_type, s.entity_id, s.project_id, s.title, substr(s.body,1,160) AS snippet, s.updated_at
+               FROM search_index s
+               JOIN projects p ON p.id = s.project_id
+               WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND search_index MATCH ?
+               LIMIT ?`;
+          const rows = projectId ? this.db.prepare(sql).all(ws, projectId, `"${ftsQ}"`, cap) : this.db.prepare(sql).all(ws, `"${ftsQ}"`, cap);
+          pushRows(rows);
+        }
+      } catch {}
+    }
+    if (hits.length < cap) {
       const like = `%${clean}%`;
-      const sql = projectId ? "SELECT entity_type, entity_id, project_id, title, substr(body,1,160) AS snippet, updated_at FROM search_index WHERE project_id = ? AND (title LIKE ? OR body LIKE ?) LIMIT ?" : "SELECT entity_type, entity_id, project_id, title, substr(body,1,160) AS snippet, updated_at FROM search_index WHERE (title LIKE ? OR body LIKE ?) LIMIT ?";
-      const rows = projectId ? this.db.prepare(sql).all(projectId, like, like, cap) : this.db.prepare(sql).all(like, like, cap);
-      for (const r of rows) {
-        hits.push({
-          entityType: r.entity_type,
-          entityId: r.entity_id,
-          projectId: r.project_id,
-          title: r.title,
-          snippet: r.snippet || "",
-          updatedAt: r.updated_at
-        });
-      }
+      const sql = projectId ? `SELECT s.entity_type, s.entity_id, s.project_id, s.title, substr(s.body,1,160) AS snippet, s.updated_at
+           FROM search_index s
+           JOIN projects p ON p.id = s.project_id
+           WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND s.project_id = ? AND (s.title LIKE ? OR s.body LIKE ?)
+           LIMIT ?` : `SELECT s.entity_type, s.entity_id, s.project_id, s.title, substr(s.body,1,160) AS snippet, s.updated_at
+           FROM search_index s
+           JOIN projects p ON p.id = s.project_id
+           WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND (s.title LIKE ? OR s.body LIKE ?)
+           LIMIT ?`;
+      const rows = projectId ? this.db.prepare(sql).all(ws, projectId, like, like, cap) : this.db.prepare(sql).all(ws, like, like, cap);
+      pushRows(rows);
     }
     return hits;
   }
-  myWork(actor) {
-    const openWorkItems = this.db.prepare("SELECT * FROM work_items WHERE deleted_at IS NULL AND status NOT IN ('done','closed') ORDER BY updated_at DESC LIMIT 40").all().map((r) => this._rowToWorkItem(r));
-    const pendingPrds = this.db.prepare("SELECT * FROM prd_blocks WHERE deleted_at IS NULL AND status IN ('draft','in_review','stale') ORDER BY updated_at DESC LIMIT 30").all().map((r) => this._rowToPrdBlock(r));
-    const recentAgentActivity = this.db.prepare("SELECT * FROM activity_events ORDER BY created_at DESC LIMIT 25").all().map((r) => ({
+  myWork(actor, { scope = "auto" } = {}) {
+    const ws = actor?.workspaceId || this.defaultWorkspaceId();
+    const allOpen = this.db.prepare(`SELECT w.* FROM work_items w
+         JOIN projects p ON p.id = w.project_id
+         WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND w.deleted_at IS NULL
+           AND w.status NOT IN ('done','closed')
+         ORDER BY w.updated_at DESC LIMIT 80`).all(ws).map((r) => this._rowToWorkItem(r));
+    const actorAliases = new Set([actor?.actorId, actor?.handle, actor?.actorName].filter(Boolean).map((s) => String(s).trim().toLowerCase()));
+    const assignedWorkItems = allOpen.filter((w) => actorAliases.has(String(w.assignee || "").trim().toLowerCase()));
+    const effectiveScope = scope === "mine" || scope === "all" ? scope : actor?.ssoAuthenticated ? "mine" : "all";
+    const openWorkItems = effectiveScope === "mine" ? assignedWorkItems : allOpen.slice(0, 40);
+    const pendingPrds = this.db.prepare(`SELECT b.* FROM prd_blocks b
+         JOIN projects p ON p.id = b.project_id
+         WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND b.deleted_at IS NULL
+           AND b.status IN ('draft','in_review','stale')
+         ORDER BY b.updated_at DESC LIMIT 30`).all(ws).map((r) => this._rowToPrdBlock(r));
+    const recentAgentActivity = this.db.prepare(`SELECT * FROM activity_events
+         WHERE workspace_id = ?
+         ORDER BY created_at DESC LIMIT 25`).all(ws).map((r) => ({
       id: r.id,
       workspaceId: r.workspace_id,
       projectId: r.project_id,
@@ -3007,10 +3850,32 @@ class StudioRepo {
       createdAt: r.created_at
     }));
     const notifications = this.listNotifications(actor);
-    return { openWorkItems, pendingPrds, recentAgentActivity, notifications };
+    return {
+      scope: effectiveScope,
+      assignedCount: assignedWorkItems.length,
+      totalOpenCount: allOpen.length,
+      assignedWorkItems,
+      openWorkItems,
+      pendingPrds,
+      recentAgentActivity,
+      notifications
+    };
+  }
+  _notificationRecipientKeys(actor) {
+    const set = new Set(["all"]);
+    for (const v of [actor?.actorId, actor?.handle, actor?.actorName]) {
+      if (v && String(v).trim())
+        set.add(String(v).trim());
+    }
+    return Array.from(set);
   }
   listNotifications(actor) {
-    return this.db.prepare("SELECT * FROM notifications WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50").all(actor?.workspaceId || this.defaultWorkspaceId()).map((r) => ({
+    const ws = actor?.workspaceId || this.defaultWorkspaceId();
+    const keys = this._notificationRecipientKeys(actor);
+    const placeholders = keys.map(() => "?").join(",");
+    return this.db.prepare(`SELECT * FROM notifications
+         WHERE workspace_id = ? AND recipient_id IN (${placeholders})
+         ORDER BY created_at DESC LIMIT 50`).all(ws, ...keys).map((r) => ({
       id: r.id,
       workspaceId: r.workspace_id,
       projectId: r.project_id || null,
@@ -3024,11 +3889,14 @@ class StudioRepo {
     }));
   }
   markNotificationsRead(actor, id) {
+    const ws = actor?.workspaceId || this.defaultWorkspaceId();
+    const keys = this._notificationRecipientKeys(actor);
+    const placeholders = keys.map(() => "?").join(",");
     const now = nowIso();
     if (id) {
-      this.db.prepare("UPDATE notifications SET read_at = ? WHERE id = ?").run(now, id);
+      this.db.prepare(`UPDATE notifications SET read_at = ? WHERE id = ? AND workspace_id = ? AND recipient_id IN (${placeholders})`).run(now, id, ws, ...keys);
     } else {
-      this.db.prepare("UPDATE notifications SET read_at = ? WHERE workspace_id = ? AND read_at IS NULL").run(now, actor?.workspaceId || this.defaultWorkspaceId());
+      this.db.prepare(`UPDATE notifications SET read_at = ? WHERE workspace_id = ? AND recipient_id IN (${placeholders}) AND read_at IS NULL`).run(now, ws, ...keys);
     }
   }
   generateTestCasesFromPrd(actor, projectId, epicId) {
@@ -3056,9 +3924,78 @@ class StudioRepo {
 // src/repo_ext.mjs
 import { execFileSync } from "node:child_process";
 import crypto3 from "node:crypto";
+import dns from "node:dns/promises";
 import fs2 from "node:fs";
+import net from "node:net";
 import path3 from "node:path";
 import zlib from "node:zlib";
+function parseIpv4(ip) {
+  const parts = ip.split(".").map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255))
+    return null;
+  return parts;
+}
+function classifyIp(rawIp) {
+  let ip = String(rawIp || "").trim().toLowerCase();
+  if (ip.startsWith("::ffff:")) {
+    ip = ip.slice("::ffff:".length);
+  }
+  const v4 = parseIpv4(ip);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 169 && b === 254)
+      return "metadata";
+    if (a === 100 && b === 100 && v4[2] === 100 && v4[3] === 200)
+      return "metadata";
+    if (a === 0 || a === 127)
+      return "loopback";
+    if (a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127) {
+      return "private";
+    }
+    return "public";
+  }
+  if (ip === "::1" || ip === "::")
+    return "loopback";
+  if (ip.startsWith("fe80:") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb"))
+    return "metadata";
+  if (ip.startsWith("fc") || ip.startsWith("fd"))
+    return "private";
+  return "public";
+}
+async function assertSafeOutboundUrl(urlObj, { allowPrivate = false } = {}) {
+  if (urlObj.protocol !== "http:" && urlObj.protocol !== "https:") {
+    throw httpErr(400, `不支持的请求协议: ${urlObj.protocol}`);
+  }
+  const host = urlObj.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host)
+    throw httpErr(400, "缺少目标主机名");
+  if (host === "metadata.google.internal" || host === "metadata") {
+    throw httpErr(403, "安全策略禁止访问云元数据地址");
+  }
+  if (!allowPrivate && (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local"))) {
+    throw httpErr(403, "协作模式下禁止代理访问宿主机回环或内网地址（可改用内置 Mock 网关）");
+  }
+  let addresses = [];
+  if (net.isIP(host)) {
+    addresses = [host];
+  } else {
+    try {
+      const resolved = await dns.lookup(host, { all: true });
+      addresses = resolved.map((r) => r.address);
+    } catch {
+      throw httpErr(400, `无法解析目标主机: ${host}`);
+    }
+  }
+  for (const addr of addresses) {
+    const cls = classifyIp(addr);
+    if (cls === "metadata") {
+      throw httpErr(403, `安全策略禁止访问链路本地/云元数据地址 (${addr})`);
+    }
+    if (!allowPrivate && (cls === "loopback" || cls === "private")) {
+      throw httpErr(403, `协作模式下禁止代理访问宿主机回环或私网地址 (${addr})`);
+    }
+  }
+}
 function attachRepoExtensions(repo, getLocalPort) {
   const db = repo.db;
   repo.listWorkspaces = () => db.prepare("SELECT * FROM workspaces ORDER BY created_at ASC").all().map((r) => ({
@@ -3070,15 +4007,38 @@ function attachRepoExtensions(repo, getLocalPort) {
     updatedAt: r.updated_at
   }));
   repo.createBackup = () => {
-    const dir = path3.join(repo.dataDir, "backups");
-    fs2.mkdirSync(dir, { recursive: true });
+    const backupsRoot = path3.join(repo.dataDir, "backups");
+    fs2.mkdirSync(backupsRoot, { recursive: true });
     const stamp = nowIso().replace(/[:.]/g, "-");
-    const dest = path3.join(dir, `studio-${stamp}.db`);
-    try {
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    } catch {}
-    fs2.copyFileSync(repo.dbPath, dest);
-    return dest;
+    const bundleDir = path3.join(backupsRoot, `studio-${stamp}`);
+    fs2.mkdirSync(bundleDir, { recursive: true });
+    const destDb = path3.join(bundleDir, "studio.db");
+    const escapedPath = destDb.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escapedPath}'`);
+    const blobsSrc = repo.blobs.root;
+    const blobsDest = path3.join(bundleDir, "blobs");
+    let blobCount = 0;
+    if (fs2.existsSync(blobsSrc)) {
+      fs2.cpSync(blobsSrc, blobsDest, { recursive: true });
+      const countFiles = (dir) => {
+        for (const entry of fs2.readdirSync(dir, { withFileTypes: true })) {
+          const full = path3.join(dir, entry.name);
+          if (entry.isDirectory())
+            countFiles(full);
+          else if (!entry.name.endsWith(".mime"))
+            blobCount++;
+        }
+      };
+      countFiles(blobsDest);
+    }
+    fs2.writeFileSync(path3.join(bundleDir, "manifest.json"), JSON.stringify({
+      format: "astmora-studio-backup-v2",
+      createdAt: nowIso(),
+      dbFile: "studio.db",
+      blobDir: "blobs",
+      blobCount
+    }, null, 2), "utf8");
+    return bundleDir;
   };
   repo.listApiEnvironments = (projectId) => db.prepare("SELECT * FROM api_environments WHERE project_id = ? ORDER BY is_default DESC, created_at ASC").all(projectId).map((r) => ({
     id: r.id,
@@ -3159,10 +4119,11 @@ function attachRepoExtensions(repo, getLocalPort) {
     updatedAt: r.updated_at
   });
   repo.listApiRequests = (projectId) => db.prepare("SELECT * FROM api_requests WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at ASC").all(projectId).map(rowToApiReq);
-  repo.upsertApiRequest = (actor, projectId, req) => {
+  repo.upsertApiRequest = (actor, projectId, req, opts = {}) => {
     const now = nowIso();
     const id = req.id ? String(req.id).trim() : newId("api");
-    const existing = db.prepare("SELECT created_at FROM api_requests WHERE id = ?").get(id);
+    const existing = db.prepare("SELECT * FROM api_requests WHERE project_id = ? AND id = ?").get(projectId, id);
+    const before = existing ? rowToApiReq(existing) : null;
     const method = String(req.method || "GET").trim().toUpperCase() || "GET";
     db.prepare(`INSERT INTO api_requests (
          id, project_id, collection_id, name, method, url, status,
@@ -3180,7 +4141,9 @@ function attachRepoExtensions(repo, getLocalPort) {
          description=excluded.description, linked_block_id=excluded.linked_block_id,
          deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, req.collectionId || null, req.name || `${method} ${req.url || "/"}`, method, req.url || "", req.status || "developing", JSON.stringify(req.headers || []), JSON.stringify(req.queryParams || []), req.bodyType || "none", req.bodyContent || "", JSON.stringify(req.assertions || []), JSON.stringify(req.extractors || []), req.mockEnabled ? 1 : 0, Number(req.mockStatus || 200), req.mockBody || "{}", req.description || "", req.linkedBlockId || null, existing?.created_at || now, now);
     const saved = rowToApiReq(db.prepare("SELECT * FROM api_requests WHERE id = ?").get(id));
-    repo.emitChange(actor, projectId, null, "api_request", id, "upsert", `${saved.method} ${saved.url}`);
+    if (!opts.silent) {
+      repo.emitChange(actor, projectId, null, "api_request", id, existing ? "update" : "create", `${saved.method} ${saved.url}`, before, saved);
+    }
     return saved;
   };
   repo.deleteApiRequest = (actor, projectId, rid) => {
@@ -3189,10 +4152,93 @@ function attachRepoExtensions(repo, getLocalPort) {
     db.prepare("DELETE FROM test_case_api_links WHERE project_id = ? AND api_request_id = ?").run(projectId, rid);
     repo.emitChange(actor, projectId, null, "api_request", rid, "delete", `删除接口 ${rid}`);
   };
-  repo.executeApiRequest = async (projectId, apiReq, environmentId, runtimeVars = {}, extraMeta = {}) => {
+  repo.matchMockRequest = (projectId, method, reqPath) => {
+    const clean = `/${String(reqPath || "").replace(/^\/+/, "").split("?")[0]}`;
+    const m = String(method || "GET").toUpperCase();
+    const reqs = repo.listApiRequests(projectId).filter((r) => r.mockEnabled);
+    let bestMatch = null;
+    for (const r of reqs) {
+      if (r.method.toUpperCase() !== m && r.method.toUpperCase() !== "ANY")
+        continue;
+      let p = String(r.url || "").replace(/^\{\{baseUrl\}\}/, "").replace(/^https?:\/\/[^/]+/, "").replace(new RegExp(`^/?api/mock/${projectId}`), "");
+      p = `/${p.replace(/^\/+/, "").split("?")[0]}`;
+      const matched = matchParameterizedPath(p, clean);
+      if (!matched)
+        continue;
+      if (!bestMatch || matched.exact && !bestMatch.exact) {
+        bestMatch = { req: r, params: matched.params, exact: matched.exact };
+        if (matched.exact)
+          break;
+      }
+    }
+    if (!bestMatch)
+      return null;
+    const templateVars = {};
+    for (const [k, v] of Object.entries(bestMatch.params)) {
+      templateVars[k] = v;
+      templateVars[`params.${k}`] = v;
+    }
+    const body = substituteVars(bestMatch.req.mockBody || "{}", templateVars);
+    return {
+      status: bestMatch.req.mockStatus || 200,
+      body,
+      params: bestMatch.params
+    };
+  };
+  repo.listApiHistory = (projectId, limit = 30) => {
+    const cap = Math.max(1, Math.min(100, Number(limit) || 30));
+    return db.prepare("SELECT * FROM api_request_history WHERE project_id = ? ORDER BY created_at DESC LIMIT ?").all(projectId, cap).map((r) => ({
+      id: r.id,
+      projectId: r.project_id,
+      apiRequestId: r.api_request_id || null,
+      name: r.name || "",
+      method: r.method || "GET",
+      url: r.url || "",
+      statusCode: Number(r.status_code || 0),
+      durationMs: Number(r.duration_ms || 0),
+      passed: Boolean(r.passed),
+      request: safeJsonParse(r.request_json, {}),
+      response: safeJsonParse(r.response_json, {}),
+      executedBy: r.executed_by || "",
+      createdAt: r.created_at
+    }));
+  };
+  repo.clearApiHistory = (actor, projectId) => {
+    db.prepare("DELETE FROM api_request_history WHERE project_id = ?").run(projectId);
+    repo.emitChange(actor, projectId, null, "api_request", projectId, "clear_history", "清空接口调试历史");
+  };
+  const recordApiHistory = (actor, projectId, apiReq, result, extraMeta) => {
+    if (extraMeta?.fromAutomation || extraMeta?.skipHistory)
+      return;
+    try {
+      const id = newId("ahist");
+      const now = nowIso();
+      db.prepare(`INSERT INTO api_request_history
+         (id, project_id, api_request_id, name, method, url, status_code, duration_ms, passed, request_json, response_json, executed_by, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, projectId, apiReq.id || null, result.stepName || apiReq.name || "", result.method || "GET", result.resolvedUrl || apiReq.url || "", Number(result.statusCode || 0), Number(result.durationMs || 0), result.passed ? 1 : 0, JSON.stringify({
+        id: apiReq.id || null,
+        name: apiReq.name || "",
+        method: apiReq.method || "GET",
+        url: apiReq.url || "",
+        headers: apiReq.headers || [],
+        queryParams: apiReq.queryParams || [],
+        bodyType: apiReq.bodyType || "none",
+        bodyContent: String(apiReq.bodyContent || "").slice(0, 8192)
+      }), JSON.stringify({
+        ...result,
+        responseBody: String(result.responseBody || "").slice(0, 16384)
+      }), actor?.actorName || "本地开发者", now);
+      db.prepare(`DELETE FROM api_request_history
+         WHERE project_id = ? AND id NOT IN (
+           SELECT id FROM api_request_history WHERE project_id = ? ORDER BY created_at DESC LIMIT 50
+         )`).run(projectId, projectId);
+    } catch {}
+  };
+  repo.executeApiRequest = async (actor, projectId, apiReq, environmentId, runtimeVars = {}, extraMeta = {}) => {
     const envs = repo.listApiEnvironments(projectId);
     const env = envs.find((e) => e.id === environmentId) || envs.find((e) => e.isDefault) || null;
-    const localBase = `http://127.0.0.1:${getLocalPort()}`;
+    const localPort = getLocalPort();
+    const localBase = `http://127.0.0.1:${localPort}`;
     const vars = {
       projectId,
       baseUrl: env?.baseUrl || localBase,
@@ -3209,19 +4255,102 @@ function attachRepoExtensions(repo, getLocalPort) {
       const prefix = (vars.baseUrl || localBase).replace(/\/+$/, "");
       rawUrl = `${prefix}/${rawUrl}`;
     }
-    const u = new URL(rawUrl);
+    let u;
+    try {
+      u = new URL(rawUrl);
+    } catch {
+      throw httpErr(400, `无效的目标 URL: ${rawUrl}`);
+    }
     for (const qp of apiReq.queryParams || []) {
       if (qp.enabled === false || !qp.key)
         continue;
       u.searchParams.set(substituteVars(qp.key, vars), substituteVars(qp.value || "", vars));
     }
+    const method = String(apiReq.method || "GET").toUpperCase();
+    const started = Date.now();
+    const mockPrefix = `/api/mock/${projectId}/`;
+    const isLocalStudioHost = (u.hostname === "127.0.0.1" || u.hostname === "localhost") && Number(u.port || (u.protocol === "https:" ? 443 : 80)) === Number(localPort);
+    if (isLocalStudioHost && u.pathname.startsWith(mockPrefix)) {
+      const rest = u.pathname.slice(mockPrefix.length);
+      const matched = repo.matchMockRequest(projectId, method, rest);
+      const durationMs = Date.now() - started;
+      if (!matched) {
+        return {
+          stepName: extraMeta.stepName || apiReq.name || `${method} ${u.pathname}`,
+          apiRequestId: apiReq.id || null,
+          testCaseId: extraMeta.testCaseId || null,
+          method,
+          resolvedUrl: u.toString(),
+          statusCode: 404,
+          durationMs,
+          responseSize: 0,
+          responseHeaders: { "x-studio-mock": "miss" },
+          responseBody: JSON.stringify({ error: `Mock 未命中或未开启: ${method} /${rest}` }),
+          assertions: evaluateAssertions(apiReq.assertions, { statusCode: 404, durationMs, bodyText: "", bodyJson: null }),
+          extractedVars: {},
+          passed: false,
+          error: null
+        };
+      }
+      let bodyJson = null;
+      try {
+        bodyJson = JSON.parse(matched.body);
+      } catch {
+        bodyJson = null;
+      }
+      const responseHeaders = {
+        "content-type": bodyJson !== null ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
+        "x-studio-mock": "hit"
+      };
+      const extractedVars = {};
+      for (const ext of apiReq.extractors || []) {
+        if (ext.enabled === false || !ext.varName)
+          continue;
+        if (ext.source === "header") {
+          const val = responseHeaders[String(ext.expression || "").toLowerCase()];
+          if (val !== undefined)
+            extractedVars[ext.varName] = String(val);
+        } else {
+          const jp = evalJsonPath(bodyJson, ext.expression);
+          if (jp.found && jp.value !== undefined) {
+            extractedVars[ext.varName] = typeof jp.value === "object" ? JSON.stringify(jp.value) : String(jp.value);
+          }
+        }
+      }
+      const assertions = evaluateAssertions(apiReq.assertions, {
+        statusCode: matched.status,
+        durationMs,
+        bodyText: matched.body,
+        bodyJson
+      });
+      const passed = assertions.length > 0 ? assertions.every((a) => a.passed) : matched.status >= 200 && matched.status < 400;
+      const mockResult = {
+        stepName: extraMeta.stepName || apiReq.name || `${method} ${u.pathname}`,
+        apiRequestId: apiReq.id || null,
+        testCaseId: extraMeta.testCaseId || null,
+        method,
+        resolvedUrl: u.toString(),
+        statusCode: matched.status,
+        durationMs,
+        responseSize: Buffer.byteLength(matched.body, "utf8"),
+        responseHeaders,
+        responseBody: matched.body.slice(0, 64 * 1024),
+        assertions,
+        extractedVars,
+        passed,
+        error: null
+      };
+      recordApiHistory(actor, projectId, apiReq, mockResult, extraMeta);
+      return mockResult;
+    }
+    const allowPrivate = process.env.ASTMORA_STUDIO_ALLOW_LOCAL_FETCH === "1" || !actor?.ssoAuthenticated && process.env.ASTMORA_STUDIO_BLOCK_LOCAL_FETCH !== "1";
+    await assertSafeOutboundUrl(u, { allowPrivate });
     const headers = {};
     for (const h of apiReq.headers || []) {
       if (h.enabled === false || !h.key)
         continue;
       headers[substituteVars(h.key, vars)] = substituteVars(h.value || "", vars);
     }
-    const method = String(apiReq.method || "GET").toUpperCase();
     let body;
     if (!["GET", "HEAD"].includes(method) && apiReq.bodyType && apiReq.bodyType !== "none") {
       body = substituteVars(apiReq.bodyContent || "", vars);
@@ -3231,12 +4360,12 @@ function attachRepoExtensions(repo, getLocalPort) {
         headers["Content-Type"] = "application/x-www-form-urlencoded";
       }
     }
-    const started = Date.now();
     try {
       const resp = await fetch(u.toString(), {
         method,
         headers,
         body,
+        redirect: "manual",
         signal: AbortSignal.timeout(20000)
       });
       const bodyText = await resp.text();
@@ -3273,7 +4402,7 @@ function attachRepoExtensions(repo, getLocalPort) {
         bodyJson
       });
       const passed = assertions.length > 0 ? assertions.every((a) => a.passed) : resp.status >= 200 && resp.status < 400;
-      return {
+      const okResult = {
         stepName: extraMeta.stepName || apiReq.name || `${method} ${u.pathname}`,
         apiRequestId: apiReq.id || null,
         testCaseId: extraMeta.testCaseId || null,
@@ -3289,8 +4418,10 @@ function attachRepoExtensions(repo, getLocalPort) {
         passed,
         error: null
       };
+      recordApiHistory(actor, projectId, apiReq, okResult, extraMeta);
+      return okResult;
     } catch (e) {
-      return {
+      const errResult = {
         stepName: extraMeta.stepName || apiReq.name || `${method} ${u.pathname}`,
         apiRequestId: apiReq.id || null,
         testCaseId: extraMeta.testCaseId || null,
@@ -3306,6 +4437,8 @@ function attachRepoExtensions(repo, getLocalPort) {
         passed: false,
         error: String(e?.message || e)
       };
+      recordApiHistory(actor, projectId, apiReq, errResult, extraMeta);
+      return errResult;
     }
   };
   repo.listTestScenarios = (projectId) => db.prepare("SELECT * FROM test_scenarios WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at DESC").all(projectId).map((r) => ({
@@ -3407,9 +4540,10 @@ function attachRepoExtensions(repo, getLocalPort) {
     const vars = {};
     const results = [];
     for (const item of queue) {
-      const res = await repo.executeApiRequest(projectId, item.apiReq, env?.id, vars, {
+      const res = await repo.executeApiRequest(actor, projectId, item.apiReq, env?.id, vars, {
         stepName: item.stepName,
-        testCaseId: item.testCaseId
+        testCaseId: item.testCaseId,
+        fromAutomation: true
       });
       Object.assign(vars, res.extractedVars || {});
       results.push(res);
@@ -3447,21 +4581,6 @@ function attachRepoExtensions(repo, getLocalPort) {
     repo.emitChange(actor, projectId, null, "automation_run", id, "run", `自动化执行 ${targetName}: ${passedCount}/${results.length}`);
     return run;
   };
-  repo.matchMockRequest = (projectId, method, reqPath) => {
-    const clean = `/${String(reqPath || "").replace(/^\/+/, "")}`;
-    const m = String(method || "GET").toUpperCase();
-    const reqs = repo.listApiRequests(projectId).filter((r) => r.mockEnabled);
-    for (const r of reqs) {
-      if (r.method.toUpperCase() !== m && r.method.toUpperCase() !== "ANY")
-        continue;
-      let p = String(r.url || "").replace(/^\{\{baseUrl\}\}/, "").replace(/^https?:\/\/[^/]+/, "").replace(new RegExp(`^/?api/mock/${projectId}`), "");
-      p = `/${p.replace(/^\/+/, "").split("?")[0]}`;
-      if (p === clean || p.endsWith(clean) || clean.endsWith(p)) {
-        return { status: r.mockStatus || 200, body: r.mockBody || "{}" };
-      }
-    }
-    return null;
-  };
   const rowToDriveNode = (r) => ({
     id: r.id,
     projectId: r.project_id,
@@ -3469,7 +4588,6 @@ function attachRepoExtensions(repo, getLocalPort) {
     ancestorPath: safeJsonParse(r.ancestor_path_json, []),
     nodeType: r.node_type,
     name: r.name,
-    mountLocalPath: r.mount_local_path || null,
     currentVersionId: r.current_version_id || null,
     currentBlobSha256: r.current_blob_sha256 || null,
     versionCount: Number(r.version_count || 0),
@@ -3481,80 +4599,6 @@ function attachRepoExtensions(repo, getLocalPort) {
     createdAt: r.created_at,
     updatedAt: r.updated_at
   });
-  repo.listDrive = (projectId, parentId) => {
-    const rows = parentId === undefined ? db.prepare("SELECT * FROM drive_nodes WHERE project_id = ? AND deleted_at IS NULL ORDER BY node_type DESC, name ASC").all(projectId) : parentId ? db.prepare("SELECT * FROM drive_nodes WHERE project_id = ? AND parent_id = ? AND deleted_at IS NULL ORDER BY node_type DESC, name ASC").all(projectId, parentId) : db.prepare("SELECT * FROM drive_nodes WHERE project_id = ? AND parent_id IS NULL AND deleted_at IS NULL ORDER BY node_type DESC, name ASC").all(projectId);
-    return rows.map(rowToDriveNode);
-  };
-  repo._computeAncestors = (projectId, parentId) => {
-    if (!parentId)
-      return [];
-    const parent = db.prepare("SELECT id, ancestor_path_json FROM drive_nodes WHERE project_id = ? AND id = ?").get(projectId, parentId);
-    if (!parent)
-      return [];
-    return [...safeJsonParse(parent.ancestor_path_json, []), parent.id];
-  };
-  repo.createDriveFolder = (actor, projectId, name, parentId = null) => {
-    const id = newId("drv");
-    const now = nowIso();
-    const ancestors = repo._computeAncestors(projectId, parentId);
-    db.prepare(`INSERT INTO drive_nodes (id, project_id, parent_id, ancestor_path_json, node_type, name, version_count, mime_type, size_bytes, created_by, version, created_at, updated_at)
-       VALUES (?,?,?,?,'folder',?,0,'inode/directory',0,?,1,?,?)`).run(id, projectId, parentId || null, JSON.stringify(ancestors), name || "新建文件夹", actor?.actorName || "本地开发者", now, now);
-    const node = rowToDriveNode(db.prepare("SELECT * FROM drive_nodes WHERE id = ?").get(id));
-    repo.emitChange(actor, projectId, null, "drive_node", id, "create", `新建网盘文件夹「${node.name}」`);
-    return node;
-  };
-  repo.mountLocalDir = (actor, projectId, name, localPath, parentId = null) => {
-    const abs = path3.resolve(String(localPath || "").trim());
-    if (!fs2.existsSync(abs) || !fs2.statSync(abs).isDirectory()) {
-      throw httpErr(400, `本地目录不存在: ${abs}`);
-    }
-    const id = newId("mnt");
-    const now = nowIso();
-    const ancestors = repo._computeAncestors(projectId, parentId);
-    db.prepare(`INSERT INTO drive_nodes (id, project_id, parent_id, ancestor_path_json, node_type, name, mount_local_path, version_count, mime_type, size_bytes, created_by, version, created_at, updated_at)
-       VALUES (?,?,?,?,'mount',?,?,0,'inode/directory',0,?,1,?,?)`).run(id, projectId, parentId || null, JSON.stringify(ancestors), name || path3.basename(abs), abs, actor?.actorName || "本地开发者", now, now);
-    const node = rowToDriveNode(db.prepare("SELECT * FROM drive_nodes WHERE id = ?").get(id));
-    repo.emitChange(actor, projectId, null, "drive_node", id, "mount", `挂载本地目录「${node.name}」`);
-    return node;
-  };
-  repo._resolveMountedPath = (projectId, nid, subPath = "") => {
-    const row = db.prepare("SELECT * FROM drive_nodes WHERE project_id = ? AND id = ? AND node_type = 'mount' AND deleted_at IS NULL").get(projectId, nid);
-    if (!row || !row.mount_local_path)
-      throw httpErr(404, `Mount not found: ${nid}`);
-    const root = fs2.realpathSync(row.mount_local_path);
-    const cleanSub = String(subPath || "").replace(/^\/+/, "");
-    if (cleanSub.includes(".."))
-      throw httpErr(400, "Invalid path");
-    const target = path3.resolve(root, cleanSub);
-    if (target !== root && !target.startsWith(root + path3.sep))
-      throw httpErr(403, "Path escapes mount root");
-    return { root, target };
-  };
-  repo.listMountedDir = (projectId, nid, subPath = "") => {
-    const { root, target } = repo._resolveMountedPath(projectId, nid, subPath);
-    if (!fs2.existsSync(target) || !fs2.statSync(target).isDirectory())
-      throw httpErr(404, "Directory not found");
-    return fs2.readdirSync(target, { withFileTypes: true }).filter((e) => !e.name.startsWith(".git")).slice(0, 500).map((e) => {
-      const full = path3.join(target, e.name);
-      let sizeBytes = 0;
-      try {
-        if (e.isFile())
-          sizeBytes = fs2.statSync(full).size;
-      } catch {}
-      return {
-        name: e.name,
-        isDir: e.isDirectory(),
-        sizeBytes,
-        path: path3.relative(root, full).replace(/\\/g, "/")
-      };
-    }).sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
-  };
-  repo.readMountedFile = (projectId, nid, subPath) => {
-    const { target } = repo._resolveMountedPath(projectId, nid, subPath);
-    if (!fs2.existsSync(target) || !fs2.statSync(target).isFile())
-      throw httpErr(404, "File not found");
-    return { bytes: fs2.readFileSync(target), filename: path3.basename(target) };
-  };
   repo.uploadDriveFile = (actor, projectId, { filename, bytes, mimeType, parentId = null, note = "" }) => {
     const cleanName = path3.basename(String(filename || "untitled.bin").trim()) || "untitled.bin";
     const blob = repo.blobs.put(bytes, mimeType || "application/octet-stream");
@@ -3563,14 +4607,13 @@ function attachRepoExtensions(repo, getLocalPort) {
     const nodeId = existing?.id || newId("drv");
     const versionNo = existing ? Number(existing.version_count || 0) + 1 : 1;
     const versionId = newId("ver");
-    const ancestors = repo._computeAncestors(projectId, parentId);
     db.prepare(`INSERT INTO drive_file_versions (id, node_id, project_id, version_no, blob_sha256, size_bytes, mime_type, note, created_by, created_at)
        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(versionId, nodeId, projectId, versionNo, blob.sha256, blob.sizeBytes, blob.mimeType, note || `v${versionNo}`, actor?.actorName || "本地开发者", now);
     if (existing) {
       db.prepare(`UPDATE drive_nodes SET current_version_id=?, current_blob_sha256=?, version_count=?, mime_type=?, size_bytes=?, version=version+1, updated_at=? WHERE id=?`).run(versionId, blob.sha256, versionNo, blob.mimeType, blob.sizeBytes, now, nodeId);
     } else {
       db.prepare(`INSERT INTO drive_nodes (id, project_id, parent_id, ancestor_path_json, node_type, name, current_version_id, current_blob_sha256, version_count, mime_type, size_bytes, created_by, version, created_at, updated_at)
-         VALUES (?,?,?,?,'file',?,?,?,?,?,?,?,1,?,?)`).run(nodeId, projectId, parentId || null, JSON.stringify(ancestors), cleanName, versionId, blob.sha256, versionNo, blob.mimeType, blob.sizeBytes, actor?.actorName || "本地开发者", now, now);
+         VALUES (?,?,?,'[]','file',?,?,?,?,?,?,?,1,?,?)`).run(nodeId, projectId, parentId || null, cleanName, versionId, blob.sha256, versionNo, blob.mimeType, blob.sizeBytes, actor?.actorName || "本地开发者", now, now);
     }
     const node = rowToDriveNode(db.prepare("SELECT * FROM drive_nodes WHERE id = ?").get(nodeId));
     const version = {
@@ -3585,119 +4628,12 @@ function attachRepoExtensions(repo, getLocalPort) {
       createdBy: actor?.actorName || "本地开发者",
       createdAt: now
     };
-    repo.upsertSearchIndex("drive_node", nodeId, projectId, cleanName, `${blob.mimeType} ${note}`);
-    repo.emitChange(actor, projectId, null, "drive_node", nodeId, "upload", `上传网盘文件「${cleanName}」(v${versionNo})`);
+    repo.emitChange(actor, projectId, null, "attachment", nodeId, "upload", `上传附件「${cleanName}」(v${versionNo})`);
     return { node, version };
-  };
-  repo.listDriveVersions = (projectId, nid) => db.prepare("SELECT * FROM drive_file_versions WHERE project_id = ? AND node_id = ? ORDER BY version_no DESC").all(projectId, nid).map((r) => ({
-    id: r.id,
-    nodeId: r.node_id,
-    projectId: r.project_id,
-    versionNo: Number(r.version_no),
-    blobSha256: r.blob_sha256,
-    sizeBytes: Number(r.size_bytes),
-    mimeType: r.mime_type,
-    note: r.note || "",
-    createdBy: r.created_by || "",
-    createdAt: r.created_at
-  }));
-  repo.rollbackDriveVersion = (actor, projectId, nid, versionId) => {
-    const ver = db.prepare("SELECT * FROM drive_file_versions WHERE project_id = ? AND node_id = ? AND id = ?").get(projectId, nid, versionId);
-    if (!ver)
-      throw httpErr(404, `Drive version not found: ${versionId}`);
-    const now = nowIso();
-    db.prepare("UPDATE drive_nodes SET current_version_id=?, current_blob_sha256=?, mime_type=?, size_bytes=?, version=version+1, updated_at=? WHERE id=?").run(ver.id, ver.blob_sha256, ver.mime_type, ver.size_bytes, now, nid);
-    const node = rowToDriveNode(db.prepare("SELECT * FROM drive_nodes WHERE id = ?").get(nid));
-    repo.emitChange(actor, projectId, null, "drive_node", nid, "rollback", `回滚文件「${node.name}」至 v${ver.version_no}`);
-    return node;
-  };
-  repo.renameOrMoveDriveNode = (actor, projectId, nid, { name, parentId }) => {
-    const cur = db.prepare("SELECT * FROM drive_nodes WHERE project_id = ? AND id = ? AND deleted_at IS NULL").get(projectId, nid);
-    if (!cur)
-      throw httpErr(404, `Drive node not found: ${nid}`);
-    const nextParent = parentId !== undefined ? parentId || null : cur.parent_id;
-    const ancestors = repo._computeAncestors(projectId, nextParent);
-    const now = nowIso();
-    db.prepare("UPDATE drive_nodes SET name=?, parent_id=?, ancestor_path_json=?, version=version+1, updated_at=? WHERE id=?").run(name !== undefined ? name : cur.name, nextParent, JSON.stringify(ancestors), now, nid);
-    const node = rowToDriveNode(db.prepare("SELECT * FROM drive_nodes WHERE id = ?").get(nid));
-    repo.emitChange(actor, projectId, null, "drive_node", nid, "update", `更新网盘条目「${node.name}」`);
-    return node;
-  };
-  repo.deleteDriveNode = (actor, projectId, nid) => {
-    const now = nowIso();
-    db.prepare("UPDATE drive_nodes SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, nid);
-    repo.deleteSearchIndex("drive_node", nid, projectId);
-    repo.emitChange(actor, projectId, null, "drive_node", nid, "delete", `删除网盘条目 ${nid}`);
-  };
-  repo.sendDriveToCanvas = (actor, projectId, nid, epicId) => {
-    const node = db.prepare("SELECT * FROM drive_nodes WHERE project_id = ? AND id = ? AND deleted_at IS NULL").get(projectId, nid);
-    if (!node || !node.current_blob_sha256)
-      throw httpErr(404, `Drive file not found: ${nid}`);
-    const eid = repo.resolveEpicId(projectId, epicId);
-    const isHtml = (node.mime_type || "").includes("html") || /\.html?$/i.test(node.name);
-    const screen = repo.upsertScreen(actor, projectId, eid, {
-      id: newId("scr"),
-      title: node.name.replace(/\.[^.]+$/, ""),
-      route: `/${node.name.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}`,
-      viewport: "mobile",
-      template: isHtml ? "live-html" : "image-mockup",
-      summary: `来自项目网盘：${node.name}`,
-      htmlBlobSha256: isHtml ? node.current_blob_sha256 : null,
-      imageBlobSha256: isHtml ? null : node.current_blob_sha256
-    }, `从网盘 ${node.name} 导入`);
-    return { screen, epicId: eid };
-  };
-  repo.createDriveShare = (actor, projectId, nid, passcode = null, expiresHours = 72) => {
-    const id = newId("shr");
-    const token = crypto3.randomBytes(16).toString("hex");
-    const now = nowIso();
-    const passcodeHash = passcode ? crypto3.createHash("sha256").update(String(passcode)).digest("hex") : null;
-    const expiresAt = expiresHours ? new Date(Date.now() + Number(expiresHours) * 3600000).toISOString() : null;
-    db.prepare("INSERT INTO drive_share_links (id, node_id, project_id, token, passcode_hash, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)").run(id, nid, projectId, token, passcodeHash, expiresAt, actor?.actorName || "本地开发者", now);
-    return {
-      id,
-      nodeId: nid,
-      projectId,
-      token,
-      hasPasscode: Boolean(passcodeHash),
-      expiresAt,
-      createdBy: actor?.actorName || "本地开发者",
-      createdAt: now
-    };
-  };
-  repo.getDriveShareByToken = (token, passcode) => {
-    const link = db.prepare("SELECT * FROM drive_share_links WHERE token = ?").get(token);
-    if (!link)
-      throw httpErr(404, "Share link not found");
-    if (link.expires_at && new Date(link.expires_at) < new Date)
-      throw httpErr(410, "Share link expired");
-    if (link.passcode_hash) {
-      const hash = passcode ? crypto3.createHash("sha256").update(String(passcode)).digest("hex") : "";
-      if (hash !== link.passcode_hash)
-        throw httpErr(403, "Invalid share passcode");
-    }
-    const node = db.prepare("SELECT * FROM drive_nodes WHERE id = ? AND deleted_at IS NULL").get(link.node_id);
-    if (!node)
-      throw httpErr(404, "Shared file no longer exists");
-    return { link, node: rowToDriveNode(node) };
   };
   repo.listAttachments = (projectId, entityType, entityId) => db.prepare(`SELECT a.*, d.name AS drive_node_name, d.mime_type, d.current_blob_sha256
          FROM entity_attachments a LEFT JOIN drive_nodes d ON d.id = a.drive_node_id
          WHERE a.project_id = ? AND a.entity_type = ? AND a.entity_id = ? ORDER BY a.created_at DESC`).all(projectId, entityType, entityId).map((r) => ({
-    id: r.id,
-    projectId: r.project_id,
-    entityType: r.entity_type,
-    entityId: r.entity_id,
-    driveNodeId: r.drive_node_id,
-    driveNodeName: r.drive_node_name || r.drive_node_id,
-    mimeType: r.mime_type || "application/octet-stream",
-    blobSha256: r.current_blob_sha256 || null,
-    createdBy: r.created_by || "",
-    createdAt: r.created_at
-  }));
-  repo.listDriveReferences = (projectId, nid) => db.prepare(`SELECT a.*, d.name AS drive_node_name, d.mime_type, d.current_blob_sha256
-         FROM entity_attachments a LEFT JOIN drive_nodes d ON d.id = a.drive_node_id
-         WHERE a.project_id = ? AND a.drive_node_id = ? ORDER BY a.created_at DESC`).all(projectId, nid).map((r) => ({
     id: r.id,
     projectId: r.project_id,
     entityType: r.entity_type,
@@ -3714,61 +4650,6 @@ function attachRepoExtensions(repo, getLocalPort) {
     const now = nowIso();
     db.prepare("INSERT OR IGNORE INTO entity_attachments (id, project_id, entity_type, entity_id, drive_node_id, created_by, created_at) VALUES (?,?,?,?,?,?,?)").run(id, projectId, entityType, entityId, driveNodeId, actor?.actorName || "本地开发者", now);
     return repo.listAttachments(projectId, entityType, entityId).find((a) => a.driveNodeId === driveNodeId);
-  };
-  repo.listMeetingRooms = (projectId) => db.prepare("SELECT * FROM meeting_rooms WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at ASC").all(projectId).map((r) => ({
-    id: r.id,
-    projectId: r.project_id,
-    name: r.name,
-    roomType: r.room_type || "video",
-    access: r.access || "open",
-    provider: r.provider || "mesh",
-    autoRecord: Boolean(r.auto_record),
-    autoTranscribe: Boolean(r.auto_transcribe),
-    activeScreenId: r.active_screen_id || null,
-    createdBy: r.created_by || "",
-    deletedAt: r.deleted_at || null,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at
-  }));
-  repo.upsertMeetingRoom = (actor, projectId, room) => {
-    const now = nowIso();
-    const id = room.id ? String(room.id).trim() : newId("room");
-    const existing = db.prepare("SELECT created_at FROM meeting_rooms WHERE id = ?").get(id);
-    db.prepare(`INSERT INTO meeting_rooms (id, project_id, name, room_type, access, provider, auto_record, auto_transcribe, active_screen_id, created_by, deleted_at, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,?)
-       ON CONFLICT(id) DO UPDATE SET name=excluded.name, room_type=excluded.room_type, access=excluded.access, provider=excluded.provider, auto_record=excluded.auto_record, auto_transcribe=excluded.auto_transcribe, active_screen_id=excluded.active_screen_id, deleted_at=NULL, updated_at=excluded.updated_at`).run(id, projectId, room.name || "评审会议室", room.roomType || "video", room.access || "open", room.provider || "mesh", room.autoRecord ? 1 : 0, room.autoTranscribe ? 1 : 0, room.activeScreenId || null, actor?.actorName || "本地开发者", existing?.created_at || now, now);
-    const saved = repo.listMeetingRooms(projectId).find((m) => m.id === id);
-    repo.emitChange(actor, projectId, null, "meeting_room", id, "upsert", `会议室「${saved.name}」`);
-    return saved;
-  };
-  repo.listMeetingNotes = (projectId, roomId) => {
-    const rows = roomId ? db.prepare("SELECT * FROM meeting_notes WHERE project_id = ? AND room_id = ? ORDER BY updated_at DESC").all(projectId, roomId) : db.prepare("SELECT * FROM meeting_notes WHERE project_id = ? ORDER BY updated_at DESC").all(projectId);
-    return rows.map((r) => ({
-      id: r.id,
-      roomId: r.room_id,
-      projectId: r.project_id,
-      title: r.title,
-      transcript: r.transcript || "",
-      summary: r.summary || "",
-      actionItems: safeJsonParse(r.action_items_json, []),
-      recordingNodeId: r.recording_node_id || null,
-      createdBy: r.created_by || "",
-      createdAt: r.created_at,
-      updatedAt: r.updated_at
-    }));
-  };
-  repo.saveMeetingNote = (actor, projectId, note) => {
-    const now = nowIso();
-    const id = note.id ? String(note.id).trim() : newId("mnote");
-    const existing = db.prepare("SELECT created_at FROM meeting_notes WHERE id = ?").get(id);
-    const roomId = note.roomId || repo.listMeetingRooms(projectId)[0]?.id || "room-default";
-    db.prepare(`INSERT INTO meeting_notes (id, room_id, project_id, title, transcript, summary, action_items_json, recording_node_id, created_by, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)
-       ON CONFLICT(id) DO UPDATE SET title=excluded.title, transcript=excluded.transcript, summary=excluded.summary, action_items_json=excluded.action_items_json, recording_node_id=excluded.recording_node_id, updated_at=excluded.updated_at`).run(id, roomId, projectId, note.title || "会议纪要", note.transcript || "", note.summary || "", JSON.stringify(note.actionItems || []), note.recordingNodeId || null, actor?.actorName || "本地开发者", existing?.created_at || now, now);
-    const saved = repo.listMeetingNotes(projectId).find((n) => n.id === id);
-    repo.upsertSearchIndex("meeting_note", id, projectId, saved.title, `${saved.summary} ${saved.transcript}`);
-    repo.emitChange(actor, projectId, null, "meeting_note", id, "upsert", `保存会议纪要「${saved.title}」`);
-    return saved;
   };
   repo.gitStatus = (projectId) => {
     const ws = repo.getWorkspace(projectId);
@@ -3792,11 +4673,43 @@ function attachRepoExtensions(repo, getLocalPort) {
   };
   repo.exportProjectBundle = (projectId) => {
     const ws = repo.getWorkspace(projectId);
+    const workItems = repo.listWorkItems(projectId);
+    const relations = db.prepare("SELECT * FROM work_item_relations WHERE project_id = ? ORDER BY created_at ASC").all(projectId).map((r) => ({
+      id: r.id,
+      sourceId: r.source_id,
+      targetId: r.target_id,
+      relationType: r.relation_type,
+      createdAt: r.created_at
+    }));
+    const comments = repo.listComments(projectId);
+    const savedViews = repo.listSavedViews(projectId);
+    const blobHashes = new Set;
+    for (const epic of ws.epics || []) {
+      for (const scr of epic.screens || []) {
+        if (scr.htmlBlobSha256)
+          blobHashes.add(scr.htmlBlobSha256);
+        if (scr.imageBlobSha256)
+          blobHashes.add(scr.imageBlobSha256);
+      }
+    }
+    for (const d of db.prepare("SELECT current_blob_sha256 FROM drive_nodes WHERE project_id = ? AND deleted_at IS NULL AND current_blob_sha256 IS NOT NULL").all(projectId)) {
+      blobHashes.add(d.current_blob_sha256);
+    }
+    const blobs = {};
+    for (const sha of blobHashes) {
+      const b = repo.blobs.get(sha);
+      if (b) {
+        blobs[sha] = { mimeType: b.mimeType, base64: b.bytes.toString("base64") };
+      }
+    }
     const payload = {
-      format: "astmora-studio-bundle-v2",
+      format: "astmora-studio-bundle-v3",
       exportedAt: nowIso(),
       workspace: ws,
-      workItems: repo.listWorkItems(projectId),
+      workItems,
+      relations,
+      comments,
+      savedViews,
       cycles: repo.listCycles(projectId),
       modules: repo.listModules(projectId),
       intake: repo.listIntake(projectId),
@@ -3805,7 +4718,8 @@ function attachRepoExtensions(repo, getLocalPort) {
       apiRequests: repo.listApiRequests(projectId),
       testSuites: repo.listTestSuites(projectId),
       testPlans: repo.listTestPlans(projectId),
-      testScenarios: repo.listTestScenarios(projectId)
+      testScenarios: repo.listTestScenarios(projectId),
+      blobs
     };
     return zlib.gzipSync(Buffer.from(JSON.stringify(payload, null, 2), "utf8"));
   };
@@ -3820,25 +4734,558 @@ function attachRepoExtensions(repo, getLocalPort) {
     const ws = parsed.workspace || parsed;
     if (!ws?.project?.name)
       throw httpErr(400, "Invalid bundle payload");
+    if (parsed.blobs && typeof parsed.blobs === "object") {
+      for (const item of Object.values(parsed.blobs)) {
+        if (item && typeof item.base64 === "string") {
+          repo.blobs.put(Buffer.from(item.base64, "base64"), item.mimeType || "application/octet-stream");
+        }
+      }
+    }
     const created = repo.createProject(actor, {
       id: ws.project.id,
       name: ws.project.name,
       tagline: ws.project.tagline,
       platform: ws.project.platform,
-      repoPath: ws.project.repoPath,
+      repoPath: "",
       astmoraProjectId: ws.project.astmoraProjectId,
       brandColor: ws.project.tokens?.brandColor
     });
     const pid = created.project.id;
+    if (ws.project.tokens || ws.project.userRoles) {
+      repo.saveProject(actor, pid, {
+        tokens: ws.project.tokens,
+        userRoles: ws.project.userRoles,
+        activeEpicId: ws.project.activeEpicId
+      });
+    }
     for (const epic of ws.epics || [])
       repo.saveEpic(actor, pid, epic);
     for (const m of parsed.modules || [])
-      repo.upsertModule(actor, pid, m);
+      repo.upsertModule(actor, pid, m, { silent: true });
     for (const c of parsed.cycles || [])
-      repo.upsertCycle(actor, pid, c);
+      repo.upsertCycle(actor, pid, c, { silent: true });
     for (const w of parsed.workItems || [])
       repo.upsertWorkItem(actor, pid, w, { silent: true });
+    for (const rel of parsed.relations || []) {
+      if (rel.sourceId && rel.targetId && rel.sourceId !== rel.targetId) {
+        repo.addRelation(actor, pid, rel.sourceId, rel.targetId, rel.relationType || "relates_to");
+      }
+    }
+    for (const item of parsed.intake || [])
+      repo.upsertIntake(actor, pid, item, { silent: true });
+    for (const sv of parsed.savedViews || [])
+      repo.upsertSavedView(actor, pid, sv);
+    for (const cmt of parsed.comments || []) {
+      if (cmt.entityType && cmt.entityId && cmt.body) {
+        repo.createComment(actor, pid, { entityType: cmt.entityType, entityId: cmt.entityId, body: cmt.body });
+      }
+    }
+    for (const env of parsed.apiEnvironments || [])
+      repo.upsertApiEnvironment(actor, pid, env);
+    for (const col of parsed.apiCollections || [])
+      repo.upsertApiCollection(actor, pid, col);
+    for (const reqItem of parsed.apiRequests || [])
+      repo.upsertApiRequest(actor, pid, reqItem, { silent: true });
+    for (const suite of parsed.testSuites || [])
+      repo.upsertTestSuite(actor, pid, suite);
+    for (const plan of parsed.testPlans || [])
+      repo.upsertTestPlan(actor, pid, plan);
+    for (const sc of parsed.testScenarios || [])
+      repo.upsertTestScenario(actor, pid, sc);
     return repo.getWorkspace(pid).project;
+  };
+  repo.getPipelineConfig = (actor, projectId) => {
+    const row = db.prepare("SELECT id, webhook_secret, deploy_webhook_url FROM projects WHERE id = ? AND deleted_at IS NULL").get(projectId);
+    if (!row)
+      throw httpErr(404, `Project not found: ${projectId}`);
+    return {
+      projectId: row.id,
+      hasWebhookSecret: Boolean(row.webhook_secret),
+      webhookSecret: actor?.canAdmin ? row.webhook_secret || "" : "",
+      deployWebhookUrl: row.deploy_webhook_url || ""
+    };
+  };
+  repo.rotateWebhookSecret = (actor, projectId) => {
+    if (!actor?.canAdmin)
+      throw httpErr(403, "仅空间管理员可生成或轮换 Webhook 密钥");
+    const row = db.prepare("SELECT id FROM projects WHERE id = ? AND deleted_at IS NULL").get(projectId);
+    if (!row)
+      throw httpErr(404, `Project not found: ${projectId}`);
+    const secret = `whsec_${crypto3.randomBytes(24).toString("hex")}`;
+    db.prepare("UPDATE projects SET webhook_secret = ?, updated_at = ? WHERE id = ?").run(secret, nowIso(), projectId);
+    repo.emitChange(actor, projectId, null, "project", projectId, "rotate_webhook_secret", "轮换工程管道 Webhook 密钥");
+    return { projectId, webhookSecret: secret, hasWebhookSecret: true };
+  };
+  repo.verifyWebhookSecret = (projectId, reqHeaders, rawBodyBuf) => {
+    const row = db.prepare("SELECT id, workspace_id, webhook_secret FROM projects WHERE id = ? AND deleted_at IS NULL").get(projectId);
+    if (!row)
+      throw httpErr(404, `Project not found: ${projectId}`);
+    const secret = String(row.webhook_secret || "").trim();
+    if (!secret)
+      return { matched: false, hasSecret: false, workspaceId: row.workspace_id };
+    const safeEq = (a, b) => {
+      const ba = Buffer.from(String(a || ""), "utf8");
+      const bb = Buffer.from(String(b || ""), "utf8");
+      return ba.length > 0 && ba.length === bb.length && crypto3.timingSafeEqual(ba, bb);
+    };
+    const directToken = String(reqHeaders["x-studio-webhook-secret"] || reqHeaders["x-gitlab-token"] || "").trim();
+    if (directToken && safeEq(directToken, secret)) {
+      return { matched: true, hasSecret: true, workspaceId: row.workspace_id };
+    }
+    const hubSig = String(reqHeaders["x-hub-signature-256"] || "").trim();
+    if (hubSig.startsWith("sha256=")) {
+      const expected = "sha256=" + crypto3.createHmac("sha256", secret).update(rawBodyBuf || Buffer.alloc(0)).digest("hex");
+      if (safeEq(hubSig, expected)) {
+        return { matched: true, hasSecret: true, workspaceId: row.workspace_id };
+      }
+    }
+    return { matched: false, hasSecret: true, workspaceId: row.workspace_id };
+  };
+  repo.listGitLinks = (projectId, workItemId = null) => {
+    const rows = workItemId ? db.prepare("SELECT * FROM git_links WHERE project_id = ? AND work_item_id = ? ORDER BY created_at DESC LIMIT 50").all(projectId, workItemId) : db.prepare("SELECT * FROM git_links WHERE project_id = ? ORDER BY created_at DESC LIMIT 100").all(projectId);
+    return rows.map((r) => ({
+      id: r.id,
+      projectId: r.project_id,
+      workItemId: r.work_item_id,
+      linkType: r.link_type,
+      refId: r.ref_id,
+      title: r.title,
+      url: r.url,
+      author: r.author,
+      branch: r.branch,
+      status: r.status,
+      createdAt: r.created_at
+    }));
+  };
+  repo.processGitWebhook = (actor, projectId, payload = {}) => {
+    const now = nowIso();
+    const branch = String(payload.branch || payload.pull_request?.head?.ref || payload.object_attributes?.source_branch || (payload.ref ? String(payload.ref).replace(/^refs\/heads\//, "") : "")).trim();
+    const items = repo.listWorkItems(projectId);
+    const byUpperId = new Map(items.map((w) => [w.id.toUpperCase(), w]));
+    const linkedSet = new Set;
+    const transitions = [];
+    let processedEvents = 0;
+    const recordLinkAndTransition = ({
+      wi,
+      linkType,
+      refId,
+      title,
+      url,
+      author,
+      linkStatus,
+      isClosing
+    }) => {
+      const linkId = newId("git");
+      db.prepare(`INSERT INTO git_links (id, project_id, work_item_id, link_type, ref_id, title, url, author, branch, status, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(linkId, projectId, wi.id, linkType, String(refId || "").slice(0, 64), String(title || "").slice(0, 240), String(url || "").slice(0, 500), String(author || "git").slice(0, 80), branch, linkStatus, now);
+      linkedSet.add(wi.id);
+      let nextStatus = wi.status;
+      const isBug = wi.itemType === "bug";
+      if (linkStatus === "merged" || isClosing) {
+        if (isBug) {
+          if (wi.status !== "closed")
+            nextStatus = "resolved";
+        } else {
+          nextStatus = "done";
+        }
+      } else if (linkType === "pr" && (linkStatus === "opened" || linkStatus === "reopened")) {
+        if (isBug) {
+          if (wi.status === "active")
+            nextStatus = "confirmed";
+        } else if (wi.status === "todo" || wi.status === "in_progress") {
+          nextStatus = "in_review";
+        }
+      } else if (linkType === "commit") {
+        if (isBug && wi.status === "active")
+          nextStatus = "confirmed";
+        else if (!isBug && wi.status === "todo")
+          nextStatus = "in_progress";
+      }
+      const nextBranch = branch || wi.branchName;
+      const nextPrUrl = linkType === "pr" && url ? url : wi.prUrl;
+      const changed = nextStatus !== wi.status || nextBranch !== wi.branchName || nextPrUrl !== wi.prUrl;
+      if (changed) {
+        const updated = repo.upsertWorkItem(actor, projectId, { ...wi, status: nextStatus, branchName: nextBranch || null, prUrl: nextPrUrl || null }, { expectedVersion: wi.version });
+        byUpperId.set(wi.id.toUpperCase(), updated);
+        if (nextStatus !== wi.status) {
+          transitions.push({ workItemId: wi.id, from: wi.status, to: nextStatus, reason: `${linkType}:${linkStatus}` });
+        }
+      }
+      const badge = linkType === "pr" ? `PR ${refId} (${linkStatus})` : `Commit ${String(refId).slice(0, 7)}`;
+      repo.createComment(actor, projectId, {
+        entityType: "work_item",
+        entityId: wi.id,
+        body: `[Git 联动] ${badge} — ${title}${url ? ` (${url})` : ""}${nextStatus !== wi.status ? `
+自动流转状态：\`${wi.status}\` → \`${nextStatus}\`` : ""}`
+      });
+    };
+    const pr = payload.pull_request || (payload.object_kind === "merge_request" ? payload.object_attributes : null);
+    if (pr) {
+      processedEvents += 1;
+      const rawAction = String(payload.action || pr.action || pr.state || "opened").toLowerCase();
+      const merged = Boolean(pr.merged) || rawAction === "merge" || rawAction === "merged" || pr.state === "merged";
+      const linkStatus = merged ? "merged" : rawAction === "closed" || rawAction === "close" ? "closed" : "opened";
+      const text = `${pr.title || ""} ${pr.body || pr.description || ""} ${branch}`;
+      const { mentionRefs, closingRefs } = extractWorkItemRefs(text);
+      const closingSet = new Set(closingRefs);
+      const prNum = pr.number || pr.iid || pr.id || "PR";
+      const prUrl = pr.html_url || pr.url || "";
+      const author = pr.user?.login || payload.user?.name || payload.sender?.login || "git";
+      for (const ref of mentionRefs) {
+        const wi = byUpperId.get(ref);
+        if (!wi)
+          continue;
+        recordLinkAndTransition({
+          wi,
+          linkType: "pr",
+          refId: `#${prNum}`,
+          title: pr.title || `PR #${prNum}`,
+          url: prUrl,
+          author,
+          linkStatus,
+          isClosing: merged && (closingSet.has(ref) || mentionRefs.includes(ref))
+        });
+      }
+    }
+    const commits = Array.isArray(payload.commits) ? payload.commits : [];
+    for (const c of commits) {
+      processedEvents += 1;
+      const msg = String(c.message || "");
+      const { mentionRefs, closingRefs } = extractWorkItemRefs(`${msg} ${branch}`);
+      const closingSet = new Set(closingRefs);
+      const sha = String(c.id || c.sha || newId("sha")).slice(0, 12);
+      const author = c.author?.name || c.author?.username || payload.pusher?.name || "developer";
+      const url = c.url || "";
+      for (const ref of mentionRefs) {
+        const wi = byUpperId.get(ref);
+        if (!wi)
+          continue;
+        recordLinkAndTransition({
+          wi,
+          linkType: "commit",
+          refId: sha,
+          title: msg.split(/\r?\n/)[0] || msg,
+          url,
+          author,
+          linkStatus: "pushed",
+          isClosing: closingSet.has(ref)
+        });
+      }
+    }
+    const linkedWorkItems = Array.from(linkedSet);
+    repo.emitChange(actor, projectId, null, "git_link", linkedWorkItems[0] || projectId, "git_webhook", `Git Webhook 联动完成：处理 ${processedEvents} 条事件，关联 ${linkedWorkItems.length} 个工单，状态流转 ${transitions.length} 项`);
+    return {
+      ok: true,
+      branch,
+      processedEvents,
+      linkedWorkItems,
+      transitions
+    };
+  };
+  repo._rowToCiReport = (r) => ({
+    id: r.id,
+    projectId: r.project_id,
+    epicId: r.epic_id || null,
+    suiteName: r.suite_name,
+    branch: r.branch || "",
+    commitSha: r.commit_sha || "",
+    pipelineUrl: r.pipeline_url || "",
+    status: r.status,
+    totalCount: Number(r.total_count || 0),
+    passedCount: Number(r.passed_count || 0),
+    failedCount: Number(r.failed_count || 0),
+    skippedCount: Number(r.skipped_count || 0),
+    coveragePct: r.coverage_pct === null || r.coverage_pct === undefined ? null : Number(r.coverage_pct),
+    durationMs: Number(r.duration_ms || 0),
+    failedTests: safeJsonParse(r.failed_tests_json, []),
+    triggeredBy: r.triggered_by || "ci",
+    createdAt: r.created_at
+  });
+  repo.listCiReports = (projectId, limit = 25) => db.prepare("SELECT * FROM ci_reports WHERE project_id = ? ORDER BY created_at DESC LIMIT ?").all(projectId, Math.max(1, Math.min(100, Number(limit) || 25))).map((r) => repo._rowToCiReport(r));
+  repo.getLatestCiReport = (projectId, epicId = null) => {
+    const row = epicId ? db.prepare("SELECT * FROM ci_reports WHERE project_id = ? AND (epic_id = ? OR epic_id IS NULL OR epic_id = '') ORDER BY created_at DESC LIMIT 1").get(projectId, epicId) : db.prepare("SELECT * FROM ci_reports WHERE project_id = ? ORDER BY created_at DESC LIMIT 1").get(projectId);
+    return row ? repo._rowToCiReport(row) : null;
+  };
+  repo.ingestCiReport = (actor, projectId, payload = {}) => {
+    const parsed = payload.junitXml ? parseJunitXml(payload.junitXml) : null;
+    const totalCount = parsed ? parsed.totalCount : Number(payload.totalCount ?? payload.total ?? 0);
+    const failedCount = parsed ? parsed.failedCount : Number(payload.failedCount ?? payload.failed ?? 0);
+    const skippedCount = parsed ? parsed.skippedCount : Number(payload.skippedCount ?? payload.skipped ?? 0);
+    const passedCount = parsed ? parsed.passedCount : payload.passedCount !== undefined ? Number(payload.passedCount) : Math.max(0, totalCount - failedCount - skippedCount);
+    const failedTests = parsed ? parsed.failedTests : Array.isArray(payload.failedTests) ? payload.failedTests : [];
+    const status = payload.status || (failedCount > 0 ? "failed" : "passed");
+    const coveragePct = payload.coveragePct !== undefined && payload.coveragePct !== null && payload.coveragePct !== "" ? Number(payload.coveragePct) : null;
+    const suiteName = String(payload.suiteName || parsed?.suiteName || "CI Pipeline").trim();
+    const id = newId("ci");
+    const now = nowIso();
+    db.prepare(`INSERT INTO ci_reports
+       (id, project_id, epic_id, suite_name, branch, commit_sha, pipeline_url, status, total_count, passed_count, failed_count, skipped_count, coverage_pct, duration_ms, failed_tests_json, triggered_by, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, projectId, payload.epicId || null, suiteName, String(payload.branch || ""), String(payload.commitSha || ""), String(payload.pipelineUrl || ""), status, totalCount, passedCount, failedCount, skippedCount, Number.isFinite(coveragePct) ? coveragePct : null, parsed ? parsed.durationMs : Number(payload.durationMs || 0), JSON.stringify(failedTests.slice(0, 100)), actor?.actorName || "CI Pipeline", now);
+    const saved = repo._rowToCiReport(db.prepare("SELECT * FROM ci_reports WHERE id = ?").get(id));
+    if (saved.failedCount > 0 || saved.status === "failed") {
+      repo.createNotification({
+        workspaceId: actor?.workspaceId,
+        projectId,
+        recipientId: "all",
+        title: `CI 构建失败：${saved.suiteName} (${saved.failedCount}/${saved.totalCount} 失败)`,
+        body: `${saved.branch ? `分支 ${saved.branch} · ` : ""}${failedTests[0]?.name || "请前往测试与质量查看详情"}`,
+        entityType: "ci_report",
+        entityId: id
+      });
+    }
+    repo.emitChange(actor, projectId, saved.epicId, "ci_report", id, "ingest", `上报 CI 测试报告「${saved.suiteName}」(${saved.passedCount}/${saved.totalCount})`);
+    return saved;
+  };
+  repo.generateEpicChangelog = (projectId, epicId, version = "") => {
+    const ws = repo.getWorkspace(projectId);
+    const epic = ws.epics.find((e) => e.id === epicId) || ws.epics[0];
+    if (!epic)
+      throw httpErr(404, `Epic not found: ${epicId}`);
+    const workItems = repo.listWorkItems(projectId, { epicId: epic.id });
+    const gitLinks = repo.listGitLinks(projectId);
+    const latestCi = repo.getLatestCiReport(projectId, epic.id);
+    return buildReleaseChangelogMarkdown({
+      project: ws.project,
+      epic,
+      workItems,
+      gitLinks,
+      latestCi,
+      version: version || `v${epic.releases.length + 1}.0.0`
+    });
+  };
+  repo.dispatchDeployWebhook = async (actor, projectId, bodyObj) => {
+    const row = db.prepare("SELECT deploy_webhook_url, webhook_secret FROM projects WHERE id = ? AND deleted_at IS NULL").get(projectId);
+    const rawUrl = String(row?.deploy_webhook_url || "").trim();
+    if (!rawUrl)
+      return { status: "skipped", detail: "未配置部署 Webhook" };
+    let urlObj;
+    try {
+      urlObj = new URL(rawUrl);
+    } catch {
+      return { status: "failed", detail: "无效的部署 Webhook URL" };
+    }
+    const allowPrivate = !actor?.ssoAuthenticated || process.env.ASTMORA_STUDIO_ALLOW_LOCAL_FETCH === "1";
+    await assertSafeOutboundUrl(urlObj, { allowPrivate });
+    const payloadText = JSON.stringify({ event: "studio.release.deployed", projectId, ...bodyObj });
+    const headers = {
+      "Content-Type": "application/json",
+      "User-Agent": "Astmora-Studio/5.0.0"
+    };
+    if (row?.webhook_secret) {
+      headers["X-Studio-Signature-256"] = "sha256=" + crypto3.createHmac("sha256", row.webhook_secret).update(payloadText).digest("hex");
+    }
+    const controller = new AbortController;
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const resp = await fetch(urlObj.toString(), {
+        method: "POST",
+        headers,
+        body: payloadText,
+        redirect: "manual",
+        signal: controller.signal
+      });
+      const text = (await resp.text()).slice(0, 300);
+      return {
+        status: resp.ok ? "triggered" : `http_${resp.status}`,
+        detail: text || `HTTP ${resp.status}`
+      };
+    } catch (err) {
+      return { status: "failed", detail: err instanceof Error ? err.message : String(err) };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  repo.ingestOpsAlert = (actor, projectId, payload = {}) => {
+    const now = nowIso();
+    const firstAlert = Array.isArray(payload.alerts) ? payload.alerts[0] : null;
+    const title = String(payload.title || firstAlert?.annotations?.summary || firstAlert?.labels?.alertname || payload.event?.title || "线上运维告警").trim();
+    const severity = String(payload.severity || firstAlert?.labels?.severity || payload.level || "major").toLowerCase();
+    const service = String(payload.service || firstAlert?.labels?.service || payload.project || "").trim();
+    const message = String(payload.message || firstAlert?.annotations?.description || payload.description || "").trim();
+    const alertUrl = String(payload.url || firstAlert?.generatorURL || "").trim();
+    const envName = String(payload.env || payload.environment || firstAlert?.labels?.env || "production").trim();
+    const fingerprint = String(payload.fingerprint || firstAlert?.fingerprint || crypto3.createHash("sha256").update(`${service}|${title}`).digest("hex").slice(0, 16)).trim();
+    const existingIntake = db.prepare("SELECT * FROM intake_items WHERE project_id = ? AND fingerprint = ? AND deleted_at IS NULL AND status IN ('pending', 'accepted') ORDER BY created_at DESC LIMIT 1").get(projectId, fingerprint);
+    if (existingIntake) {
+      const nextCount = Number(existingIntake.occurrence_count || 1) + 1;
+      db.prepare("UPDATE intake_items SET occurrence_count = ?, updated_at = ? WHERE id = ?").run(nextCount, now, existingIntake.id);
+      if (existingIntake.linked_work_item_id) {
+        repo.createComment(actor, projectId, {
+          entityType: "work_item",
+          entityId: existingIntake.linked_work_item_id,
+          body: `[线上告警复现 #${nextCount}] ${title} (${envName}${service ? ` · ${service}` : ""})${message ? `
+${message}` : ""}`
+        });
+      }
+      repo.emitChange(actor, projectId, null, "intake", existingIntake.id, "ops_dedup", `线上告警去重合并「${title}」(累计 ${nextCount} 次)`);
+      return {
+        deduplicated: true,
+        occurrenceCount: nextCount,
+        intake: repo.listIntake(projectId).find((x) => x.id === existingIntake.id),
+        workItem: existingIntake.linked_work_item_id ? repo.listWorkItems(projectId).find((w) => w.id === existingIntake.linked_work_item_id) || null : null
+      };
+    }
+    const isCritical = ["critical", "fatal", "blocker", "p0", "sev1"].includes(severity);
+    const descLines = [
+      `**环境**: \`${envName}\`${service ? ` · **服务**: \`${service}\`` : ""} · **级别**: \`${severity}\``,
+      `**指纹**: \`${fingerprint}\``,
+      alertUrl ? `**告警链接**: ${alertUrl}` : "",
+      message ? `
+${message}` : ""
+    ].filter(Boolean);
+    const fullDesc = descLines.join(`
+`);
+    let createdBug = null;
+    if (isCritical) {
+      const ws = repo.getWorkspace(projectId);
+      const epicId = payload.epicId || ws.project.activeEpicId || ws.epics[0]?.id || null;
+      createdBug = repo.upsertWorkItem(actor, projectId, {
+        id: `BUG-OPS-${Date.now().toString(36).toUpperCase().slice(-5)}`,
+        epicId,
+        itemType: "bug",
+        title: `[线上告警] ${title}`,
+        description: fullDesc,
+        role: "backend",
+        priority: "P0",
+        severity: severity === "blocker" ? "blocker" : "critical",
+        status: "active",
+        assignee: "待认领",
+        reporter: "运维告警回流",
+        estimateHours: 4,
+        labels: ["ops-alert", envName],
+        reproSteps: fullDesc
+      });
+    }
+    const intakeId = `INT-${Date.now().toString(36).toUpperCase()}`;
+    db.prepare(`INSERT INTO intake_items
+       (id, project_id, title, description, source, status, priority, linked_work_item_id, linked_screen_id, reporter, fingerprint, occurrence_count, version, deleted_at, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,NULL,?,?)`).run(intakeId, projectId, title, fullDesc, "ops_alert", createdBug ? "accepted" : "pending", isCritical ? "P0" : "P1", createdBug?.id || null, null, service || "监控告警", fingerprint, 1, now, now);
+    repo.createNotification({
+      workspaceId: actor?.workspaceId,
+      projectId,
+      recipientId: "all",
+      title: isCritical ? `\uD83D\uDEA8 线上严重告警已自动建 Bug：${title}` : `线上告警进入收件箱：${title}`,
+      body: `${envName}${service ? ` · ${service}` : ""}${createdBug ? ` → ${createdBug.id}` : ""}`,
+      entityType: createdBug ? "work_item" : "intake",
+      entityId: createdBug ? createdBug.id : intakeId
+    });
+    repo.emitChange(actor, projectId, null, "intake", intakeId, "ops_alert", `接收线上告警「${title}」`);
+    return {
+      deduplicated: false,
+      occurrenceCount: 1,
+      intake: repo.listIntake(projectId).find((x) => x.id === intakeId),
+      workItem: createdBug
+    };
+  };
+  repo.getCycleRetro = (projectId, cycleId) => {
+    const r = db.prepare("SELECT * FROM cycle_retros WHERE project_id = ? AND cycle_id = ?").get(projectId, cycleId);
+    if (!r) {
+      return {
+        id: "",
+        projectId,
+        cycleId,
+        wentWell: [],
+        toImprove: [],
+        actionItems: [],
+        summary: "",
+        updatedBy: "",
+        updatedAt: ""
+      };
+    }
+    return {
+      id: r.id,
+      projectId: r.project_id,
+      cycleId: r.cycle_id,
+      wentWell: safeJsonParse(r.went_well_json, []),
+      toImprove: safeJsonParse(r.to_improve_json, []),
+      actionItems: safeJsonParse(r.action_items_json, []),
+      summary: r.summary || "",
+      updatedBy: r.updated_by || "",
+      updatedAt: r.updated_at || ""
+    };
+  };
+  repo.upsertCycleRetro = (actor, projectId, cycleId, payload = {}) => {
+    const existing = db.prepare("SELECT id FROM cycle_retros WHERE project_id = ? AND cycle_id = ?").get(projectId, cycleId);
+    const id = existing?.id || newId("retro");
+    const now = nowIso();
+    const wentWell = Array.isArray(payload.wentWell) ? payload.wentWell : [];
+    const toImprove = Array.isArray(payload.toImprove) ? payload.toImprove : [];
+    const actionItems = Array.isArray(payload.actionItems) ? payload.actionItems : [];
+    const summary = String(payload.summary || "");
+    db.prepare(`INSERT INTO cycle_retros (id, project_id, cycle_id, went_well_json, to_improve_json, action_items_json, summary, updated_by, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(project_id, cycle_id) DO UPDATE SET
+         went_well_json = excluded.went_well_json,
+         to_improve_json = excluded.to_improve_json,
+         action_items_json = excluded.action_items_json,
+         summary = excluded.summary,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`).run(id, projectId, cycleId, JSON.stringify(wentWell), JSON.stringify(toImprove), JSON.stringify(actionItems), summary, actor?.actorName || "成员", now);
+    repo.emitChange(actor, projectId, null, "cycle", cycleId, "retro", `更新周期复盘记录`);
+    return repo.getCycleRetro(projectId, cycleId);
+  };
+  repo.getEngineeringMetrics = (projectId) => {
+    const items = repo.listWorkItems(projectId).filter((w) => w.itemType !== "sub_item");
+    const doneItems = items.filter((w) => w.status === "done" || w.status === "closed");
+    const bugs = items.filter((w) => w.itemType === "bug");
+    const opsBugs = bugs.filter((b) => Array.isArray(b.labels) && b.labels.includes("ops-alert"));
+    const releases = db.prepare("SELECT * FROM releases WHERE project_id = ? ORDER BY created_at DESC").all(projectId);
+    const releasedCount = releases.filter((r) => r.status === "released").length;
+    const ciReports = repo.listCiReports(projectId, 30);
+    const gitLinks = repo.listGitLinks(projectId);
+    let leadHoursSum = 0;
+    let leadSamples = 0;
+    for (const w of doneItems) {
+      const t0 = Date.parse(w.createdAt);
+      const t1 = Date.parse(w.updatedAt);
+      if (Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0) {
+        leadHoursSum += (t1 - t0) / 3600000;
+        leadSamples += 1;
+      }
+    }
+    const avgLeadTimeHours = leadSamples > 0 ? Math.round(leadHoursSum / leadSamples * 10) / 10 : 0;
+    const ciPassed = ciReports.filter((r) => r.status === "passed").length;
+    const ciPassRate = ciReports.length > 0 ? Math.round(ciPassed / ciReports.length * 100) : null;
+    const covSamples = ciReports.filter((r) => r.coveragePct !== null);
+    const avgCoveragePct = covSamples.length > 0 ? Math.round(covSamples.reduce((s, r) => s + r.coveragePct, 0) / covSamples.length * 10) / 10 : null;
+    const defectEscapeRate = bugs.length > 0 ? Math.round(opsBugs.length / bugs.length * 100) : 0;
+    const nowMs = Date.now();
+    const weeklyTrend = [];
+    for (let w = 5;w >= 0; w -= 1) {
+      const endMs = nowMs - w * 7 * 86400000;
+      const startMs = endMs - 7 * 86400000;
+      const label = new Date(endMs).toISOString().slice(5, 10);
+      const completed = doneItems.filter((it) => {
+        const t = Date.parse(it.updatedAt);
+        return t >= startMs && t < endMs;
+      }).length;
+      const created = items.filter((it) => {
+        const t = Date.parse(it.createdAt);
+        return t >= startMs && t < endMs;
+      }).length;
+      const weekReleases = releases.filter((r) => {
+        const t = Date.parse(r.created_at);
+        return r.status === "released" && t >= startMs && t < endMs;
+      }).length;
+      weeklyTrend.push({ week: label, created, completed, releases: weekReleases });
+    }
+    return {
+      projectId,
+      totalWorkItems: items.length,
+      completedWorkItems: doneItems.length,
+      completionRate: items.length > 0 ? Math.round(doneItems.length / items.length * 100) : 0,
+      avgLeadTimeHours,
+      totalReleases: releases.length,
+      releasedCount,
+      gitLinkCount: gitLinks.length,
+      ciReportCount: ciReports.length,
+      ciPassRate,
+      avgCoveragePct,
+      totalBugs: bugs.length,
+      opsAlertBugs: opsBugs.length,
+      defectEscapeRate,
+      weeklyTrend
+    };
   };
 }
 
@@ -3882,8 +5329,8 @@ var CLI_METHODS = [
   },
   {
     name: "studio_list_prd_blocks",
-    description: "列出指定项目及迭代下的结构化 PRD 块（支持按 feature / rule / edge_case / acceptance 过滤）。",
-    inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, kind: { type: "string", enum: ["feature", "rule", "edge_case", "acceptance"] } } }
+    description: "列出指定项目及迭代下的结构化 PRD 块（支持按 feature / rule / edge_case / acceptance / rfc 过滤）。",
+    inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, kind: { type: "string", enum: ["feature", "rule", "edge_case", "acceptance", "rfc"] } } }
   },
   {
     name: "studio_upsert_prd_block",
@@ -3895,7 +5342,7 @@ var CLI_METHODS = [
         project_id: { type: "string", description: PROJECT_ID_DESC },
         epic_id: { type: "string", description: EPIC_ID_DESC },
         id: { type: "string" },
-        kind: { type: "string", enum: ["feature", "rule", "edge_case", "acceptance"] },
+        kind: { type: "string", enum: ["feature", "rule", "edge_case", "acceptance", "rfc"] },
         title: { type: "string" },
         content: { type: "string" },
         priority: { type: "string", enum: ["P0", "P1", "P2"] },
@@ -4087,11 +5534,6 @@ var CLI_METHODS = [
       }
     }
   },
-  {
-    name: "studio_create_release",
-    description: "为指定项目迭代创建提测单或版本发布单，自动计算 4 项发布质量门禁指标。",
-    inputSchema: { type: "object", required: ["version", "title"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, version: { type: "string" }, title: { type: "string" }, status: { type: "string", enum: ["draft", "testing", "released"] }, notes: { type: "string" } } }
-  },
   { name: "studio_list_work_items", description: "列出项目级统一工作项（支持按 item_type / cycle_id / module_id 过滤）。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string" }, cycle_id: { type: "string" }, module_id: { type: "string" }, item_type: { type: "string", enum: ["story", "bug", "task", "sub_item"] } } } },
   { name: "studio_upsert_work_item", description: "新增或更新统一工作项（story / bug / task / sub_item），支持挂载到 Cycle、Module、Parent 与 PRD/画布。", inputSchema: { type: "object", required: ["id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string" }, cycle_id: { type: "string" }, module_id: { type: "string" }, parent_id: { type: "string" }, id: { type: "string" }, item_type: { type: "string", enum: ["story", "bug", "task", "sub_item"] }, title: { type: "string" }, description: { type: "string" }, status: { type: "string" }, priority: { type: "string" }, assignee: { type: "string" }, due_date: { type: "string" } } } },
   { name: "studio_link_work_items", description: "建立两个工作项之间的阻塞/关联/重复关系（blocks / blocked_by / relates_to / duplicate）。", inputSchema: { type: "object", required: ["source_id", "target_id", "relation_type"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, source_id: { type: "string" }, target_id: { type: "string" }, relation_type: { type: "string", enum: ["blocks", "blocked_by", "relates_to", "duplicate"] } } } },
@@ -4106,7 +5548,17 @@ var CLI_METHODS = [
   { name: "studio_create_test_run", description: "创建独立的测试回归执行批次（TestRun），保留每次回归历史。", inputSchema: { type: "object", required: ["name"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, test_plan_id: { type: "string" }, name: { type: "string" }, environment: { type: "string" } } } },
   { name: "studio_record_test_result", description: "记录某个测试批次（TestRun）中某条用例的执行结果。", inputSchema: { type: "object", required: ["test_run_id", "test_case_id", "status"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, test_run_id: { type: "string" }, test_case_id: { type: "string" }, status: { type: "string", enum: ["untested", "passed", "failed", "blocked"] }, notes: { type: "string" }, linked_bug_id: { type: "string" } } } },
   { name: "studio_search", description: "使用全库 FTS5 索引跨模块检索 PRD、屏幕、工作项、测试用例与接口契约。", inputSchema: { type: "object", required: ["query"], properties: { project_id: { type: "string" }, query: { type: "string" }, limit: { type: "number" } } } },
-  { name: "studio_undo_agent_run", description: "按 agent_run_id 一键回滚某次 Agent 批量操作产生的所有变更。", inputSchema: { type: "object", required: ["agent_run_id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, agent_run_id: { type: "string" } } } }
+  { name: "studio_undo_agent_run", description: "按 agent_run_id 一键回滚某次 Agent 批量操作产生的所有变更。", inputSchema: { type: "object", required: ["agent_run_id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, agent_run_id: { type: "string" } } } },
+  { name: "studio_ingest_ci_report", description: "上报 CI 自动化单测/E2E 报告（支持 JSON 或 junit_xml 原生解析）并写入 QA 发布门禁。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string" }, suite_name: { type: "string" }, branch: { type: "string" }, commit_sha: { type: "string" }, total_count: { type: "number" }, passed_count: { type: "number" }, failed_count: { type: "number" }, coverage_pct: { type: "number" }, junit_xml: { type: "string" } } } },
+  { name: "studio_generate_changelog", description: "基于迭代已完成的 Story/Task、已修复 Bug、定稿 PRD、关联 PR 与最新 CI 报告自动生成 Markdown Changelog。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, version: { type: "string" } } } },
+  { name: "studio_create_release", description: "校验四维发布门禁并签发提测/预发布/正式发布单（存在未关阻断缺陷时硬拦截，支持自动附带 Changelog 与部署钩子）。", inputSchema: { type: "object", required: ["version", "title"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, version: { type: "string" }, title: { type: "string" }, status: { type: "string", enum: ["testing", "staging", "released"] }, notes: { type: "string" }, auto_changelog: { type: "boolean" }, trigger_deploy: { type: "boolean" }, force_override: { type: "boolean" }, override_reason: { type: "string" } } } },
+  { name: "studio_trigger_ops_alert", description: "上报线上监控/运维告警（按指纹自动去重，严重告警自动建 P0 阻断 Bug，普通告警进入 Intake 收件箱）。", inputSchema: { type: "object", required: ["title"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, title: { type: "string" }, severity: { type: "string" }, service: { type: "string" }, env: { type: "string" }, fingerprint: { type: "string" }, message: { type: "string" } } } },
+  { name: "studio_upsert_cycle_retro", description: "记录或更新冲刺迭代复盘（做得好的 / 待改进 / 改进行动项）。", inputSchema: { type: "object", required: ["cycle_id"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, cycle_id: { type: "string" }, summary: { type: "string" }, went_well: { type: "array", items: { type: "string" } }, to_improve: { type: "array", items: { type: "string" } }, action_items: { type: "array", items: { type: "object" } } } } },
+  { name: "studio_get_engineering_metrics", description: "获取项目工程效能指标（交付周期 Lead Time、周吞吐趋势、CI 健康度与覆盖率、发布频率、线上缺陷逃逸率）。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC } } } },
+  { name: "studio_get_traceability_matrix", description: "获取指定迭代的端到端需求追溯矩阵 (RTM)：每个 PRD 块对应的画布页面、研发工单、API 接口、测试用例与覆盖缺口。", inputSchema: { type: "object", properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC } } } },
+  { name: "studio_reorder_work_items", description: "批量更新工作项在看板/列表中的人工排序（ordered_ids 数组）。", inputSchema: { type: "object", required: ["ordered_ids"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, ordered_ids: { type: "array", items: { type: "string" } } } } },
+  { name: "studio_reorder_prd_blocks", description: "批量调整迭代中 PRD 规格块的目录顺序（ordered_ids 数组）。", inputSchema: { type: "object", required: ["ordered_ids"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, ordered_ids: { type: "array", items: { type: "string" } } } } },
+  { name: "studio_rollback_screen", description: "将指定画布原型屏幕一键回滚到某个历史修订版本（target_version）。", inputSchema: { type: "object", required: ["screen_id", "target_version"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, screen_id: { type: "string" }, target_version: { type: "number" } } } }
 ];
 async function dispatchStudioTool(repo, actor, name, args = {}) {
   const wsId = actor?.workspaceId || repo.defaultWorkspaceId();
@@ -4295,11 +5747,6 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
         })
       };
     }
-    case "studio_create_release": {
-      const p = pid();
-      const e = eid(p);
-      return { release: repo.createRelease(actor, p, e, args) };
-    }
     case "studio_list_work_items": {
       const p = pid();
       return {
@@ -4326,6 +5773,7 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
           status: args.status,
           priority: args.priority,
           assignee: args.assignee,
+          startDate: args.start_date ?? args.startDate,
           dueDate: args.due_date ?? args.dueDate
         })
       };
@@ -4387,9 +5835,75 @@ async function dispatchStudioTool(repo, actor, name, args = {}) {
         })
       };
     case "studio_search":
-      return { hits: repo.search(args.query, args.project_id || null, args.limit || 30) };
+      return {
+        hits: repo.search(args.query, args.project_id ? pid() : null, args.limit || 30, actor?.workspaceId)
+      };
     case "studio_undo_agent_run":
-      return { ok: true, reverted: repo.undoAgentRun(actor, pid(), args.agent_run_id) };
+      return { ok: true, reverted: repo.undoAgentRun(actor, pid(), args.agent_run_id || args.runId) };
+    case "studio_ingest_ci_report":
+      return {
+        report: repo.ingestCiReport(actor, pid(), {
+          epicId: args.epic_id || args.epicId,
+          suiteName: args.suite_name || args.suiteName,
+          branch: args.branch,
+          commitSha: args.commit_sha || args.commitSha,
+          totalCount: args.total_count ?? args.totalCount,
+          passedCount: args.passed_count ?? args.passedCount,
+          failedCount: args.failed_count ?? args.failedCount,
+          coveragePct: args.coverage_pct ?? args.coveragePct,
+          junitXml: args.junit_xml || args.junitXml
+        })
+      };
+    case "studio_generate_changelog": {
+      const p = pid();
+      return { markdown: repo.generateEpicChangelog(p, eid(p), args.version || "") };
+    }
+    case "studio_create_release": {
+      const p = pid();
+      return {
+        release: await repo.createRelease(actor, p, eid(p), {
+          version: args.version,
+          title: args.title,
+          status: args.status || "testing",
+          notes: args.notes || "",
+          autoChangelog: Boolean(args.auto_changelog ?? args.autoChangelog),
+          triggerDeploy: Boolean(args.trigger_deploy ?? args.triggerDeploy),
+          forceOverride: Boolean(args.force_override ?? args.forceOverride),
+          overrideReason: args.override_reason || args.overrideReason || ""
+        })
+      };
+    }
+    case "studio_trigger_ops_alert":
+      return repo.ingestOpsAlert(actor, pid(), args);
+    case "studio_upsert_cycle_retro":
+      return {
+        retro: repo.upsertCycleRetro(actor, pid(), args.cycle_id || args.cycleId, {
+          summary: args.summary,
+          wentWell: args.went_well || args.wentWell || [],
+          toImprove: args.to_improve || args.toImprove || [],
+          actionItems: args.action_items || args.actionItems || []
+        })
+      };
+    case "studio_get_engineering_metrics":
+      return repo.getEngineeringMetrics(pid());
+    case "studio_get_traceability_matrix": {
+      const p = pid();
+      return repo.getEpicTraceability(p, eid(p));
+    }
+    case "studio_reorder_work_items":
+      return repo.reorderWorkItems(actor, pid(), args.ordered_ids || args.orderedIds || []);
+    case "studio_reorder_prd_blocks": {
+      const p = pid();
+      return {
+        prdBlocks: repo.reorderPrdBlocks(actor, p, eid(p), args.ordered_ids || args.orderedIds || [])
+      };
+    }
+    case "studio_rollback_screen": {
+      const p = pid();
+      return {
+        screen: repo.rollbackScreen(actor, p, eid(p), args.screen_id || args.screenId, args.target_version ?? args.targetVersion)
+      };
+    }
     default:
       throw Object.assign(new Error(`未知的 CLI 协同方法: ${name}`), { status: 400 });
   }
@@ -4413,7 +5927,10 @@ var READ_ONLY_STUDIO_METHODS = new Set([
   "studio_list_cycles",
   "studio_list_modules",
   "studio_list_test_suites",
-  "studio_search"
+  "studio_search",
+  "studio_generate_changelog",
+  "studio_get_engineering_metrics",
+  "studio_get_traceability_matrix"
 ]);
 function isReadOnlyStudioMethod(methodName) {
   const norm = String(methodName || "").trim();
@@ -4477,25 +5994,27 @@ function resolveRequestActor(req, repo, workspaceId) {
   const headerRole = (getHeader(req, "x-astmora-user-role") || "member").toLowerCase();
   const tsRaw = getHeader(req, "x-astmora-auth-ts");
   const sig = getHeader(req, "x-astmora-auth-sig");
-  if (!userId && !handle && !sig) {
+  const hasAnySsoHeader = Boolean(userId || handle || displayName || avatarUrl || tsRaw || sig || getHeader(req, "x-astmora-user-role") || getHeader(req, "x-astmora-user-relation"));
+  if (!hasAnySsoHeader) {
     return repo.localActor(wsId);
   }
   if (!userId) {
     throw httpErr(401, "无效的 Astmora 免登请求（缺少用户标识）");
   }
-  if (ssoSecret) {
-    const ts = Number.parseInt(tsRaw, 10);
-    if (!Number.isFinite(ts)) {
-      throw httpErr(401, "无效的 Astmora 免登时间戳");
-    }
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (Math.abs(nowSec - ts) > SSO_MAX_SKEW_SECS) {
-      throw httpErr(401, "Astmora 免登签名已过期，请刷新页面重试");
-    }
-    const expectedSig = computeSsoSignature(ssoSecret, pluginId, String(ts), userId, handle, headerRole, relation);
-    if (!timingSafeHexEqual(sig, expectedSig)) {
-      throw httpErr(401, "Astmora 免登签名校验失败");
-    }
+  if (!ssoSecret) {
+    throw httpErr(401, "服务端未配置 ASTMORA_APP_SSO_SECRET，拒绝未签名的免登请求头");
+  }
+  const ts = Number.parseInt(tsRaw, 10);
+  if (!Number.isFinite(ts)) {
+    throw httpErr(401, "无效的 Astmora 免登时间戳");
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - ts) > SSO_MAX_SKEW_SECS) {
+    throw httpErr(401, "Astmora 免登签名已过期，请刷新页面重试");
+  }
+  const expectedSig = computeSsoSignature(ssoSecret, pluginId, String(ts), userId, handle, headerRole, relation);
+  if (!timingSafeHexEqual(sig, expectedSig)) {
+    throw httpErr(401, "Astmora 免登签名校验失败");
   }
   const member = repo.upsertSsoMember(wsId, {
     id: userId,
@@ -4552,14 +6071,41 @@ function guessMime(filePath) {
   const ext = path4.extname(String(filePath || "")).toLowerCase();
   return MIME_BY_EXT[ext] || "application/octet-stream";
 }
-function sendJson(res, status, data) {
+function resolveAllowedOrigin(req) {
+  const origin = String(req.headers.origin || "").trim();
+  if (!origin)
+    return "";
+  try {
+    const u = new URL(origin);
+    const reqHost = String(req.headers.host || "").trim().toLowerCase();
+    if (reqHost && u.host.toLowerCase() === reqHost)
+      return origin;
+    if (u.protocol === "tauri:" || u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname.endsWith(".mora")) {
+      return origin;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+function corsHeadersFor(req) {
+  const allowed = resolveAllowedOrigin(req);
+  if (!allowed)
+    return {};
+  return {
+    "Access-Control-Allow-Origin": allowed,
+    "Access-Control-Allow-Credentials": "true",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Studio-Workspace",
+    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+    Vary: "Origin"
+  };
+}
+function sendJson(req, res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "*",
-    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+    ...corsHeadersFor(req)
   });
   res.end(body);
 }
@@ -4669,7 +6215,7 @@ function createRequestHandler({ repo, staticDir, pluginDir }) {
     return [
       "# 项目管理 Studio (astmora-studio · Skill + CLI)",
       "",
-      "提供 41 个产研项目管理 CLI 协同命令：",
+      `提供 ${CLI_METHODS.length} 个产研项目管理 CLI 协同命令：`,
       "- 查看全部命令：`astmora app methods astmora-studio` 或 `GET /api/cli/methods`",
       "- 本机调用：`astmora app call astmora-studio <method> [--json '{...}']`",
       '- 在线调用：`POST /api/rpc` `{ "method": "<method>", "params": {...} }`'
@@ -4692,13 +6238,16 @@ function createRequestHandler({ repo, staticDir, pluginDir }) {
     }
     const candidate = path4.resolve(staticRoot, rel);
     const tryFile = (filePath, cache2) => {
-      if (!filePath.startsWith(staticRoot))
+      if (filePath !== staticRoot && !filePath.startsWith(`${staticRoot}${path4.sep}`))
         return false;
       if (!fs3.existsSync(filePath) || !fs3.statSync(filePath).isFile())
         return false;
-      const bytes = fs3.readFileSync(filePath);
+      const real = fs3.realpathSync(filePath);
+      if (real !== staticRoot && !real.startsWith(`${staticRoot}${path4.sep}`))
+        return false;
+      const bytes = fs3.readFileSync(real);
       res.writeHead(200, {
-        "Content-Type": guessMime(filePath),
+        "Content-Type": guessMime(real),
         "Cache-Control": cache2
       });
       res.end(bytes);
@@ -4713,24 +6262,36 @@ function createRequestHandler({ repo, staticDir, pluginDir }) {
     res.end("Not found");
   };
   return async function handleRequest(req, res) {
+    const rawOrigin = String(req.headers.origin || "").trim();
+    const allowedOrigin = resolveAllowedOrigin(req);
     if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "*",
-        "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS"
-      });
+      if (rawOrigin && !allowedOrigin) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Origin not allowed");
+        return;
+      }
+      res.writeHead(204, corsHeadersFor(req));
       res.end();
       return;
     }
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
-    const wsHeader = req.headers["x-studio-workspace"];
+    const wsHeader = req.headers["x-studio-workspace"] || req.headers["x-astmora-workspace-id"];
     const wsId = typeof wsHeader === "string" && wsHeader.trim() ? wsHeader.trim() : undefined;
     try {
-      const actor = resolveRequestActor(req, repo, wsId);
-      const resolvePid = (raw) => repo.resolveProjectId(actor.workspaceId, raw);
       const isMutating = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+      if (isMutating && rawOrigin && !allowedOrigin && !pathname.startsWith("/api/mock/")) {
+        throw httpErr(403, `拒绝来自未授权来源的跨域写请求: ${rawOrigin}`);
+      }
+      const isExternalWebhook = method === "POST" && (pathname.endsWith("/git-webhook") || pathname.endsWith("/ci-reports") || pathname.endsWith("/ops-webhook")) && Boolean(req.headers["x-studio-webhook-secret"] || req.headers["x-hub-signature-256"] || req.headers["x-gitlab-token"]);
+      const actor = isExternalWebhook ? repo.localActor(wsId) : resolveRequestActor(req, repo, wsId);
+      const runIdHeader = req.headers["x-astmora-agent-run-id"] || req.headers["x-studio-agent-run-id"];
+      if (typeof runIdHeader === "string" && runIdHeader.trim()) {
+        actor.agentRunId = runIdHeader.trim().slice(0, 128);
+        actor.actorType = "agent";
+      }
+      const resolvePid = (raw) => repo.resolveProjectId(actor.workspaceId, raw);
       const isRpcPath = pathname === "/api/rpc" || pathname === "/rpc";
       if (isMutating && !actor.canWrite && pathname !== "/api/v2/notifications/read" && !isRpcPath) {
         throw httpErr(403, "当前账号为只读访客（viewer），请联系空间管理员升级为协作成员");
@@ -4738,11 +6299,11 @@ function createRequestHandler({ repo, staticDir, pluginDir }) {
       let m;
       if (method === "GET" && pathname === "/.well-known/astmora-plugin.json") {
         const base = `http://${req.headers.host || "127.0.0.1"}`;
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           schema_version: 1,
           id: "astmora-studio",
           name: "项目管理 Studio",
-          version: "2.2.1",
+          version: "5.0.0",
           category: "product",
           description: `AI 时代多人协作产研项目管理工作台（Astmora 免登 SSO · Skill + CLI · ${CLI_METHODS.length} 个命令）`,
           icon: "folder-kanban",
@@ -4759,17 +6320,17 @@ function createRequestHandler({ repo, staticDir, pluginDir }) {
         const projects = repo.listProjectSummaries(actor.workspaceId);
         const totalEpics = projects.reduce((s, p) => s + p.epicCount, 0);
         const members = repo.listMembers(actor.workspaceId);
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           ok: true,
           status: "online",
           service: "astmora-studio",
-          version: "2.2.1",
+          version: "5.0.0",
           mode: actor.ssoAuthenticated ? "collab" : "local",
           dbBackend: "sqlite-node",
           blobBackend: repo.blobs.backendName(),
           architecture: "plugin-managed-collab-v2",
           protocol: "skill+cli",
-          summary: `项目管理 Studio v2.2.1（${projects.length} 个项目 · ${totalEpics} 个迭代 · ${members.length} 位协作者 · ${CLI_METHODS.length} 个 CLI 命令）`,
+          summary: `项目管理 Studio v5.0.0（${projects.length} 个项目 · ${totalEpics} 个迭代 · ${members.length} 位协作者 · ${CLI_METHODS.length} 个 CLI 命令）`,
           project_count: projects.length,
           epic_count: totalEpics,
           member_count: members.length,
@@ -4782,17 +6343,17 @@ function createRequestHandler({ repo, staticDir, pluginDir }) {
         res.writeHead(200, {
           "Content-Type": "text/markdown; charset=utf-8",
           "Cache-Control": "no-cache",
-          "Access-Control-Allow-Origin": "*"
+          ...corsHeadersFor(req)
         });
         res.end(md);
         return;
       }
       if (method === "GET" && (pathname === "/api/cli/methods" || pathname === "/api/rpc" || pathname === "/rpc")) {
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           ok: true,
           protocol: "skill-cli-rpc",
           app_id: "astmora-studio",
-          version: "2.2.1",
+          version: "5.0.0",
           skill_url: "/api/skill",
           rpc_url: "/api/rpc",
           cli_command: "astmora app call astmora-studio <method> [--json '{...}']",
@@ -4810,13 +6371,15 @@ function createRequestHandler({ repo, staticDir, pluginDir }) {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
-          "Access-Control-Allow-Origin": "*"
+          ...corsHeadersFor(req)
         });
         res.write(`event: connected
 data: ${JSON.stringify({ ok: true, timestamp: nowIso() })}
 
 `);
         const onChange = (ev) => {
+          if (ev?.workspaceId && ev.workspaceId !== actor.workspaceId)
+            return;
           try {
             res.write(`event: studio_change
 data: ${JSON.stringify(ev)}
@@ -4843,13 +6406,13 @@ data: ${JSON.stringify(ev)}
         const rpcMethod = String(body.method || "").trim();
         const params = body.params || {};
         if (rpcMethod === "health" || rpcMethod === "ping") {
-          return sendJson(res, 200, {
+          return sendJson(req, res, 200, {
             ok: true,
             result: { status: "online", protocol: "skill+cli", methods: CLI_METHODS.length }
           });
         }
         if (rpcMethod === "rpc.methods" || rpcMethod === "methods" || rpcMethod === "list_methods") {
-          return sendJson(res, 200, {
+          return sendJson(req, res, 200, {
             ok: true,
             result: {
               methods: CLI_METHODS.map((t) => ({
@@ -4867,8 +6430,13 @@ data: ${JSON.stringify(ev)}
         if (toolName === "studio_undo_agent_run" && !actor.canAdmin) {
           throw httpErr(403, "仅空间管理员可调用 studio_undo_agent_run");
         }
-        const result = await dispatchStudioTool(repo, actor, toolName, params);
-        return sendJson(res, 200, { ok: true, result });
+        const rpcActor = !isReadOnlyStudioMethod(toolName) ? {
+          ...actor,
+          actorType: "agent",
+          agentRunId: actor.agentRunId || body.agentRunId || params.agentRunId || newId("run")
+        } : actor;
+        const result = await dispatchStudioTool(repo, rpcActor, toolName, params);
+        return sendJson(req, res, 200, { ok: true, result });
       }
       if (m = matchPath("/api/mock/:pid/*rest", pathname)) {
         const pid = resolvePid(m.pid);
@@ -4877,22 +6445,22 @@ data: ${JSON.stringify(ev)}
           throw httpErr(404, `Mock 未命中或未开启: ${method} /${m.rest}`);
         const trimmed = String(matched.body || "").trimStart();
         const ct = trimmed.startsWith("{") || trimmed.startsWith("[") ? "application/json; charset=utf-8" : "text/plain; charset=utf-8";
-        res.writeHead(matched.status, { "Content-Type": ct, "Access-Control-Allow-Origin": "*" });
+        res.writeHead(matched.status, { "Content-Type": ct, ...corsHeadersFor(req) });
         res.end(matched.body);
         return;
       }
       if (method === "GET" && pathname === "/api/v2/runtime") {
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           mode: actor.ssoAuthenticated ? "collab" : "local",
           dbBackend: "sqlite-node",
           blobBackend: repo.blobs.backendName(),
           defaultWorkspaceId: repo.defaultWorkspaceId(),
-          version: "2.2.1",
+          version: "5.0.0",
           collabEnabled: true
         });
       }
       if (method === "GET" && (pathname === "/api/v2/auth/me" || pathname === "/api/me")) {
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           actor,
           ssoAuthenticated: Boolean(actor.ssoAuthenticated),
           canWrite: Boolean(actor.canWrite),
@@ -4901,98 +6469,102 @@ data: ${JSON.stringify(ev)}
         });
       }
       if (method === "GET" && pathname === "/api/v2/members") {
-        return sendJson(res, 200, { members: repo.listMembers(actor.workspaceId) });
+        return sendJson(req, res, 200, { members: repo.listMembers(actor.workspaceId) });
       }
       if (method === "PATCH" && (m = matchPath("/api/v2/members/:uid/role", pathname))) {
         const body = await readJsonBody(req);
         const member = repo.updateMemberRole(actor, actor.workspaceId, m.uid, body.role);
-        return sendJson(res, 200, { ok: true, member });
+        return sendJson(req, res, 200, { ok: true, member });
       }
       if (method === "GET" && pathname === "/api/v2/workspaces")
-        return sendJson(res, 200, { workspaces: repo.listWorkspaces() });
+        return sendJson(req, res, 200, { workspaces: repo.listWorkspaces() });
       if (method === "POST" && pathname === "/api/v2/system/backup") {
         if (!actor.canAdmin)
           throw httpErr(403, "仅空间管理员可执行数据库备份");
-        return sendJson(res, 200, { ok: true, path: repo.createBackup() });
+        return sendJson(req, res, 200, { ok: true, path: repo.createBackup() });
       }
-      if (method === "GET" && pathname === "/api/v2/my-work")
-        return sendJson(res, 200, repo.myWork(actor));
+      if (method === "GET" && pathname === "/api/v2/my-work") {
+        return sendJson(req, res, 200, repo.myWork(actor, { scope: url.searchParams.get("scope") || "auto" }));
+      }
       if (method === "GET" && pathname === "/api/v2/notifications")
-        return sendJson(res, 200, { notifications: repo.listNotifications(actor) });
+        return sendJson(req, res, 200, { notifications: repo.listNotifications(actor) });
       if (method === "POST" && pathname === "/api/v2/notifications/read") {
         const body = await readJsonBody(req);
         repo.markNotificationsRead(actor, body.id);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (method === "GET" && pathname === "/api/v2/search") {
-        return sendJson(res, 200, {
-          hits: repo.search(url.searchParams.get("q") || "", url.searchParams.get("projectId") || null, url.searchParams.get("limit") || 30)
+        const rawPid = url.searchParams.get("projectId");
+        const scopedPid = rawPid ? resolvePid(rawPid) : null;
+        return sendJson(req, res, 200, {
+          hits: repo.search(url.searchParams.get("q") || "", scopedPid, url.searchParams.get("limit") || 30, actor.workspaceId)
         });
       }
       if (pathname === "/api/projects") {
         if (method === "GET")
-          return sendJson(res, 200, { projects: repo.listProjectSummaries(actor.workspaceId) });
+          return sendJson(req, res, 200, { projects: repo.listProjectSummaries(actor.workspaceId) });
         if (method === "POST") {
           const body = await readJsonBody(req);
           const workspace = repo.createProject(actor, body);
-          return sendJson(res, 200, { workspace, projects: repo.listProjectSummaries(actor.workspaceId) });
+          return sendJson(req, res, 200, { workspace, projects: repo.listProjectSummaries(actor.workspaceId) });
         }
         if (method === "PUT") {
           const body = await readJsonBody(req);
           if (body.action === "reset")
             repo.seedDemoIfEmpty(actor);
-          return sendJson(res, 200, { projects: repo.listProjectSummaries(actor.workspaceId) });
+          return sendJson(req, res, 200, { projects: repo.listProjectSummaries(actor.workspaceId) });
         }
       }
       if (m = matchPath("/api/projects/:pid", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, repo.getWorkspace(pid));
+          return sendJson(req, res, 200, repo.getWorkspace(pid));
         if (method === "PUT") {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, repo.saveProject(actor, pid, body.project || body));
+          return sendJson(req, res, 200, repo.saveProject(actor, pid, body.project || body));
         }
         if (method === "DELETE") {
           if (!actor.canAdmin)
             throw httpErr(403, "仅空间管理员可删除项目");
           repo.deleteProject(actor, pid);
-          return sendJson(res, 200, { projects: repo.listProjectSummaries(actor.workspaceId) });
+          return sendJson(req, res, 200, { projects: repo.listProjectSummaries(actor.workspaceId) });
         }
       }
       if (m = matchPath("/api/projects/:pid/epics", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "POST")
-          return sendJson(res, 200, repo.createEpic(actor, pid, await readJsonBody(req)));
+          return sendJson(req, res, 200, repo.createEpic(actor, pid, await readJsonBody(req)));
         if (method === "PUT") {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, repo.saveEpic(actor, pid, body.epic || body));
+          return sendJson(req, res, 200, repo.saveEpic(actor, pid, body.epic || body));
         }
         if (method === "DELETE") {
           const eid = url.searchParams.get("epicId") || "";
-          return sendJson(res, 200, repo.deleteEpic(actor, pid, eid));
+          return sendJson(req, res, 200, repo.deleteEpic(actor, pid, eid));
         }
       }
       if (method === "POST" && (m = matchPath("/api/projects/:pid/epics/:eid/audit", pathname))) {
-        return sendJson(res, 200, repo.auditEpic(actor, resolvePid(m.pid), m.eid));
+        return sendJson(req, res, 200, repo.auditEpic(actor, resolvePid(m.pid), m.eid));
       }
       if (method === "POST" && pathname === "/api/v2/projects/import-bundle") {
         if (!actor.canAdmin)
           throw httpErr(403, "仅空间管理员可导入项目归档包");
         const raw = await readRawBody(req);
         const project = repo.importProjectBundle(actor, raw);
-        return sendJson(res, 200, { ok: true, project });
+        return sendJson(req, res, 200, { ok: true, project });
       }
       if (method === "PATCH" && (m = matchPath("/api/v2/projects/:pid", pathname))) {
         const body = await readJsonBody(req);
         const ws = repo.saveProject(actor, resolvePid(m.pid), body.project || body, body.expectedVersion);
-        return sendJson(res, 200, { project: ws.project });
+        return sendJson(req, res, 200, { project: ws.project });
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/bundle", pathname))) {
         const pid = resolvePid(m.pid);
         const gz = repo.exportProjectBundle(pid);
         res.writeHead(200, {
           "Content-Type": "application/gzip",
-          "Content-Disposition": `attachment; filename="${pid}.studio.json.gz"`
+          "Content-Disposition": `attachment; filename="${pid}.studio.json.gz"`,
+          ...corsHeadersFor(req)
         });
         res.end(gz);
         return;
@@ -5002,77 +6574,193 @@ data: ${JSON.stringify(ev)}
         const md = repo.exportHandoffMarkdown(pid, url.searchParams.get("epicId"));
         res.writeHead(200, {
           "Content-Type": "text/markdown; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${pid}-handoff.md"`
+          "Content-Disposition": `attachment; filename="${pid}-handoff.md"`,
+          ...corsHeadersFor(req)
         });
         res.end(md);
         return;
       }
+      const tryResolveWebhookActor = async (rawPid, sourceLabel) => {
+        const rawBuf = await readRawBody(req, 8 * 1024 * 1024);
+        const hasWebhookSigHeader = Boolean(req.headers["x-studio-webhook-secret"] || req.headers["x-hub-signature-256"] || req.headers["x-gitlab-token"]);
+        if (hasWebhookSigHeader) {
+          const v = repo.verifyWebhookSecret(rawPid, req.headers, rawBuf);
+          if (!v.matched) {
+            throw httpErr(401, "Webhook 签名或密钥校验失败");
+          }
+          return {
+            pid: rawPid,
+            rawBuf,
+            actor: {
+              actorType: "agent",
+              actorId: `webhook:${sourceLabel}`,
+              actorName: sourceLabel,
+              handle: sourceLabel,
+              workspaceId: v.workspaceId,
+              role: "member",
+              ssoAuthenticated: false,
+              canWrite: true,
+              canAdmin: false,
+              agentRunId: null
+            }
+          };
+        }
+        if (!actor.canWrite)
+          throw httpErr(403, "当前账号为只读访客，无法触发工程管道 Webhook");
+        return { pid: resolvePid(rawPid), rawBuf, actor };
+      };
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/pipeline-config", pathname))) {
+        return sendJson(req, res, 200, repo.getPipelineConfig(actor, resolvePid(m.pid)));
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/pipeline-config/rotate-secret", pathname))) {
+        return sendJson(req, res, 200, repo.rotateWebhookSecret(actor, resolvePid(m.pid)));
+      }
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/git-links", pathname))) {
+        return sendJson(req, res, 200, {
+          links: repo.listGitLinks(resolvePid(m.pid), url.searchParams.get("workItemId") || null)
+        });
+      }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/git-status", pathname))) {
-        return sendJson(res, 200, repo.gitStatus(resolvePid(m.pid)));
+        return sendJson(req, res, 200, repo.gitStatus(resolvePid(m.pid)));
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/git-webhook", pathname))) {
-        const body = await readJsonBody(req);
-        repo.emitChange(actor, resolvePid(m.pid), null, "project", m.pid, "git_webhook", `收到 Git Webhook: ${body.ref || body.event || "push"}`);
-        return sendJson(res, 200, { ok: true });
+        const ctx = await tryResolveWebhookActor(m.pid, "Git Webhook");
+        let payload = {};
+        try {
+          payload = ctx.rawBuf.length ? JSON.parse(ctx.rawBuf.toString("utf8")) : {};
+        } catch {
+          throw httpErr(400, "Invalid Git Webhook JSON payload");
+        }
+        return sendJson(req, res, 200, repo.processGitWebhook(ctx.actor, ctx.pid, payload));
+      }
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/ci-reports", pathname))) {
+        return sendJson(req, res, 200, {
+          reports: repo.listCiReports(resolvePid(m.pid), url.searchParams.get("limit"))
+        });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/ci-reports", pathname))) {
+        const ctx = await tryResolveWebhookActor(m.pid, "CI Pipeline");
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        let payload;
+        if (ct.includes("xml")) {
+          payload = {
+            junitXml: ctx.rawBuf.toString("utf8"),
+            suiteName: url.searchParams.get("suiteName") || undefined,
+            branch: url.searchParams.get("branch") || undefined,
+            commitSha: url.searchParams.get("commitSha") || undefined,
+            epicId: url.searchParams.get("epicId") || undefined,
+            coveragePct: url.searchParams.get("coveragePct") || undefined
+          };
+        } else {
+          try {
+            payload = ctx.rawBuf.length ? JSON.parse(ctx.rawBuf.toString("utf8")) : {};
+          } catch {
+            throw httpErr(400, "Invalid CI Report JSON payload");
+          }
+        }
+        return sendJson(req, res, 200, { report: repo.ingestCiReport(ctx.actor, ctx.pid, payload) });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/ops-webhook", pathname))) {
+        const ctx = await tryResolveWebhookActor(m.pid, "Ops Alert");
+        let payload = {};
+        try {
+          payload = ctx.rawBuf.length ? JSON.parse(ctx.rawBuf.toString("utf8")) : {};
+        } catch {
+          throw httpErr(400, "Invalid Ops Alert JSON payload");
+        }
+        return sendJson(req, res, 200, repo.ingestOpsAlert(ctx.actor, ctx.pid, payload));
+      }
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/metrics", pathname))) {
+        return sendJson(req, res, 200, repo.getEngineeringMetrics(resolvePid(m.pid)));
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/activity", pathname))) {
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           events: repo.listActivity(resolvePid(m.pid), url.searchParams.get("limit"), url.searchParams.get("actorType"))
         });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/agent-runs/:runId/undo", pathname))) {
         if (!actor.canAdmin)
           throw httpErr(403, "仅空间管理员可撤销 AI Agent 运行记录");
-        return sendJson(res, 200, { ok: true, reverted: repo.undoAgentRun(actor, resolvePid(m.pid), m.runId) });
+        return sendJson(req, res, 200, { ok: true, reverted: repo.undoAgentRun(actor, resolvePid(m.pid), m.runId) });
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/trash", pathname))) {
-        return sendJson(res, 200, { items: repo.listTrash(resolvePid(m.pid)) });
+        return sendJson(req, res, 200, { items: repo.listTrash(resolvePid(m.pid)) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/trash/restore", pathname))) {
         const body = await readJsonBody(req);
         repo.restoreTrash(actor, resolvePid(m.pid), body.entityType, body.entityId);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/prd-blocks/reorder", pathname))) {
+        const body = await readJsonBody(req);
+        return sendJson(req, res, 200, {
+          prdBlocks: repo.reorderPrdBlocks(actor, resolvePid(m.pid), m.eid, body.orderedIds || [])
+        });
+      }
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/traceability", pathname))) {
+        return sendJson(req, res, 200, repo.getEpicTraceability(resolvePid(m.pid), m.eid));
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/prd-blocks", pathname))) {
-        return sendJson(res, 200, { block: repo.upsertPrdBlock(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
+        return sendJson(req, res, 200, { block: repo.upsertPrdBlock(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
       }
       if (method === "PATCH" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/prd-blocks/:bid/status", pathname))) {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, { block: repo.transitionPrdStatus(actor, resolvePid(m.pid), m.eid, m.bid, body.status, body.reviewNote) });
+        return sendJson(req, res, 200, { block: repo.transitionPrdStatus(actor, resolvePid(m.pid), m.eid, m.bid, body.status, body.reviewNote) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/prd-blocks/:bid", pathname))) {
         repo.deletePrdBlock(actor, resolvePid(m.pid), m.eid, m.bid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/snapshots", pathname))) {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, { snapshot: repo.createSnapshot(actor, resolvePid(m.pid), m.eid, body.label, body.note) });
+        return sendJson(req, res, 200, { snapshot: repo.createSnapshot(actor, resolvePid(m.pid), m.eid, body.label, body.note) });
+      }
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/changelog", pathname))) {
+        const pid = resolvePid(m.pid);
+        return sendJson(req, res, 200, {
+          markdown: repo.generateEpicChangelog(pid, m.eid, url.searchParams.get("version") || "")
+        });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/releases", pathname))) {
+        return sendJson(req, res, 200, {
+          release: await repo.createRelease(actor, resolvePid(m.pid), m.eid, await readJsonBody(req))
+        });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/screens", pathname))) {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, { screen: repo.upsertScreen(actor, resolvePid(m.pid), m.eid, body.screen || body, body.revisionNote) });
+        return sendJson(req, res, 200, { screen: repo.upsertScreen(actor, resolvePid(m.pid), m.eid, body.screen || body, body.revisionNote) });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/screens/:sid/rollback", pathname))) {
+        const body = await readJsonBody(req);
+        return sendJson(req, res, 200, {
+          screen: repo.rollbackScreen(actor, resolvePid(m.pid), m.eid, m.sid, body.targetVersion)
+        });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/screens/:sid", pathname))) {
         repo.deleteScreen(actor, resolvePid(m.pid), m.eid, m.sid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/edges", pathname))) {
-        return sendJson(res, 200, { edge: repo.upsertEdge(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
+        return sendJson(req, res, 200, { edge: repo.upsertEdge(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/pins", pathname))) {
-        return sendJson(res, 200, { pin: repo.upsertPin(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
+        return sendJson(req, res, 200, { pin: repo.upsertPin(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/pins/:pinId/resolve", pathname))) {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, { pin: repo.resolvePin(actor, resolvePid(m.pid), m.eid, m.pinId, body.appliedNote) });
+        return sendJson(req, res, 200, { pin: repo.resolvePin(actor, resolvePid(m.pid), m.eid, m.pinId, body.appliedNote) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/api-specs", pathname))) {
-        return sendJson(res, 200, { spec: repo.upsertApiSpec(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
+        return sendJson(req, res, 200, { spec: repo.upsertApiSpec(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/work-items/reorder", pathname))) {
+        const body = await readJsonBody(req);
+        return sendJson(req, res, 200, repo.reorderWorkItems(actor, resolvePid(m.pid), body.orderedIds || body.items || []));
       }
       if (m = matchPath("/api/v2/projects/:pid/work-items", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET") {
-          return sendJson(res, 200, {
+          return sendJson(req, res, 200, {
             workItems: repo.listWorkItems(pid, {
               epicId: url.searchParams.get("epicId"),
               cycleId: url.searchParams.get("cycleId"),
@@ -5082,197 +6770,227 @@ data: ${JSON.stringify(ev)}
           });
         }
         if (method === "POST")
-          return sendJson(res, 200, { workItem: repo.upsertWorkItem(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { workItem: repo.upsertWorkItem(actor, pid, await readJsonBody(req)) });
       }
       if (m = matchPath("/api/v2/projects/:pid/work-items/:wid", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "PATCH") {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, {
+          return sendJson(req, res, 200, {
             workItem: repo.upsertWorkItem(actor, pid, { ...body.workItem || body, id: m.wid }, { expectedVersion: body.expectedVersion })
           });
         }
         if (method === "DELETE") {
           repo.deleteWorkItem(actor, pid, m.wid);
-          return sendJson(res, 200, { ok: true });
+          return sendJson(req, res, 200, { ok: true });
         }
       }
       if (m = matchPath("/api/v2/projects/:pid/work-items/:wid/relations", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { relations: repo.listRelations(pid, m.wid) });
+          return sendJson(req, res, 200, { relations: repo.listRelations(pid, m.wid) });
         if (method === "POST") {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, { relation: repo.addRelation(actor, pid, m.wid, body.targetId, body.relationType) });
+          return sendJson(req, res, 200, { relation: repo.addRelation(actor, pid, m.wid, body.targetId, body.relationType) });
         }
+      }
+      if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/work-items/:wid/relations/:relId", pathname))) {
+        repo.deleteRelation(actor, resolvePid(m.pid), m.relId);
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/modules", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { modules: repo.listModules(pid) });
+          return sendJson(req, res, 200, { modules: repo.listModules(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { module: repo.upsertModule(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { module: repo.upsertModule(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/modules/:mid", pathname))) {
         repo.deleteModule(actor, resolvePid(m.pid), m.mid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/cycles", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { cycles: repo.listCycles(pid) });
+          return sendJson(req, res, 200, { cycles: repo.listCycles(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { cycle: repo.upsertCycle(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { cycle: repo.upsertCycle(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/cycles/:cid", pathname))) {
         repo.deleteCycle(actor, resolvePid(m.pid), m.cid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
+      }
+      if (m = matchPath("/api/v2/projects/:pid/cycles/:cid/retro", pathname)) {
+        const pid = resolvePid(m.pid);
+        if (method === "GET")
+          return sendJson(req, res, 200, { retro: repo.getCycleRetro(pid, m.cid) });
+        if (method === "POST") {
+          return sendJson(req, res, 200, {
+            retro: repo.upsertCycleRetro(actor, pid, m.cid, await readJsonBody(req))
+          });
+        }
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/cycles/:cid/burndown", pathname))) {
-        return sendJson(res, 200, { burndown: repo.cycleBurndown(resolvePid(m.pid), m.cid) });
+        return sendJson(req, res, 200, { burndown: repo.cycleBurndown(resolvePid(m.pid), m.cid) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/cycles/:cid/rollover", pathname))) {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, { ok: true, moved: repo.rolloverCycle(actor, resolvePid(m.pid), m.cid, body.targetCycleId) });
+        return sendJson(req, res, 200, { ok: true, moved: repo.rolloverCycle(actor, resolvePid(m.pid), m.cid, body.targetCycleId) });
       }
       if (m = matchPath("/api/v2/projects/:pid/comments", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { comments: repo.listComments(pid, url.searchParams.get("entityType"), url.searchParams.get("entityId")) });
+          return sendJson(req, res, 200, { comments: repo.listComments(pid, url.searchParams.get("entityType"), url.searchParams.get("entityId")) });
         if (method === "POST")
-          return sendJson(res, 200, { comment: repo.createComment(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { comment: repo.createComment(actor, pid, await readJsonBody(req)) });
       }
       if (m = matchPath("/api/v2/projects/:pid/intake", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { intake: repo.listIntake(pid) });
+          return sendJson(req, res, 200, { intake: repo.listIntake(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { intake: repo.upsertIntake(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { intake: repo.upsertIntake(actor, pid, await readJsonBody(req)) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/intake/:iid/triage", pathname))) {
-        return sendJson(res, 200, repo.triageIntake(actor, resolvePid(m.pid), m.iid, await readJsonBody(req)));
+        return sendJson(req, res, 200, repo.triageIntake(actor, resolvePid(m.pid), m.iid, await readJsonBody(req)));
       }
       if (m = matchPath("/api/v2/projects/:pid/saved-views", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { views: repo.listSavedViews(pid) });
+          return sendJson(req, res, 200, { views: repo.listSavedViews(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { view: repo.upsertSavedView(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { view: repo.upsertSavedView(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/saved-views/:vid", pathname))) {
         repo.deleteSavedView(resolvePid(m.pid), m.vid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/test-suites", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { suites: repo.listTestSuites(pid) });
+          return sendJson(req, res, 200, { suites: repo.listTestSuites(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { suite: repo.upsertTestSuite(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { suite: repo.upsertTestSuite(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/test-suites/:sid", pathname))) {
         repo.deleteTestSuite(actor, resolvePid(m.pid), m.sid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/test-cases", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { testCases: repo.listTestCases(pid) });
+          return sendJson(req, res, 200, { testCases: repo.listTestCases(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { testCase: repo.upsertTestCase(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { testCase: repo.upsertTestCase(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/test-cases/:tid", pathname))) {
         repo.deleteTestCase(actor, resolvePid(m.pid), m.tid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/test-plans", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { plans: repo.listTestPlans(pid) });
+          return sendJson(req, res, 200, { plans: repo.listTestPlans(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { plan: repo.upsertTestPlan(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { plan: repo.upsertTestPlan(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/test-plans/:tpid", pathname))) {
         repo.deleteTestPlan(actor, resolvePid(m.pid), m.tpid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/test-runs", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { runs: repo.listTestRuns(pid) });
+          return sendJson(req, res, 200, { runs: repo.listTestRuns(pid) });
         if (method === "POST")
-          return sendJson(res, 200, repo.createTestRun(actor, pid, await readJsonBody(req)));
+          return sendJson(req, res, 200, repo.createTestRun(actor, pid, await readJsonBody(req)));
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/test-runs/:rid", pathname))) {
-        return sendJson(res, 200, { results: repo.getTestRunResults(m.rid) });
+        return sendJson(req, res, 200, { results: repo.getTestRunResults(m.rid) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/test-runs/:rid/results", pathname))) {
-        return sendJson(res, 200, { result: repo.recordTestRunResult(actor, resolvePid(m.pid), m.rid, await readJsonBody(req)) });
+        return sendJson(req, res, 200, { result: repo.recordTestRunResult(actor, resolvePid(m.pid), m.rid, await readJsonBody(req)) });
       }
       if (m = matchPath("/api/v2/projects/:pid/api-environments", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { environments: repo.listApiEnvironments(pid) });
+          return sendJson(req, res, 200, { environments: repo.listApiEnvironments(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { environment: repo.upsertApiEnvironment(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { environment: repo.upsertApiEnvironment(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/api-environments/:eid", pathname))) {
         repo.deleteApiEnvironment(actor, resolvePid(m.pid), m.eid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/api-collections", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { collections: repo.listApiCollections(pid) });
+          return sendJson(req, res, 200, { collections: repo.listApiCollections(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { collection: repo.upsertApiCollection(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { collection: repo.upsertApiCollection(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/api-collections/:cid", pathname))) {
         repo.deleteApiCollection(actor, resolvePid(m.pid), m.cid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (m = matchPath("/api/v2/projects/:pid/api-requests", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { requests: repo.listApiRequests(pid) });
+          return sendJson(req, res, 200, { requests: repo.listApiRequests(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { request: repo.upsertApiRequest(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { request: repo.upsertApiRequest(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/api-requests/:rid", pathname))) {
         repo.deleteApiRequest(actor, resolvePid(m.pid), m.rid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/api-execute", pathname))) {
         const body = await readJsonBody(req);
-        const result = await repo.executeApiRequest(resolvePid(m.pid), body.request || body, body.environmentId);
-        return sendJson(res, 200, { result });
+        const result = await repo.executeApiRequest(actor, resolvePid(m.pid), body.request || body, body.environmentId);
+        return sendJson(req, res, 200, { result });
+      }
+      if (m = matchPath("/api/v2/projects/:pid/api-history", pathname)) {
+        const pid = resolvePid(m.pid);
+        if (method === "GET") {
+          return sendJson(req, res, 200, {
+            history: repo.listApiHistory(pid, url.searchParams.get("limit"))
+          });
+        }
+        if (method === "DELETE") {
+          repo.clearApiHistory(actor, pid);
+          return sendJson(req, res, 200, { ok: true });
+        }
       }
       if (m = matchPath("/api/v2/projects/:pid/test-scenarios", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET")
-          return sendJson(res, 200, { scenarios: repo.listTestScenarios(pid) });
+          return sendJson(req, res, 200, { scenarios: repo.listTestScenarios(pid) });
         if (method === "POST")
-          return sendJson(res, 200, { scenario: repo.upsertTestScenario(actor, pid, await readJsonBody(req)) });
+          return sendJson(req, res, 200, { scenario: repo.upsertTestScenario(actor, pid, await readJsonBody(req)) });
       }
       if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/test-scenarios/:sid", pathname))) {
         repo.deleteTestScenario(actor, resolvePid(m.pid), m.sid);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(req, res, 200, { ok: true });
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/automation/runs", pathname))) {
-        return sendJson(res, 200, { runs: repo.listAutomationRuns(resolvePid(m.pid)) });
+        return sendJson(req, res, 200, { runs: repo.listAutomationRuns(resolvePid(m.pid)) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/automation/run", pathname))) {
         const run = await repo.runAutomation(actor, resolvePid(m.pid), await readJsonBody(req));
-        return sendJson(res, 200, { run });
+        return sendJson(req, res, 200, { run });
       }
       if (method === "GET" && (m = matchPath("/api/v2/blobs/:sha", pathname))) {
+        if (!repo.verifyBlobInWorkspace(actor.workspaceId, m.sha)) {
+          throw httpErr(404, "Blob not found");
+        }
         const blob = repo.blobs.get(m.sha);
         if (!blob)
           throw httpErr(404, "Blob not found");
         const dl = url.searchParams.get("download");
         const hdrs = {
           "Content-Type": blob.mimeType,
-          "Cache-Control": "public, max-age=31536000, immutable"
+          "Cache-Control": "public, max-age=31536000, immutable",
+          ...corsHeadersFor(req)
         };
         if (dl)
           hdrs["Content-Disposition"] = `attachment; filename="${encodeURIComponent(dl)}"`;
@@ -5288,7 +7006,7 @@ data: ${JSON.stringify(ev)}
           throw httpErr(400, "Missing uploaded file");
         const fname = fields.filename || file.filename || "upload.bin";
         const mime = file.mimeType && file.mimeType !== "application/octet-stream" ? file.mimeType : guessMime(fname);
-        return sendJson(res, 200, repo.uploadDriveFile(actor, resolvePid(m.pid), {
+        return sendJson(req, res, 200, repo.uploadDriveFile(actor, resolvePid(m.pid), {
           filename: fname,
           bytes: file.bytes,
           mimeType: mime,
@@ -5299,22 +7017,22 @@ data: ${JSON.stringify(ev)}
       if (m = matchPath("/api/v2/projects/:pid/attachments", pathname)) {
         const pid = resolvePid(m.pid);
         if (method === "GET") {
-          return sendJson(res, 200, {
+          return sendJson(req, res, 200, {
             attachments: repo.listAttachments(pid, url.searchParams.get("entityType") || "", url.searchParams.get("entityId") || "")
           });
         }
         if (method === "POST") {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, { attachment: repo.addAttachment(actor, pid, body.entityType, body.entityId, body.driveNodeId) });
+          return sendJson(req, res, 200, { attachment: repo.addAttachment(actor, pid, body.entityType, body.entityId, body.driveNodeId) });
         }
       }
       if (pathname.startsWith("/api/")) {
-        return sendJson(res, 404, { error: `API route not found: ${method} ${pathname}` });
+        return sendJson(req, res, 404, { error: `API route not found: ${method} ${pathname}` });
       }
       return serveStatic(req, res, pathname);
     } catch (err) {
       const status = Number(err?.status) || 500;
-      sendJson(res, status, { ok: false, error: String(err?.message || err) });
+      sendJson(req, res, status, { ok: false, error: String(err?.message || err) });
     }
   };
 }
@@ -5364,7 +7082,7 @@ var server = http.createServer(handler);
 server.listen(port, host, () => {
   const addr = server.address();
   boundPort = typeof addr === "object" && addr ? addr.port : port;
-  console.log(`[astmora-studio] v2.2.1 (multi-user SSO · Skill+CLI, zero-dep) listening on http://${host}:${boundPort} | db=${repo.dbPath} | ui=${staticDir || "none"}`);
+  console.log(`[astmora-studio] v5.0.0 (multi-user SSO · Skill+CLI, zero-dep) listening on http://${host}:${boundPort} | db=${repo.dbPath} | ui=${staticDir || "none"}`);
 });
 function shutdown() {
   server.close(() => {

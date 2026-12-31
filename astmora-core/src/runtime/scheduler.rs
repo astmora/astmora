@@ -978,12 +978,22 @@ impl Runtime {
                     },
                     events,
                 ) {
-                    Ok(sched) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "now_local": format_local_time(Utc::now()),
-                        "next_fire_at_local": format_local_time(sched.next_fire_at),
-                        "schedule": sched,
-                    })),
+                    Ok(sched) => {
+                        let scheduler_active = self.is_agent_scheduler_running();
+                        let mut payload = json!({
+                            "ok": true,
+                            "scheduler_active": scheduler_active,
+                            "now_local": format_local_time(Utc::now()),
+                            "next_fire_at_local": format_local_time(sched.next_fire_at),
+                            "schedule": sched,
+                        });
+                        if !scheduler_active {
+                            payload["warning"] = json!(
+                                "当前服务端未启动 Agent 后台调度器（例如 ASTMORA_ENV=dev 且未设置 ASTMORA_DEV_SCHEDULER=1，或实例处于 standby/shadow 模式），该预约已持久化但不会自动触发；请先开启调度器或改用触发器中心（/api/triggers）。"
+                            );
+                        }
+                        ToolExecutionOutput::ok_json(payload)
+                    }
                     Err(err) => ToolExecutionOutput::err(err.to_string()),
                 }
             }

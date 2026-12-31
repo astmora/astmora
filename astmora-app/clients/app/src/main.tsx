@@ -9,13 +9,12 @@ import {
 import { StrictMode, Suspense, createContext, useContext, useEffect, useRef, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import { closeAllLiveSockets } from './api'
+import { closeAllLiveSockets, makeGroupAgentParam } from './api'
 import { resetClientsEndpointState } from './client'
 import { AuthGateScreen } from './components/auth-gate-screen'
 import { AppErrorBoundary, RootRouterErrorFallback } from './components/error-boundary'
 import { KeepAliveOutlet, type KeepAliveScreenRegistry } from './components/layout/keep-alive-outlet'
 import { installChunkErrorRecovery, lazyWithRecovery } from './lib/lazy-recovery'
-import { Home } from './screens/home'
 import { Messages } from './screens/messages'
 
 function withLazyScreen(
@@ -98,9 +97,10 @@ const TriggersScreen = withLazyScreen(
   '正在加载触发器…',
 )
 import {
+  isAppRoutePath,
+  validateAppSearch,
   validateAppsSearch,
   validateContactsSearch,
-  validateExtSearch,
   validateFilesSearch,
   validateHomeSearch,
   validateMessagesSearch,
@@ -110,7 +110,6 @@ import {
 } from './lib/route-search'
 import {
   resetWorkspaceTabs,
-  WORKSPACE_TABS_STORAGE_KEY,
 } from './lib/workspace-tabs-store'
 import { useDesktopWindowDrag } from './lib/window-drag'
 import { installWebInteraction } from './interaction'
@@ -223,7 +222,24 @@ const homeRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/home',
   validateSearch: validateHomeSearch,
-  component: Home,
+  beforeLoad: ({ search }) => {
+    const group = (search.group || '').trim()
+    if (group) {
+      throw redirect({
+        to: '/',
+        search: { agent: makeGroupAgentParam(group), window: '' },
+        replace: true,
+      })
+    }
+    const agent = (search.agent || '').trim()
+    const rawWin = (search.window || '').trim()
+    const win = rawWin && rawWin !== 'main' && rawWin !== `user:${agent}` ? rawWin : ''
+    throw redirect({
+      to: '/',
+      search: { agent, window: win },
+      replace: true,
+    })
+  },
 })
 
 const appsRoute = createRoute({
@@ -233,10 +249,10 @@ const appsRoute = createRoute({
   component: AppsScreen,
 })
 
-const extRoute = createRoute({
+const appRoute = createRoute({
   getParentRoute: () => rootRoute,
-  path: '/ext',
-  validateSearch: validateExtSearch,
+  path: '/app',
+  validateSearch: validateAppSearch,
   component: EmbeddedAppScreen,
 })
 
@@ -276,9 +292,8 @@ const worldRoute = createRoute({
 
 const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
   '/': Messages,
-  '/home': Home,
   '/apps': AppsScreen,
-  '/ext': EmbeddedAppScreen,
+  '/app': EmbeddedAppScreen,
   '/contacts': Contacts,
   '/credentials': Credentials,
   '/tasks': TasksScreen,
@@ -291,28 +306,8 @@ const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
   '/files': Files,
 }
 
-// On a fresh desktop launch at root `/` with no query string and no restored session tabs,
-// land directly in the v3 Dual-Tier Focused Command Center (`/home`) instead of the legacy
-// 260px IM roster at `/` (while preserving explicit `/` links, deep links, and mobile `/`).
-if (
-  typeof window !== 'undefined' &&
-  (window.location.pathname === '/' || window.location.pathname === '') &&
-  !window.location.search &&
-  window.matchMedia('(min-width: 768px)').matches
-) {
-  let hasStoredTabs = false
-  try {
-    hasStoredTabs = Boolean(window.sessionStorage.getItem(WORKSPACE_TABS_STORAGE_KEY))
-  } catch {
-    hasStoredTabs = false
-  }
-  if (!hasStoredTabs) {
-    window.history.replaceState(null, '', '/home')
-  }
-}
-
 const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, homeRoute, tasksRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, triggersRoute, pluginsRoute, capabilitiesRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
+  routeTree: rootRoute.addChildren([indexRoute, homeRoute, tasksRoute, appsRoute, appRoute, contactsRoute, credentialsRoute, triggersRoute, pluginsRoute, capabilitiesRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
   defaultErrorComponent: RootRouterErrorFallback,
 })
 
@@ -579,8 +574,8 @@ function AppRoot() {
         navPromise = router.navigate({ to: '/plugins', search: {}, replace: true })
       } else if (pathname.startsWith('/apps')) {
         navPromise = router.navigate({ to: '/apps', search: {}, replace: true })
-      } else if (pathname.startsWith('/ext')) {
-        navPromise = router.navigate({ to: '/home', replace: true })
+      } else if (isAppRoutePath(pathname)) {
+        navPromise = router.navigate({ to: '/', search: { agent: '', window: '' }, replace: true })
       }
 
       const commitEpoch = () => {

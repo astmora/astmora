@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 
 import {
+  isAppRoutePath,
   resolveKeepAliveRouteKey,
   type KeepAliveRouteKey,
 } from './route-search.ts'
@@ -97,10 +98,16 @@ export function defaultRouteDisplayInfo(
       const base = file.split('/').pop() || file
       return { title: base, agentId: agentId || undefined }
     }
-    if (agentId) {
-      return { title: agentId, agentId }
+    if (agentId === '__service_notices__') {
+      return { title: '服务通知' }
     }
-    return { title: '消息工作台' }
+    if (agentId === '__launcher__' || !agentId) {
+      return { title: '指挥台' }
+    }
+    if (agentId.startsWith('group:')) {
+      return { title: `群聊 ${agentId.slice('group:'.length, 'group:'.length + 8)}` }
+    }
+    return { title: agentId, agentId }
   }
   if (pathname.startsWith('/home')) {
     const groupId = typeof search.group === 'string' ? search.group.trim() : ''
@@ -110,10 +117,9 @@ export function defaultRouteDisplayInfo(
   }
   if (pathname.startsWith('/apps')) return { title: '应用' }
   if (pathname.startsWith('/remote-control')) return { title: '远程控制' }
-  if (pathname.startsWith('/ext')) {
-    const rawId = typeof search.id === 'string' ? search.id.trim() : ''
-    const label = rawId.includes(':') ? rawId.slice(rawId.indexOf(':') + 1) : rawId
-    return { title: label || '导航应用' }
+  if (isAppRoutePath(pathname)) {
+    const appId = typeof search.id === 'string' ? search.id.trim() : ''
+    return { title: appId || '工作台应用' }
   }
   if (pathname.startsWith('/contacts')) return { title: '通讯录' }
   if (pathname.startsWith('/files')) {
@@ -587,16 +593,16 @@ export function closeWorkspaceTab(
     const freshId = makeWorkspaceTabId()
     const freshTab: WorkspaceTab = {
       id: freshId,
-      pathname: '/home',
+      pathname: '/',
       search: {},
       title: '指挥台',
     }
-    const freshKey = makeKeepAliveSlotKey(freshId, '/home')
+    const freshKey = makeKeepAliveSlotKey(freshId, '/')
     const navToken = nextNavToken()
     pendingNav = {
       token: navToken,
       tabId: freshId,
-      pathname: '/home',
+      pathname: '/',
       searchKey: '{}',
       expiresAt: Date.now() + PENDING_NAV_TTL_MS,
     }
@@ -607,8 +613,8 @@ export function closeWorkspaceTab(
         {
           key: freshKey,
           tabId: freshId,
-          routeKey: '/home',
-          pathname: '/home',
+          routeKey: '/',
+          pathname: '/',
           search: {},
           lastActiveAt: nextLruTick(),
         },

@@ -178,10 +178,32 @@ struct SkillTargetRoot {
 }
 
 fn user_home_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or_else(|| "无法定位用户主目录（HOME / USERPROFILE 未设置）".to_owned())
+    if let Some(explicit) = std::env::var_os("ASTMORA_USER_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(explicit));
+    }
+    if cfg!(windows) {
+        if let Some(up) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(up));
+        }
+        if let (Some(drive), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+            if !drive.is_empty() && !path.is_empty() {
+                let mut combined = drive;
+                combined.push(path);
+                return Ok(PathBuf::from(combined));
+            }
+        }
+        if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(h));
+        }
+    } else {
+        if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(h));
+        }
+        if let Some(up) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(up));
+        }
+    }
+    Err("无法定位用户主目录（HOME / USERPROFILE 未设置）".to_owned())
 }
 
 fn skill_targets_for_home(home: &Path) -> Vec<SkillTargetRoot> {
@@ -205,6 +227,27 @@ fn skill_targets_for_home(home: &Path) -> Vec<SkillTargetRoot> {
             label: "Codex CLI (~/.codex/skills)",
             detect_dir: home.join(".codex"),
             skills_dir: home.join(".codex").join("skills"),
+            always_default: false,
+        },
+        SkillTargetRoot {
+            id: "grok",
+            label: "Grok CLI (~/.grok/skills)",
+            detect_dir: home.join(".grok"),
+            skills_dir: home.join(".grok").join("skills"),
+            always_default: false,
+        },
+        SkillTargetRoot {
+            id: "agy",
+            label: "Antigravity / AGY (~/.gemini/config/skills)",
+            detect_dir: home.join(".gemini").join("config"),
+            skills_dir: home.join(".gemini").join("config").join("skills"),
+            always_default: false,
+        },
+        SkillTargetRoot {
+            id: "gemini",
+            label: "Gemini CLI (~/.gemini/skills)",
+            detect_dir: home.join(".gemini").join("skills"),
+            skills_dir: home.join(".gemini").join("skills"),
             always_default: false,
         },
         SkillTargetRoot {
@@ -281,12 +324,20 @@ fn select_target_dirs(
                 }
                 continue;
             }
+            let canonical_key = match key.as_str() {
+                "gork" | "grok-cli" | "grok_cli" => "grok",
+                "claudecode" | "claude-code" | "claude_code" => "claude",
+                "antigravity" | "agy-cli" | "agy_cli" => "agy",
+                "codex-cli" | "codex_cli" => "codex",
+                "gemini-cli" | "gemini_cli" => "gemini",
+                other => other,
+            };
             let matched = known
                 .iter()
-                .find(|t| t.id == key)
+                .find(|t| t.id == canonical_key)
                 .ok_or_else(|| {
                     format!(
-                        "未知目标 Agent `{key}`（可选：all / agents / claude / codex / cursor / opencode / pi，或使用 --dir <路径>）"
+                        "未知目标 Agent `{key}`（可选：all / agents / claude / codex / grok / agy / gemini / cursor / opencode / pi，或使用 --dir <路径>）"
                     )
                 })?;
             if !out.iter().any(|(_, p)| p == &matched.skills_dir) {

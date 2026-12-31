@@ -144,6 +144,8 @@ export type TriggerSummaryStats = {
   system_builtin_count: number
   runs_24h: number
   failed_24h: number
+  agent_scheduler_active?: boolean
+  runtime_env?: string
 }
 
 export type UnifiedTriggersOverview = {

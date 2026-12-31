@@ -59,6 +59,7 @@ import {
 } from '@/lib/plugin-runtime-host'
 import { MarkdownDocSection } from '@/components/markdown-doc'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
+import { PluginExternalSkillSyncBar } from '@/components/plugins/plugin-external-skill-sync'
 import { PluginPrivatePublishCard } from '@/components/plugins/plugin-private-publish-card'
 import { PublishPluginModal } from '@/components/plugins/publish-plugin-modal'
 import {
@@ -76,7 +77,7 @@ import {
   hasNewerVersion,
   sortVersionsDesc,
 } from '@/lib/plugin-versions'
-import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
+import { inferPluginIconSpec, toAppRouteSearch } from '@/lib/sidebar-nav'
 
 function buildFormDefaults(
   schema: PluginConfigField[],
@@ -259,6 +260,7 @@ export function PluginDetailPane({
       queryClient.invalidateQueries({ queryKey: APP_STORE_QUERY_KEY }),
       queryClient.invalidateQueries({ queryKey: ['plugins'] }),
       queryClient.invalidateQueries({ queryKey: ['plugin-detail', manifest.id] }),
+      queryClient.invalidateQueries({ queryKey: ['plugin-external-skills', manifest.id] }),
       queryClient.invalidateQueries({ queryKey: ['plugin-market'] }),
       queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
       queryClient.invalidateQueries({ queryKey: ['agents'] }),
@@ -332,8 +334,8 @@ export function PluginDetailPane({
       return
     }
     void navigate({
-      to: '/ext',
-      search: { id: makeSidebarEntryKey('plugin', manifest.id) },
+      to: '/app',
+      search: toAppRouteSearch('app', manifest.id),
     })
   }
 
@@ -1414,6 +1416,16 @@ export function PluginDetailPane({
               loading={detailQuery.isLoading}
               loadingText="正在加载 SKILL.md 详情…"
               error={detailQuery.isError ? (detailQuery.error as Error).message : ''}
+              topSlot={
+                <PluginExternalSkillSyncBar
+                  pluginId={manifest.id}
+                  pluginName={manifest.name}
+                  description={manifest.description}
+                  sourceVersion={installedVersion}
+                  skillBody={skillBody}
+                  skillLoading={detailQuery.isLoading}
+                />
+              }
             />
           )}
         </div>

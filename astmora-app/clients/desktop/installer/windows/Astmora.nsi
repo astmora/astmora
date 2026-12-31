@@ -1,4 +1,5 @@
 !include "MUI2.nsh"
+!include "WinMessages.nsh"
 
 !ifndef APP_VERSION
   !define APP_VERSION "0.3.24"
@@ -63,6 +64,12 @@ Section "Astmora Desktop + Local Server + CLI" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "DisplayIcon" "$INSTDIR\icon.ico"
 
+  ; Register $INSTDIR in HKCU\Environment\Path (preserving REG_EXPAND_SZ and >1024-char PATH)
+  ; so external AI tools (Codex, Claude Code, Grok, AGY, Cursor, PowerShell) can invoke `astmora` directly.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "ASTMORA_INSTDIR", t "$INSTDIR")'
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$d=($$env:ASTMORA_INSTDIR).Trim().TrimEnd([char]92); if($$d){ $$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$$true); if($$k){ $$raw=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$parts=@($$raw -split ';' | Where-Object { $$_.Trim() -ne '' }); if(-not ($$parts | Where-Object { $$_.Trim().TrimEnd([char]92) -ieq $$d })){ $$k.SetValue('Path',(($$parts + $$d) -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString) }; $$k.Close() } }$\""
+  SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=5000
+
   ; If the SYSTEM Session-0 service task is installed, restart it before Desktop launches
   ; so astmora.exe keeps SYSTEM integrity across Lock Screen / UAC.
   nsExec::ExecToLog 'cmd /C schtasks /Query /TN AstmoraServer-System >nul 2>&1 && schtasks /Run /TN AstmoraServer-System'
@@ -86,4 +93,9 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora"
+
+  ; Remove $INSTDIR from HKCU\Environment\Path cleanly on uninstall.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "ASTMORA_INSTDIR", t "$INSTDIR")'
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$d=($$env:ASTMORA_INSTDIR).Trim().TrimEnd([char]92); if($$d){ $$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$$true); if($$k){ $$raw=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$parts=@($$raw -split ';' | Where-Object { $$_.Trim() -ne '' -and $$_.Trim().TrimEnd([char]92) -ine $$d }); $$k.SetValue('Path',($$parts -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString); $$k.Close() } }$\""
+  SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=5000
 SectionEnd

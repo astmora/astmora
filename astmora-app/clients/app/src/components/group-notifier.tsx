@@ -148,17 +148,10 @@ export function GlobalGroupNotifier() {
 
       const openTargetGroup = () => {
         dismissToast(toastKey)
-        if (locationRef.current.pathname.startsWith('/home')) {
-          void navigate({
-            to: '/home',
-            search: { group: ev.groupId },
-          })
-        } else {
-          void navigate({
-            to: '/',
-            search: { agent: makeGroupAgentParam(ev.groupId), window: '' },
-          })
-        }
+        void navigate({
+          to: '/',
+          search: { agent: makeGroupAgentParam(ev.groupId), window: '' },
+        })
       }
 
       playGroupMessageChime(mentionedMe)
@@ -225,17 +218,10 @@ export function GlobalGroupNotifier() {
             type="button"
             onClick={() => {
               setToasts((prev) => prev.filter((t) => t.key !== item.key))
-              if (locationRef.current.pathname.startsWith('/home')) {
-                void navigate({
-                  to: '/home',
-                  search: { group: item.groupId },
-                })
-              } else {
-                void navigate({
-                  to: '/',
-                  search: { agent: makeGroupAgentParam(item.groupId), window: '' },
-                })
-              }
+              void navigate({
+                to: '/',
+                search: { agent: makeGroupAgentParam(item.groupId), window: '' },
+              })
             }}
             className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
           >

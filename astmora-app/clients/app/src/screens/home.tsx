@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
+  ArrowLeft,
   ArrowUp,
   Brain,
   BrainCircuit,
@@ -9,7 +10,6 @@ import {
   GitBranch,
   Globe,
   Loader2,
-  MessageSquare,
   Mic,
   Monitor,
   PanelLeft,
@@ -67,10 +67,7 @@ import {
 import { listClients, type WorkClient } from '@/client'
 import { AstmoraRobotAvatar } from '@/components/astmora-robot-avatar'
 import { openCommandMenu } from '@/components/command-menu'
-import { AppErrorBoundary } from '@/components/error-boundary'
-import { GroupChatPane } from '@/components/group-chat-pane'
 import { openHubConsole } from '@/components/home/hub-gatekeeper-dialog'
-import { ensureMessagesRoster } from '@/components/layout/app-sidebar'
 import { LlmSetupBanner } from '@/components/llm-setup-banner'
 import {
   acpDefaultModeValue,
@@ -85,9 +82,8 @@ import { queueLauncherPrompt } from '@/lib/launcher-handoff'
 import { resolveLlmReadiness } from '@/lib/llm-readiness'
 import { isCleanHumanSessionWindow } from '@/lib/recent-sessions'
 import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
-import { useIsTabActive, useTabRouteSearch } from '@/lib/tab-route-context'
+import { useIsTabActive } from '@/lib/tab-route-context'
 import { cleanAgentName, sortAgents } from '@/people'
-import { Messages } from '@/screens/messages'
 import { SPACE_SWITCHED_EVENT } from '@/server-base'
 
 type LauncherPopover = 'agent' | 'session' | 'effort' | 'device' | 'security' | null
@@ -120,16 +116,6 @@ function windowDisplayTitle(win: AgentWindow): string {
   return win.id
 }
 
-function readHomeRailOpen(): boolean {
-  try {
-    const raw = localStorage.getItem('astmora.home.conv-open')
-    if (raw === '0' || raw === 'false') return false
-  } catch {
-    // Ignore storage errors.
-  }
-  return true
-}
-
 type DraftAcpSelection = {
   agent: string
   model: string
@@ -137,61 +123,15 @@ type DraftAcpSelection = {
   mode: string
 }
 
-export function Home() {
-  const {
-    agent: routeAgent = '',
-    window: routeWindow = '',
-    group: routeGroup = '',
-  } = useTabRouteSearch('/home')
-
-  if (routeGroup) {
-    return <StandaloneGroupView groupId={routeGroup} />
-  }
-  if (routeAgent) {
-    return (
-      <Messages
-        standalone={{
-          agent: routeAgent,
-          window: routeWindow || 'main',
-        }}
-      />
-    )
-  }
-  return <HomeLauncher />
-}
-
-function StandaloneGroupView({ groupId }: { groupId: string }) {
-  const navigate = useNavigate()
-  const queryClient = useQueryClient()
-  const groupsQuery = useQuery({
-    queryKey: ['groups'],
-    queryFn: () => listGroups('mine'),
-    staleTime: 10_000,
-    retry: false,
-  })
-  const group = (groupsQuery.data?.groups ?? []).find((g) => g.id === groupId) ?? null
-  return (
-    <main className="flex h-full min-h-0 flex-1 bg-background text-foreground">
-      <AppErrorBoundary scope="panel" label="群聊" resetKeys={[groupId]}>
-        <GroupChatPane
-          groupId={groupId}
-          group={group}
-          selfNodeId={groupsQuery.data?.selfNodeId}
-          selfDeviceName={groupsQuery.data?.selfDeviceName}
-          rosterOpen={true}
-          onOpenRoster={() => {}}
-          onBackMobile={() => void navigate({ to: '/home', search: {} })}
-          onGroupRemoved={() => {
-            void queryClient.invalidateQueries({ queryKey: ['groups'] })
-            void navigate({ to: '/home', search: {} })
-          }}
-        />
-      </AppErrorBoundary>
-    </main>
-  )
-}
-
-function HomeLauncher() {
+export function HomeLauncher({
+  rosterOpen = true,
+  onOpenRoster,
+  onBackMobile,
+}: {
+  rosterOpen?: boolean
+  onOpenRoster?: () => void
+  onBackMobile?: () => void
+} = {}) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const isTabActive = useIsTabActive()
@@ -212,7 +152,6 @@ function HomeLauncher() {
   const [draftAcp, setDraftAcp] = useState<DraftAcpSelection | null>(null)
   const [refreshingApiModels, setRefreshingApiModels] = useState(false)
   const [probingAcpAgent, setProbingAcpAgent] = useState('')
-  const [homeRailOpen, setHomeRailOpen] = useState<boolean>(readHomeRailOpen)
   const [robotPoked, setRobotPoked] = useState(false)
   const [voiceOpen, setVoiceOpen] = useState(false)
   const voiceEnabled = useVoiceCapabilityEnabled()
@@ -220,20 +159,11 @@ function HomeLauncher() {
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const launcherRootRef = useRef<HTMLDivElement | null>(null)
+  const launcherRootRef = useRef<HTMLElement | null>(null)
   const composingRef = useRef(false)
   const lastCompositionEndAtRef = useRef(0)
   const probedAcpRef = useRef<Set<string>>(new Set())
   const lastAcpProviderRef = useRef('')
-
-  useEffect(() => {
-    const onRailChanged = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ open?: boolean }>).detail
-      if (typeof detail?.open === 'boolean') setHomeRailOpen(detail.open)
-    }
-    window.addEventListener('astmora:home-rail-changed', onRailChanged)
-    return () => window.removeEventListener('astmora:home-rail-changed', onRailChanged)
-  }, [])
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 60_000)
@@ -743,7 +673,6 @@ function HomeLauncher() {
         setPrompt('')
         setAttachments([])
         void queryClient.invalidateQueries({ queryKey: ['groups'] })
-        ensureMessagesRoster()
         await navigate({
           to: '/',
           search: { agent: makeGroupAgentParam(activeGroup.id), window: '' },
@@ -794,7 +723,6 @@ function HomeLauncher() {
       setUseWorktree(false)
       setDraftAcp(null)
 
-      ensureMessagesRoster()
       await navigate({
         to: '/',
         search: {
@@ -856,9 +784,9 @@ function HomeLauncher() {
     (prompt.trim().length > 0 || attachments.length > 0) && !sending && !uploadingFiles
 
   return (
-    <main
+    <section
       ref={launcherRootRef}
-      className="home-launcher-canvas relative flex h-full min-h-0 flex-col overflow-y-auto pb-20 md:pb-6"
+      className="home-launcher-canvas relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-y-auto pb-20 md:pb-6"
     >
       <input
         ref={fileInputRef}
@@ -874,10 +802,21 @@ function HomeLauncher() {
       />
 
       {/* Mobile Header */}
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-4 md:hidden">
-        <div className="flex items-center gap-2">
-          <SidebarTrigger className="size-8 text-muted-foreground hover:text-foreground" />
-          <span className="text-sm font-semibold tracking-tight text-foreground">Astmora</span>
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-3 md:hidden">
+        <div className="flex items-center gap-1.5">
+          {onBackMobile ? (
+            <button
+              type="button"
+              onClick={onBackMobile}
+              aria-label="返回会话列表"
+              className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <ArrowLeft size={17} strokeWidth={1.6} />
+            </button>
+          ) : (
+            <SidebarTrigger className="size-8 text-muted-foreground hover:text-foreground" />
+          )}
+          <span className="text-sm font-semibold tracking-tight text-foreground">指挥台</span>
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -904,32 +843,19 @@ function HomeLauncher() {
         </div>
       </header>
 
-      {/* Desktop Top Utility Row: rail reopen pill (when collapsed) + actionable Gatekeeper / Evolution pills */}
-      {(!homeRailOpen || gatekeeperNeedsAttention > 0 || pendingEvolutionCount > 0) && (
+      {/* Desktop Top Utility Row: sidebar reopen pill (when collapsed) + actionable Gatekeeper / Evolution pills */}
+      {(!rosterOpen || gatekeeperNeedsAttention > 0 || pendingEvolutionCount > 0) && (
         <div className="hidden h-12 shrink-0 items-center justify-between gap-2 px-5 pt-2 md:flex">
           <div className="flex items-center gap-1.5">
-            {!homeRailOpen && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => window.dispatchEvent(new CustomEvent('astmora:open-home-rail'))}
-                  className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border/75 bg-card/80 px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                >
-                  <PanelLeft size={13.5} strokeWidth={1.7} />
-                  <span>展开会话栏</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    ensureMessagesRoster()
-                    void navigate({ to: '/', search: { agent: '', window: '' } })
-                  }}
-                  className="inline-flex h-7.5 items-center gap-1.5 rounded-lg px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                >
-                  <MessageSquare size={13} strokeWidth={1.7} />
-                  <span>消息工作台</span>
-                </button>
-              </>
+            {!rosterOpen && onOpenRoster && (
+              <button
+                type="button"
+                onClick={onOpenRoster}
+                className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border/75 bg-card/80 px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <PanelLeft size={13.5} strokeWidth={1.7} />
+                <span>展开会话栏</span>
+              </button>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -1732,6 +1658,6 @@ function HomeLauncher() {
           }}
         />
       )}
-    </main>
+    </section>
   )
 }

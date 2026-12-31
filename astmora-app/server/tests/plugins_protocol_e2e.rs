@@ -2584,3 +2584,236 @@ async fn managed_runtime_status_and_ensure_endpoints_e2e() {
         json_request(&app, "POST", "/api/plugins/runtimes/ruby/ensure", None).await;
     assert_eq!(bad_code, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn external_skills_http_routes_inspect_install_update_uninstall_and_enforce_trust() {
+    let tmp = tempdir().unwrap();
+    let workspace_root = tmp.path().join("workspace");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Seed a real Workbench App (`ops-demo`) under `_ai/apps/ops-demo/`
+    let app_dir = workspace_root.join("_ai/apps/ops-demo");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(
+        app_dir.join("APP.yaml"),
+        "schema_version: 1\nid: ops-demo\nname: 运维演示台\nversion: 1.0.0\ncategory: ops\ndescription: 端到端测试运维应用\nagent:\n  guide: SKILL.md\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("SKILL.md"),
+        "---\nname: ops-demo\ndescription: \"v1\"\n---\n\n# Ops Demo v1\n",
+    )
+    .unwrap();
+
+    let paths = DataPaths::new(data_dir.clone(), data_dir.join("astmora.db"));
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+    let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
+    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
+    let llm = LlmHub::from_env(Some(LlmStore::from_shared(shared_db.clone()).unwrap())).unwrap();
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+    let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let schedules = ScheduleStore::from_shared(shared_db.clone()).unwrap();
+    let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
+    let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+    let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
+    let capabilities = CapabilityRegistry::discover(&workspace_root);
+
+    let runtime = Runtime::from_llm_hub(
+        &llm,
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        schedules,
+        collab,
+        capabilities,
+        CompactPolicy::default(),
+        &workspace_root,
+    )
+    .with_credentials(credentials)
+    .with_runtime_mode(RuntimeMode::ConsumerApp);
+
+    let app = router_with_extensions(
+        AppState {
+            llm,
+            runtime,
+            workspace_root: workspace_root.clone(),
+            bus,
+            devices,
+            shared_db,
+            config,
+        },
+        BrowserManager::new(data_dir),
+    );
+
+    // 1. Both `/api/plugins/{id}/external-skills` and `/api/apps/workbench/{id}/external-skills` work
+    let (code_p, status_p) =
+        json_request(&app, "GET", "/api/plugins/ops-demo/external-skills", None).await;
+    assert_eq!(code_p, StatusCode::OK, "GET plugins external-skills failed: {status_p}");
+    assert_eq!(status_p["ok"], json!(true));
+    assert_eq!(status_p["plugin_id"], json!("ops-demo"));
+    assert_eq!(status_p["has_skill_doc"], json!(true));
+    let targets = status_p["targets"].as_array().expect("targets array");
+    for expected in ["codex", "claude", "grok", "agy", "pi", "cursor", "opencode", "gemini", "agents"] {
+        assert!(
+            targets.iter().any(|t| t["id"] == expected),
+            "missing expected external tool `{expected}` in {status_p}"
+        );
+    }
+
+    let (code_w, status_w) =
+        json_request(&app, "GET", "/api/apps/workbench/ops-demo/external-skills", None).await;
+    assert_eq!(code_w, StatusCode::OK);
+    assert_eq!(status_w["source_sha256"], status_p["source_sha256"]);
+
+    // 2. Install into isolated custom skills directory, verify file content and idempotent rerun
+    let custom_root = tmp.path().join("custom-agent-skills");
+    let custom_str = custom_root.to_string_lossy().into_owned();
+    let (inst_code, inst_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/ops-demo/external-skills/install",
+        Some(json!({ "custom_dir": custom_str })),
+    )
+    .await;
+    assert_eq!(inst_code, StatusCode::OK, "install failed: {inst_resp}");
+    assert_eq!(inst_resp["results"][0]["action"], json!("installed"));
+    let written = custom_root.join("ops-demo/SKILL.md");
+    assert!(written.is_file());
+    assert!(std::fs::read_to_string(&written).unwrap().contains("Ops Demo v1"));
+
+    let (rerun_code, rerun_resp) = json_request(
+        &app,
+        "POST",
+        "/api/apps/workbench/ops-demo/external-skills/install",
+        Some(json!({ "custom_dir": custom_str })),
+    )
+    .await;
+    assert_eq!(rerun_code, StatusCode::OK);
+    assert_eq!(rerun_resp["results"][0]["action"], json!("unchanged"));
+
+    // 3. Update source SKILL.md -> re-calling install reports `updated` and refreshes file on disk
+    std::fs::write(
+        app_dir.join("SKILL.md"),
+        "---\nname: ops-demo\ndescription: \"v2\"\n---\n\n# Ops Demo v2\n",
+    )
+    .unwrap();
+    let (upd_code, upd_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/ops-demo/external-skills/install",
+        Some(json!({ "custom_dir": custom_str })),
+    )
+    .await;
+    assert_eq!(upd_code, StatusCode::OK);
+    assert_eq!(upd_resp["results"][0]["action"], json!("updated"));
+    assert!(std::fs::read_to_string(&written).unwrap().contains("Ops Demo v2"));
+
+    // 4. Reject unknown targets and path traversal cleanly with 400
+    let (bad_target_code, _) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/ops-demo/external-skills/install",
+        Some(json!({ "targets": ["nonexistent-tool"] })),
+    )
+    .await;
+    assert_eq!(bad_target_code, StatusCode::BAD_REQUEST);
+
+    let (trav_code, _) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/ops-demo/external-skills/install",
+        Some(json!({ "custom_dir": "/tmp/../etc/skills" })),
+    )
+    .await;
+    assert_eq!(trav_code, StatusCode::BAD_REQUEST);
+
+    // 5. Uninstall removes SKILL.md cleanly
+    let (un_code, un_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/ops-demo/external-skills/uninstall",
+        Some(json!({ "custom_dir": custom_str })),
+    )
+    .await;
+    assert_eq!(un_code, StatusCode::OK, "uninstall failed: {un_resp}");
+    assert_eq!(un_resp["results"][0]["action"], json!("uninstalled"));
+    assert!(!written.exists());
+
+    // 6. Direct-content routes (`/api/plugins/external-skills/{inspect,install,uninstall}`)
+    //    allow a local client in Attach mode to sync a remote-only app's SKILL.md even when that
+    //    app is NOT installed on the local daemon.
+    let remote_skill = "---\nname: remote-only-ops\ndescription: \"remote ops\"\n---\n\n# Remote Ops v1\n";
+    let (dir_ins_code, dir_ins_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/external-skills/inspect",
+        Some(json!({
+            "plugin_id": "remote-only-ops",
+            "plugin_name": "远端运维工作台",
+            "version": "1.5.0",
+            "skill_body": remote_skill,
+        })),
+    )
+    .await;
+    assert_eq!(dir_ins_code, StatusCode::OK, "direct inspect failed: {dir_ins_resp}");
+    assert_eq!(dir_ins_resp["plugin_id"], json!("remote-only-ops"));
+    assert_eq!(dir_ins_resp["has_skill_doc"], json!(true));
+
+    let (dir_inst_code, dir_inst_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/external-skills/install",
+        Some(json!({
+            "plugin_id": "remote-only-ops",
+            "plugin_name": "远端运维工作台",
+            "version": "1.5.0",
+            "skill_body": remote_skill,
+            "custom_dir": custom_str,
+        })),
+    )
+    .await;
+    assert_eq!(dir_inst_code, StatusCode::OK, "direct install failed: {dir_inst_resp}");
+    assert_eq!(dir_inst_resp["results"][0]["action"], json!("installed"));
+    let remote_written = custom_root.join("remote-only-ops/SKILL.md");
+    assert!(remote_written.is_file());
+    let written_bytes = std::fs::read(&remote_written).unwrap();
+    // Must be clean UTF-8 without BOM so YAML frontmatter `---` parses everywhere.
+    assert!(!written_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    assert!(String::from_utf8(written_bytes).unwrap().contains("Remote Ops v1"));
+
+    // Invalid plugin_id (path traversal) is rejected cleanly with 400
+    let (bad_id_code, _) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/external-skills/install",
+        Some(json!({
+            "plugin_id": "../escape",
+            "skill_body": remote_skill,
+            "custom_dir": custom_str,
+        })),
+    )
+    .await;
+    assert_eq!(bad_id_code, StatusCode::BAD_REQUEST);
+
+    let (dir_un_code, dir_un_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/external-skills/uninstall",
+        Some(json!({
+            "plugin_id": "remote-only-ops",
+            "custom_dir": custom_str,
+        })),
+    )
+    .await;
+    assert_eq!(dir_un_code, StatusCode::OK, "direct uninstall failed: {dir_un_resp}");
+    assert_eq!(dir_un_resp["results"][0]["action"], json!("uninstalled"));
+    assert!(!remote_written.exists());
+}

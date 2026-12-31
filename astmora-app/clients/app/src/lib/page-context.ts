@@ -6,7 +6,9 @@ import {
   type BrowserPageContext,
   type BrowserTabLease,
 } from './browser-collab.ts'
+import { isAppRoutePath } from './route-search.ts'
 import { resolveSettingsTabTitle } from './settings-tabs.ts'
+import { entryKeyFromAppRouteSearch, parseSidebarEntryKey } from './sidebar-nav.ts'
 
 export type PageRouteKind =
   | 'chat'
@@ -83,15 +85,21 @@ export function resolveRoutePageContext(
   let subtitle: string | undefined
 
   if (path === '/' || path === '') {
-    routeKind = 'chat'
     const agent = cleanString(search.agent)
     const windowId = cleanString(search.window)
     const file = cleanString(search.file)
-    if (agent) details['当前智能体'] = agent
-    if (windowId) details['会话窗口'] = windowId
-    if (file) details['聚焦文件'] = file
-    title = routeDisplayTitle?.trim() || (agent ? `消息工作台 · ${agent}` : '消息工作台')
-    subtitle = file ? `文件：${file}` : agent ? `对话对象：${agent}` : '主对话与协同工作区'
+    if (!agent || agent === '__launcher__') {
+      routeKind = 'home'
+      title = routeDisplayTitle?.trim() || '指挥台'
+      subtitle = '新建对话与多智能体协作入口'
+    } else {
+      routeKind = 'chat'
+      details['当前智能体'] = agent
+      if (windowId && windowId !== 'main') details['会话窗口'] = windowId
+      if (file) details['聚焦文件'] = file
+      title = routeDisplayTitle?.trim() || (agent === '__service_notices__' ? '服务通知' : agent)
+      subtitle = file ? `文件：${file}` : `对话对象：${agent}`
+    }
   } else if (path.startsWith('/home')) {
     const agent = cleanString(search.agent)
     const windowId = cleanString(search.window)
@@ -116,13 +124,13 @@ export function resolveRoutePageContext(
     routeKind = 'other'
     title = routeDisplayTitle?.trim() || '远程控制'
     subtitle = '邀请码直连控机与设备协作'
-  } else if (path.startsWith('/ext')) {
+  } else if (isAppRoutePath(path)) {
     routeKind = 'embedded-app'
-    const entryId = cleanString(search.id)
-    if (entryId) details['工作台应用'] = entryId
-    const fallbackName = entryId.includes(':') ? entryId.slice(entryId.indexOf(':') + 1) : entryId
-    title = routeDisplayTitle?.trim() || fallbackName || '工作台应用'
-    subtitle = '工作台内嵌应用'
+    const appId = cleanString(search.id)
+    const appType = cleanString(search.type)
+    if (appId) details[appType === 'web' ? '固定网页' : '工作台应用'] = appId
+    title = routeDisplayTitle?.trim() || appId || '工作台应用'
+    subtitle = appType === 'web' ? '固定网页应用' : '工作台内嵌应用'
   } else if (path.startsWith('/apps')) {
     routeKind = 'apps'
     title = routeDisplayTitle?.trim() || '应用中心'
@@ -417,18 +425,18 @@ export type AgentBindingLike = {
 
 export type ResolvedPageAgentBinding = {
   agentId: string
-  boundBy?: 'plugin' | 'project' | 'route-agent' | 'preferred' | 'hub'
+  boundBy?: 'app' | 'project' | 'route-agent' | 'preferred' | 'hub'
   reason?: string
 }
 
 /**
  * Resolve a stable page-binding key so manual agent switches can be remembered per page context
- * (e.g. `plugin:comfyui-workflow` vs `project:astmora` vs `/library`).
+ * (e.g. `app:comfyui-workflow` vs `project:astmora` vs `/library`).
  */
 export function pageBindingKey(ctx: PageContextSnapshot): string {
   if (ctx.routeKind === 'embedded-app') {
-    const id = cleanString(ctx.search.id)
-    if (id) return `ext:${id}`
+    const entryKey = entryKeyFromAppRouteSearch(ctx.search)
+    if (entryKey) return entryKey
   }
   if (ctx.routeKind === 'projects') {
     const project = cleanString(ctx.search.project)
@@ -445,7 +453,7 @@ export function pageBindingKey(ctx: PageContextSnapshot): string {
 
 /**
  * Automatically bind a page to its specialist owner Agent when available:
- * - `/ext?id=plugin:<pluginId>` -> non-hub agent whose `plugins` includes `<pluginId>` (e.g. `comfyui-lead`)
+ * - `/app?id=<appId>` -> non-hub agent whose `plugins` includes `<appId>` (e.g. `comfyui-lead`)
  * - `/projects?project=<slug>` -> owner agent whose `ownedProjects` includes `<slug>`
  * - `/` with `?agent=<id>` -> that active chat agent
  * - Fallback: preferred agent -> hub agent -> first agent
@@ -460,29 +468,29 @@ export function resolveDefaultAgentForPage(
   const isHubAgent = (a: AgentBindingLike) =>
     Boolean(a.is_hub) || a.id === 'intelligence-hub' || a.id === 'hub'
 
-  // 1. Embedded navigation plugin page: match dedicated owner agent by plugin id
+  // 1. Embedded workbench app page: match dedicated owner agent by app id
   if (ctx.routeKind === 'embedded-app') {
-    const rawId = cleanString(ctx.search.id)
-    const pluginId = rawId.startsWith('plugin:') ? rawId.slice('plugin:'.length).trim() : ''
-    if (pluginId) {
+    const parsed = parseSidebarEntryKey(entryKeyFromAppRouteSearch(ctx.search))
+    const appId = parsed?.source === 'app' ? parsed.sourceId : ''
+    if (appId) {
       const specialist = agents.find(
-        (a) => !isHubAgent(a) && Array.isArray(a.plugins) && a.plugins.includes(pluginId),
+        (a) => !isHubAgent(a) && Array.isArray(a.plugins) && a.plugins.includes(appId),
       )
       if (specialist) {
         return {
           agentId: specialist.id,
-          boundBy: 'plugin',
+          boundBy: 'app',
           reason: `已默认绑定 ${specialist.name || specialist.id}`,
         }
       }
-      const anyPluginMatch = agents.find(
-        (a) => Array.isArray(a.plugins) && a.plugins.includes(pluginId),
+      const anyAppMatch = agents.find(
+        (a) => Array.isArray(a.plugins) && a.plugins.includes(appId),
       )
-      if (anyPluginMatch) {
+      if (anyAppMatch) {
         return {
-          agentId: anyPluginMatch.id,
-          boundBy: 'plugin',
-          reason: `已默认绑定 ${anyPluginMatch.name || anyPluginMatch.id}`,
+          agentId: anyAppMatch.id,
+          boundBy: 'app',
+          reason: `已默认绑定 ${anyAppMatch.name || anyAppMatch.id}`,
         }
       }
     }

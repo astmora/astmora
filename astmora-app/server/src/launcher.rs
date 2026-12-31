@@ -501,6 +501,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let scheduler_config = SchedulerConfig::from_env();
     let scheduler_enabled =
         !is_non_prod || std::env::var("ASTMORA_DEV_SCHEDULER").ok().as_deref() == Some("1");
+    runtime.set_scheduler_disabled_by_host(!scheduler_enabled);
     let scheduler = if scheduler_enabled {
         Some(runtime.spawn_scheduler(scheduler_config))
     } else {

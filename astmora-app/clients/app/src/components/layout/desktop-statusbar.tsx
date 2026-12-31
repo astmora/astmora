@@ -62,10 +62,13 @@ import {
   useGlobalUiDockState,
 } from '@/lib/global-ui-dock'
 import { useActivePageContext } from '@/lib/page-context'
+import { isAppRoutePath } from '@/lib/route-search'
 import {
   buildSidebarNavItems,
+  entryKeyFromAppRouteSearch,
+  toAppRouteSearch,
   useSidebarEmbedPoolState,
-  type SidebarPluginNavItem,
+  type SidebarAppNavItem,
 } from '@/lib/sidebar-nav'
 import {
   DESKTOP_STATUSBAR_HEIGHT_PX,
@@ -672,13 +675,13 @@ export function DesktopStatusBar() {
     [embedPool.instances],
   )
 
-  const handleOpenQuickNavItem = (item: SidebarPluginNavItem) => {
+  const handleOpenQuickNavItem = (item: SidebarAppNavItem) => {
     setUiLauncherOpen(false)
     if (item.openMode === 'external') {
       void openExternalUrl(item.lanUrl || item.url).catch(() => {})
       return
     }
-    void navigate({ to: '/ext', search: { id: item.entryKey } })
+    void navigate({ to: '/app', search: toAppRouteSearch(item.source, item.sourceId) })
   }
 
   const urgentRightSlots = useMemo(
@@ -1007,10 +1010,13 @@ export function DesktopStatusBar() {
                               setRunsOpen(false)
                               if (run.agentId) {
                                 void navigate({
-                                  to: '/home',
+                                  to: '/',
                                   search: {
                                     agent: run.agentId,
-                                    window: run.sessionId || 'main',
+                                    window:
+                                      run.sessionId && run.sessionId !== 'main'
+                                        ? run.sessionId
+                                        : '',
                                   },
                                 })
                               }
@@ -1237,8 +1243,8 @@ export function DesktopStatusBar() {
                   <div className="max-h-56 space-y-1 overflow-y-auto">
                     {quickNavItems.map((item) => {
                       const isActive =
-                        pageCtx.pathname.startsWith('/ext') &&
-                        pageCtx.search.id === item.entryKey
+                        isAppRoutePath(pageCtx.pathname) &&
+                        entryKeyFromAppRouteSearch(pageCtx.search) === item.entryKey
                       const isRunning = runningEmbedKeys.has(item.entryKey)
                       return (
                         <button
@@ -1310,7 +1316,7 @@ export function DesktopStatusBar() {
                 </p>
                 <div className="grid grid-cols-3 gap-1.5">
                   {[
-                    { label: '对话协作', to: '/home' as const, icon: MessageSquare, active: pageCtx.pathname.startsWith('/home') || pageCtx.routeKind === 'chat' },
+                    { label: '对话协作', to: '/' as const, icon: MessageSquare, active: pageCtx.pathname === '/' || pageCtx.routeKind === 'home' || pageCtx.routeKind === 'chat' },
                     { label: '远程控制', to: '/remote-control' as const, icon: MonitorPlay, active: pageCtx.pathname.startsWith('/remote-control') },
                     { label: '资料库', to: '/library' as const, icon: BookOpen, active: pageCtx.routeKind === 'library' },
                     { label: '文件', to: '/files' as const, icon: Folder, active: pageCtx.routeKind === 'files' },
@@ -1324,7 +1330,11 @@ export function DesktopStatusBar() {
                         type="button"
                         onClick={() => {
                           setUiLauncherOpen(false)
-                          void navigate({ to: entry.to })
+                          if (entry.to === '/') {
+                            void navigate({ to: '/', search: { agent: '', window: '' } })
+                          } else {
+                            void navigate({ to: entry.to })
+                          }
                         }}
                         className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] transition-colors ${
                           entry.active

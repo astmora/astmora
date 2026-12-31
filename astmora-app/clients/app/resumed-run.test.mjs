@@ -181,6 +181,43 @@ test('the final answer stays until the journal carries the named closing entry',
   assert.equal(isResumedAnswerLanded(null, lines, false, 0), false)
 })
 
+test('isResumedAnswerLanded reconciles Single-Brain P0 mirrored seq mismatch via exact closing prose', () => {
+  const prose = '今日主线就两条：地缘与科技。'
+  const mirroredLines = [
+    { id: '111252', side: 'mine', text: '你总结下吧' },
+    { id: '111253', side: 'theirs', text: prose },
+  ]
+  // Server reported brain-ops assistantEntryId '111251', while tab journal holds mirrored '111253'.
+  assert.equal(
+    isResumedAnswerLanded(
+      { done: true, assistantEntryId: '111251', liveAnswer: prose },
+      mirroredLines,
+      false,
+      0,
+    ),
+    true,
+  )
+  // Does not falsely land while window is still running or when prose differs.
+  assert.equal(
+    isResumedAnswerLanded(
+      { done: true, assistantEntryId: '111251', liveAnswer: prose },
+      mirroredLines,
+      true,
+      0,
+    ),
+    false,
+  )
+  assert.equal(
+    isResumedAnswerLanded(
+      { done: true, assistantEntryId: '111251', liveAnswer: '不同的最终结论' },
+      mirroredLines,
+      false,
+      0,
+    ),
+    false,
+  )
+})
+
 test('foldResumedBatch folds a 4000-frame replay burst cleanly in one pass', () => {
   const burst = [frame(1, { event: 'started', user_entry_id: 'u-burst' })]
   for (let seq = 2; seq <= 3999; seq += 1) {

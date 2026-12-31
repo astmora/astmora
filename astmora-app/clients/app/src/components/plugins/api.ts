@@ -1027,6 +1027,263 @@ export async function withdrawPluginPackageFromHub(id: string, pkgId: string): P
   }
 }
 
+export type ExternalSkillSyncState = 'not_installed' | 'up_to_date' | 'outdated'
+
+export type ExternalSkillTargetView = {
+  id: string
+  name: string
+  short_path: string
+  skills_dir: string
+  skill_file: string
+  detected: boolean
+  installed: boolean
+  state: ExternalSkillSyncState
+  installed_sha256?: string
+  installed_updated_at?: string
+}
+
+export type ExternalSkillStatusResponse = {
+  ok: boolean
+  plugin_id: string
+  plugin_name: string
+  source_version: string
+  source_sha256: string
+  has_skill_doc: boolean
+  detected_count: number
+  installed_count: number
+  outdated_count: number
+  targets: ExternalSkillTargetView[]
+}
+
+export type ExternalSkillOpItem = {
+  target_id: string
+  target_name: string
+  action: 'installed' | 'updated' | 'unchanged' | 'uninstalled' | 'not_found' | string
+  skill_file: string
+}
+
+export type ExternalSkillOpResponse = {
+  ok: boolean
+  plugin_id: string
+  results: ExternalSkillOpItem[]
+  status: ExternalSkillStatusResponse
+}
+
+export type InstallExternalSkillInput = {
+  targets?: string[]
+  all_detected?: boolean
+  update_installed?: boolean
+  custom_dir?: string
+}
+
+export type UninstallExternalSkillInput = {
+  targets?: string[]
+  all_installed?: boolean
+  custom_dir?: string
+}
+
+export type ExternalSkillTargetHost = 'local' | 'remote'
+
+export type ExternalSkillSourcePayload = {
+  plugin_id: string
+  plugin_name?: string
+  description?: string
+  version?: string
+  skill_body?: string
+}
+
+export type ExternalSkillRequestOptions = {
+  targetHost?: ExternalSkillTargetHost
+  source?: ExternalSkillSourcePayload
+}
+
+function shouldUseLocalDirectExternalSkills(options?: ExternalSkillRequestOptions): boolean {
+  return (
+    options?.targetHost === 'local' &&
+    isConnectedToRemoteHost() &&
+    hasLocalDaemonEndpoint()
+  )
+}
+
+function formatExternalSkillHttpError(
+  response: Response,
+  payload: { error?: string; message?: string } | null,
+  fallback: string,
+  useLocalDirect: boolean,
+): string {
+  if (payload?.message) return payload.message
+  if (payload?.error) return payload.error
+  if (response.status === 404) {
+    return useLocalDirect
+      ? '本机 Astmora 后台服务版本过旧（404），尚未支持本机直写外部 Skill，请先升级本机客户端或切换为「远端主机」'
+      : '目标主机上的 Astmora 服务版本过旧（404），尚未支持外部 Skill 分发接口，请先升级该主机的 Astmora 服务'
+  }
+  if (response.status === 403) {
+    return '无权访问目标主机的外部 Skill 分发接口（403），请确认已使用本机或同账号可信终端连接'
+  }
+  return `${fallback}（HTTP ${response.status}）`
+}
+
+export async function fetchPluginExternalSkills(
+  id: string,
+  options?: ExternalSkillRequestOptions,
+): Promise<ExternalSkillStatusResponse> {
+  const useLocalDirect = shouldUseLocalDirectExternalSkills(options)
+  let response: Response
+  try {
+    response = useLocalDirect
+      ? await fetch(localApiUrl('/api/plugins/external-skills/inspect'), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify({
+            plugin_id: options?.source?.plugin_id || id,
+            plugin_name: options?.source?.plugin_name ?? '',
+            description: options?.source?.description ?? '',
+            version: options?.source?.version ?? '',
+            skill_body: options?.source?.skill_body ?? null,
+          }),
+          cache: 'no-store',
+        })
+      : await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/external-skills`), {
+          headers: { accept: 'application/json' },
+          cache: 'no-store',
+        })
+  } catch {
+    throw new Error(
+      useLocalDirect
+        ? '无法连接本机 Astmora 后台服务，请确认本机服务已启动，或切换为「远端主机」'
+        : '无法连接目标主机的 Astmora 服务，请检查网络连接后重试',
+    )
+  }
+  const payload = (await response.json().catch(() => null)) as
+    | (ExternalSkillStatusResponse & { error?: string; message?: string })
+    | null
+  if (!response.ok || !payload?.ok) {
+    throw new Error(
+      formatExternalSkillHttpError(
+        response,
+        payload,
+        '读取外部 AI 工具 Skill 状态失败',
+        useLocalDirect,
+      ),
+    )
+  }
+  return payload
+}
+
+export async function installPluginExternalSkills(
+  id: string,
+  input: InstallExternalSkillInput,
+  options?: ExternalSkillRequestOptions,
+): Promise<ExternalSkillOpResponse> {
+  const useLocalDirect = shouldUseLocalDirectExternalSkills(options)
+  let response: Response
+  try {
+    response = useLocalDirect
+      ? await fetch(localApiUrl('/api/plugins/external-skills/install'), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify({
+            plugin_id: options?.source?.plugin_id || id,
+            plugin_name: options?.source?.plugin_name ?? '',
+            description: options?.source?.description ?? '',
+            version: options?.source?.version ?? '',
+            skill_body: options?.source?.skill_body ?? null,
+            ...input,
+          }),
+        })
+      : await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/external-skills/install`), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify(input),
+        })
+  } catch {
+    throw new Error(
+      useLocalDirect
+        ? '无法连接本机 Astmora 后台服务，请确认本机服务已启动，或切换为「远端主机」'
+        : '无法连接目标主机的 Astmora 服务，请检查网络连接后重试',
+    )
+  }
+  const payload = (await response.json().catch(() => null)) as
+    | (ExternalSkillOpResponse & { error?: string; message?: string })
+    | null
+  if (!response.ok || !payload?.ok) {
+    throw new Error(
+      formatExternalSkillHttpError(
+        response,
+        payload,
+        '安装或更新外部 AI 工具 Skill 失败',
+        useLocalDirect,
+      ),
+    )
+  }
+  return payload
+}
+
+export async function uninstallPluginExternalSkills(
+  id: string,
+  input: UninstallExternalSkillInput,
+  options?: ExternalSkillRequestOptions,
+): Promise<ExternalSkillOpResponse> {
+  const useLocalDirect = shouldUseLocalDirectExternalSkills(options)
+  let response: Response
+  try {
+    response = useLocalDirect
+      ? await fetch(localApiUrl('/api/plugins/external-skills/uninstall'), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify({
+            plugin_id: options?.source?.plugin_id || id,
+            plugin_name: options?.source?.plugin_name ?? '',
+            description: options?.source?.description ?? '',
+            version: options?.source?.version ?? '',
+            skill_body: options?.source?.skill_body ?? null,
+            ...input,
+          }),
+        })
+      : await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/external-skills/uninstall`), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify(input),
+        })
+  } catch {
+    throw new Error(
+      useLocalDirect
+        ? '无法连接本机 Astmora 后台服务，请确认本机服务已启动，或切换为「远端主机」'
+        : '无法连接目标主机的 Astmora 服务，请检查网络连接后重试',
+    )
+  }
+  const payload = (await response.json().catch(() => null)) as
+    | (ExternalSkillOpResponse & { error?: string; message?: string })
+    | null
+  if (!response.ok || !payload?.ok) {
+    throw new Error(
+      formatExternalSkillHttpError(
+        response,
+        payload,
+        '卸载外部 AI 工具 Skill 失败',
+        useLocalDirect,
+      ),
+    )
+  }
+  return payload
+}
+
 /** 同步按钮与空态指引共用的可见文案（保持完全一致）。 */
 export const MARKET_SYNC_LABEL = '同步市场索引'
 export const MARKET_SYNCING_LABEL = '同步中…'

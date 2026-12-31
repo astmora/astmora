@@ -6,6 +6,7 @@ import {
   applySidebarNavOrder,
   buildSidebarNavItems,
   dropSidebarEmbedInPool,
+  entryKeyFromAppRouteSearch,
   findSidebarNavItemByKey,
   inferPluginIconSpec,
   isSafeHtmlEntryPath,
@@ -16,10 +17,11 @@ import {
   parseSidebarEntryKey,
   SIDEBAR_EMBED_TAB_BASE,
   suggestPluginSlug,
+  toAppRouteSearch,
   toggleHiddenBuiltinInList,
   updateSidebarEmbedInPool,
 } from './src/lib/sidebar-nav.ts'
-import { resolveKeepAliveRouteKey, validateExtSearch } from './src/lib/route-search.ts'
+import { isAppRoutePath, resolveKeepAliveRouteKey, validateAppSearch } from './src/lib/route-search.ts'
 
 test('isSafeHttpUrl accepts http/https and rejects unsafe protocols or whitespace', () => {
   assert.equal(isSafeHttpUrl('https://grafana.example.com/d/1'), true)
@@ -151,18 +153,26 @@ test('buildSidebarNavItems merges enabled sidebar plugins and pinned apps while 
 
   const visible = buildSidebarNavItems(plugins, apps)
   assert.equal(visible.length, 2)
-  assert.equal(visible[0].entryKey, 'plugin:grafana')
+  assert.equal(visible[0].entryKey, 'app:grafana')
+  assert.equal(visible[0].source, 'app')
   assert.equal(visible[0].badge, 2)
   assert.equal(visible[0].lanUrl, 'http://192.168.1.10:3000')
-  assert.equal(visible[1].entryKey, 'app:app_gh')
+  assert.equal(visible[1].entryKey, 'web:app_gh')
+  assert.equal(visible[1].source, 'web')
 
-  // Hidden-from-sidebar plugin can still be opened directly by key
-  const hiddenDirect = findSidebarNavItemByKey('plugin:hidden-nav', plugins, apps)
+  // Hidden-from-sidebar workbench app can still be opened directly by key
+  const hiddenDirect = findSidebarNavItemByKey('app:hidden-nav', plugins, apps)
   assert.ok(hiddenDirect)
   assert.equal(hiddenDirect.url, 'https://hidden.example.com')
 
-  // Disabled plugin is not returned
-  assert.equal(findSidebarNavItemByKey('plugin:disabled-nav', plugins, apps), null)
+  // Unpinned web app can still be opened directly by web:<id>
+  const unpinnedWeb = findSidebarNavItemByKey('web:app_unpinned', plugins, apps)
+  assert.ok(unpinnedWeb)
+  assert.equal(unpinnedWeb.source, 'web')
+  assert.equal(unpinnedWeb.url, 'https://example.org')
+
+  // Disabled workbench app is not returned
+  assert.equal(findSidebarNavItemByKey('app:disabled-nav', plugins, apps), null)
 })
 
 test('inferPluginIconSpec and suggestPluginSlug handle lucide, images, emoji, and CJK names', () => {
@@ -192,7 +202,7 @@ test('sidebar embed LRU pool allocates Tauri-compatible a900001+ tabIds and evic
 
   const r1 = activateSidebarEmbedInPool(
     state,
-    { entryKey: 'plugin:p1', title: 'P1', url: 'https://p1.example.com', viaLan: false, now: 10 },
+    { entryKey: 'app:p1', title: 'P1', url: 'https://p1.example.com', viaLan: false, now: 10 },
     2,
   )
   state = r1.state
@@ -202,7 +212,7 @@ test('sidebar embed LRU pool allocates Tauri-compatible a900001+ tabIds and evic
 
   const r2 = activateSidebarEmbedInPool(
     state,
-    { entryKey: 'plugin:p2', title: 'P2', url: 'https://p2.example.com', viaLan: false, now: 20 },
+    { entryKey: 'app:p2', title: 'P2', url: 'https://p2.example.com', viaLan: false, now: 20 },
     2,
   )
   state = r2.state
@@ -211,7 +221,7 @@ test('sidebar embed LRU pool allocates Tauri-compatible a900001+ tabIds and evic
   // Re-activating p1 refreshes its LRU timestamp without allocating a new tabId
   const r1Again = activateSidebarEmbedInPool(
     state,
-    { entryKey: 'plugin:p1', title: 'P1', url: 'https://p1.example.com', viaLan: false, now: 30 },
+    { entryKey: 'app:p1', title: 'P1', url: 'https://p1.example.com', viaLan: false, now: 30 },
     2,
   )
   state = r1Again.state
@@ -220,14 +230,14 @@ test('sidebar embed LRU pool allocates Tauri-compatible a900001+ tabIds and evic
   // Adding p3 evicts p2 (oldest at t=20), preserving p1 (t=30)
   const r3 = activateSidebarEmbedInPool(
     state,
-    { entryKey: 'app:a1', title: 'A1', url: 'https://a1.example.com', viaLan: true, now: 40 },
+    { entryKey: 'web:a1', title: 'A1', url: 'https://a1.example.com', viaLan: true, now: 40 },
     2,
   )
   state = r3.state
   assert.deepEqual(r3.evictedTabIds, ['a900002'])
   assert.deepEqual(
     state.instances.map((i) => i.entryKey),
-    ['plugin:p1', 'app:a1'],
+    ['app:p1', 'web:a1'],
   )
 
   state = updateSidebarEmbedInPool(state, 'a900001', {
@@ -242,43 +252,62 @@ test('sidebar embed LRU pool allocates Tauri-compatible a900001+ tabIds and evic
   assert.equal(dropped.state.instances.length, 1)
 })
 
-test('/ext route key and search validation accept plugin:/app: entry keys only', () => {
-  assert.equal(resolveKeepAliveRouteKey('/ext'), '/ext')
-  assert.deepEqual(validateExtSearch({ id: 'plugin:grafana-panel' }), {
-    id: 'plugin:grafana-panel',
+test('/app route key and search validation accept clean app ids and optional type=web without colliding with /apps', () => {
+  assert.equal(isAppRoutePath('/app'), true)
+  assert.equal(isAppRoutePath('/apps'), false)
+  assert.equal(resolveKeepAliveRouteKey('/app'), '/app')
+  assert.equal(resolveKeepAliveRouteKey('/apps'), '/apps')
+  assert.equal(resolveKeepAliveRouteKey('/ext'), null)
+  assert.deepEqual(validateAppSearch({ id: 'astmora-studio' }), {
+    id: 'astmora-studio',
   })
-  assert.deepEqual(validateExtSearch({ id: 'app:app_github' }), { id: 'app:app_github' })
-  assert.deepEqual(validateExtSearch({ id: 'invalid:foo' }), {})
-  assert.deepEqual(parseSidebarEntryKey(makeSidebarEntryKey('plugin', 'demo')), {
-    source: 'plugin',
+  assert.deepEqual(validateAppSearch({ id: 'app_github', type: 'web' }), {
+    id: 'app_github',
+    type: 'web',
+  })
+  assert.deepEqual(validateAppSearch({ id: 'astmora-studio', type: 'invalid' }), {
+    id: 'astmora-studio',
+  })
+  assert.deepEqual(validateAppSearch({ id: 'plugin:astmora-studio' }), {})
+  assert.deepEqual(toAppRouteSearch('app', 'astmora-studio'), { id: 'astmora-studio' })
+  assert.deepEqual(toAppRouteSearch('web', 'app_github'), { id: 'app_github', type: 'web' })
+  assert.equal(entryKeyFromAppRouteSearch({ id: 'astmora-studio' }), 'app:astmora-studio')
+  assert.equal(entryKeyFromAppRouteSearch({ id: 'app_github', type: 'web' }), 'web:app_github')
+  assert.deepEqual(parseSidebarEntryKey(makeSidebarEntryKey('app', 'demo')), {
+    source: 'app',
     sourceId: 'demo',
   })
+  assert.deepEqual(parseSidebarEntryKey(makeSidebarEntryKey('web', 'app_gh')), {
+    source: 'web',
+    sourceId: 'app_gh',
+  })
+  assert.equal(parseSidebarEntryKey('plugin:demo'), null)
 })
 
 test('sidebar ordering and hidden built-in preferences normalize, reorder, and toggle safely', () => {
   const items = [
-    { entryKey: 'plugin:a', title: 'A' },
-    { entryKey: 'plugin:b', title: 'B' },
-    { entryKey: 'app:c', title: 'C' },
+    { entryKey: 'app:a', title: 'A' },
+    { entryKey: 'app:b', title: 'B' },
+    { entryKey: 'web:c', title: 'C' },
   ]
-  const ordered = applySidebarNavOrder(items, ['app:c', 'plugin:a'])
+  const ordered = applySidebarNavOrder(items, ['web:c', 'app:a'])
   assert.deepEqual(
     ordered.map((i) => i.entryKey),
-    ['app:c', 'plugin:a', 'plugin:b'],
+    ['web:c', 'app:a', 'app:b'],
   )
 
-  const movedUp = moveSidebarNavEntry(items, ['app:c', 'plugin:a'], 'plugin:b', -1)
-  assert.deepEqual(movedUp, ['app:c', 'plugin:b', 'plugin:a'])
+  const movedUp = moveSidebarNavEntry(items, ['web:c', 'app:a'], 'app:b', -1)
+  assert.deepEqual(movedUp, ['web:c', 'app:b', 'app:a'])
 
-  const movedBounds = moveSidebarNavEntry(items, movedUp, 'app:c', -1)
-  assert.deepEqual(movedBounds, ['app:c', 'plugin:b', 'plugin:a'])
+  const movedBounds = moveSidebarNavEntry(items, movedUp, 'web:c', -1)
+  assert.deepEqual(movedBounds, ['web:c', 'app:b', 'app:a'])
 
   const normalized = normalizeSidebarNavPrefs({
-    order: ['plugin:b', 'plugin:b', ''],
+    order: ['app:b', 'app:b', ''],
     hiddenBuiltins: ['files', 'home', 'settings', 'files', 'library'],
   })
   assert.deepEqual(normalized, {
-    order: ['plugin:b'],
+    order: ['app:b'],
     hiddenBuiltins: ['files', 'library'],
   })
 
@@ -344,7 +373,7 @@ test('isSafeHtmlEntryPath and buildSidebarNavItems support bundled HTML UI plugi
   ])
 
   assert.equal(visible.length, 1)
-  assert.equal(visible[0].entryKey, 'plugin:project-board')
+  assert.equal(visible[0].entryKey, 'app:project-board')
   assert.equal(visible[0].uiKind, 'html')
   assert.equal(visible[0].openMode, 'embed')
   assert.deepEqual(visible[0].bridgeScopes, ['storage', 'queues:read'])

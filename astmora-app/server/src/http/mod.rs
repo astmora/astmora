@@ -1441,6 +1441,30 @@ fn plugin_and_sync_routes() -> Router<AppState> {
             "/api/plugins/{id}/runtime-location",
             get(plugins::get_plugin_runtime_location).put(plugins::put_plugin_runtime_location),
         )
+        .route(
+            "/api/plugins/external-skills/inspect",
+            post(plugins::inspect_direct_external_skills),
+        )
+        .route(
+            "/api/plugins/external-skills/install",
+            post(plugins::install_direct_external_skills),
+        )
+        .route(
+            "/api/plugins/external-skills/uninstall",
+            post(plugins::uninstall_direct_external_skills),
+        )
+        .route(
+            "/api/plugins/{id}/external-skills",
+            get(plugins::get_plugin_external_skills),
+        )
+        .route(
+            "/api/plugins/{id}/external-skills/install",
+            post(plugins::install_plugin_external_skills),
+        )
+        .route(
+            "/api/plugins/{id}/external-skills/uninstall",
+            post(plugins::uninstall_plugin_external_skills),
+        )
         .route("/api/plugins/publish", get(plugins::get_app_gateway_status))
         .route("/api/plugins/hub-market", get(plugins::list_hub_market_apps))
         .route(
@@ -4058,6 +4082,8 @@ pub(crate) fn classify_hub_front_desk_route(message: &str, has_images: bool) -> 
 
 /// Mirror a completed `(User, Assistant)` exchange executed on an agent's Single True Brain
 /// (`brain-ops` or a concurrent `bg-live-*` auto-fork) back into the caller's tab (`main`/`chat-*`).
+/// Returns the persisted `(user_seq, assistant_seq)` in the mirrored tab session so SSE `Done`
+/// events can report the tab's real `assistant_seq`.
 pub(crate) async fn mirror_single_brain_exchange_to_tab(
     runtime: &Runtime,
     agent_id: &str,
@@ -4065,13 +4091,13 @@ pub(crate) async fn mirror_single_brain_exchange_to_tab(
     user_message: &str,
     assistant_reply: &str,
     started_at: chrono::DateTime<chrono::Utc>,
-) {
+) -> (Option<i64>, Option<i64>) {
     let tab_sid = caller_session_id.trim();
     if tab_sid.is_empty() || tab_sid == crate::domain::BRAIN_OPS_SESSION_ID {
-        return;
+        return (None, None);
     }
-    let _ = runtime
-        .append_exchange_serialized(
+    runtime
+        .append_exchange_serialized_with_seqs(
             agent_id,
             tab_sid,
             user_message,
@@ -4079,7 +4105,8 @@ pub(crate) async fn mirror_single_brain_exchange_to_tab(
             "single_brain_p0_mirror",
             started_at,
         )
-        .await;
+        .await
+        .unwrap_or((None, None))
 }
 
 /// Background Auto Squash Merge: folds a completed concurrent `bg-live-*` branch exchange back
@@ -4281,16 +4308,27 @@ async fn agent_chat_sse(
             let turn_res = runtime.run_turn(req, Some(brain_tx)).await;
             let held_done = forward_handle.await.ok().flatten();
             if let Ok(outcome) = turn_res {
-                mirror_single_brain_exchange_to_tab(
-                    &runtime,
-                    &target_agent_id,
-                    &caller_sid,
-                    &user_msg,
-                    &outcome.content,
-                    started_at,
-                )
-                .await;
-                if let Some(done_ev) = held_done {
+                let (_mirrored_user_seq, mirrored_assistant_seq) =
+                    mirror_single_brain_exchange_to_tab(
+                        &runtime,
+                        &target_agent_id,
+                        &caller_sid,
+                        &user_msg,
+                        &outcome.content,
+                        started_at,
+                    )
+                    .await;
+                if let Some(mut done_ev) = held_done {
+                    if let (
+                        RuntimeEvent::Done {
+                            ref mut assistant_seq,
+                            ..
+                        },
+                        Some(tab_seq),
+                    ) = (&mut done_ev, mirrored_assistant_seq)
+                    {
+                        *assistant_seq = Some(tab_seq);
+                    }
                     let _ = tx.send(done_ev);
                 }
                 if is_auto_fork {
@@ -7549,6 +7587,11 @@ mod tests {
         assert_eq!(tab_a.entries.len(), 2);
         assert!(tab_a.entries[0].content.contains("SECRET-OMEGA-99"));
         assert!(tab_a.entries[1].content.contains("window=brain-ops"));
+        assert!(
+            body1.contains(&format!("\"assistant_seq\":{}", tab_a.entries[1].seq)),
+            "SSE Done must carry mirrored tab A assistant_seq ({}), got: {body1}",
+            tab_a.entries[1].seq
+        );
 
         let tab_b = runtime
             .sessions()
@@ -7557,6 +7600,11 @@ mod tests {
             .unwrap();
         assert_eq!(tab_b.entries.len(), 2);
         assert!(tab_b.entries[1].content.contains("saw_secret=true"));
+        assert!(
+            body2.contains(&format!("\"assistant_seq\":{}", tab_b.entries[1].seq)),
+            "SSE Done must carry mirrored tab B assistant_seq ({}), got: {body2}",
+            tab_b.entries[1].seq
+        );
     }
 
     #[tokio::test]

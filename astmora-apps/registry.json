@@ -3,8 +3,8 @@
   "store_name": "Astmora 官方应用商店",
   "repo_name": "astmora-apps",
   "repo_url": "https://github.com/astmora/astmora-apps",
-  "generated_at": "2026-12-30T04:10:43Z",
-  "git_commit": "bf83b26dd527a047326b5f09df9bba1a282a745e",
+  "generated_at": "2026-12-30T17:04:46Z",
+  "git_commit": "d8b0adbd5bfc888e58dd6bfe9a6ec93cca3bb734",
   "apps": {
     "astmora-pm": {
       "name": "Astmora 项目管理",
@@ -39,7 +39,7 @@
     },
     "astmora-studio": {
       "name": "项目管理 Studio",
-      "latest": "2.2.1",
+      "latest": "5.0.0",
       "app_type": "service",
       "category": "product",
       "tags": [
@@ -55,7 +55,7 @@
         "qa",
         "apifox"
       ],
-      "description": "全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成项目总览、需求收件箱、结构化 PRD 审批、交互活原型画布 Canvas、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽图、API 集合与 Mock 网关、4 层 QA 与自动化测试以及 41 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
+      "description": "全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成项目总览、需求收件箱、结构化 PRD 审批/立项目标/Mermaid 流程图与需求追溯矩阵 RTM、高保真 4 态交互原型画布（一键 PRD 转原型 / 可视化积木拼装 / 实时 Design Token 换肤 / 可点击热点跳转与沉浸演示）、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽与复盘、API 调试与 Mock 网关、4 层 QA 发布门禁、Git/CI/运维闭环以及 50 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
       "license": "Apache-2.0",
       "has_native_ui": false,
       "has_agent_bridge": true,
@@ -79,10 +79,39 @@
           "path": "apps/astmora-studio",
           "tree_sha256": "sha256:de866e40231d0f01e59e2cf875ddc7a549eb22478da7c1f7aa4838c44d32af93",
           "min_core_version": "0.1.0"
+        },
+        "2.3.0": {
+          "git_tag": "apps/astmora-studio/v2.3.0",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:5bc5e8d483950e0ef230665e1c503f33e57927d4593e830f69f9d8deed90e18a",
+          "min_core_version": "0.1.0"
+        },
+        "2.4.0": {
+          "git_tag": "apps/astmora-studio/v2.4.0",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:c7b1ded0cf20d762f7c4790039b91596295ca0186861763fe57ca6bb813cb06d",
+          "min_core_version": "0.1.0"
+        },
+        "3.0.0": {
+          "git_tag": "apps/astmora-studio/v3.0.0",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:d4595a046480f31bae7ca1e190c082c34bfe1263256e368cfc8dae7f1979c543",
+          "min_core_version": "0.1.0"
+        },
+        "4.0.0": {
+          "git_tag": "apps/astmora-studio/v4.0.0",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:15e6b17561258cb3808ef14a99b55265b318c89357a03036ce40301741109206",
+          "min_core_version": "0.1.0"
+        },
+        "5.0.0": {
+          "git_tag": "apps/astmora-studio/v5.0.0",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:7e40fd762359f68be5c26beb998e6525ad0443183de702a1b403b0112e8a83b8",
+          "min_core_version": "0.1.0"
         }
       },
       "icon": "folder-kanban",
-      "icon_file": "ui/icon.svg",
       "accent_color": "#20744a"
     },
     "hello-workbench": {

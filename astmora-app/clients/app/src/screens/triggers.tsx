@@ -858,6 +858,26 @@ export function TriggersScreen() {
             </div>
           </div>
 
+          {summary?.agent_scheduler_active === false && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <AlertCircle size={15} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="min-w-0 leading-relaxed">
+                <span className="font-medium">
+                  Agent 定时调度器当前未启动（env={summary.runtime_env || 'dev'}）：
+                </span>
+                下方「Agent 定时提醒」以及自动压缩/记忆蒸馏等 Runtime 巡检不会自动触发（触发器中心的定时触发不受影响）。如需开启，请为服务端设置{' '}
+                <code className="rounded bg-amber-500/15 px-1 py-0.5 font-mono text-[11px]">
+                  ASTMORA_DEV_SCHEDULER=1
+                </code>{' '}
+                或切换为{' '}
+                <code className="rounded bg-amber-500/15 px-1 py-0.5 font-mono text-[11px]">
+                  ASTMORA_ENV=prod
+                </code>{' '}
+                后重启。
+              </div>
+            </div>
+          )}
+
           {tab === 'list' ? (
             <>
               {/* Filter bar */}
@@ -1166,48 +1186,69 @@ export function TriggersScreen() {
                     Agent 定时提醒 ({filteredAgentSchedules.length})
                   </h2>
                   <div className="flex flex-col gap-2">
-                    {filteredAgentSchedules.map((s) => (
-                      <div
-                        key={s.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/70 bg-card/80 px-3.5 py-2.5"
-                      >
-                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                          <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/12 text-amber-600 dark:text-amber-400">
-                            <Bot size={15} />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                              <span className="font-medium text-foreground">
-                                {agentNameMap.get(s.agent_id) ?? s.agent_id}
-                              </span>
-                              <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
-                                {s.cron ? `Cron ${s.cron}` : s.kind === 'once' ? '一次性' : s.kind}
-                              </span>
-                              <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
-                                目标：{s.target}
-                              </span>
-                              <span className="text-[11px] text-muted-foreground">
-                                来源：{s.created_by}
-                              </span>
-                            </div>
-                            <p className="mt-1 truncate text-xs text-foreground/90">{s.content}</p>
-                            <div className="mt-1 flex items-center gap-3 text-[11px] text-muted-foreground">
-                              <span>下次唤醒：{formatTime(s.next_fire_at)}</span>
-                              <span>已触发 {s.fire_count} 次</span>
-                            </div>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => cancelAgentScheduleMutation.mutate(s.id)}
-                          disabled={cancelAgentScheduleMutation.isPending}
-                          className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground hover:border-destructive/40 hover:text-destructive"
+                    {filteredAgentSchedules.map((s) => {
+                      const nextMs = Date.parse(s.next_fire_at)
+                      const isOverdue =
+                        s.status === 'active' &&
+                        Number.isFinite(nextMs) &&
+                        nextMs < Date.now() - 60_000
+                      return (
+                        <div
+                          key={s.id}
+                          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${
+                            isOverdue
+                              ? 'border-destructive/40 bg-destructive/5'
+                              : 'border-border/70 bg-card/80'
+                          }`}
                         >
-                          <Trash2 size={12} />
-                          <span>取消</span>
-                        </button>
-                      </div>
-                    ))}
+                          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                            <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/12 text-amber-600 dark:text-amber-400">
+                              <Bot size={15} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                <span className="font-medium text-foreground">
+                                  {agentNameMap.get(s.agent_id) ?? s.agent_id}
+                                </span>
+                                <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                                  {s.cron ? `Cron ${s.cron}` : s.kind === 'once' ? '一次性' : s.kind}
+                                </span>
+                                <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                                  目标：{s.target}
+                                </span>
+                                <span className="text-[11px] text-muted-foreground">
+                                  来源：{s.created_by}
+                                </span>
+                                {isOverdue && (
+                                  <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[10.5px] font-medium text-destructive">
+                                    已逾期未触发
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 truncate text-xs text-foreground/90">{s.content}</p>
+                              <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+                                <span className={isOverdue ? 'font-medium text-destructive' : ''}>
+                                  下次唤醒：{formatTime(s.next_fire_at)}
+                                </span>
+                                <span>已触发 {s.fire_count} 次</span>
+                                {s.last_error && (
+                                  <span className="text-destructive">最近错误：{s.last_error}</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => cancelAgentScheduleMutation.mutate(s.id)}
+                            disabled={cancelAgentScheduleMutation.isPending}
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground hover:border-destructive/40 hover:text-destructive"
+                          >
+                            <Trash2 size={12} />
+                            <span>取消</span>
+                          </button>
+                        </div>
+                      )
+                    })}
                   </div>
                 </section>
               )}

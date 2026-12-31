@@ -409,7 +409,7 @@ export function foldLiveAnswer(current: string, event: RunEvent): string {
   return current
 }
 
-function normalizeProseForMatch(text: string): string {
+export function normalizeProseForMatch(text: string): string {
   return text.replace(/\r\n/g, '\n').trim()
 }
 
@@ -483,14 +483,36 @@ export type ResumedRun = {
  * reply would hide the final answer for a moment.
  */
 export function isResumedAnswerLanded(
-  resumed: { done: boolean; assistantEntryId: string } | null | undefined,
-  lines: ReadonlyArray<{ id: string; side?: string; hasToolCalls?: boolean }>,
+  resumed: { done: boolean; assistantEntryId: string; liveAnswer?: string } | null | undefined,
+  lines: ReadonlyArray<{ id: string; side?: string; hasToolCalls?: boolean; text?: string }>,
   windowRunning: boolean,
   anchor: number,
 ): boolean {
   if (!resumed || !resumed.done) return false
   if (resumed.assistantEntryId.length > 0) {
-    return lines.some((line) => line.id === resumed.assistantEntryId)
+    if (lines.some((line) => line.id === resumed.assistantEntryId)) {
+      return true
+    }
+    // Single-Brain P0 fallback: when an older server mirrors `brain-ops` -> `main`,
+    // `done.assistant_seq` may carry the `brain-ops` seq while `main` has a newer mirrored seq.
+    // Once the window is idle, if a closing `theirs` journal entry already carries the exact
+    // same final prose after the turn anchor, treat it as landed to avoid a duplicate ghost bubble.
+    const needle = resumed.liveAnswer ? normalizeProseForMatch(resumed.liveAnswer) : ''
+    if (!windowRunning && needle.length > 0) {
+      const slice = anchor >= 0 ? lines.slice(anchor + 1) : lines.slice(-4)
+      if (
+        slice.some(
+          (line) =>
+            line.side === 'theirs' &&
+            !line.hasToolCalls &&
+            typeof line.text === 'string' &&
+            normalizeProseForMatch(line.text) === needle,
+        )
+      ) {
+        return true
+      }
+    }
+    return false
   }
   if (windowRunning || anchor < 0) return false
   return lines.slice(anchor + 1).some((line) => line.side === 'theirs' && !line.hasToolCalls)

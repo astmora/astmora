@@ -85,7 +85,7 @@ function KeepAliveSlotSurface({
           scope="screen"
           label={slot.routeKey}
           resetKeys={[slot.key, slot.search]}
-          onGoHome={() => void navigate({ to: '/home' })}
+          onGoHome={() => void navigate({ to: '/', search: { agent: '', window: '' } })}
         >
           {children}
         </AppErrorBoundary>

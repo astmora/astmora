@@ -24,13 +24,18 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
 use crate::domain::validate_id;
 use crate::mesh::{is_local_or_same_account_mesh_or_trusted_web, MeshManager};
 use crate::plugins::{
-    merge_plugin_data_files, AddMarketSourceRequest, ConfigurePeerSyncRequest,
-    CredentialSyncExchangeRequest, CredentialSyncExchangeResponse, InstallMarketItemRequest,
-    KvSyncExchangeRequest, KvSyncExchangeResponse, PluginDataError, PluginDataFilesSyncRequest,
+    inspect_external_skill_status, inspect_external_skill_status_for_source,
+    install_external_skill, install_external_skill_for_source, merge_plugin_data_files,
+    uninstall_external_skill, uninstall_external_skill_for_source, AddMarketSourceRequest,
+    ConfigurePeerSyncRequest, CredentialSyncExchangeRequest, CredentialSyncExchangeResponse,
+    DirectInspectExternalSkillRequest, DirectInstallExternalSkillRequest,
+    DirectUninstallExternalSkillRequest, ExternalSkillOpResponse, ExternalSkillStatusResponse,
+    InstallExternalSkillRequest, InstallMarketItemRequest, KvSyncExchangeRequest,
+    KvSyncExchangeResponse, PluginDataError, PluginDataFilesSyncRequest,
     PluginDataFilesSyncResponse, PluginDataStore, PluginNetFetchRequest, PluginRegistry,
     PluginRpcRequest, PluginRuntimeLocation, PluginUpsertCredentialRequest,
-    PublishMarketPluginRequest, SyncNativeModuleRequest, UpdatePluginConfigRequest,
-    UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
+    PublishMarketPluginRequest, SyncNativeModuleRequest, UninstallExternalSkillRequest,
+    UpdatePluginConfigRequest, UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 
 use super::{ApiError, AppState};
@@ -2230,6 +2235,190 @@ pub async fn get_plugin_peer_sync_status(
         "ok": true,
         "status": status,
     }))
+}
+
+/// `GET /api/plugins/{id}/external-skills` (and `/api/apps/workbench/{id}/external-skills`)
+/// Inspects installation & update status of this app/plugin's `SKILL.md` across external AI tools
+/// (Codex, Claude Code, Grok, Antigravity/AGY, Pi, Cursor, OpenCode, Gemini CLI, Universal `~/.agents`).
+pub async fn get_plugin_external_skills(
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<ExternalSkillStatusResponse>, ApiError> {
+    if !super::workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端查看外部 AI 工具 Skill 状态",
+        ));
+    }
+    validate_id(&id)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效应用/插件 ID: {e}")))?;
+    let record = registry
+        .get_record(&id, true)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let status = tokio::task::spawn_blocking(move || inspect_external_skill_status(&record))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("任务执行失败: {e}")))?
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(status))
+}
+
+/// `POST /api/plugins/{id}/external-skills/install` (and `/api/apps/workbench/{id}/external-skills/install`)
+/// One-click installs or updates this app/plugin's `SKILL.md` to one or more external AI tools.
+pub async fn install_plugin_external_skills(
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<ExternalSkillOpResponse>, ApiError> {
+    if !super::workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端安装或更新外部 AI 工具 Skill",
+        ));
+    }
+    validate_id(&id)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效应用/插件 ID: {e}")))?;
+    let bytes = axum::body::to_bytes(req.into_body(), 128 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: InstallExternalSkillRequest = if bytes.is_empty() {
+        InstallExternalSkillRequest::default()
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 格式错误: {e}")))?
+    };
+    let record = registry
+        .get_record(&id, true)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let resp = tokio::task::spawn_blocking(move || install_external_skill(&record, &body))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("任务执行失败: {e}")))?
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/plugins/{id}/external-skills/uninstall` (and `/api/apps/workbench/{id}/external-skills/uninstall`)
+/// Removes this app/plugin's `SKILL.md` from one or more external AI tools.
+pub async fn uninstall_plugin_external_skills(
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<ExternalSkillOpResponse>, ApiError> {
+    if !super::workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端卸载外部 AI 工具 Skill",
+        ));
+    }
+    validate_id(&id)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效应用/插件 ID: {e}")))?;
+    let bytes = axum::body::to_bytes(req.into_body(), 128 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: UninstallExternalSkillRequest = if bytes.is_empty() {
+        UninstallExternalSkillRequest::default()
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 格式错误: {e}")))?
+    };
+    let record = registry
+        .get_record(&id, true)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let resp = tokio::task::spawn_blocking(move || uninstall_external_skill(&record, &body))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("任务执行失败: {e}")))?
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/plugins/external-skills/inspect`
+/// Inspects local external AI tool sync status using caller-supplied `SKILL.md` content.
+/// Used by Desktop Attach mode so a Windows/macOS/Linux client connected to a remote host
+/// can install/update a remote app's `SKILL.md` directly into local external AI tools.
+pub async fn inspect_direct_external_skills(
+    req: Request,
+) -> Result<Json<ExternalSkillStatusResponse>, ApiError> {
+    if !super::workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端查看外部 AI 工具 Skill 状态",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: DirectInspectExternalSkillRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 格式错误: {e}")))?;
+    validate_id(&body.plugin_id)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效应用/插件 ID: {e}")))?;
+    let status = tokio::task::spawn_blocking(move || {
+        inspect_external_skill_status_for_source(&body.as_source())
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("任务执行失败: {e}")))?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(status))
+}
+
+/// `POST /api/plugins/external-skills/install`
+/// Installs or updates caller-supplied `SKILL.md` content into local external AI tool directories.
+pub async fn install_direct_external_skills(
+    req: Request,
+) -> Result<Json<ExternalSkillOpResponse>, ApiError> {
+    if !super::workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端安装或更新外部 AI 工具 Skill",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: DirectInstallExternalSkillRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 格式错误: {e}")))?;
+    validate_id(&body.plugin_id)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效应用/插件 ID: {e}")))?;
+    let resp = tokio::task::spawn_blocking(move || {
+        let source = body.as_source();
+        let req = body.to_install_request();
+        install_external_skill_for_source(&source, &req)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("任务执行失败: {e}")))?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/plugins/external-skills/uninstall`
+/// Uninstalls a skill by ID from local external AI tool directories without requiring local plugin install.
+pub async fn uninstall_direct_external_skills(
+    req: Request,
+) -> Result<Json<ExternalSkillOpResponse>, ApiError> {
+    if !super::workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端卸载外部 AI 工具 Skill",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: DirectUninstallExternalSkillRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 格式错误: {e}")))?;
+    validate_id(&body.plugin_id)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效应用/插件 ID: {e}")))?;
+    let resp = tokio::task::spawn_blocking(move || {
+        let source = body.as_source();
+        let req = body.to_uninstall_request();
+        uninstall_external_skill_for_source(&source, &req)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("任务执行失败: {e}")))?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(resp))
 }
 
 #[cfg(test)]

@@ -977,9 +977,83 @@ fn install_desktop_panic_logger(tag: &'static str) {
     }));
 }
 
+#[allow(dead_code)]
+fn windows_path_env_contains_dir(path_env: &str, dir: &str) -> bool {
+    let target = dir.trim().trim_end_matches(['\\', '/']);
+    if target.is_empty() {
+        return true;
+    }
+    path_env.split(';').any(|entry| {
+        let cleaned = entry.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+        cleaned.eq_ignore_ascii_case(target)
+    })
+}
+
+/// On Windows, ensures the installed directory containing `astmora.exe` is present in
+/// `HKCU\Environment\Path` so external AI coding tools (Codex, Claude Code, Grok, AGY, etc.)
+/// can invoke `astmora` without manual PATH configuration. Runs off the GUI thread and
+/// short-circuits immediately when `PATH` already includes the directory.
+fn ensure_windows_cli_in_user_path_async() {
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::spawn(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let Some(exe_dir) = exe.parent() else {
+                return;
+            };
+            if !exe_dir.join("astmora.exe").is_file() {
+                return;
+            }
+            let dir_str = exe_dir.to_string_lossy();
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            if windows_path_env_contains_dir(&current_path, &dir_str) {
+                return;
+            }
+
+            let ps_script = r#"
+$d = ($env:ASTMORA_CLI_DIR).Trim().TrimEnd([char]92)
+if (-not $d) { exit 0 }
+$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+if (-not $k) { exit 0 }
+try {
+    $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $parts = @($raw -split ';' | Where-Object { $_.Trim() -ne '' })
+    if (-not ($parts | Where-Object { $_.Trim().TrimEnd([char]92) -ieq $d })) {
+        $k.SetValue('Path', (($parts + $d) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        $sig = '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+        $u32 = Add-Type -MemberDefinition $sig -Name 'AstmoraEnvBroadcast' -Namespace 'Win32' -PassThru
+        [UIntPtr]$res = [UIntPtr]::Zero
+        [void]$u32::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 3000, [ref]$res)
+    }
+} finally {
+    $k.Close()
+}
+"#;
+            let _ = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ])
+                .env("ASTMORA_CLI_DIR", exe_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        });
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_desktop_panic_logger("desktop");
+    ensure_windows_cli_in_user_path_async();
     let Some(mut single_guard) = single_instance::SingleInstanceGuard::acquire() else {
         return;
     };
@@ -1308,5 +1382,22 @@ mod tests {
         assert!(rank_primary.contains("vah264dec:MAX"));
         assert!(rank_primary.contains("varenderD129h264dec:NONE"));
         assert!(rank_primary.contains("varenderD130h264dec:NONE"));
+    }
+
+    #[test]
+    fn windows_path_env_contains_dir_matches_case_and_trailing_slashes() {
+        let sample = r#"C:\Windows\System32;"C:\Users\Might\AppData\Local\Programs\Astmora\";C:\Tools"#;
+        assert!(windows_path_env_contains_dir(
+            sample,
+            r"c:\users\might\appdata\local\programs\astmora"
+        ));
+        assert!(windows_path_env_contains_dir(
+            sample,
+            r"C:\Users\Might\AppData\Local\Programs\Astmora\"
+        ));
+        assert!(!windows_path_env_contains_dir(
+            sample,
+            r"C:\Users\Might\AppData\Local\Programs\Other"
+        ));
     }
 }

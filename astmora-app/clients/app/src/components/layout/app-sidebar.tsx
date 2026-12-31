@@ -11,7 +11,6 @@ import {
   EyeOff,
   Folder,
   Globe,
-  Home,
   KeyRound,
   LayoutGrid,
   LogOut,
@@ -81,6 +80,7 @@ import {
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import { Sidebar, SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { isAppRoutePath } from '@/lib/route-search'
 import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
 import { splitPluginsByKind } from '@/lib/plugin-kind'
 import {
@@ -88,15 +88,16 @@ import {
   applySidebarNavOrder,
   buildSidebarNavItems,
   dropSidebarEmbedInstance,
+  entryKeyFromAppRouteSearch,
   HIDEABLE_BUILTIN_NAV_META,
-  makeSidebarEntryKey,
   moveSidebarNavItemOrder,
   restoreAllSidebarBuiltins,
+  toAppRouteSearch,
   toggleSidebarBuiltinHidden,
   useSidebarEmbedPoolState,
   useSidebarNavPrefs,
   type HideableBuiltinNavId,
-  type SidebarPluginNavItem,
+  type SidebarAppNavItem,
 } from '@/lib/sidebar-nav'
 import { createWorkspaceTab } from '@/lib/workspace-tabs-store'
 import {
@@ -142,25 +143,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const path = useRouterState({ select: (state) => state.location.pathname })
-  const activeExtId = useRouterState({
+  const activeAppEntryKey = useRouterState({
     select: (state) => {
-      if (!state.location.pathname.startsWith('/ext')) return ''
-      const search = state.location.search as { id?: unknown }
-      return typeof search.id === 'string' ? search.id.trim() : ''
-    },
-  })
-  const homeRouteAgent = useRouterState({
-    select: (state) => {
-      if (!state.location.pathname.startsWith('/home')) return ''
-      const search = state.location.search as { agent?: unknown }
-      return typeof search.agent === 'string' ? search.agent : ''
-    },
-  })
-  const homeRouteWindow = useRouterState({
-    select: (state) => {
-      if (!state.location.pathname.startsWith('/home')) return ''
-      const search = state.location.search as { window?: unknown }
-      return typeof search.window === 'string' ? search.window : ''
+      if (!isAppRoutePath(state.location.pathname)) return ''
+      return entryKeyFromAppRouteSearch(state.location.search as { id?: unknown; type?: unknown })
     },
   })
   const activeAgent = useRouterState({
@@ -215,10 +201,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const [spaceSummary, setSpaceSummary] = useState(() => activeSpaceSummary())
 
   useEffect(() => {
-    if (!isMobile && activeAgent) {
+    if (!isMobile && path === '/') {
       lastDesktopAgent = activeAgent
     }
-  }, [isMobile, activeAgent])
+  }, [isMobile, path, activeAgent])
 
   useEffect(() => {
     const resetAgent = () => {
@@ -268,7 +254,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     retry: false,
   })
   type SidebarContextMenuState =
-    | { kind: 'ext'; item: SidebarPluginNavItem; index: number; x: number; y: number }
+    | { kind: 'app'; item: SidebarAppNavItem; index: number; x: number; y: number }
     | {
         kind: 'builtin'
         label: string
@@ -364,7 +350,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   }
 
   const openInNewWorkspaceTab = (
-    to: '/home' | '/tasks' | '/apps' | '/remote-control' | '/ext' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings',
+    to: '/home' | '/tasks' | '/apps' | '/remote-control' | '/app' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings',
     search?: Record<string, unknown>,
   ) => {
     createWorkspaceTab(to)
@@ -372,20 +358,20 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   }
 
   const openSidebarNavItem = (
-    item: SidebarPluginNavItem,
+    item: SidebarAppNavItem,
     opts: { forceExternal?: boolean; newTab?: boolean } = {},
   ) => {
     if (isMobile) setOpenMobile(false)
-    if (item.source === 'app' && item.appKind === 'local' && item.rawTarget) {
+    if (item.source === 'web' && item.appKind === 'local' && item.rawTarget) {
       void launchLocalDesktopApp(item.rawTarget).catch(() => {})
       return
     }
-    if (item.source === 'app' && item.appKind === 'agent' && item.rawTarget) {
+    if (item.source === 'web' && item.appKind === 'agent' && item.rawTarget) {
       if (opts.newTab) createWorkspaceTab('/')
       void navigate({ to: '/', search: { agent: item.rawTarget.trim(), window: '' } })
       return
     }
-    if (item.source === 'app' && item.appKind === 'route' && item.rawTarget) {
+    if (item.source === 'web' && item.appKind === 'route' && item.rawTarget) {
       const targetPath = item.rawTarget.trim()
       if (targetPath === '/files') {
         if (opts.newTab) createWorkspaceTab('/files')
@@ -409,16 +395,16 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
         if (opts.newTab) createWorkspaceTab('/settings')
         void navigate({ to: '/settings' })
       } else {
-        if (opts.newTab) createWorkspaceTab('/home')
-        void navigate({ to: '/home' })
+        if (opts.newTab) createWorkspaceTab('/')
+        void navigate({ to: '/', search: { agent: '', window: '' } })
       }
       return
     }
     if (item.uiKind === 'html' || item.uiKind === 'native') {
       if (opts.newTab) {
-        createWorkspaceTab('/ext')
+        createWorkspaceTab('/app')
       }
-      void navigate({ to: '/ext', search: { id: item.entryKey } })
+      void navigate({ to: '/app', search: toAppRouteSearch(item.source, item.sourceId) })
       return
     }
     if (opts.forceExternal || item.openMode === 'external') {
@@ -432,9 +418,9 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       return
     }
     if (opts.newTab) {
-      createWorkspaceTab('/ext')
+      createWorkspaceTab('/app')
     }
-    void navigate({ to: '/ext', search: { id: item.entryKey } })
+    void navigate({ to: '/app', search: toAppRouteSearch(item.source, item.sourceId) })
   }
 
   const closeNativeTabById = (tabId: string) => {
@@ -443,7 +429,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     void invoke('desktop_panel_browser', { action: 'close', tabId }).catch(() => {})
   }
 
-  const handleReloadEmbedItem = (item: SidebarPluginNavItem) => {
+  const handleReloadEmbedItem = (item: SidebarAppNavItem) => {
     setContextMenu(null)
     if (item.uiKind === 'native') {
       void queryClient.invalidateQueries({
@@ -463,7 +449,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
         { target: item.url, lan_url: item.lanUrl },
         appsNetworkMode,
       )
-      if (activeExtId === item.entryKey && resolved.url) {
+      if (activeAppEntryKey === item.entryKey && resolved.url) {
         activateSidebarEmbedInstance(
           {
             entryKey: item.entryKey,
@@ -477,9 +463,9 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     }
   }
 
-  const handleEditSidebarNavItem = (item: SidebarPluginNavItem) => {
+  const handleEditSidebarNavItem = (item: SidebarAppNavItem) => {
     setContextMenu(null)
-    if (item.source === 'plugin') {
+    if (item.source === 'app') {
       const rec = (pluginsSummaryQuery.data?.plugins ?? []).find(
         (p) => p.manifest.id === item.sourceId,
       )
@@ -503,10 +489,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     void navigate({ to: '/apps', search: {} })
   }
 
-  const handleHideFromSidebar = async (item: SidebarPluginNavItem) => {
+  const handleHideFromSidebar = async (item: SidebarAppNavItem) => {
     setContextMenu(null)
     try {
-      if (item.source === 'plugin') {
+      if (item.source === 'app') {
         await updateUnifiedPluginConfig(item.sourceId, {
           values: { nav_show_in_sidebar: false },
         })
@@ -523,9 +509,9 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     }
   }
 
-  const handleDisablePluginFromSidebar = async (item: SidebarPluginNavItem) => {
+  const handleDisablePluginFromSidebar = async (item: SidebarAppNavItem) => {
     setContextMenu(null)
-    if (item.source !== 'plugin') return
+    if (item.source !== 'app') return
     try {
       await updateUnifiedPluginConfig(item.sourceId, { enabled: false, values: {} })
       dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
@@ -538,9 +524,9 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     }
   }
 
-  const handleRemovePluginFromSidebar = async (item: SidebarPluginNavItem) => {
+  const handleRemovePluginFromSidebar = async (item: SidebarAppNavItem) => {
     setContextMenu(null)
-    if (item.source !== 'plugin') return
+    if (item.source !== 'app') return
     try {
       await removePlugin(item.sourceId)
       dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
@@ -550,8 +536,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
         queryClient.invalidateQueries({ queryKey: ['app-store'] }),
         queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
       ])
-      if (activeExtId === item.entryKey) {
-        void navigate({ to: '/home' })
+      if (activeAppEntryKey === item.entryKey) {
+        void navigate({ to: '/', search: { agent: '', window: '' } })
       }
     } catch {
       // Ignore transient failure
@@ -572,11 +558,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const groupUnread = computeGroupUnreadSummary(groupsQuery.data)
   const totalMessagesUnread = noticeUnread + groupUnread.loudUnread
 
-  const homeActive = path === '/home' || path.startsWith('/home/')
   const tasksActive = path === '/tasks' || path.startsWith('/tasks/')
   const appsActive = path === '/apps' || path.startsWith('/apps/')
   const remoteControlActive = path === '/remote-control' || path.startsWith('/remote-control/')
-  const messagesActive = path === '/'
+  const messagesActive = path === '/' || path === '' || path === '/home' || path.startsWith('/home/')
   const contactsActive = path.startsWith('/contacts')
   const filesActive = path.startsWith('/files')
   const worldActive = path === '/world' || path.startsWith('/world/')
@@ -636,8 +621,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             plugin.status.nav_entry?.show_in_sidebar
           ) {
             void navigate({
-              to: '/ext',
-              search: { id: makeSidebarEntryKey('plugin', plugin.manifest.id) },
+              to: '/app',
+              search: toAppRouteSearch('app', plugin.manifest.id),
             })
           }
         }}
@@ -695,19 +680,11 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           </button>
 
           <MobileNavRow
-            to="/home"
-            search={{}}
-            active={homeActive}
-            icon={Home}
-            label="首页"
-            onClick={() => setOpenMobile(false)}
-          />
-          <MobileNavRow
             to="/"
             search={{ agent: '', window: '' }}
             active={messagesActive}
             icon={MessageSquare}
-            label="消息"
+            label="指挥台与消息"
             dot={anyRunning ? 'running' : undefined}
             badge={totalMessagesUnread}
             onClick={() => {
@@ -805,7 +782,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             </button>
           </div>
           {sidebarNavItems.map((item) => {
-            const active = activeExtId === item.entryKey
+            const active = activeAppEntryKey === item.entryKey
             return (
               <div key={item.entryKey} className="flex items-center gap-1">
                 <button
@@ -896,8 +873,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     try {
       await closeWindow(agentId, windowId)
       await queryClient.invalidateQueries({ queryKey: ['agents'] })
-      if (homeActive && homeRouteAgent === agentId && normalizedHomeWindow === windowId) {
-        void navigate({ to: '/home', search: {} })
+      if (messagesActive && activeAgent === agentId && normalizedActiveWindow === windowId) {
+        void navigate({ to: '/', search: { agent: '', window: '' } })
       }
     } catch {
       // ignore transient close failure
@@ -910,11 +887,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     !activeWindow || activeWindow === 'main' || activeWindow === `user:${activeAgent}`
       ? ''
       : activeWindow
-  const normalizedHomeWindow =
-    !homeRouteWindow || homeRouteWindow === 'main' || homeRouteWindow === `user:${homeRouteAgent}`
-      ? ''
-      : homeRouteWindow
-  const homeNewSessionActive = homeActive && !homeRouteAgent
+  const homeNewSessionActive = messagesActive && !activeAgent
   const messagesNavHighlighted = messagesActive && (!expanded || rosterOpenState)
 
   return (
@@ -947,8 +920,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
         {expanded && (
           <div className="mb-2 px-0.5 pt-0.5">
             <Link
-              to="/home"
-              search={{}}
+              to="/"
+              search={{ agent: '', window: '' }}
               aria-current={homeNewSessionActive ? 'page' : undefined}
               className={`flex h-9 w-full items-center gap-2 rounded-xl px-2.5 text-[13.5px] transition-all duration-150 ${
                 homeNewSessionActive
@@ -969,37 +942,25 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           {!expanded ? (
             <>
               <RailLink
-                to="/home"
-                search={{}}
-                active={homeActive}
-                expanded={false}
-                icon={Home}
-                shortLabel="指挥台"
-                label="指挥台 · 快速发起任务与新会话"
-                onContextMenu={(e) =>
-                  openBuiltinContextMenu(e, { label: '指挥台', to: '/home' })
-                }
-              />
-              <RailLink
                 to="/"
-                search={{ agent: activeAgent || lastDesktopAgent, window: '' }}
+                search={{ agent: messagesActive ? activeAgent : lastDesktopAgent, window: '' }}
                 active={messagesActive}
                 expanded={false}
                 icon={MessageSquare}
-                shortLabel="消息"
+                shortLabel="指挥台"
                 label={
                   totalMessagesUnread > 0
-                    ? `消息工作台（${totalMessagesUnread} 条未读）`
-                    : '消息工作台 · 智能体、群聊与服务通知'
+                    ? `指挥台与消息（${totalMessagesUnread} 条未读）`
+                    : '指挥台与消息 · 对话、群聊与新发起'
                 }
                 dot={anyRunning ? 'running' : undefined}
                 badge={totalMessagesUnread}
                 onClick={() => ensureMessagesRoster()}
                 onContextMenu={(e) =>
                   openBuiltinContextMenu(e, {
-                    label: '消息工作台',
+                    label: '指挥台与消息',
                     to: '/',
-                    search: { agent: activeAgent || lastDesktopAgent, window: '' },
+                    search: { agent: '', window: '' },
                   })
                 }
               />
@@ -1246,16 +1207,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                 <span>最近</span>
               </div>
               {recentSidebarSessions.map((item) => {
-                const isStandaloneMatch =
-                  homeActive &&
-                  homeRouteAgent === item.agentId &&
-                  normalizedHomeWindow === item.windowId
-                const isMessagesMatch =
+                const isSessionSelected =
                   messagesActive &&
-                  !rosterOpenState &&
                   activeAgent === item.agentId &&
                   normalizedActiveWindow === item.windowId
-                const isSessionSelected = isStandaloneMatch || isMessagesMatch
                 const relTime = item.running
                   ? '进行中'
                   : formatRelativeSessionTime(item.updatedAt)
@@ -1274,10 +1229,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                       aria-current={isSessionSelected ? 'page' : undefined}
                       onClick={() => {
                         void navigate({
-                          to: '/home',
+                          to: '/',
                           search: {
                             agent: item.agentId,
-                            window: item.windowId || 'main',
+                            window: item.windowId || '',
                           },
                         })
                       }}
@@ -1340,9 +1295,9 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               )}
 
             {sidebarNavItems.map((item, idx) => {
-              const active = activeExtId === item.entryKey
+              const active = activeAppEntryKey === item.entryKey
               const tooltipText =
-                item.source === 'plugin'
+                item.source === 'app'
                   ? `${item.title} · 工作台应用（右键可管理）`
                   : `${item.title} · 固定应用（右键可管理）`
               if (expanded) {
@@ -1357,7 +1312,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                       e.preventDefault()
                       e.stopPropagation()
                       setConfirmingRemoveId('')
-                      setContextMenu({ kind: 'ext', item, index: idx, x: e.clientX, y: e.clientY })
+                      setContextMenu({ kind: 'app', item, index: idx, x: e.clientX, y: e.clientY })
                     }}
                     className={`flex h-8.5 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-left text-[13px] transition-all ${
                       active
@@ -1391,7 +1346,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                         e.preventDefault()
                         e.stopPropagation()
                         setConfirmingRemoveId('')
-                        setContextMenu({ kind: 'ext', item, index: idx, x: e.clientX, y: e.clientY })
+                        setContextMenu({ kind: 'app', item, index: idx, x: e.clientX, y: e.clientY })
                       }}
                       className={`relative inline-flex size-[34px] shrink-0 items-center justify-center rounded-[10px] transition-all ${
                         active
@@ -1707,10 +1662,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       )}
 
       {/* Unified Right-Click Context Menus */}
-      {contextMenu?.kind === 'ext' && (() => {
+      {contextMenu?.kind === 'app' && (() => {
         const { item, index } = contextMenu
         const pluginRec =
-          item.source === 'plugin'
+          item.source === 'app'
             ? (pluginsSummaryQuery.data?.plugins ?? []).find((p) => p.manifest.id === item.sourceId)
             : undefined
         const isAliveEmbed = embedPoolState.instances.some((inst) => inst.entryKey === item.entryKey)
@@ -1786,14 +1741,14 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             >
               <Pencil size={13} className="text-muted-foreground" />
               <span>
-                {item.source === 'plugin'
+                {item.source === 'app'
                   ? pluginRec?.manifest.origin === 'custom'
                     ? '编辑应用…'
                     : '应用配置与详情'
                   : '编辑应用…'}
               </span>
             </button>
-            {item.source === 'plugin' && pluginRec?.manifest.origin === 'custom' && (
+            {item.source === 'app' && pluginRec?.manifest.origin === 'custom' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1849,7 +1804,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               <EyeOff size={13} />
               <span>从左侧导航隐藏</span>
             </button>
-            {item.source === 'plugin' && (
+            {item.source === 'app' && (
               <button
                 type="button"
                 onClick={() => void handleDisablePluginFromSidebar(item)}
@@ -2064,7 +2019,7 @@ function SidebarNavItemGlyph({
   item,
   size = 18,
 }: {
-  item: SidebarPluginNavItem
+  item: SidebarAppNavItem
   size?: number
 }) {
   const [imgFailed, setImgFailed] = useState(false)

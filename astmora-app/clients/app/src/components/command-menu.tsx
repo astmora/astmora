@@ -8,7 +8,6 @@ import {
   Cpu,
   FileText,
   Folder,
-  Home,
   Info,
   KeyRound,
   Laptop,
@@ -27,14 +26,20 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
-import { effectiveGroupKind, listAgents, listGroups, SERVICE_NOTICES_ID } from '@/api'
+import {
+  effectiveGroupKind,
+  listAgents,
+  listGroups,
+  makeGroupAgentParam,
+  SERVICE_NOTICES_ID,
+} from '@/api'
 import { APPS_QUERY_KEY, fetchAppsState, openExternalUrl } from '@/components/apps/api'
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { openHubConsole } from '@/components/home/hub-gatekeeper-dialog'
 import { fetchPlugins } from '@/components/plugins/api'
 import { collectPluginCommands, dispatchPluginToast } from '@/lib/plugin-contributions'
 import { executePluginAction } from '@/lib/plugin-runtime-host'
-import { buildSidebarNavItems } from '@/lib/sidebar-nav'
+import { buildSidebarNavItems, toAppRouteSearch } from '@/lib/sidebar-nav'
 import {
   CommandDialog,
   CommandEmpty,
@@ -333,7 +338,7 @@ export function CommandMenu() {
                     value={`群聊 group ${tag} ${g.name || ''} ${g.description || ''} ${g.id}`}
                     onSelect={() => {
                       setOpen(false)
-                      void navigate({ to: '/home', search: { group: g.id } })
+                      void navigate({ to: '/', search: { agent: makeGroupAgentParam(g.id), window: '' } })
                     }}
                   >
                     <GroupAvatar
@@ -444,7 +449,7 @@ export function CommandMenu() {
                     if (nav.openMode === 'external') {
                       void openExternalUrl(nav.url).catch(() => {})
                     } else {
-                      void navigate({ to: '/ext', search: { id: nav.entryKey } })
+                      void navigate({ to: '/app', search: toAppRouteSearch(nav.source, nav.sourceId) })
                     }
                   }}
                 >
@@ -508,25 +513,15 @@ export function CommandMenu() {
             <span className="ms-auto truncate text-xs text-muted-foreground">工作台应用、应用商店、本地软件与网页</span>
           </CommandItem>
           <CommandItem
-            value="首页 个人中枢 仪表盘 home dashboard"
-            onSelect={() => {
-              setOpen(false)
-              void navigate({ to: '/home' })
-            }}
-          >
-            <Home size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>首页 · 个人中枢</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">暗黑微光个人工作台</span>
-          </CommandItem>
-          <CommandItem
-            value="消息 messages chat"
+            value="指挥台 首页 消息 新发起 对话 home messages chat dashboard"
             onSelect={() => {
               setOpen(false)
               void navigate({ to: '/', search: { agent: '', window: '' } })
             }}
           >
             <MessageSquare size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>消息</span>
+            <span>指挥台与消息</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">发起任务、智能体与协作群聊</span>
           </CommandItem>
           <CommandItem
             value="文件管理 files"

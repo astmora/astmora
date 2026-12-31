@@ -135,7 +135,7 @@ import { categoryLabel } from '@/lib/categories'
 import { appProvidesAgentCapabilities } from '@/lib/plugin-kind'
 import { buildWorkbenchAppUpdateMap } from '@/lib/plugin-versions'
 import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
-import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
+import { inferPluginIconSpec, toAppRouteSearch } from '@/lib/sidebar-nav'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
 
 const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
@@ -491,7 +491,7 @@ export function AppsScreen() {
     async (item: AppItem, forceMode?: 'embed' | 'external') => {
       void recordAppLaunch(item.id)
       if (item.kind === 'route') {
-        const path = item.target.trim() || '/home'
+        const path = item.target.trim() || '/'
         if (path === '/files') {
           void navigate({ to: '/files', search: { path: '', client: '' } })
         } else if (path === '/contacts') {
@@ -509,7 +509,7 @@ export function AppsScreen() {
         } else if (path === '/settings') {
           void navigate({ to: '/settings' })
         } else {
-          void navigate({ to: '/home' })
+          void navigate({ to: '/', search: { agent: '', window: '' } })
         }
         return
       }
@@ -617,8 +617,8 @@ export function AppsScreen() {
         return
       }
       void navigate({
-        to: '/ext',
-        search: { id: makeSidebarEntryKey('plugin', rec.manifest.id) },
+        to: '/app',
+        search: toAppRouteSearch('app', rec.manifest.id),
       })
     },
     [navigate, showToast],
@@ -2488,8 +2488,8 @@ export function AppsScreen() {
             plugin.status.nav_entry?.show_in_sidebar
           ) {
             void navigate({
-              to: '/ext',
-              search: { id: makeSidebarEntryKey('plugin', plugin.manifest.id) },
+              to: '/app',
+              search: toAppRouteSearch('app', plugin.manifest.id),
             })
           }
         }}

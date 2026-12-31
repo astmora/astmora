@@ -120,6 +120,7 @@ pub(super) struct RuntimeLifecycle {
     pub started_at: DateTime<Utc>,
     pub draining: Arc<AtomicBool>,
     pub scheduler_active: Arc<AtomicBool>,
+    pub scheduler_disabled_by_host: Arc<AtomicBool>,
     pub recovered_snapshot_id: Arc<Mutex<Option<String>>>,
 }
 
@@ -138,6 +139,7 @@ impl RuntimeLifecycle {
             started_at: Utc::now(),
             draining: Arc::new(AtomicBool::new(false)),
             scheduler_active: Arc::new(AtomicBool::new(!shadow_mode && !standby)),
+            scheduler_disabled_by_host: Arc::new(AtomicBool::new(false)),
             recovered_snapshot_id: Arc::new(Mutex::new(None)),
         }
     }
@@ -149,6 +151,7 @@ impl RuntimeLifecycle {
             started_at: Utc::now(),
             draining: Arc::new(AtomicBool::new(false)),
             scheduler_active: Arc::new(AtomicBool::new(true)),
+            scheduler_disabled_by_host: Arc::new(AtomicBool::new(false)),
             recovered_snapshot_id: Arc::new(Mutex::new(None)),
         }
     }
@@ -175,6 +178,24 @@ impl Runtime {
 
     pub fn is_scheduler_active(&self) -> bool {
         self.lifecycle.scheduler_active.load(Ordering::Acquire)
+    }
+
+    /// Record whether the host launcher intentionally skipped spawning `spawn_scheduler()`
+    /// (e.g. `ASTMORA_ENV=dev` without `ASTMORA_DEV_SCHEDULER=1`). Kept separate from
+    /// `scheduler_active` so standby / blue-green takeover semantics stay untouched.
+    pub fn set_scheduler_disabled_by_host(&self, disabled: bool) {
+        self.lifecycle
+            .scheduler_disabled_by_host
+            .store(disabled, Ordering::Release);
+    }
+
+    /// True when the background Agent schedule loop is genuinely able to fire due schedules.
+    pub fn is_agent_scheduler_running(&self) -> bool {
+        self.is_scheduler_active()
+            && !self
+                .lifecycle
+                .scheduler_disabled_by_host
+                .load(Ordering::Acquire)
     }
 
     pub fn set_draining(&self, draining: bool) -> RuntimeStatus {

@@ -777,10 +777,11 @@ export function TasksScreen() {
 
   const openStepSession = (step: WorkTaskStepRecord, fallbackAgentId: string) => {
     const aid = step.target_agent_id || fallbackAgentId || 'intelligence-hub'
-    const sid = step.bound_session_id || 'main'
+    const rawSid = step.bound_session_id || ''
+    const sid = rawSid && rawSid !== 'main' && rawSid !== `user:${aid}` ? rawSid : ''
     void navigate({
-      to: '/home',
-      search: { agent: aid, window: sid } as never,
+      to: '/',
+      search: { agent: aid, window: sid },
     })
   }
 
@@ -1228,15 +1229,19 @@ export function TasksScreen() {
                   {detail.task.origin_session_id ? (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        const originAgent = detail.task.origin_agent_id || detail.task.owner_agent_id
+                        const rawSid = detail.task.origin_session_id || ''
+                        const originWin =
+                          rawSid && rawSid !== 'main' && rawSid !== `user:${originAgent}` ? rawSid : ''
                         void navigate({
-                          to: '/home',
+                          to: '/',
                           search: {
-                            agent: detail.task.origin_agent_id || detail.task.owner_agent_id,
-                            window: detail.task.origin_session_id,
-                          } as never,
+                            agent: originAgent,
+                            window: originWin,
+                          },
                         })
-                      }
+                      }}
                       className="inline-flex items-center gap-1 text-brand hover:underline dark:text-brand-bright"
                     >
                       <span>来源窗口 ({detail.task.origin_session_id})</span>

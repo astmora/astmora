@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
+
+import { migrateStoredTabLocation } from './src/lib/settings-tabs.ts'
 
 import {
   acpActiveModelSummary,
@@ -150,29 +152,51 @@ test('HomeLauncher shares ModelEngineDialog with Messages without the old 14-mod
   assert.match(dialog, /搜索模型…/)
 })
 
-test('AppSidebar separates Command Center (/home) and Messages (/) and eliminates split navigation', () => {
+test('Command Center and Messages are unified onto / with a single conversation sidebar and /home redirect', () => {
   const sidebar = read('./src/components/layout/app-sidebar.tsx')
   const shell = read('./src/shell.tsx')
-  const rail = read('./src/components/home/conversation-rail.tsx')
+  const messages = read('./src/screens/messages.tsx')
   const home = read('./src/screens/home.tsx')
+  const main = read('./src/main.tsx')
 
-  // Separate top-level icons with non-overlapping active states
-  assert.doesNotMatch(sidebar, /active=\{homeActive \|\| messagesActive\}/)
-  assert.match(sidebar, /to="\/home"[\s\S]*?active=\{homeActive\}[\s\S]*?icon=\{Home\}/)
+  // Duplicate HomeConversationRail is removed
+  assert.equal(existsSync(new URL('./src/components/home/conversation-rail.tsx', import.meta.url)), false)
+  assert.doesNotMatch(shell, /HomeConversationRail/)
+
+  // Single unified top-level conversation entry in AppSidebar (no separate /home icon)
+  assert.doesNotMatch(sidebar, /to="\/home"/)
   assert.match(sidebar, /to="\/"[\s\S]*?active=\{messagesActive\}[\s\S]*?icon=\{MessageSquare\}/)
   assert.doesNotMatch(sidebar, /经典消息工作台/)
 
-  // Shell tracks both /home rail and / roster open state for titlebar parity
-  assert.match(shell, /messagesRosterOpen/)
-  assert.match(shell, /astmora:home-rail-changed/)
-  assert.match(shell, /astmora:open-home-rail/)
-  assert.match(shell, /astmora:close-home-rail/)
-
-  // Home launcher and rail route directly into unified / messages workbench and surface collapsed-rail reopen
-  assert.match(home, /ensureMessagesRoster\(\)/)
+  // Unified Messages screen renders HomeLauncher directly when no conversation is selected
+  assert.match(messages, /<HomeLauncher\b/)
+  assert.match(messages, /指挥台 · 新发起/)
+  assert.match(messages, /中枢主脑/)
+  assert.match(messages, /专家与项目/)
+  assert.match(messages, /服务通知/)
+  assert.match(messages, /buildAgentDirectoryEntries/)
+  assert.match(home, /export function HomeLauncher/)
   assert.match(home, /展开会话栏/)
-  assert.match(rail, /收起会话栏/)
-  assert.match(rail, /消息工作台/)
-  assert.match(rail, /服务通知/)
-  assert.match(rail, /makeGroupAgentParam/)
+  assert.doesNotMatch(home, /消息工作台/)
+
+  // Shell delegates sidebar toggle cleanly to unified / roster
+  assert.match(shell, /messagesRosterOpen/)
+  assert.match(shell, /astmora:toggle-roster/)
+  assert.doesNotMatch(shell, /astmora:open-home-rail/)
+
+  // Legacy /home redirects cleanly into unified / preserving agent/window/group params
+  assert.match(main, /path:\s*'\/home'[\s\S]*?beforeLoad:[\s\S]*?throw redirect\(\{/)
+  assert.deepEqual(migrateStoredTabLocation('/home', {}), { pathname: '/', search: {} })
+  assert.deepEqual(migrateStoredTabLocation('/home', { group: 'grp_1' }), {
+    pathname: '/',
+    search: { agent: 'group:grp_1' },
+  })
+  assert.deepEqual(migrateStoredTabLocation('/home', { agent: 'coder', window: 'w2' }), {
+    pathname: '/',
+    search: { agent: 'coder', window: 'w2' },
+  })
+  assert.deepEqual(migrateStoredTabLocation('/home', { agent: 'coder', window: 'main' }), {
+    pathname: '/',
+    search: { agent: 'coder' },
+  })
 })

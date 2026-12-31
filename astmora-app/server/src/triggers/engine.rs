@@ -63,6 +63,8 @@ pub struct TriggerSummaryStats {
     pub system_builtin_count: usize,
     pub runs_24h: usize,
     pub failed_24h: usize,
+    pub agent_scheduler_active: bool,
+    pub runtime_env: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -229,6 +231,8 @@ impl TriggerEngine {
             system_builtin_count: system_builtins.len(),
             runs_24h,
             failed_24h,
+            agent_scheduler_active: self.inner.runtime.is_agent_scheduler_running(),
+            runtime_env: crate::launcher::resolve_runtime_env(),
         };
 
         Ok(UnifiedTriggersOverview {

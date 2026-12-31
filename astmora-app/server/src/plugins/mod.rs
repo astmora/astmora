@@ -2,6 +2,7 @@ pub mod app_gateway;
 pub mod builtin_wecom;
 pub mod data_store;
 pub mod external;
+pub mod external_skills;
 pub mod market;
 pub mod protocol;
 pub mod registry;
@@ -23,6 +24,15 @@ pub use data_store::{
 pub use external::{
     ExternalPluginManager, StoredExternalPlugin, CONFIG_KEY_EXTERNAL_PLUGINS_JSON,
     EXTERNAL_PLUGINS_PROMPT_HOOK_ID,
+};
+pub use external_skills::{
+    inspect_external_skill_status, inspect_external_skill_status_for_source,
+    install_external_skill, install_external_skill_for_source, uninstall_external_skill,
+    uninstall_external_skill_for_source, DirectInspectExternalSkillRequest,
+    DirectInstallExternalSkillRequest, DirectUninstallExternalSkillRequest, ExternalSkillOpItem,
+    ExternalSkillOpResponse, ExternalSkillSource, ExternalSkillStatusResponse,
+    ExternalSkillSyncState, ExternalSkillTargetView, InstallExternalSkillRequest,
+    UninstallExternalSkillRequest,
 };
 pub use market::{PluginMarketManager, CONFIG_KEY_PLUGIN_MARKET_SOURCES_JSON};
 pub use protocol::{

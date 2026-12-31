@@ -88,6 +88,18 @@ pub fn workbench_apps_router(state: AppState) -> Router {
         .route("/workbench/{id}/methods", get(get_workbench_app_methods))
         .route("/workbench/{id}/cli", post(run_workbench_app_cli))
         .route(
+            "/workbench/{id}/external-skills",
+            get(plugin_http::get_plugin_external_skills),
+        )
+        .route(
+            "/workbench/{id}/external-skills/install",
+            post(plugin_http::install_plugin_external_skills),
+        )
+        .route(
+            "/workbench/{id}/external-skills/uninstall",
+            post(plugin_http::uninstall_plugin_external_skills),
+        )
+        .route(
             "/workbench/{id}/app",
             any(plugin_http::proxy_plugin_app_root)
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),

@@ -11,7 +11,6 @@ import { GlobalGroupVoiceController } from '@/components/group-voice-call-overla
 import { GlobalHubIncomingCallController } from '@/components/hub-incoming-call-overlay'
 import { GlobalHubConsoleController } from '@/components/home/hub-gatekeeper-dialog'
 import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
-import { HomeConversationRail } from '@/components/home/conversation-rail'
 import { AppSidebar, ensureMessagesRoster } from '@/components/layout/app-sidebar'
 import { DesktopStatusBar } from '@/components/layout/desktop-statusbar'
 import { DESKTOP_TITLEBAR_HEIGHT_PX, DesktopTitlebar } from '@/components/layout/desktop-titlebar'
@@ -26,18 +25,6 @@ import { isAttachSyncActive, subscribeSyncEvents, upsertSyncKey } from '@/lib/sy
 import { useWorkspaceTabsState } from '@/lib/workspace-tabs-store'
 import { registerWebBackHandler } from './interaction'
 import { fetchDesktopConnectionState, SPACE_SWITCHED_EVENT } from './server-base'
-
-const CONV_RAIL_OPEN_KEY = 'astmora.home.conv-open'
-
-function readConvRailOpen(): boolean {
-  try {
-    const raw = localStorage.getItem(CONV_RAIL_OPEN_KEY)
-    if (raw === '0' || raw === 'false') return false
-  } catch {
-    // Ignore storage read errors.
-  }
-  return true
-}
 
 function readMessagesRosterOpen(): boolean {
   try {
@@ -64,29 +51,12 @@ export function Shell({ children }: { children: ReactNode }) {
   locationRef.current = location
   const tabsState = useWorkspaceTabsState()
   const activeWorkspaceTab = tabsState.tabs.find((t) => t.id === tabsState.activeId)
-  const [convRailOpen, setConvRailOpen] = useState<boolean>(readConvRailOpen)
   const [messagesRosterOpen, setMessagesRosterOpen] = useState<boolean>(readMessagesRosterOpen)
   const [attachReconnecting, setAttachReconnecting] = useState(false)
   const syncRevRef = useRef(1)
   const syncSupportedRef = useRef(true)
   const statusBarVisible = useStatusBarVisible()
-  const isHomeRoute = location.pathname === '/home' || location.pathname.startsWith('/home/')
   const isMessagesRoute = location.pathname === '/' || location.pathname === ''
-
-  const setConvRailOpenSynced = (next: boolean | ((prev: boolean) => boolean)) => {
-    setConvRailOpen((prev) => {
-      const resolved = typeof next === 'function' ? next(prev) : next
-      try {
-        localStorage.setItem(CONV_RAIL_OPEN_KEY, resolved ? '1' : '0')
-      } catch {
-        // Ignore storage write errors.
-      }
-      window.dispatchEvent(
-        new CustomEvent('astmora:home-rail-changed', { detail: { open: resolved } }),
-      )
-      return resolved
-    })
-  }
 
   useEffect(() => {
     const onEnsure = () => setMessagesRosterOpen(true)
@@ -95,19 +65,13 @@ export function Shell({ children }: { children: ReactNode }) {
       const detail = (ev as CustomEvent<{ open?: boolean }>).detail
       if (typeof detail?.open === 'boolean') setMessagesRosterOpen(detail.open)
     }
-    const onOpenHomeRail = () => setConvRailOpenSynced(true)
-    const onCloseHomeRail = () => setConvRailOpenSynced(false)
     window.addEventListener('astmora:ensure-roster', onEnsure)
     window.addEventListener('astmora:collapse-roster', onCollapse)
     window.addEventListener('astmora:roster-changed', onChanged)
-    window.addEventListener('astmora:open-home-rail', onOpenHomeRail)
-    window.addEventListener('astmora:close-home-rail', onCloseHomeRail)
     return () => {
       window.removeEventListener('astmora:ensure-roster', onEnsure)
       window.removeEventListener('astmora:collapse-roster', onCollapse)
       window.removeEventListener('astmora:roster-changed', onChanged)
-      window.removeEventListener('astmora:open-home-rail', onOpenHomeRail)
-      window.removeEventListener('astmora:close-home-rail', onCloseHomeRail)
     }
   }, [])
 
@@ -116,15 +80,11 @@ export function Shell({ children }: { children: ReactNode }) {
       window.dispatchEvent(new CustomEvent('astmora:toggle-roster'))
       return
     }
-    if (!isHomeRoute) {
-      ensureMessagesRoster()
-      void navigate({ to: '/', search: { agent: '', window: '' } })
-      return
-    }
-    setConvRailOpenSynced((prev) => !prev)
+    ensureMessagesRoster()
+    void navigate({ to: '/', search: { agent: '', window: '' } })
   }
 
-  // Global Ctrl+N / Cmd+N shortcut -> jump to clean New Session launcher
+  // Global Ctrl+N / Cmd+N shortcut -> jump to clean Command Center launcher inside unified /
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'n') {
@@ -133,7 +93,8 @@ export function Shell({ children }: { children: ReactNode }) {
           return
         }
         event.preventDefault()
-        void navigate({ to: '/home', search: {} })
+        ensureMessagesRoster()
+        void navigate({ to: '/', search: { agent: '', window: '' } })
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -289,7 +250,7 @@ export function Shell({ children }: { children: ReactNode }) {
       }}
     >
       <DesktopTitlebar
-        sidebarOpen={isHomeRoute ? convRailOpen : isMessagesRoute ? messagesRosterOpen : false}
+        sidebarOpen={isMessagesRoute ? messagesRosterOpen : false}
         onToggleSidebar={handleToggleConvRail}
       />
       <SidebarProvider
@@ -306,11 +267,8 @@ export function Shell({ children }: { children: ReactNode }) {
         }
       >
         <AppSidebar hideBrandLogo={true} />
-        {isHomeRoute && convRailOpen && <HomeConversationRail />}
         <SidebarInset
-          className={`min-h-0 overflow-hidden bg-background md:mb-0.5 md:me-2.5 md:rounded-[14px] md:border md:border-border/75 md:shadow-[0_1px_2px_rgba(15,23,42,0.03),0_12px_32px_-14px_rgba(15,23,42,0.08)] dark:md:shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_16px_40px_-16px_rgba(0,0,0,0.6)] ${
-            isHomeRoute && convRailOpen ? 'md:ms-0' : 'md:ms-0.5'
-          }`}
+          className="min-h-0 overflow-hidden bg-background md:ms-0.5 md:mb-0.5 md:me-2.5 md:rounded-[14px] md:border md:border-border/75 md:shadow-[0_1px_2px_rgba(15,23,42,0.03),0_12px_32px_-14px_rgba(15,23,42,0.08)] dark:md:shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_16px_40px_-16px_rgba(0,0,0,0.6)]"
         >
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>

@@ -7,7 +7,7 @@ import {
   dispatchPluginToast,
   interpolatePromptTemplate,
 } from '@/lib/plugin-contributions'
-import { makeSidebarEntryKey } from '@/lib/sidebar-nav'
+import { toAppRouteSearch } from '@/lib/sidebar-nav'
 import {
   activeDeviceToken,
   activePluginRuntimeBaseUrl,
@@ -139,8 +139,8 @@ export async function executePluginAction(
         return
       }
       await deps.navigate({
-        to: '/ext',
-        search: { id: makeSidebarEntryKey('plugin', pluginId) },
+        to: '/app',
+        search: toAppRouteSearch('app', pluginId),
       })
       return
     }

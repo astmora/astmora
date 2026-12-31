@@ -64,5 +64,24 @@ export function migrateStoredTabLocation(
       search: { ...search, tab: 'devices' },
     }
   }
+  if (clean === '/home' || clean.startsWith('/home/')) {
+    const group = typeof search.group === 'string' ? search.group.trim() : ''
+    if (group) {
+      return {
+        pathname: '/',
+        search: { agent: `group:${group}` },
+      }
+    }
+    const agent = typeof search.agent === 'string' ? search.agent.trim() : ''
+    const rawWin = typeof search.window === 'string' ? search.window.trim() : ''
+    const win = rawWin && rawWin !== 'main' && rawWin !== `user:${agent}` ? rawWin : ''
+    const nextSearch: Record<string, unknown> = {}
+    if (agent) nextSearch.agent = agent
+    if (win) nextSearch.window = win
+    return {
+      pathname: '/',
+      search: nextSearch,
+    }
+  }
   return { pathname, search }
 }

@@ -452,7 +452,7 @@ export function PluginHtmlSandboxPane({
             return { ok: true }
           }
           if (route === 'home') {
-            void navigate({ to: '/home' })
+            void navigate({ to: '/', search: { agent: '', window: '' } })
             return { ok: true }
           }
           if (route === 'plugins') {

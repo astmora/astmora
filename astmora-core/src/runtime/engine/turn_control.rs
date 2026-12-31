@@ -377,9 +377,35 @@ impl Runtime {
         origin: &str,
         started_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<usize, DomainError> {
+        let (user_seq, assistant_seq) = self
+            .append_exchange_serialized_with_seqs(
+                agent_id,
+                session_id,
+                user_message,
+                assistant_reply,
+                origin,
+                started_at,
+            )
+            .await?;
+        Ok(usize::from(user_seq.is_some()) + usize::from(assistant_seq.is_some()))
+    }
+
+    /// Same as [`Self::append_exchange_serialized`], returning the persisted
+    /// `(user_seq, assistant_seq)` in the target session so callers forwarding
+    /// `RuntimeEvent::Done` across Single-Brain tabs can rewrite `assistant_seq`
+    /// to match the mirrored tab entry (preventing duplicate streaming bubbles).
+    pub async fn append_exchange_serialized_with_seqs(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        user_message: &str,
+        assistant_reply: &str,
+        origin: &str,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(Option<i64>, Option<i64>), DomainError> {
         let sid = session_id.trim();
         if sid.is_empty() || (user_message.trim().is_empty() && assistant_reply.trim().is_empty()) {
-            return Ok(0);
+            return Ok((None, None));
         }
         let turn_lock = self.session_turn_lock(agent_id, sid);
         let _turn_guard = turn_lock.lock().await;
@@ -402,6 +428,8 @@ impl Runtime {
 
         let finished_at = chrono::Utc::now().max(started_at);
         let mut new_entries = Vec::with_capacity(2);
+        let mut user_seq: Option<i64> = None;
+        let mut assistant_seq: Option<i64> = None;
         if !user_message.trim().is_empty() {
             let seq = self.archive.append_with_origin(
                 &crate::domain::NewHistoryEntry {
@@ -419,6 +447,7 @@ impl Runtime {
                 },
                 Some(origin),
             )?;
+            user_seq = Some(seq);
             new_entries.push(crate::domain::SessionEntry {
                 seq,
                 role: crate::llm::MessageRole::User,
@@ -451,6 +480,7 @@ impl Runtime {
                 },
                 Some(origin),
             )?;
+            assistant_seq = Some(seq);
             new_entries.push(crate::domain::SessionEntry {
                 seq,
                 role: crate::llm::MessageRole::Assistant,
@@ -466,7 +496,6 @@ impl Runtime {
                 created_at: finished_at,
             });
         }
-        let appended = new_entries.len();
         if !new_entries.is_empty() {
             self.sessions
                 .append_entries(agent_id, &session.id, new_entries)
@@ -477,7 +506,7 @@ impl Runtime {
         if sid == crate::domain::BRAIN_OPS_SESSION_ID {
             let _ = self.maybe_trigger_host_compact(agent_id, sid, None).await;
         }
-        Ok(appended)
+        Ok((user_seq, assistant_seq))
     }
 
     pub(in crate::runtime) fn cleanup_turn_lock_if_idle(

@@ -26,6 +26,7 @@ import {
   Eye,
   FileDiff,
   FilePenLine,
+  Filter,
   FolderTree,
   GitBranch,
   Globe,
@@ -119,6 +120,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
@@ -179,6 +181,7 @@ import {
   clearServiceNotices,
   closeWindow,
   composeAttachmentMessage,
+  computeGroupUnreadSummary,
   forkWindow,
   getBoardSnapshot,
   getGroupSettings,
@@ -260,6 +263,7 @@ import {
   isThinkingTitle,
   joinReceipt,
   liveThinkingStep,
+  normalizeProseForMatch,
   resolveVisibleLiveAnswer,
   stepFromText,
   thoughtPreview,
@@ -267,7 +271,7 @@ import {
   type ResumedRun,
   type Step,
 } from '../lib/resumed-run'
-import { apiUrl, SPACE_SWITCHED_EVENT } from '../server-base'
+import { apiUrl } from '../server-base'
 import {
   captureShellRegion,
   captureViewport,
@@ -320,8 +324,15 @@ import {
   type StepKind,
 } from '@/lib/process-step'
 import type { WorkspacePathTarget } from '@/lib/inline-code-semantics'
+import {
+  buildAgentDirectoryEntries,
+  formatRelativeSessionTime,
+  type AgentDirectoryEntry,
+  type CleanRecentSession,
+} from '@/lib/recent-sessions'
 import { Face, GroupAvatar, inferAvatarActivity } from '../face'
 import { cleanAgentName, displayName, resolvedDeviceName, sortAgents, subtitle } from '../people'
+import { HomeLauncher } from './home'
 
 const ChatFileLinkContext = createContext<ChatFileLinkHandler | null>(null)
 const ChatActionReplyContext = createContext<((reply: string) => void) | null>(null)
@@ -555,13 +566,12 @@ const PREVIEW_PAGE = 8
 const EMPTY_STEPS: Step[] = []
 const EMPTY_STRINGS: readonly string[] = []
 const EMPTY_LINES: readonly Line[] = []
+const LAUNCHER_AGENT_ID = '__launcher__'
 
-let rememberedDesktopAgent = ''
-
-if (typeof window !== 'undefined') {
-  window.addEventListener(SPACE_SWITCHED_EVENT, () => {
-    rememberedDesktopAgent = ''
-  })
+function normRosterSessionKey(agentId: string, sessionId?: string | null): string {
+  const clean = (sessionId || '').trim()
+  const norm = !clean || clean === 'main' || clean === `user:${agentId}` ? 'main' : clean
+  return `${agentId}::${norm}`
 }
 
 type QueuedSend = { id: string; text: string }
@@ -577,43 +587,44 @@ function queueId() {
   return `q-${Date.now().toString(36)}-${queueSerial.toString(36)}-${salt}`
 }
 
-export function Messages({
-  standalone,
-}: {
-  standalone?: {
-    agent: string
-    window: string
-  }
-} = {}) {
-  const isStandalone = Boolean(standalone)
+export function Messages() {
   const isTabActive = useIsTabActive()
   const isTabActiveRef = useRef(isTabActive)
   isTabActiveRef.current = isTabActive
   const routeSearch = useTabRouteSearch('/')
-  const [standaloneFile, setStandaloneFile] = useState<{ path: string; line?: number } | null>(null)
-  const requestedId = standalone ? standalone.agent : routeSearch.agent
-  const windowId = standalone
-    ? standalone.window === 'main'
-      ? ''
-      : standalone.window
-    : routeSearch.window
-  const requestedFile = standalone ? (standaloneFile?.path ?? '') : routeSearch.file
-  const requestedLine = standalone ? standaloneFile?.line : routeSearch.line
+  const requestedId = routeSearch.agent
+  const windowId = routeSearch.window
+  const requestedFile = routeSearch.file
+  const requestedLine = routeSearch.line
 
-  useEffect(() => {
-    setStandaloneFile(null)
-  }, [standalone?.agent, standalone?.window])
   const agentId =
     requestedId === 'governance' || isGovernanceAgentId(requestedId) ? '' : requestedId
   const isServiceNotices = agentId === SERVICE_NOTICES_ID
+  const isLauncherView = !agentId || agentId === LAUNCHER_AGENT_ID
   const groupChatId = parseGroupChatId(agentId)
   const isGroupChat = Boolean(groupChatId)
   const meshRemoteTarget = parseMeshAgentParam(agentId)
   const isMeshRemoteChat = Boolean(meshRemoteTarget)
-  const chatAgentId = isServiceNotices || isGroupChat || isMeshRemoteChat ? '' : agentId
+  const chatAgentId =
+    isServiceNotices || isGroupChat || isMeshRemoteChat || isLauncherView ? '' : agentId
+  const normalizedRouteWindow =
+    !windowId || windowId === 'main' || windowId === `user:${chatAgentId}` ? '' : windowId
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [query, setQuery] = useState('')
+  const [groupQuery, setGroupQuery] = useState('')
+  const [rosterTab, setRosterTab] = useState<'agents' | 'groups'>(() =>
+    isGroupChat ? 'groups' : 'agents',
+  )
+  const [rosterIncludeSystem, setRosterIncludeSystem] = useState(false)
+  const [rosterRunningOnly, setRosterRunningOnly] = useState(false)
+  const [rosterFilterOpen, setRosterFilterOpen] = useState(false)
+  const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({})
+  const [closingRosterWindowKey, setClosingRosterWindowKey] = useState('')
+  const [creatingWindowForAgent, setCreatingWindowForAgent] = useState('')
+  const rosterFilterRef = useRef<HTMLDivElement | null>(null)
+  const prevGroupChatIdRef = useRef(groupChatId)
+  const prevChatTargetRef = useRef(chatAgentId || (isMeshRemoteChat ? agentId : ''))
   const [error, setError] = useState('')
   const [sessionErrors, setSessionErrors] = useState<Record<string, string>>({})
   // Every (agent, window) keeps its own turn keyed by `turnSessionKey`, so
@@ -636,7 +647,6 @@ export function Messages({
       }
     >
   >({})
-  const [rosterFilter, setRosterFilter] = useState<'all' | 'active' | 'agents' | 'groups' | 'system'>('all')
   const [thinkings, setThinkings] = useState<Record<string, Step[]>>({})
   const [liveUsage, setLiveUsage] = useState<Record<string, TokenUsage>>({})
   const [loopWarnings, setLoopWarnings] = useState<Record<string, LoopWarningState>>({})
@@ -845,12 +855,10 @@ export function Messages({
       return false
     }
   })
-  const [processOpen, setProcessOpen] = useState(() => (isStandalone ? false : readProcessOpen()))
+  const [processOpen, setProcessOpen] = useState(() => readProcessOpen())
   const setProcessOpenSafe = useCallback(
     (next: boolean | ((prev: boolean) => boolean)) => {
-      if (isStandalone) {
-        setProcessOpen(next)
-      } else if (typeof next === 'function') {
+      if (typeof next === 'function') {
         setProcessOpen((prev) => {
           const val = next(prev)
           writeProcessOpen(val, setProcessOpen)
@@ -860,7 +868,7 @@ export function Messages({
         writeProcessOpen(next, setProcessOpen)
       }
     },
-    [isStandalone],
+    [],
   )
   const [processSheet, setProcessSheet] = useState(false)
   const [workbenchTab, setWorkbenchTab] = useState<RightWorkbenchTab>(readWorkbenchTab)
@@ -1084,19 +1092,46 @@ export function Messages({
   }, [processOpen, processSheet, setProcessOpenSafe, workbenchTab])
 
   useEffect(() => {
-    if (!isStandalone) {
-      setRosterOpen(readRosterOpen())
+    const prevGroup = prevGroupChatIdRef.current
+    const curTarget = chatAgentId || (isMeshRemoteChat ? agentId : '')
+    const prevTarget = prevChatTargetRef.current
+    prevGroupChatIdRef.current = groupChatId
+    prevChatTargetRef.current = curTarget
+    if (groupChatId && groupChatId !== prevGroup) {
+      setRosterTab('groups')
+    } else if (curTarget && curTarget !== prevTarget) {
+      setRosterTab('agents')
     }
+  }, [agentId, chatAgentId, groupChatId, isMeshRemoteChat])
+
+  useEffect(() => {
+    if (!rosterFilterOpen) return
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null
+      if (!target) return
+      if (!rosterFilterRef.current?.contains(target)) setRosterFilterOpen(false)
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setRosterFilterOpen(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [rosterFilterOpen])
+
+  useEffect(() => {
+    setRosterOpen(readRosterOpen())
     const onEnsureRoster = () => {
-      if (isStandalone) return
       writeRosterOpen(true, setRosterOpen)
     }
     const onCollapseRoster = () => {
-      if (isStandalone) return
       writeRosterOpen(false, setRosterOpen)
     }
     const onToggleRoster = () => {
-      if (isStandalone || !isTabActiveRef.current) return
+      if (!isTabActiveRef.current) return
       setRosterOpen((prev) => {
         const next = !prev
         writeRosterOpen(next, setRosterOpen)
@@ -1143,7 +1178,7 @@ export function Messages({
       window.removeEventListener('astmora:open-agent-creator', onOpenCreator)
       window.removeEventListener(PLUGIN_OPEN_PANEL_EVENT, onOpenPluginPanel)
     }
-  }, [isStandalone, setProcessOpenSafe])
+  }, [setProcessOpenSafe])
   const [loadingEarlier, setLoadingEarlier] = useState(false)
   const [awayFromBottom, setAwayFromBottom] = useState(false)
   const [fileTabsByAgent, setFileTabsByAgent] = useState<Record<string, WorkspaceFileTab[]>>(readFileTabs)
@@ -1309,6 +1344,20 @@ export function Messages({
     queryFn: () => listMeshAgents(false),
     staleTime: 20_000,
     refetchInterval: 45_000,
+    retry: false,
+  })
+  const allPendingApprovalsQuery = useQuery({
+    queryKey: ['approvals', 'all-pending'],
+    queryFn: () => listPendingApprovals(),
+    staleTime: 10_000,
+    refetchInterval: 15_000,
+    retry: false,
+  })
+  const allPendingChoicesQuery = useQuery({
+    queryKey: ['choices', 'all-pending'],
+    queryFn: () => listChoices({ pending: true }),
+    staleTime: 10_000,
+    refetchInterval: 15_000,
     retry: false,
   })
   const modelCatalog = useQuery({
@@ -2325,25 +2374,18 @@ export function Messages({
         writeFileTabs(nextMap)
         return nextMap
       })
-      if (isStandalone) {
-        setStandaloneFile({
-          path: resolvedPath,
+      void navigate({
+        to: '/',
+        search: {
+          agent: agentId,
+          window: windowId,
+          file: resolvedPath,
           ...(lineStart ? { line: lineStart } : {}),
-        })
-      } else {
-        void navigate({
-          to: '/',
-          search: {
-            agent: agentId,
-            window: windowId,
-            file: resolvedPath,
-            ...(lineStart ? { line: lineStart } : {}),
-          },
-          replace: replaceNav,
-        })
-      }
+        },
+        replace: replaceNav,
+      })
     },
-    [activeAgentDevice, agentId, isStandalone, navigate, windowId],
+    [activeAgentDevice, agentId, navigate, windowId],
   )
 
   const openResolvedFileTab = useCallback(
@@ -2397,23 +2439,16 @@ export function Messages({
         const navKey = `${agentId}:${windowId}:${requestedFile}->${existing.path}:${requestedLine ?? ''}`
         if (normalizedUrlRef.current !== navKey) {
           normalizedUrlRef.current = navKey
-          if (isStandalone) {
-            setStandaloneFile({
-              path: existing.path,
+          void navigate({
+            to: '/',
+            search: {
+              agent: agentId,
+              window: windowId,
+              file: existing.path,
               ...(requestedLine ? { line: requestedLine } : {}),
-            })
-          } else {
-            void navigate({
-              to: '/',
-              search: {
-                agent: agentId,
-                window: windowId,
-                file: existing.path,
-                ...(requestedLine ? { line: requestedLine } : {}),
-              },
-              replace: true,
-            })
-          }
+            },
+            replace: true,
+          })
         }
         return
       }
@@ -2432,11 +2467,7 @@ export function Messages({
       if (cancelled) return
       if (resolved.kind === 'missing') {
         setFileNotice(`工作区中暂未找到 ${requestedFile}`)
-        if (isStandalone) {
-          setStandaloneFile(null)
-        } else {
-          void navigate({ to: '/', search: { agent: agentId, window: windowId }, replace: true })
-        }
+        void navigate({ to: '/', search: { agent: agentId, window: windowId }, replace: true })
         return
       }
       openFileTab(resolved.path, resolved.kind, requestedLine, undefined, true)
@@ -2450,7 +2481,6 @@ export function Messages({
     agentRelRoot,
     fileTabsByAgent,
     filesRoot.isSuccess,
-    isStandalone,
     navigate,
     openFileTab,
     requestedFile,
@@ -2474,16 +2504,7 @@ export function Messages({
 
       if (activeFileTab?.id === tabId) {
         const nextTab = remaining[Math.min(closedIndex, remaining.length - 1)]
-        if (isStandalone) {
-          setStandaloneFile(
-            nextTab
-              ? {
-                  path: nextTab.path,
-                  ...(nextTab.lineStart ? { line: nextTab.lineStart } : {}),
-                }
-              : null,
-          )
-        } else if (nextTab) {
+        if (nextTab) {
           void navigate({
             to: '/',
             search: {
@@ -2498,7 +2519,7 @@ export function Messages({
         }
       }
     },
-    [activeFileTab?.id, agentId, fileTabsByAgent, isStandalone, navigate, windowId],
+    [activeFileTab?.id, agentId, fileTabsByAgent, navigate, windowId],
   )
 
   const handleWorkbenchFileMutated = useCallback(
@@ -2737,16 +2758,10 @@ export function Messages({
   const openAgent = useCallback((id: string, nextWindow = '') => {
     setError('')
     setClosing('')
-    if (isStandalone) {
-      setStandaloneFile(null)
-      void navigate({
-        to: '/home',
-        search: id ? { agent: id, window: nextWindow || 'main' } : {},
-      })
-      return
-    }
-    void navigate({ to: '/', search: { agent: id, window: nextWindow } })
-  }, [isStandalone, navigate])
+    const normalizedWin =
+      !nextWindow || nextWindow === 'main' || nextWindow === `user:${id}` ? '' : nextWindow
+    void navigate({ to: '/', search: { agent: id, window: normalizedWin } })
+  }, [navigate])
 
   const inspectBoardWindow = useCallback(
     (targetAgentId: string, targetSessionId: string, closeSheet = false) => {
@@ -2891,74 +2906,148 @@ export function Messages({
     void queryClient.invalidateQueries({ queryKey: ['agent-file-index'] })
   }, [queryClient])
 
-  const noticeItems = serviceNotices.data?.items ?? []
-  const latestNotice = noticeItems[0] ?? null
   const noticeUnread = serviceNotices.data?.unreadCount ?? 0
-  const showServiceNoticesRow = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    if (!needle) return true
-    return [
-      '服务通知',
-      '通知',
-      '报错',
-      '错误',
-      '警告',
-      '告警',
-      'service',
-      'notice',
-      'error',
-      latestNotice?.title ?? '',
-      latestNotice?.detail ?? '',
-      latestNotice?.agentName ?? '',
-    ]
-      .join(' ')
-      .toLowerCase()
-      .includes(needle)
-  }, [latestNotice, query])
 
-  const visible = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    return sortByActivity(agents.data ?? [], previews.data ?? {}).filter((item) => {
-      if (!needle) return true
-      return [agentTitle(item), item.name, item.nickname, item.roleName, item.id]
-        .join(' ')
-        .toLowerCase()
-        .includes(needle)
+  const pendingSessionKeys = useMemo(() => {
+    const set = new Set<string>()
+    for (const item of allPendingApprovalsQuery.data?.items ?? []) {
+      const aid = item.agent_id || ''
+      const sid = item.session_id || 'main'
+      if (aid) set.add(normRosterSessionKey(aid, sid))
+    }
+    for (const item of allPendingChoicesQuery.data?.items ?? []) {
+      const aid = item.agent_id || ''
+      const sid = item.session_id || 'main'
+      if (aid) set.add(normRosterSessionKey(aid, sid))
+    }
+    return set
+  }, [allPendingApprovalsQuery.data?.items, allPendingChoicesQuery.data?.items])
+
+  const agentsById = useMemo(() => {
+    const map = new Map<string, Agent>()
+    for (const item of agents.data ?? []) {
+      map.set(item.id, item)
+    }
+    return map
+  }, [agents.data])
+
+  const agentsForDirectory = useMemo(() => {
+    const previewsMap = previews.data ?? {}
+    return (agents.data ?? []).map((item) => {
+      const previewAtIso = previewsMap[item.id]?.at
+      if (previewAtIso && previewAtIso > (item.updatedAt || '')) {
+        return { ...item, updatedAt: previewAtIso }
+      }
+      return item
     })
-  }, [agentTitle, agents.data, previews.data, query])
+  }, [agents.data, previews.data])
 
-  const activeRosterCount = useMemo(() => {
-    const runningAgents = (agents.data ?? []).filter((item) => item.status === 'running').length
-    const readSeqs = groupsQuery.data?.readSeqs ?? {}
-    const unreadGroups = (groupsQuery.data?.groups ?? []).filter(
-      (g) => Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0)) > 0,
-    ).length
-    return runningAgents + unreadGroups + (noticeUnread > 0 ? 1 : 0)
-  }, [agents.data, groupsQuery.data, noticeUnread])
-
-  const displayedAgents = useMemo(() => {
-    if (rosterFilter === 'groups') return []
-    if (rosterFilter === 'active') return visible.filter((item) => item.status === 'running')
-    if (rosterFilter === 'system') return visible.filter((item) => isGovernanceAgentId(item.id))
-    if (rosterFilter === 'agents') return visible.filter((item) => !isGovernanceAgentId(item.id))
-    return visible
-  }, [rosterFilter, visible])
-
-  const defaultDesktopAgent = useMemo(
-    () => sortAgents(agents.data ?? [])[0]?.id ?? '',
-    [agents.data],
+  const directory = useMemo(
+    () =>
+      buildAgentDirectoryEntries(agentsForDirectory, {
+        includeSystem: rosterIncludeSystem,
+        runningOnly: rosterRunningOnly,
+        query,
+        pendingSessionKeys,
+      }),
+    [agentsForDirectory, pendingSessionKeys, query, rosterIncludeSystem, rosterRunningOnly],
   )
 
-  useEffect(() => {
-    if (!isStandalone && !isMobile && agentId) rememberedDesktopAgent = agentId
-  }, [agentId, isMobile, isStandalone])
+  const groupUnreadSummary = computeGroupUnreadSummary(groupsQuery.data)
+  const totalGroupUnread = groupUnreadSummary.loudUnread
 
-  useEffect(() => {
-    if (isStandalone || !isTabActive || isMobile || agentId) return
-    const target = rememberedDesktopAgent || visible[0]?.id || defaultDesktopAgent
-    if (!target) return
-    void navigate({ to: '/', search: { agent: target, window: '' }, replace: true })
-  }, [agentId, defaultDesktopAgent, isMobile, isStandalone, isTabActive, navigate, visible])
+  const groupsList = useMemo(() => {
+    const raw = (groupsQuery.data?.groups ?? []).filter(
+      (g) => effectiveGroupKind(g) !== 'state_machine',
+    )
+    const readSeqs = groupsQuery.data?.readSeqs ?? {}
+    const pinnedSet = new Set(groupsQuery.data?.pinnedGroups ?? [])
+    const mutedSet = new Set(groupsQuery.data?.mutedGroups ?? [])
+    const e2eeSet = new Set(groupsQuery.data?.e2eeGroups ?? [])
+    const q = groupQuery.trim().toLowerCase()
+    return [...raw]
+      .filter((g) => {
+        if (!q) return true
+        return `${g.name || ''} ${g.description || ''} ${g.id}`.toLowerCase().includes(q)
+      })
+      .map((g) => ({
+        group: g,
+        kind: effectiveGroupKind(g),
+        pinned: pinnedSet.has(g.id) || Boolean(g.is_account_mesh_all),
+        muted: mutedSet.has(g.id),
+        encrypted: e2eeSet.has(g.id),
+        mentioned: mentionedGroupIds.has(g.id),
+        unread: Math.max(0, (g.latest_seq ?? 0) - (readSeqs[g.id] ?? 0)),
+      }))
+      .sort((a, b) => {
+        const aMeshAll = Boolean(a.group.is_account_mesh_all)
+        const bMeshAll = Boolean(b.group.is_account_mesh_all)
+        if (aMeshAll !== bMeshAll) return aMeshAll ? -1 : 1
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+        return (b.group.updated_at || b.group.created_at || '').localeCompare(
+          a.group.updated_at || a.group.created_at || '',
+        )
+      })
+  }, [groupsQuery.data, groupQuery, mentionedGroupIds])
+
+  const pinnedGroups = useMemo(() => groupsList.filter((g) => g.pinned), [groupsList])
+  const regularGroups = useMemo(() => groupsList.filter((g) => !g.pinned), [groupsList])
+
+  const isMacPlatform =
+    typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || '')
+
+  const toggleAgentExpanded = useCallback((e: ReactMouseEvent, targetAgentId: string) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setExpandedAgents((prev) => ({ ...prev, [targetAgentId]: !prev[targetAgentId] }))
+  }, [])
+
+  const handleRosterNewWindow = useCallback(
+    async (e: ReactMouseEvent, targetAgentId: string) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (creatingWindowForAgent) return
+      setCreatingWindowForAgent(targetAgentId)
+      try {
+        const updated = await openWindow(targetAgentId, '')
+        refreshAgent(updated)
+        const created = updated.windows.filter((w) => !w.closedAt).at(-1)
+        openAgent(
+          targetAgentId,
+          created?.id && created.id !== 'main' && created.id !== `user:${targetAgentId}`
+            ? created.id
+            : '',
+        )
+      } catch {
+        openAgent(targetAgentId, '')
+      } finally {
+        setCreatingWindowForAgent('')
+      }
+    },
+    [creatingWindowForAgent, openAgent, refreshAgent],
+  )
+
+  const handleRosterCloseWindow = useCallback(
+    async (e: ReactMouseEvent, item: CleanRecentSession) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (!item.windowId || closingRosterWindowKey) return
+      setClosingRosterWindowKey(item.key)
+      try {
+        const updated = await closeWindow(item.agentId, item.windowId)
+        refreshAgent(updated)
+        void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+        if (chatAgentId === item.agentId && normalizedRouteWindow === item.windowId) {
+          openAgent(item.agentId, '')
+        }
+      } catch {
+        // ignore transient close error
+      } finally {
+        setClosingRosterWindowKey('')
+      }
+    },
+    [chatAgentId, closingRosterWindowKey, normalizedRouteWindow, openAgent, queryClient, refreshAgent],
+  )
 
   async function submit(
     message: string,
@@ -2985,6 +3074,7 @@ export function Messages({
     queueThreadScrollToBottom()
     const controller = new AbortController()
     abortRef.current[turnKey] = controller
+    const anchorBeforeSend = lastMineId(lines)
     setLiveTurns((current) => ({
       ...current,
       [turnKey]: {
@@ -2993,7 +3083,7 @@ export function Messages({
         pending: message,
         closedAnswers: [],
         liveAnswer: '',
-        anchor: lastMineId(lines),
+        anchor: anchorBeforeSend,
         userEntryId: '',
         assistantEntryId: '',
       },
@@ -3002,6 +3092,8 @@ export function Messages({
     let sawFinished = false
     let finishedUserId = ''
     let finishedAssistantId = ''
+    let finishedContent = ''
+    let streamedLatestRound = ''
     let streamedProseNow = false
     let sawLiveProse = false
     const pendingEvents: RunEvent[] = []
@@ -3014,21 +3106,29 @@ export function Messages({
       for (const ev of batch) {
         if (ev.event === 'started') {
           streamedProseNow = false
+          streamedLatestRound = ''
           if (ev.user_entry_id) finishedUserId = ev.user_entry_id
-        } else if (ev.event === 'answer_delta' && ev.text?.trim()) {
-          streamedProseNow = true
-          sawLiveProse = true
+        } else if (ev.event === 'answer_delta') {
+          if (ev.text) streamedLatestRound += ev.text
+          if (ev.text?.trim()) {
+            streamedProseNow = true
+            sawLiveProse = true
+          }
         } else if (ev.event === 'tools_started' || ev.event === 'tool_call') {
           if (streamedProseNow) {
             shouldRefreshJournal = true
             streamedProseNow = false
           }
+          streamedLatestRound = ''
         } else if (ev.event === 'finished') {
           sawFinished = true
           if (ev.assistant_entry_id && !sawQueued) {
             finishedAssistantId = ev.assistant_entry_id
           }
-          if (ev.content?.trim()) sawLiveProse = true
+          if (ev.content?.trim()) {
+            sawLiveProse = true
+            finishedContent = ev.content
+          }
         } else if (ev.event === 'steer_applied') {
           shouldRefreshJournal = true
         }
@@ -3106,10 +3206,31 @@ export function Messages({
       void queryClient.invalidateQueries({ queryKey: ['checkpoints', agent, session] })
       if (runGen.current[turnKey] !== gen || sawQueued) return
       const refreshedJournal = queryClient.getQueryData<JournalPage>(['journal', agent, session])
-      const landedInJournal = Boolean(
+      const refreshedEntries = refreshedJournal?.entries ?? []
+      const exactLanded = Boolean(
         finishedAssistantId &&
-          refreshedJournal?.entries.some((entry) => entry.id === finishedAssistantId),
+          refreshedEntries.some((entry) => entry.id === finishedAssistantId),
       )
+      const expectedFinalProse = normalizeProseForMatch(finishedContent || streamedLatestRound)
+      let proseMatchedEntryId = ''
+      if (!exactLanded && sawFinished && expectedFinalProse) {
+        const floorIndex = anchorBeforeSend
+          ? refreshedEntries.findIndex((entry) => entry.id === anchorBeforeSend)
+          : -1
+        for (let i = refreshedEntries.length - 1; i > floorIndex; i -= 1) {
+          const entry = refreshedEntries[i]
+          if (
+            entry.kind === 'assistant' &&
+            !entry.hasToolCalls &&
+            normalizeProseForMatch(entry.text) === expectedFinalProse
+          ) {
+            proseMatchedEntryId = entry.id
+            break
+          }
+        }
+      }
+      const landedAssistantId = exactLanded ? finishedAssistantId : proseMatchedEntryId
+      const landedInJournal = Boolean(landedAssistantId)
       if (landedInJournal) {
         setResumed((current) => {
           const open = current[turnKey]
@@ -3119,7 +3240,7 @@ export function Messages({
           }
           return {
             ...current,
-            [turnKey]: { ...open, done: true, assistantEntryId: finishedAssistantId },
+            [turnKey]: { ...open, done: true, assistantEntryId: landedAssistantId },
           }
         })
         setLiveTurns((current) => clearWindowTurn(current, turnKey))
@@ -3127,7 +3248,7 @@ export function Messages({
         setLiveTurns((current) => {
           const open = current[turnKey]
           if (!open) return current
-          return { ...current, [turnKey]: { ...open, sending: false, pending: '' } }
+          return { ...current, [turnKey]: { ...open, sending: false } }
         })
         if (finishedAssistantId) {
           window.setTimeout(() => {
@@ -3232,12 +3353,16 @@ export function Messages({
         Boolean(activeResumed?.steps.length)))
   const turnJournalReplies = useMemo(() => {
     const expectedUserId = turn?.userEntryId || activeResumed?.userEntryId || ''
-    let anchor = -1
-    if (expectedUserId) {
-      anchor = indexOfLine(lines, expectedUserId)
-    } else if (turn) {
+    let anchor = expectedUserId ? indexOfLine(lines, expectedUserId) : -1
+    if (anchor < 0 && turn) {
       anchor = pendingAnchor(lines, turn)
-    } else {
+      if (anchor < 0) {
+        const floor = turn.anchor ? indexOfLine(lines, turn.anchor) : -1
+        if ((!turn.anchor || floor >= 0) && anchorNow > floor) {
+          anchor = anchorNow
+        }
+      }
+    } else if (anchor < 0) {
       anchor = anchorNow
     }
     if (anchor < 0) return EMPTY_LINES
@@ -3642,21 +3767,274 @@ export function Messages({
     ],
   )
 
+  const renderRosterGroupBadge = (group: GroupView) => {
+    if (group.is_account_mesh_all) {
+      return (
+        <span className="shrink-0 rounded bg-brand/12 px-1 py-0.5 text-[9.5px] font-medium leading-none text-brand dark:bg-brand/18 dark:text-brand-bright">
+          组网全员
+        </span>
+      )
+    }
+    const kind = effectiveGroupKind(group)
+    if (kind === 'local_chat') {
+      return (
+        <span className="shrink-0 rounded bg-emerald-500/12 px-1 py-0.5 text-[9.5px] font-medium leading-none text-emerald-600 dark:text-emerald-400">
+          本地群
+        </span>
+      )
+    }
+    if (group.is_default) {
+      return (
+        <span className="shrink-0 rounded bg-sky-500/12 px-1 py-0.5 text-[9.5px] font-medium leading-none text-sky-600 dark:text-sky-400">
+          官方群
+        </span>
+      )
+    }
+    return (
+      <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9.5px] font-medium leading-none text-muted-foreground">
+        加密群
+      </span>
+    )
+  }
+
+  const renderRosterAgentItem = (entry: AgentDirectoryEntry) => {
+    const agentObj = agentsById.get(entry.agentId)
+    const peer = agentObj?.deviceId
+      ? (hands.data ?? []).find((c) => c.id === agentObj.deviceId)
+      : undefined
+    const deviceLabel = agentObj ? resolvedDeviceName(agentObj, peer?.name) : ''
+    const deviceOnline = peer?.online ?? false
+    const baseTitle = agentObj ? cleanAgentName(agentObj, peer?.name) : entry.label
+    const tooltipTitle = agentObj
+      ? [agentTitle(agentObj), entry.roleName, deviceLabel ? `设备：${deviceLabel}` : '']
+          .filter(Boolean)
+          .join(' · ')
+      : entry.roleName
+        ? `${entry.label} · ${entry.roleName}`
+        : entry.label
+    const agentMeta =
+      liveBgMeta[`${entry.agentId}:main`] ??
+      liveBgMeta[`${entry.agentId}:user:${entry.agentId}`] ??
+      Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${entry.agentId}:`))?.[1]
+    const avatarActivity = inferAvatarActivity({
+      status: agentObj?.status ?? (entry.running ? 'running' : 'idle'),
+      toolName: agentMeta?.toolName,
+      actionText: agentMeta?.action,
+    })
+    const isAgentSelected = chatAgentId === entry.agentId
+    const isMenuTarget = rosterMenu?.kind === 'agent' && rosterMenu.agent.id === entry.agentId
+    const hasMultipleWindows = entry.openWindowCount > 1
+    const needle = query.trim().toLowerCase()
+    const windowQueryMatched =
+      Boolean(needle) &&
+      entry.windows.some((w) => !w.isMain && w.title.toLowerCase().includes(needle))
+    const isExpanded = Boolean(expandedAgents[entry.agentId]) || windowQueryMatched
+
+    return (
+      <div key={entry.agentId} className="flex flex-col">
+        <div
+          onContextMenu={(event) => {
+            if (!agentObj) return
+            event.preventDefault()
+            event.stopPropagation()
+            setRosterMenu({
+              kind: 'agent',
+              agent: agentObj,
+              title: baseTitle,
+              x: event.clientX,
+              y: event.clientY,
+            })
+          }}
+          className={`group/agent relative flex h-[36px] w-full items-center rounded-[9px] transition-colors ${
+            isMenuTarget
+              ? 'bg-sidebar-hover ring-1 ring-brand/50'
+              : isAgentSelected
+                ? 'bg-[var(--list-selected)] font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                : 'text-foreground/85 hover:bg-sidebar-accent/55 hover:text-foreground'
+          }`}
+        >
+          <button
+            type="button"
+            title={tooltipTitle}
+            aria-current={isAgentSelected ? 'page' : undefined}
+            onClick={() =>
+              openAgent(
+                entry.agentId,
+                isAgentSelected && normalizedRouteWindow ? normalizedRouteWindow : '',
+              )
+            }
+            className="flex h-full min-w-0 flex-1 items-center gap-2 pl-2 pr-1 text-left text-[12.5px] tracking-[-0.008em]"
+          >
+            <span className="relative shrink-0">
+              <Face
+                name={baseTitle}
+                seed={entry.agentId}
+                motion="lazy"
+                status={agentObj?.status}
+                activity={avatarActivity}
+                className="size-[21px] text-[9.5px]"
+              />
+              {entry.running ? (
+                <span className="absolute -right-0.5 -bottom-0.5 size-[7px] rounded-full bg-status-running ring-[1.5px] ring-sidebar" />
+              ) : entry.pendingDecision ? (
+                <span className="absolute -right-0.5 -bottom-0.5 size-[7px] rounded-full bg-amber-500 ring-[1.5px] ring-sidebar" />
+              ) : null}
+            </span>
+            <span className="min-w-0 flex-1 truncate">{baseTitle}</span>
+            {deviceLabel && (
+              <span
+                title={`${deviceLabel}（${deviceOnline ? '在线' : '离线'}）`}
+                className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-px text-[10px] ${
+                  deviceOnline
+                    ? 'text-muted-foreground/80'
+                    : 'text-muted-foreground/45'
+                }`}
+              >
+                <span
+                  className={`size-1.5 rounded-full ${
+                    deviceOnline ? 'bg-emerald-500' : 'bg-muted-foreground/45'
+                  }`}
+                />
+                <Laptop size={10} strokeWidth={1.6} />
+              </span>
+            )}
+          </button>
+
+          {/* Right side: live status / multi-window toggle + hover quick new window */}
+          <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
+            {entry.running ? (
+              <span className="px-1 text-[10.5px] font-normal text-status-running group-hover/agent:hidden">
+                运行中
+              </span>
+            ) : entry.pendingDecision ? (
+              <span className="px-1 text-[10.5px] font-normal text-amber-600 dark:text-amber-400 group-hover/agent:hidden">
+                待审批
+              </span>
+            ) : null}
+
+            {hasMultipleWindows && (
+              <button
+                type="button"
+                aria-label={`${isExpanded ? '收起' : '展开'} ${baseTitle} 的 ${entry.openWindowCount} 个窗口`}
+                aria-expanded={isExpanded}
+                title={`查看 ${baseTitle} 的 ${entry.openWindowCount} 个打开窗口`}
+                onClick={(e) => toggleAgentExpanded(e, entry.agentId)}
+                className={`inline-flex h-[20px] items-center gap-0.5 rounded-md px-1.5 text-[10.5px] tabular-nums transition-colors ${
+                  isExpanded
+                    ? 'bg-background/80 text-foreground'
+                    : 'text-muted-foreground/75 hover:bg-background/70 hover:text-foreground'
+                }`}
+              >
+                <span>{entry.openWindowCount}窗</span>
+                {isExpanded ? (
+                  <ChevronDown size={10} strokeWidth={2} />
+                ) : (
+                  <ChevronRight size={10} strokeWidth={2} />
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              aria-label={`为 ${baseTitle} 新建窗口`}
+              title={`为 ${baseTitle} 新建独立窗口`}
+              disabled={creatingWindowForAgent === entry.agentId}
+              onClick={(e) => void handleRosterNewWindow(e, entry.agentId)}
+              className="hidden size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground group-hover/agent:inline-flex disabled:opacity-40"
+            >
+              <Plus size={12} strokeWidth={2} />
+            </button>
+          </div>
+        </div>
+
+        {/* Expandable per-agent multi-window sub-tree */}
+        {isExpanded && hasMultipleWindows && (
+          <div
+            aria-label={`${baseTitle} 的窗口列表`}
+            className="mt-0.5 mb-1 ml-[17px] flex flex-col gap-0.5 border-l border-border/65 pl-2"
+          >
+            {entry.windows.map((win) => {
+              const winSelected = isAgentSelected && normalizedRouteWindow === win.windowId
+              const meta = win.running
+                ? '运行中'
+                : win.pendingDecision
+                  ? '待审批'
+                  : formatRelativeSessionTime(win.updatedAt)
+              return (
+                <div
+                  key={win.key}
+                  className={`group/win relative flex h-7 w-full items-center rounded-[7.5px] transition-colors ${
+                    winSelected
+                      ? 'bg-[var(--list-selected)] font-medium text-foreground ring-1 ring-[var(--list-selected-border)]'
+                      : 'text-muted-foreground hover:bg-sidebar-accent/45 hover:text-foreground'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    title={win.title}
+                    aria-current={winSelected ? 'page' : undefined}
+                    onClick={() => openAgent(win.agentId, win.windowId)}
+                    className="flex h-full min-w-0 flex-1 items-center justify-between gap-1.5 px-2 text-left text-[12px]"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {win.running ? (
+                        <span className="size-1.5 shrink-0 rounded-full bg-status-running" />
+                      ) : win.pendingDecision ? (
+                        <span className="size-1.5 shrink-0 rounded-full bg-amber-500" />
+                      ) : null}
+                      <span className="truncate">{win.title}</span>
+                      {win.isSystem && (
+                        <span className="shrink-0 rounded bg-muted px-1 py-px text-[9.5px] font-normal text-muted-foreground/85">
+                          系统
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className={`shrink-0 text-[10px] ${
+                        win.pendingDecision
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-muted-foreground/60'
+                      } ${win.closable ? 'group-hover/win:hidden' : ''}`}
+                    >
+                      {meta}
+                    </span>
+                  </button>
+                  {win.closable && (
+                    <button
+                      type="button"
+                      aria-label={`归档窗口 ${win.title}`}
+                      title="归档此窗口"
+                      disabled={closingRosterWindowKey === win.key}
+                      onClick={(e) => void handleRosterCloseWindow(e, win)}
+                      className="mr-1 hidden size-4.5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground group-hover/win:inline-flex disabled:opacity-40"
+                    >
+                      <X size={10.5} strokeWidth={1.8} />
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <main ref={messagesMainRef} className="flex h-full bg-background text-foreground">
-      {!isStandalone && (
       <aside
         ref={rosterAsideRef}
+        aria-label="指挥台与会话列表"
         style={isMobile ? undefined : { width: rosterWidth }}
         className={
           isMobile
-            ? `${agentId ? 'hidden' : 'flex'} h-full min-h-0 w-full shrink-0 flex-col bg-background`
-            : `${rosterOpen ? 'flex' : 'hidden'} relative h-full min-h-0 min-w-[240px] max-w-[50%] shrink-0 flex-col border-e border-sidebar-border bg-sidebar`
+            ? `${agentId ? 'hidden' : 'flex'} h-full min-h-0 w-full shrink-0 flex-col bg-background select-none`
+            : `${rosterOpen ? 'flex' : 'hidden'} relative h-full min-h-0 min-w-[240px] max-w-[50%] shrink-0 flex-col border-e border-sidebar-border/75 bg-sidebar select-none`
         }
       >
         <PhoneBar
           navigation={<SidebarTrigger />}
-          title="消息"
+          title="指挥台"
           actions={
             <div className="flex items-center gap-1.5">
               <span className="text-xs text-muted-foreground tabular-nums">
@@ -3674,646 +4052,563 @@ export function Messages({
             </div>
           }
         />
-        <div className="hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5 md:flex">
-          <div className="flex min-w-0 items-baseline gap-1.5">
-            <h1 className="whitespace-nowrap text-[14px] font-medium text-foreground">消息</h1>
-            {agents.data ? (
-              <span className="text-xs tabular-nums text-muted-foreground">{agents.data.length}</span>
-            ) : null}
-          </div>
-          <div className="flex shrink-0 items-center gap-0.5">
+
+        {/* Top CTA: Unified Command Launcher + Create Agent + Collapse Sidebar */}
+        <div className="flex shrink-0 items-center gap-1 px-2 pt-2 pb-2">
+          <button
+            type="button"
+            aria-current={isLauncherView ? 'page' : undefined}
+            onClick={() => openAgent(isMobile ? LAUNCHER_AGENT_ID : '')}
+            className={`flex h-[34px] min-w-0 flex-1 items-center justify-between rounded-[10px] px-2.5 text-[13px] font-medium tracking-[-0.01em] transition-all ${
+              isLauncherView
+                ? 'border border-border/80 bg-card text-foreground shadow-[0_1px_3px_rgba(15,23,42,0.06)] dark:bg-card'
+                : 'bg-sidebar-accent/70 text-foreground/90 hover:bg-sidebar-accent'
+            }`}
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <Sparkles
+                size={13.5}
+                strokeWidth={1.9}
+                className="shrink-0 text-brand dark:text-brand-bright"
+              />
+              <span className="truncate">指挥台 · 新发起</span>
+            </span>
+            <span className="hidden shrink-0 font-mono text-[10.5px] font-normal text-muted-foreground/60 md:inline">
+              {isMacPlatform ? '⌘N' : '^N'}
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-label="创建智能体"
+            title="创建智能体 (/create)"
+            onClick={() => openAgentCreator()}
+            className="hidden size-[32px] shrink-0 items-center justify-center rounded-[9px] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground md:inline-flex"
+          >
+            <Plus size={14.5} strokeWidth={1.7} />
+          </button>
+          <button
+            type="button"
+            aria-label="收起会话栏"
+            title="收起会话栏"
+            onClick={() => writeRosterOpen(false, setRosterOpen)}
+            className="hidden size-[32px] shrink-0 items-center justify-center rounded-[9px] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground md:inline-flex"
+          >
+            <PanelLeftClose size={14.5} strokeWidth={1.65} />
+          </button>
+        </div>
+
+        {/* Borderless Tonal Segmented Switcher: 智能体 | 群聊 */}
+        <div className="px-2 pb-2">
+          <div
+            role="tablist"
+            aria-label="切换智能体或群聊"
+            className="grid shrink-0 grid-cols-2 gap-0.5 rounded-[9px] bg-foreground/[0.035] p-[3px] dark:bg-white/[0.035]"
+          >
             <button
               type="button"
-              aria-label="打开指挥台"
-              title="打开指挥台 · 快速发起任务"
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              onClick={() => void navigate({ to: '/home', search: {} })}
+              role="tab"
+              aria-selected={rosterTab === 'agents'}
+              onClick={() => setRosterTab('agents')}
+              className={`flex h-[26px] items-center justify-center gap-1 rounded-[6.5px] text-[12px] transition-all ${
+                rosterTab === 'agents'
+                  ? 'bg-card/90 font-medium text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:bg-sidebar-accent dark:shadow-none'
+                  : 'text-muted-foreground/75 hover:text-foreground'
+              }`}
             >
-              <Sparkles size={14.5} strokeWidth={1.65} />
+              <span>智能体</span>
+              <span className="text-[10.5px] font-normal text-muted-foreground/70 tabular-nums">
+                {directory.totalAgents}
+              </span>
             </button>
             <button
               type="button"
-              aria-label="创建智能体"
-              title="创建智能体 (/create)"
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              onClick={() => openAgentCreator()}
+              role="tab"
+              aria-selected={rosterTab === 'groups'}
+              onClick={() => setRosterTab('groups')}
+              className={`flex h-[26px] items-center justify-center gap-1.5 rounded-[6.5px] text-[12px] transition-all ${
+                rosterTab === 'groups'
+                  ? 'bg-card/90 font-medium text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:bg-sidebar-accent dark:shadow-none'
+                  : 'text-muted-foreground/75 hover:text-foreground'
+              }`}
             >
-              <Plus size={15} strokeWidth={1.6} />
-            </button>
-            <button
-              type="button"
-              aria-label="收起消息列表"
-              title="收起消息列表"
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              onClick={() => writeRosterOpen(false, setRosterOpen)}
-            >
-              <PanelLeftClose size={15} strokeWidth={1.5} />
+              <span>群聊</span>
+              {totalGroupUnread > 0 ? (
+                <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:bg-brand/18 dark:text-brand-bright">
+                  {totalGroupUnread > 99 ? '99+' : totalGroupUnread}
+                </span>
+              ) : groupsList.length > 0 ? (
+                <span className="text-[10.5px] font-normal text-muted-foreground/70 tabular-nums">
+                  {groupsList.length}
+                </span>
+              ) : null}
             </button>
           </div>
         </div>
-        <div className="shrink-0 space-y-2 border-b border-border/60 px-2.5 py-2.5">
-          <label className="flex h-8 items-center rounded-xl border border-border/70 bg-background/80 px-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-all focus-within:border-[var(--list-selected-border)] focus-within:bg-background focus-within:ring-2 focus-within:ring-[var(--brand)]/10 dark:bg-card/60 dark:shadow-none md:h-7.5">
-            <Search size={13.5} strokeWidth={1.6} className="me-1.5 shrink-0 text-muted-foreground" />
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索"
-              className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
-            />
-          </label>
-          <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="消息标签过滤">
-            {(
-              [
-                { id: 'all', label: '全部' },
-                {
-                  id: 'active',
-                  label: activeRosterCount > 0 ? `活跃 ${activeRosterCount}` : '活跃',
-                },
-                { id: 'agents', label: '智能体' },
-                { id: 'groups', label: '群聊' },
-                { id: 'system', label: '系统' },
-              ] as const
-            ).map((pill) => {
-              const active = rosterFilter === pill.id
-              return (
+
+        {/* Main Scrollable Directory */}
+        {rosterTab === 'agents' ? (
+          <>
+            <div className="mb-2 flex shrink-0 items-center gap-1.5 px-2">
+              <label className="flex h-[29px] min-w-0 flex-1 items-center gap-1.5 rounded-[8.5px] bg-foreground/[0.035] px-2 text-muted-foreground transition-colors focus-within:bg-foreground/[0.06] dark:bg-white/[0.035] dark:focus-within:bg-white/[0.06]">
+                <Search size={12.5} className="shrink-0 opacity-70" />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索智能体或窗口…"
+                  className="w-full min-w-0 bg-transparent text-[12px] text-foreground placeholder:text-muted-foreground/65 focus:outline-none"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    aria-label="清空搜索"
+                    onClick={() => setQuery('')}
+                    className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </label>
+              <div ref={rosterFilterRef} className="relative shrink-0">
                 <button
-                  key={pill.id}
                   type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setRosterFilter(pill.id)}
-                  className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-all ${
-                    active
-                      ? 'bg-[var(--list-selected)] text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
-                      : 'text-muted-foreground hover:bg-muted/80 hover:text-foreground'
+                  aria-label="筛选智能体与窗口"
+                  aria-expanded={rosterFilterOpen}
+                  title="筛选活跃智能体或系统窗口"
+                  onClick={() => setRosterFilterOpen((v) => !v)}
+                  className={`inline-flex size-[29px] items-center justify-center rounded-[8.5px] transition-colors ${
+                    rosterIncludeSystem || rosterRunningOnly || rosterFilterOpen
+                      ? 'bg-sidebar-accent text-foreground'
+                      : 'bg-foreground/[0.035] text-muted-foreground/75 hover:bg-sidebar-accent/70 hover:text-foreground dark:bg-white/[0.035]'
                   }`}
                 >
-                  {pill.id === 'active' && activeRosterCount > 0 && (
-                    <span
-                      className={`size-1.5 rounded-full ${active ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-status-running'}`}
-                    />
-                  )}
-                  <span>{pill.label}</span>
+                  <Filter size={12} strokeWidth={1.75} />
                 </button>
-              )
-            })}
-          </div>
-          {rosterFilter === 'groups' && (
-            <div className="flex flex-wrap items-center gap-1 pt-0.5">
-              <button
-                type="button"
-                onClick={() => openGroupCreator('local_chat')}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-foreground transition-colors hover:bg-muted"
-              >
-                <Plus size={11} />
-                <span>本地群</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => openGroupCreator('mesh_e2ee')}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-foreground transition-colors hover:bg-muted"
-              >
-                <Plus size={11} />
-                <span>加密群</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setGroupJoinOpen(true)}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              >
-                <UserPlus size={11} />
-                <span>加入</span>
-              </button>
+                {rosterFilterOpen && (
+                  <div
+                    role="menu"
+                    className="absolute top-full right-0 z-50 mt-1.5 w-48 rounded-xl border border-border-accent/90 bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setRosterRunningOnly((v) => !v)}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-menu-hover"
+                    >
+                      <span>仅看运行中 / 待审批</span>
+                      {rosterRunningOnly && (
+                        <Check size={13} className="text-brand dark:text-brand-bright" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRosterIncludeSystem((v) => !v)}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-menu-hover"
+                    >
+                      <span>展开含后台 / 企微窗</span>
+                      {rosterIncludeSystem && (
+                        <Check size={13} className="text-brand dark:text-brand-bright" />
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
-          )}
-        </div>
-        <div
-          className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2 pb-[calc(env(safe-area-inset-bottom)+4.75rem)] md:pb-2"
-          onContextMenu={(event) => {
-            event.preventDefault()
-            setRosterMenu({ kind: 'background', x: event.clientX, y: event.clientY })
-          }}
-        >
-          {(() => {
-            const qLower = query.trim().toLowerCase()
-            const allGroups = groupsQuery.data?.groups ?? []
-            const groupAvatars = groupsQuery.data?.groupAvatars ?? {}
-            const readSeqs = groupsQuery.data?.readSeqs ?? {}
-            const e2eeSet = new Set(groupsQuery.data?.e2eeGroups ?? [])
-            const pinnedSet = new Set(groupsQuery.data?.pinnedGroups ?? [])
-            const mutedSet = new Set(groupsQuery.data?.mutedGroups ?? [])
-            const previewsMap = previews.data ?? {}
 
-            const renderNoticeRow = () => {
-              const isMenuTarget = rosterMenu?.kind === 'notices'
-              return (
-              <button
-                key="__service_notices__"
-                type="button"
-                className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
-                  isMenuTarget
-                    ? 'bg-sidebar-hover ring-1 ring-brand/50'
-                    : isServiceNotices
-                      ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
-                      : 'hover:bg-sidebar-hover/85'
-                }`}
-                onClick={() => openAgent(SERVICE_NOTICES_ID)}
-                onContextMenu={(event) => {
-                  event.preventDefault()
-                  event.stopPropagation()
-                  setRosterMenu({
-                    kind: 'notices',
-                    unread: noticeUnread,
-                    x: event.clientX,
-                    y: event.clientY,
-                  })
-                }}
-              >
-                <span className="relative shrink-0">
-                  <span
-                    className={`inline-flex size-10 items-center justify-center rounded-xl border ${
-                      noticeUnread > 0 && latestNotice?.level === 'error'
-                        ? 'border-destructive/30 bg-destructive/12 text-destructive'
-                        : noticeUnread > 0
-                          ? 'border-amber-500/30 bg-amber-500/12 text-amber-600 dark:text-amber-400'
-                          : 'border-border bg-muted text-muted-foreground'
+            <div
+              aria-label="智能体列表"
+              onContextMenu={(event) => {
+                event.preventDefault()
+                setRosterMenu({ kind: 'background', x: event.clientX, y: event.clientY })
+              }}
+              className="no-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2 pb-2"
+            >
+              {directory.hubEntry && (
+                <section>
+                  <div className="mb-1 px-2 text-[11px] font-medium text-muted-foreground/65">
+                    中枢主脑
+                  </div>
+                  {renderRosterAgentItem(directory.hubEntry)}
+                </section>
+              )}
+
+              <section>
+                <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/65">
+                  <span>专家与项目 · {directory.expertEntries.length}</span>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {directory.expertEntries.length > 0 ? (
+                    directory.expertEntries.map(renderRosterAgentItem)
+                  ) : !agents.isLoading && !agents.isError ? (
+                    <p className="px-2.5 py-3 text-center text-[11.5px] text-muted-foreground/60">
+                      {rosterRunningOnly
+                        ? '当前没有运行中的智能体'
+                        : query.trim()
+                          ? '未找到匹配的智能体或窗口'
+                          : '暂无其他专家智能体'}
+                    </p>
+                  ) : null}
+                </div>
+              </section>
+
+              {(meshAgentsQuery.data?.peers ?? []).some((p) => p.agents.length > 0) && (() => {
+                const qLower = query.trim().toLowerCase()
+                const visiblePeers = (meshAgentsQuery.data?.peers ?? [])
+                  .map((peer) => ({
+                    peer,
+                    agents: peer.agents.filter((ra) => {
+                      if (rosterRunningOnly && !ra.busy) return false
+                      if (!qLower) return true
+                      return (
+                        ra.name.toLowerCase().includes(qLower) ||
+                        (ra.nickname || '').toLowerCase().includes(qLower) ||
+                        ra.id.toLowerCase().includes(qLower) ||
+                        peer.device_name.toLowerCase().includes(qLower)
+                      )
+                    }),
+                  }))
+                  .filter((entry) => entry.agents.length > 0)
+                if (visiblePeers.length === 0) return null
+                return (
+                  <section className="border-t border-sidebar-border/60 pt-2">
+                    <div className="mb-1 flex items-center justify-between px-2">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground/65">
+                        <Laptop size={11} />
+                        <span>同账号其他设备</span>
+                      </span>
+                      <button
+                        type="button"
+                        title="刷新同账号设备智能体"
+                        onClick={() => void meshAgentsQuery.refetch()}
+                        className="rounded p-0.5 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                      >
+                        <RefreshCw
+                          size={11}
+                          className={meshAgentsQuery.isFetching ? 'animate-spin' : ''}
+                        />
+                      </button>
+                    </div>
+                    {visiblePeers.map(({ peer, agents: peerAgents }) => (
+                      <div key={peer.node_id} className="mb-1">
+                        <div className="flex items-center gap-1.5 px-2 py-0.5 text-[10px] text-muted-foreground/75">
+                          <span
+                            className={`size-1.5 rounded-full ${
+                              peer.node_online ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                            }`}
+                          />
+                          <span className="truncate">{peer.device_name}</span>
+                        </div>
+                        <div className="flex flex-col gap-0.5">
+                          {peerAgents.map((ra) => {
+                            const param = makeMeshAgentParam(peer.node_id, ra.id)
+                            const active = agentId === param
+                            const label = ra.nickname?.trim() || ra.name || ra.id
+                            return (
+                              <button
+                                key={param}
+                                type="button"
+                                onClick={() => openAgent(param, '')}
+                                className={`flex h-[34px] w-full items-center gap-2 rounded-[9px] px-2 text-left text-[12.5px] transition-colors ${
+                                  active
+                                    ? 'bg-[var(--list-selected)] font-medium text-foreground ring-1 ring-[var(--list-selected-border)]'
+                                    : 'text-foreground/85 hover:bg-sidebar-accent/55 hover:text-foreground'
+                                }`}
+                              >
+                                <span className="relative shrink-0">
+                                  <Face
+                                    name={label}
+                                    seed={`${peer.node_id}:${ra.id}`}
+                                    avatarUrl={ra.avatar_url ? apiUrl(ra.avatar_url) : undefined}
+                                    className="size-[21px] text-[9.5px]"
+                                  />
+                                  {ra.busy && (
+                                    <span className="absolute -end-0.5 -bottom-0.5 size-[7px] rounded-full bg-status-running ring-[1.5px] ring-sidebar" />
+                                  )}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate">{label}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </section>
+                )
+              })()}
+
+              {agents.isLoading && (
+                <p className="px-2.5 py-2 text-xs text-muted-foreground">正在读取…</p>
+              )}
+              {agents.isError && (
+                <p className="px-2.5 py-2 text-xs text-destructive">名单没有读到</p>
+              )}
+            </div>
+          </>
+        ) : (
+          <div
+            aria-label="协作群聊列表"
+            onContextMenu={(event) => {
+              event.preventDefault()
+              setRosterMenu({ kind: 'background', x: event.clientX, y: event.clientY })
+            }}
+            className="no-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2 pb-2"
+          >
+            <div className="space-y-1.5">
+              <div className="relative">
+                <Search
+                  size={12.5}
+                  className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/65"
+                />
+                <input
+                  type="text"
+                  value={groupQuery}
+                  onChange={(e) => setGroupQuery(e.target.value)}
+                  placeholder="搜索群聊…"
+                  aria-label="搜索群聊"
+                  className="h-[29px] w-full rounded-[8.5px] bg-foreground/[0.035] pe-6 ps-7 text-[12px] text-foreground outline-none transition-colors placeholder:text-muted-foreground/65 focus:bg-foreground/[0.06] dark:bg-white/[0.035] dark:focus:bg-white/[0.06]"
+                />
+                {groupQuery && (
+                  <button
+                    type="button"
+                    aria-label="清空群聊搜索"
+                    onClick={() => setGroupQuery('')}
+                    className="absolute end-1.5 top-1/2 inline-flex size-4 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+              <div className="grid shrink-0 grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => openGroupCreator('local_chat')}
+                  className="inline-flex h-[27px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-1.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
+                >
+                  <Plus size={11.5} strokeWidth={2} />
+                  <span>本地群</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openGroupCreator('mesh_e2ee')}
+                  className="inline-flex h-[27px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-1.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
+                >
+                  <Lock size={10.5} strokeWidth={1.9} />
+                  <span>加密群</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupJoinOpen(true)}
+                  className="inline-flex h-[27px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-1.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
+                >
+                  <UserPlus size={11} strokeWidth={1.9} />
+                  <span>加入</span>
+                </button>
+              </div>
+            </div>
+
+            {groupsQuery.isError && (
+              <p className="rounded-lg border border-destructive/25 bg-destructive/5 px-2.5 py-2 text-[11px] text-destructive">
+                群聊列表加载失败，请检查本机服务连接
+              </p>
+            )}
+
+            {(() => {
+              const groupAvatars = groupsQuery.data?.groupAvatars ?? {}
+              const renderGroupRow = ({
+                group: g,
+                kind,
+                pinned,
+                muted,
+                encrypted,
+                mentioned,
+                unread,
+              }: (typeof groupsList)[number]) => {
+                const selected = groupChatId === g.id
+                const isMenuTarget = rosterMenu?.kind === 'group' && rosterMenu.group.id === g.id
+                const label = g.name || `群聊 ${g.id.slice(0, 6)}`
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    aria-current={selected ? 'page' : undefined}
+                    onClick={() => openAgent(makeGroupAgentParam(g.id))}
+                    onContextMenu={(event) => {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setRosterMenu({
+                        kind: 'group',
+                        group: g,
+                        groupKind: kind,
+                        pinned,
+                        muted,
+                        unread,
+                        x: event.clientX,
+                        y: event.clientY,
+                      })
+                    }}
+                    className={`flex h-9 w-full items-center justify-between gap-1.5 rounded-[8.5px] px-2 text-left text-[12.5px] transition-colors ${
+                      isMenuTarget
+                        ? 'bg-sidebar-hover ring-1 ring-brand/50'
+                        : selected
+                          ? 'bg-[var(--list-selected)] font-medium text-foreground ring-1 ring-[var(--list-selected-border)]'
+                          : 'text-foreground/80 hover:bg-sidebar-accent/55 hover:text-foreground'
                     }`}
                   >
-                    <Bell size={18} strokeWidth={1.7} />
-                  </span>
-                  {noticeUnread > 0 && (
-                    <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
-                      {noticeUnread > 99 ? '99+' : noticeUnread}
-                    </span>
-                  )}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-baseline gap-1.5">
-                    <span
-                      className={`min-w-0 flex-1 truncate text-[13.5px] text-foreground ${
-                        isServiceNotices ? 'font-medium' : 'font-normal'
-                      }`}
-                    >
-                      服务通知
-                    </span>
-                    <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9.5px] font-medium leading-none text-muted-foreground">
-                      系统
-                    </span>
-                    {latestNotice?.updatedAt && (
-                      <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
-                        {listTime(latestNotice.updatedAt)}
-                      </span>
-                    )}
-                  </span>
-                  <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
-                    {latestNotice ? (
-                      <>
-                        <span
-                          className={
-                            latestNotice.level === 'error'
-                              ? 'text-destructive'
-                              : latestNotice.level === 'warning'
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : ''
-                          }
-                        >
-                          [{latestNotice.level === 'error' ? '错误' : latestNotice.level === 'warning' ? '警告' : '通知'}]
-                        </span>{' '}
-                        {latestNotice.agentName ? `${latestNotice.agentName} · ` : ''}
-                        {latestNotice.title}
-                        {latestNotice.count > 1 ? ` (×${latestNotice.count})` : ''}
-                      </>
-                    ) : (
-                      '运行正常 · 暂无异常通知'
-                    )}
-                  </span>
-                </span>
-              </button>
-              )
-            }
-
-            const renderGroupRow = (g: GroupView, kind: GroupKind) => {
-              const active = groupChatId === g.id
-              const isMenuTarget = rosterMenu?.kind === 'group' && rosterMenu.group.id === g.id
-              const readSeq = readSeqs[g.id] ?? 0
-              const unread = Math.max(0, g.latest_seq - readSeq)
-              const encrypted = e2eeSet.has(g.id)
-              const pinned = pinnedSet.has(g.id)
-              const muted = mutedSet.has(g.id)
-              const hasMention = mentionedGroupIds.has(g.id) && unread > 0 && !active
-              const targetLabel = g.is_account_mesh_all
-                ? `同账号组网全员自动同步 · ${g.member_count} 设备`
-                : kind === 'local_chat'
-                  ? `本地 · ${g.description || '离线可用'}`
-                  : `${g.member_count} 成员${g.description ? ` · ${g.description}` : ''}`
-
-              return (
-                <button
-                  key={`group:${g.id}`}
-                  type="button"
-                  onClick={() => openAgent(makeGroupAgentParam(g.id))}
-                  onContextMenu={(event) => {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    setRosterMenu({
-                      kind: 'group',
-                      group: g,
-                      groupKind: kind,
-                      pinned,
-                      muted,
-                      unread,
-                      x: event.clientX,
-                      y: event.clientY,
-                    })
-                  }}
-                  className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
-                    isMenuTarget
-                      ? 'bg-sidebar-hover ring-1 ring-brand/50'
-                      : active
-                        ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
-                        : 'hover:bg-sidebar-hover/85'
-                  }`}
-                >
-                  <span className="relative shrink-0">
-                    <GroupAvatar
-                      members={groupAvatars[g.id] ?? []}
-                      fallbackName={g.name}
-                      fallbackSeed={g.id}
-                      size={40}
-                    />
-                    {unread > 0 && !active && (
-                      muted && !hasMention ? (
-                        <span className="absolute -end-0.5 -top-0.5 size-2 rounded-full bg-muted-foreground/70 ring-2 ring-sidebar" />
-                      ) : (
-                        <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
-                          {unread > 99 ? '99+' : unread}
-                        </span>
-                      )
-                    )}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center justify-between gap-1.5">
-                      <span className="flex min-w-0 items-center gap-1">
-                        {pinned && (
-                          <Pin
-                            size={10.5}
-                            className="shrink-0 text-amber-500 dark:text-amber-400"
-                          />
+                    <span className="flex min-w-0 flex-1 items-center gap-2">
+                      <GroupAvatar
+                        members={groupAvatars[g.id] ?? []}
+                        fallbackName={label}
+                        fallbackSeed={g.id}
+                        size={22}
+                        className="shrink-0"
+                      />
+                      <span className="flex min-w-0 flex-1 items-center gap-1">
+                        {mentioned && unread > 0 && !selected && (
+                          <span className="shrink-0 text-[10.5px] font-semibold text-destructive">
+                            [@我]
+                          </span>
                         )}
-                        <span
-                          className={`truncate text-[13.5px] text-foreground ${
-                            active ? 'font-medium' : 'font-normal'
-                          }`}
-                        >
-                          {g.name}
-                        </span>
-                        <span
-                          className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium leading-none ${
-                            g.is_account_mesh_all
-                              ? 'bg-brand/12 text-brand dark:bg-brand/18 dark:text-brand-bright'
-                              : kind === 'local_chat'
-                                ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                                : 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
-                          }`}
-                        >
-                          {g.is_account_mesh_all
-                            ? '组网全员'
-                            : kind === 'local_chat'
-                              ? '本地群'
-                              : g.is_default
-                                ? '官方群'
-                                : '端到端群'}
-                        </span>
+                        <span className="truncate">{label}</span>
+                        {renderRosterGroupBadge(g)}
                         {kind === 'mesh_e2ee' && encrypted && (
                           <Lock
-                            size={11}
+                            size={10.5}
                             className="shrink-0 text-emerald-600 dark:text-emerald-400"
                           />
                         )}
-                        {muted && (
-                          <BellOff
-                            size={10.5}
-                            className="shrink-0 text-muted-foreground/75"
-                          />
-                        )}
                       </span>
-                      {g.updated_at && (
-                        <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {muted && (
+                        <BellOff
+                          size={11}
+                          strokeWidth={1.7}
+                          className="text-muted-foreground/55"
+                        />
+                      )}
+                      {unread > 0 && !selected && (!muted || mentioned) ? (
+                        <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:bg-brand/18 dark:text-brand-bright">
+                          {unread > 99 ? '99+' : unread}
+                        </span>
+                      ) : unread > 0 && !selected && muted ? (
+                        <span
+                          title={`${unread} 条未读（免打扰）`}
+                          className="size-1.5 rounded-full bg-muted-foreground/60"
+                        />
+                      ) : g.updated_at ? (
+                        <span className="text-[10.5px] tabular-nums text-muted-foreground/60">
                           {listTime(g.updated_at)}
                         </span>
-                      )}
-                    </span>
-                    <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
-                      {hasMention && (
-                        <span className="mr-1 font-medium text-destructive">[有人@我]</span>
-                      )}
-                      {targetLabel}
-                    </span>
-                  </span>
-                </button>
-              )
-            }
-
-            const renderAgentRow = (item: Agent) => {
-              const title = agentTitle(item)
-              const peer = item.deviceId
-                ? (hands.data ?? []).find((c) => c.id === item.deviceId)
-                : undefined
-              const deviceLabel = resolvedDeviceName(item, peer?.name)
-              const baseTitle = cleanAgentName(item, peer?.name)
-              const deviceOnline = peer?.online ?? false
-              const preview = previewsMap[item.id]
-              const agentMeta =
-                liveBgMeta[`${item.id}:main`] ??
-                liveBgMeta[`${item.id}:user:${item.id}`] ??
-                Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${item.id}:`))?.[1]
-              const avatarActivity = inferAvatarActivity({
-                status: item.status,
-                toolName: agentMeta?.toolName,
-                actionText: agentMeta?.action,
-              })
-              const isHub = item.id === 'intelligence-hub'
-              const isMenuTarget = rosterMenu?.kind === 'agent' && rosterMenu.agent.id === item.id
-              return (
-                <button
-                  key={`agent:${item.id}`}
-                  type="button"
-                  title={title}
-                  className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
-                    isMenuTarget
-                      ? 'bg-sidebar-hover ring-1 ring-brand/50'
-                      : item.id === agentId
-                        ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
-                        : isHub
-                          ? 'bg-brand/[0.04] ring-1 ring-brand/15 hover:bg-sidebar-hover/85'
-                          : 'hover:bg-sidebar-hover/85'
-                  }`}
-                  onClick={() => openAgent(item.id)}
-                  onContextMenu={(event) => {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    setRosterMenu({
-                      kind: 'agent',
-                      agent: item,
-                      title: baseTitle,
-                      x: event.clientX,
-                      y: event.clientY,
-                    })
-                  }}
-                >
-                    <span className="relative shrink-0">
-                      <Face
-                        name={baseTitle}
-                        seed={item.id}
-                        motion="lazy"
-                        status={item.status}
-                        activity={avatarActivity}
-                        className="size-10 text-[14px]"
-                      />
-                      {item.status === 'running' && (
-                        <span className="absolute -end-0.5 -bottom-0.5 size-2.5 rounded-full border-2 border-background bg-status-running" />
-                      )}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center justify-between gap-1.5">
-                        <span className="flex min-w-0 items-center gap-1">
-                          {isHub && (
-                            <Pin
-                              size={10.5}
-                              aria-label="已置顶"
-                              className="shrink-0 text-amber-500 dark:text-amber-400"
-                            />
-                          )}
-                          <span
-                            className={`truncate text-[13.5px] text-foreground ${
-                              item.id === agentId ? 'font-medium' : 'font-normal'
-                            }`}
-                          >
-                            {baseTitle}
-                          </span>
-                          {isHub ? (
-                            <span className="shrink-0 rounded bg-brand/15 px-1 py-0.5 text-[9.5px] font-medium leading-none text-brand-bright">
-                              中枢
-                            </span>
-                          ) : null}
-                        </span>
-                        {preview?.at && (
-                          <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
-                            {listTime(preview.at)}
-                          </span>
-                        )}
-                      </span>
-                      {deviceLabel && (
-                        <span className="mt-1 flex items-center">
-                          <span
-                            className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] leading-tight font-medium ${
-                              deviceOnline
-                                ? 'border-border-accent bg-background/80 text-foreground/90'
-                                : 'border-border/70 bg-muted/50 text-muted-foreground'
-                            }`}
-                          >
-                            <span
-                              className={`size-1.5 shrink-0 rounded-full ${
-                                deviceOnline ? 'bg-emerald-500' : 'bg-muted-foreground/50'
-                              }`}
-                            />
-                            <Laptop size={10} strokeWidth={1.6} className="shrink-0 opacity-80" />
-                            <span className="break-all">{deviceLabel}</span>
-                            {!deviceOnline && (
-                              <span className="shrink-0 text-[9.5px] font-normal text-muted-foreground">
-                                离线
-                              </span>
-                            )}
-                          </span>
-                        </span>
-                      )}
-                      <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
-                        {preview?.text || subtitle(item) || '主会话'}
-                      </span>
+                      ) : null}
                     </span>
                   </button>
-              )
-            }
+                )
+              }
 
-            type FlatEntry = {
-              key: string
-              rank: number
-              updatedAt: string
-              render: () => ReactNode
-            }
-            const entries: FlatEntry[] = []
-
-            const includeNotice =
-              showServiceNoticesRow &&
-              (rosterFilter === 'all' ||
-                rosterFilter === 'system' ||
-                (rosterFilter === 'active' && noticeUnread > 0))
-            if (includeNotice) {
-              entries.push({
-                key: '__notice__',
-                rank: noticeUnread > 0 ? 90 : 30,
-                updatedAt: latestNotice?.updatedAt || '',
-                render: renderNoticeRow,
-              })
-            }
-
-            const filteredGroups = allGroups.filter((g) => {
-              const kind = effectiveGroupKind(g)
-              if (kind === 'state_machine') return false
-              const unread = Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0))
-              if (rosterFilter === 'agents' || rosterFilter === 'system') return false
-              if (rosterFilter === 'active' && unread === 0) return false
-              if (!qLower) return true
               return (
-                g.name.toLowerCase().includes(qLower) ||
-                g.id.toLowerCase().includes(qLower) ||
-                g.description.toLowerCase().includes(qLower)
-              )
-            })
-
-            for (const g of filteredGroups) {
-              const kind = effectiveGroupKind(g)
-              const unread = Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0))
-              const pinned = pinnedSet.has(g.id)
-              entries.push({
-                key: `group:${g.id}`,
-                rank: pinned ? 75 : unread > 0 ? 60 : 35,
-                updatedAt: g.updated_at || '',
-                render: () => renderGroupRow(g, kind),
-              })
-            }
-
-            for (const a of displayedAgents) {
-              const at = previewsMap[a.id]?.at || a.updatedAt || ''
-              const isHub = a.id === 'intelligence-hub'
-              entries.push({
-                key: `agent:${a.id}`,
-                rank: isHub ? 100 : a.status === 'running' ? 80 : 40,
-                updatedAt: at,
-                render: () => renderAgentRow(a),
-              })
-            }
-
-            entries.sort((a, b) => {
-              if (a.rank !== b.rank) return b.rank - a.rank
-              return b.updatedAt.localeCompare(a.updatedAt)
-            })
-
-            if (entries.length === 0 && !agents.isLoading && !agents.isError) {
-              return (
-                <div className="px-2.5 py-6 text-center">
-                  <p className="text-xs text-muted-foreground">
-                    {rosterFilter === 'active' ? '暂无进行中或未读的会话' : '暂无匹配会话'}
-                  </p>
-                  {rosterFilter !== 'all' && (
-                    <button
-                      type="button"
-                      onClick={() => setRosterFilter('all')}
-                      className="mt-2 inline-flex h-7 items-center rounded-md bg-secondary px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-                    >
-                      查看全部
-                    </button>
-                  )}
-                </div>
-              )
-            }
-
-            return (
-              <>
-                {entries.map((entry) => entry.render())}
-                {rosterFilter !== 'groups' &&
-                  rosterFilter !== 'system' &&
-                  (meshAgentsQuery.data?.peers ?? []).some((p) => p.agents.length > 0) && (
-                    <div className="mt-2 border-t border-border/60 pt-2">
-                      <div className="flex items-center justify-between px-2.5 pb-1">
-                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-muted-foreground">
-                          <Laptop size={11} />
-                          <span>同账号其他设备</span>
+                <>
+                  {pinnedGroups.length > 0 && (
+                    <section>
+                      <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/65">
+                        <span className="inline-flex items-center gap-1">
+                          <Pin size={10} className="text-amber-500 dark:text-amber-400" />
+                          <span>置顶群聊</span>
                         </span>
                         <button
                           type="button"
-                          title="刷新同账号设备智能体"
-                          onClick={() => void meshAgentsQuery.refetch()}
-                          className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                          aria-label="新建协作群聊"
+                          title="新建协作群聊"
+                          onClick={() => openGroupCreator('local_chat')}
+                          className="inline-flex size-5 items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-sidebar-accent hover:text-foreground"
                         >
-                          <RefreshCw
-                            size={11}
-                            className={meshAgentsQuery.isFetching ? 'animate-spin' : ''}
-                          />
+                          <Plus size={12.5} strokeWidth={1.9} />
                         </button>
                       </div>
-                      {(meshAgentsQuery.data?.peers ?? []).map((peer) => {
-                        const peerAgents = peer.agents.filter((ra) => {
-                          if (rosterFilter === 'active' && !ra.busy) return false
-                          if (!qLower) return true
-                          return (
-                            ra.name.toLowerCase().includes(qLower) ||
-                            (ra.nickname || '').toLowerCase().includes(qLower) ||
-                            ra.id.toLowerCase().includes(qLower) ||
-                            peer.device_name.toLowerCase().includes(qLower)
-                          )
-                        })
-                        if (peerAgents.length === 0) return null
-                        return (
-                          <div key={peer.node_id} className="mb-1">
-                            <div className="flex items-center gap-1.5 px-2.5 py-0.5 text-[10px] text-muted-foreground/80">
-                              <span
-                                className={`size-1.5 rounded-full ${
-                                  peer.node_online ? 'bg-emerald-500' : 'bg-muted-foreground/40'
-                                }`}
-                              />
-                              <span className="truncate">{peer.device_name}</span>
-                            </div>
-                            {peerAgents.map((ra) => {
-                              const param = makeMeshAgentParam(peer.node_id, ra.id)
-                              const active = agentId === param
-                              const label = ra.nickname?.trim() || ra.name || ra.id
-                              return (
-                                <button
-                                  key={param}
-                                  type="button"
-                                  onClick={() => openAgent(param, '')}
-                                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                                    active
-                                      ? 'bg-accent text-foreground'
-                                      : 'text-foreground/85 hover:bg-accent/60'
-                                  }`}
-                                >
-                                  <span className="relative shrink-0">
-                                    <Face
-                                      name={label}
-                                      seed={`${peer.node_id}:${ra.id}`}
-                                      avatarUrl={ra.avatar_url ? apiUrl(ra.avatar_url) : undefined}
-                                      className="size-7 text-[11px]"
-                                    />
-                                    {ra.busy && (
-                                      <span className="absolute -end-0.5 -bottom-0.5 size-2 rounded-full border border-background bg-status-running" />
-                                    )}
-                                  </span>
-                                  <span className="min-w-0 flex-1">
-                                    <span className="block truncate text-[13px] font-medium">
-                                      {label}
-                                    </span>
-                                    <span className="block truncate text-[11px] text-muted-foreground">
-                                      {ra.description || peer.device_name}
-                                    </span>
-                                  </span>
-                                </button>
-                              )
-                            })}
-                          </div>
-                        )
-                      })}
-                    </div>
+                      <div className="flex flex-col gap-0.5">
+                        {pinnedGroups.map(renderGroupRow)}
+                      </div>
+                    </section>
                   )}
-              </>
-            )
-          })()}
-          {agents.isLoading && <p className="px-2.5 py-2 text-sm text-muted-foreground">正在读取…</p>}
-          {agents.isError && (
-            <p className="px-2.5 py-2 text-sm text-destructive">名单没有读到</p>
-          )}
+
+                  <section>
+                    <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/65">
+                      <span>协作群聊 · {groupsList.length}</span>
+                      {pinnedGroups.length === 0 && (
+                        <button
+                          type="button"
+                          aria-label="新建协作群聊"
+                          title="新建协作群聊"
+                          onClick={() => openGroupCreator('local_chat')}
+                          className="inline-flex size-5 items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                        >
+                          <Plus size={12.5} strokeWidth={1.9} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      {regularGroups.length > 0 ? (
+                        regularGroups.map(renderGroupRow)
+                      ) : pinnedGroups.length === 0 ? (
+                        <p className="px-2.5 py-2 text-[11.5px] text-muted-foreground/55">
+                          {groupQuery.trim()
+                            ? `未找到包含「${groupQuery.trim()}」的群聊`
+                            : '暂无协作群聊，点击上方「本地群」「加密群」或「加入」'}
+                        </p>
+                      ) : null}
+                    </div>
+                  </section>
+                </>
+              )
+            })()}
+          </div>
+        )}
+
+        {/* Unified Footer: Service Notices + Contacts */}
+        <div className="mt-auto shrink-0 space-y-0.5 border-t border-sidebar-border/60 px-2 pt-2 pb-[calc(env(safe-area-inset-bottom)+4.5rem)] md:pb-2">
+          <button
+            type="button"
+            aria-current={isServiceNotices ? 'page' : undefined}
+            onClick={() => openAgent(SERVICE_NOTICES_ID)}
+            onContextMenu={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              setRosterMenu({
+                kind: 'notices',
+                unread: noticeUnread,
+                x: event.clientX,
+                y: event.clientY,
+              })
+            }}
+            className={`flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] transition-colors ${
+              rosterMenu?.kind === 'notices'
+                ? 'bg-sidebar-hover text-foreground ring-1 ring-brand/50'
+                : isServiceNotices
+                  ? 'bg-[var(--list-selected)] font-medium text-foreground ring-1 ring-[var(--list-selected-border)]'
+                  : 'text-muted-foreground/85 hover:bg-sidebar-accent/65 hover:text-foreground'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Bell size={12.5} strokeWidth={1.7} />
+              <span>服务通知</span>
+              {noticeUnread > 0 && (
+                <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-destructive/90 px-1 text-[10px] font-semibold text-white tabular-nums">
+                  {noticeUnread > 99 ? '99+' : noticeUnread}
+                </span>
+              )}
+            </span>
+            <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void navigate({ to: '/contacts', search: { agent: '' } })}
+            className="flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] text-muted-foreground/75 transition-colors hover:bg-sidebar-accent/65 hover:text-foreground"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Users size={12.5} strokeWidth={1.7} />
+              <span>通讯录 · 管理智能体</span>
+            </span>
+            <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
+          </button>
         </div>
+
         {!isMobile && rosterOpen && (
           <div
             role="separator"
@@ -4335,7 +4630,6 @@ export function Messages({
           />
         )}
       </aside>
-      )}
 
       {isServiceNotices ? (
         <ServiceNoticesPane
@@ -4379,15 +4673,9 @@ export function Messages({
               <button
                 type="button"
                 className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
-                aria-label={activeFileTab ? '返回聊天' : isStandalone ? '返回指挥台' : '返回名单'}
+                aria-label={activeFileTab ? '返回聊天' : '返回名单'}
                 onClick={() =>
-                  activeFileTab
-                    ? isStandalone
-                      ? setStandaloneFile(null)
-                      : openAgent(agentId, windowId)
-                    : isStandalone
-                      ? void navigate({ to: '/home', search: {} })
-                      : openAgent('')
+                  activeFileTab ? openAgent(agentId, windowId) : openAgent('')
                 }
               >
                 <ArrowLeft size={18} strokeWidth={1.5} />
@@ -4446,12 +4734,12 @@ export function Messages({
             }
           />
           <header className="hidden h-11 shrink-0 items-center gap-2 border-b border-border/70 bg-background px-3 md:flex">
-            {!isStandalone && !rosterOpen && (
+            {!rosterOpen && (
               <>
                 <button
                   type="button"
-                  aria-label="展开消息列表"
-                  title="展开消息列表"
+                  aria-label="展开会话栏"
+                  title="展开会话栏"
                   className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                   onClick={() => writeRosterOpen(true, setRosterOpen)}
                 >
@@ -4644,15 +4932,6 @@ export function Messages({
                         if (isSystem) {
                           return (
                             <Layers size={11.5} strokeWidth={1.6} className="shrink-0 opacity-75" />
-                          )
-                        }
-                        if (isMain && isStandalone) {
-                          return (
-                            <Face
-                              name={mainSessionLabel}
-                              seed={agentId}
-                              className="size-[16px] shrink-0 text-[8.5px]"
-                            />
                           )
                         }
                         if (!isMain) {
@@ -4870,22 +5149,15 @@ export function Messages({
                                 title={tab.path}
                                 className="inline-flex h-full min-w-0 items-center gap-1.5 ps-2 pe-1"
                                 onClick={() => {
-                                  if (isStandalone) {
-                                    setStandaloneFile({
-                                      path: tab.path,
+                                  void navigate({
+                                    to: '/',
+                                    search: {
+                                      agent: agentId,
+                                      window: windowId,
+                                      file: tab.path,
                                       ...(tab.lineStart ? { line: tab.lineStart } : {}),
-                                    })
-                                  } else {
-                                    void navigate({
-                                      to: '/',
-                                      search: {
-                                        agent: agentId,
-                                        window: windowId,
-                                        file: tab.path,
-                                        ...(tab.lineStart ? { line: tab.lineStart } : {}),
-                                      },
-                                    })
-                                  }
+                                    },
+                                  })
                                 }}
                                 onAuxClick={(event) => {
                                   if (event.button === 1) {
@@ -5295,63 +5567,6 @@ export function Messages({
                 </div>
               )
             })()}
-            {isStandalone ? (
-              !processOpen && (
-                <div className="flex shrink-0 items-center gap-0.5">
-                  {selected && <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />}
-                  <button
-                    type="button"
-                    aria-label="打开变更面板"
-                    title="代码变更与 Git Worktree 审查"
-                    onClick={() => openWorkbenchTab('changes')}
-                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    <GitBranch size={13.5} strokeWidth={1.65} />
-                    <span className="hidden lg:inline">变更</span>
-                    {activeWorktreeCount > 0 ? (
-                      <span className="rounded bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:text-brand-bright">
-                        {activeWorktreeCount}
-                      </span>
-                    ) : null}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="打开终端"
-                    title="终端 (Ctrl + `)"
-                    onClick={() => openWorkbenchTab('terminal')}
-                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    <SquareTerminal size={13.5} strokeWidth={1.65} />
-                    <span className="hidden lg:inline">终端</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="展开工作台"
-                    title="展开右侧工作台（状态面板 · 变更 · 终端 · 浏览器 · 文件 · 虚拟屏）"
-                    onClick={() => openWorkbenchTab('process')}
-                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    {runs.some((run) => run.live) ? (
-                      <Loader2 size={13.5} strokeWidth={1.6} className="animate-spin text-status-running" />
-                    ) : (
-                      <PanelRight size={13.5} strokeWidth={1.65} />
-                    )}
-                    <span className="hidden lg:inline">工作台</span>
-                    {!runs.some((run) => run.live) && processBadge?.label ? (
-                      <span
-                        className={`rounded px-1 text-[10px] font-medium tabular-nums ${
-                          processBadge.tone === 'hard'
-                            ? 'bg-destructive/15 text-destructive'
-                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        }`}
-                      >
-                        {processBadge.label}
-                      </span>
-                    ) : null}
-                  </button>
-                </div>
-              )
-            ) : (
             <div className={`flex shrink-0 items-center gap-0.5 ${processOpen ? 'xl:hidden' : ''}`}>
               {selected && <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />}
               {showAssistantTab && (
@@ -5442,7 +5657,6 @@ export function Messages({
                 <span className="hidden lg:inline">文件</span>
               </button>
             </div>
-            )}
           </header>
           <SwitcherSheet
             open={switcherOpen}
@@ -6069,15 +6283,15 @@ export function Messages({
             </Sheet>
           )}
         </section>
-      ) : (
+      ) : agents.isSuccess && (agents.data?.length ?? 0) === 0 ? (
         <section className="hidden min-w-0 flex-1 flex-col bg-background md:flex">
           <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3">
             {!rosterOpen && (
               <>
                 <button
                   type="button"
-                  aria-label="展开消息列表"
-                  title="展开消息列表"
+                  aria-label="展开会话栏"
+                  title="展开会话栏"
                   className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                   onClick={() => writeRosterOpen(true, setRosterOpen)}
                 >
@@ -6086,20 +6300,32 @@ export function Messages({
                 <Separator orientation="vertical" className="h-4" />
               </>
             )}
-            <span className="text-[14px] font-normal text-foreground">消息</span>
+            <span className="text-[14px] font-normal text-foreground">指挥台</span>
           </header>
           <div className="flex min-h-0 flex-1 overflow-y-auto px-4 py-6 md:px-6">
-            {agents.isLoading ? (
-              <p className="m-auto text-sm text-muted-foreground">正在读取…</p>
-            ) : (
-              <FirstAgentOnboarding
-                existingAgents={agents.data ?? []}
-                onOpenFullCreator={openAgentCreator}
-                onCreated={(created) => openAgent(created.id)}
-              />
-            )}
+            <FirstAgentOnboarding
+              existingAgents={agents.data ?? []}
+              onOpenFullCreator={openAgentCreator}
+              onCreated={(created) => openAgent(created.id)}
+            />
           </div>
         </section>
+      ) : (
+        <div
+          className={
+            isMobile
+              ? agentId === LAUNCHER_AGENT_ID
+                ? 'flex min-h-0 min-w-0 flex-1'
+                : 'hidden'
+              : 'flex min-h-0 min-w-0 flex-1'
+          }
+        >
+          <HomeLauncher
+            rosterOpen={rosterOpen}
+            onOpenRoster={() => writeRosterOpen(true, setRosterOpen)}
+            onBackMobile={isMobile ? () => openAgent('') : undefined}
+          />
+        </div>
       )}
       <AgentCreatorDialog
         open={agentCreatorOpen}
@@ -6625,7 +6851,25 @@ function hasTurnAnswerLanded(lines: Line[], turn: WindowTurn | null, windowRunni
   if (windowRunning) return false
   const named = indexOfLine(lines, turn.userEntryId)
   const anchor = named >= 0 ? named : pendingAnchor(lines, turn)
-  return anchor >= 0 && hasClosingReply(lines, anchor)
+  if (anchor >= 0 && hasClosingReply(lines, anchor)) {
+    return true
+  }
+  const needle = normalizeProseForMatch(turn.liveAnswer)
+  if (needle.length > 0) {
+    const floor = turn.anchor ? indexOfLine(lines, turn.anchor) : -1
+    const slice = !turn.anchor || floor >= 0 ? lines.slice(floor + 1) : lines.slice(-4)
+    if (
+      slice.some(
+        (line) =>
+          line.side === 'theirs' &&
+          !line.hasToolCalls &&
+          normalizeProseForMatch(line.text) === needle,
+      )
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -10425,19 +10669,6 @@ function prependJournalPage(current: JournalPage, older: JournalPage): JournalPa
   const seen = new Set(current.entries.map((entry) => entry.id))
   const prefix = older.entries.filter((entry) => entry.id && !seen.has(entry.id))
   return { entries: [...prefix, ...current.entries], hasMore: older.hasMore }
-}
-
-function sortByActivity(items: Agent[], previews: Record<string, RosterPreview>) {
-  return [...items].sort((left, right) => {
-    const leftIsHub = left.id === 'intelligence-hub'
-    const rightIsHub = right.id === 'intelligence-hub'
-    if (leftIsHub !== rightIsHub) return leftIsHub ? -1 : 1
-    const leftAt = previews[left.id]?.at || left.updatedAt
-    const rightAt = previews[right.id]?.at || right.updatedAt
-    const delta = rightAt.localeCompare(leftAt)
-    if (delta !== 0) return delta
-    return displayName(left).localeCompare(displayName(right), 'zh')
-  })
 }
 
 function previewOf(entries: JournalEntry[]) {
