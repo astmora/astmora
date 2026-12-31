@@ -107,6 +107,7 @@ struct ManagedProcessEntry {
 type SharedProcMap = Arc<Mutex<BTreeMap<String, ManagedProcessEntry>>>;
 type FailedStartMap = Arc<Mutex<BTreeMap<String, (String, std::time::Instant, String)>>>;
 type PendingLaunchMap = Arc<Mutex<BTreeMap<String, ManagedPluginLaunch>>>;
+type StartLockMap = Arc<std::sync::Mutex<BTreeMap<String, Arc<Mutex<()>>>>>;
 
 static ACTIVE_SUPERVISORS: OnceLock<std::sync::Mutex<Vec<Weak<Mutex<BTreeMap<String, ManagedProcessEntry>>>>>> =
     OnceLock::new();
@@ -227,6 +228,10 @@ pub struct PluginRuntimeSupervisor {
     procs: SharedProcMap,
     failed_starts: FailedStartMap,
     pending_launches: PendingLaunchMap,
+    /// Per-plugin start mutex: serializes the whole check → stop → spawn → insert
+    /// sequence so concurrent `restart` / `ensure_started*` / reconcile passes can
+    /// never race into spawning two instances for the same plugin id.
+    start_locks: StartLockMap,
     runtime_manager: ManagedRuntimeManager,
     events: PluginEventBus,
     sso_secret: String,
@@ -377,6 +382,49 @@ fn default_server_url() -> String {
     format!("http://{normalized}")
 }
 
+fn snapshot_from_entry(entry: &ManagedProcessEntry, kind: &str) -> PluginRuntimeSnapshot {
+    PluginRuntimeSnapshot {
+        kind: kind.to_owned(),
+        state: entry.state.clone(),
+        pid: entry.pid,
+        port: Some(entry.port),
+        base_url: Some(entry.base_url.clone()),
+        rpc_available: entry.state == "running"
+            && (entry
+                .spec
+                .rpc_path
+                .as_deref()
+                .is_some_and(is_safe_http_subpath)
+                || entry
+                    .spec
+                    .rpc_script
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())),
+        mcp_url: entry
+            .spec
+            .mcp_path
+            .as_deref()
+            .filter(|p| is_safe_http_subpath(p))
+            .map(|p| format!("{}{p}", entry.base_url)),
+        error: entry.error.clone(),
+        restarts: entry.restarts,
+        started_at: Some(entry.started_at.clone()),
+        runtime_source: entry.runtime_source.clone(),
+        runtime_version: entry.runtime_version.clone(),
+        status_message: None,
+        progress_percent: None,
+    }
+}
+
+fn health_probe_url(spec: &PluginRuntimeSpec, base_url: &str) -> String {
+    let path = spec
+        .health_path
+        .as_deref()
+        .filter(|p| is_safe_http_subpath(p))
+        .unwrap_or("/health");
+    format!("{base_url}{path}")
+}
+
 async fn read_bounded_response(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return Err(format!("插件 RPC 响应体超过 {max_bytes} 字节上限"));
@@ -416,6 +464,7 @@ impl PluginRuntimeSupervisor {
             procs,
             failed_starts: Arc::new(Mutex::new(BTreeMap::new())),
             pending_launches: Arc::new(Mutex::new(BTreeMap::new())),
+            start_locks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             runtime_manager,
             events,
             sso_secret,
@@ -428,6 +477,21 @@ impl PluginRuntimeSupervisor {
 
     pub fn runtime_manager(&self) -> &ManagedRuntimeManager {
         &self.runtime_manager
+    }
+
+    /// Acquire the per-plugin start mutex. Held for the whole check → stop → spawn →
+    /// insert sequence; never acquire a second time for the same plugin id inside it.
+    async fn lock_for_start(&self, plugin_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .start_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.entry(plugin_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
     }
 
     pub async fn clear_failed_starts(&self) {
@@ -658,7 +722,15 @@ impl PluginRuntimeSupervisor {
                 .await
                 .ok_or_else(|| "无效插件运行时配置".to_owned());
         }
+        let _start_guard = self.lock_for_start(&launch.plugin_id).await;
+        self.ensure_started_nonblocking_locked(launch).await
+    }
 
+    async fn ensure_started_nonblocking_locked(
+        &self,
+        launch: &ManagedPluginLaunch,
+    ) -> Result<PluginRuntimeSnapshot, String> {
+        let kind = launch.spec.kind.trim().to_ascii_lowercase();
         let fp = launch_fingerprint(launch);
         if let Some(snap) = self.existing_running_snapshot(&launch.plugin_id, &kind, &fp).await {
             return Ok(snap);
@@ -748,6 +820,22 @@ impl PluginRuntimeSupervisor {
     }
 
     pub async fn ensure_started(
+        &self,
+        launch: &ManagedPluginLaunch,
+    ) -> Result<PluginRuntimeSnapshot, String> {
+        validate_id(&launch.plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let kind = launch.spec.kind.trim().to_ascii_lowercase();
+        if kind != "http_service" {
+            return self
+                .status_for(&launch.plugin_id, Some(&launch.spec), true)
+                .await
+                .ok_or_else(|| "无效插件运行时配置".to_owned());
+        }
+        let _start_guard = self.lock_for_start(&launch.plugin_id).await;
+        self.ensure_started_locked(launch).await
+    }
+
+    async fn ensure_started_locked(
         &self,
         launch: &ManagedPluginLaunch,
     ) -> Result<PluginRuntimeSnapshot, String> {
@@ -857,6 +945,7 @@ impl PluginRuntimeSupervisor {
         None
     }
 
+    /// Caller MUST hold the per-plugin start lock (`lock_for_start`).
     async fn spawn_http_service_with_command(
         &self,
         launch: &ManagedPluginLaunch,
@@ -1066,25 +1155,49 @@ impl PluginRuntimeSupervisor {
 
         if ready {
             self.failed_starts.lock().await.remove(&launch.plugin_id);
-            let mut guard = self.procs.lock().await;
-            guard.insert(
-                launch.plugin_id.clone(),
-                ManagedProcessEntry {
-                    child,
-                    pid,
-                    port,
-                    base_url,
-                    spec: launch.spec.clone(),
-                    state,
-                    error: err_msg,
-                    restarts: prev_restarts,
-                    started_at,
-                    fingerprint: fp,
-                    host_token,
-                    runtime_source: runtime_source.clone(),
-                    runtime_version: runtime_version.clone(),
-                },
-            );
+            // Re-check under the procs lock before inserting: if another live entry
+            // (different pid) is already present, never overwrite it and never leave our
+            // duplicate listening as an orphan. Terminate our child and return the
+            // authoritative snapshot of the already-live instance instead.
+            let mut child_to_keep = Some(child);
+            let conflict_snapshot = {
+                let mut guard = self.procs.lock().await;
+                let live_other = guard.get_mut(&launch.plugin_id).and_then(|existing| {
+                    let alive = existing.child.try_wait().ok().flatten().is_none();
+                    (alive && existing.pid != pid).then(|| snapshot_from_entry(existing, &snap.kind))
+                });
+                match live_other {
+                    Some(existing_snap) => Some(existing_snap),
+                    None => {
+                        guard.insert(
+                            launch.plugin_id.clone(),
+                            ManagedProcessEntry {
+                                child: child_to_keep.take().expect("child present"),
+                                pid,
+                                port,
+                                base_url: base_url.clone(),
+                                spec: launch.spec.clone(),
+                                state: state.clone(),
+                                error: err_msg.clone(),
+                                restarts: prev_restarts,
+                                started_at: started_at.clone(),
+                                fingerprint: fp.clone(),
+                                host_token: host_token.clone(),
+                                runtime_source: runtime_source.clone(),
+                                runtime_version: runtime_version.clone(),
+                            },
+                        );
+                        None
+                    }
+                }
+            };
+            if let Some(existing_snap) = conflict_snapshot {
+                if let Some(mut dup) = child_to_keep {
+                    let _ = dup.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), dup.wait()).await;
+                }
+                return Ok(existing_snap);
+            }
             self.events.publish(
                 "plugin.runtime_changed",
                 &launch.plugin_id,
@@ -1122,6 +1235,12 @@ impl PluginRuntimeSupervisor {
     }
 
     pub async fn stop(&self, plugin_id: &str) {
+        let _start_guard = self.lock_for_start(plugin_id).await;
+        self.stop_locked(plugin_id).await;
+    }
+
+    /// Caller MUST hold the per-plugin start lock (`lock_for_start`).
+    async fn stop_locked(&self, plugin_id: &str) {
         self.failed_starts.lock().await.remove(plugin_id);
         self.pending_launches.lock().await.remove(plugin_id);
         let mut guard = self.procs.lock().await;
@@ -1140,8 +1259,72 @@ impl PluginRuntimeSupervisor {
         &self,
         launch: &ManagedPluginLaunch,
     ) -> Result<PluginRuntimeSnapshot, String> {
-        self.stop(&launch.plugin_id).await;
-        self.ensure_started(launch).await
+        validate_id(&launch.plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        // Hold the per-plugin start lock across stop + spawn + insert so a concurrent
+        // reconcile pass cannot start a second instance in the gap, and the snapshot we
+        // return is guaranteed to describe the single surviving instance.
+        let _start_guard = self.lock_for_start(&launch.plugin_id).await;
+        self.stop_locked(&launch.plugin_id).await;
+        let snap = self.ensure_started_locked(launch).await?;
+        self.verify_restarted_instance_alive(launch, &snap).await?;
+        Ok(snap)
+    }
+
+    /// Requirement: `restart` must not hand out a stale snapshot — re-check that the
+    /// recorded child is still alive, still the same pid, and still answers its health
+    /// probe before returning.
+    async fn verify_restarted_instance_alive(
+        &self,
+        launch: &ManagedPluginLaunch,
+        snap: &PluginRuntimeSnapshot,
+    ) -> Result<(), String> {
+        if snap.state != "running" {
+            return Err(format!(
+                "插件 `{}` 重启后未处于运行状态（state={}）",
+                launch.plugin_id, snap.state
+            ));
+        }
+        {
+            let mut guard = self.procs.lock().await;
+            let entry = guard.get_mut(&launch.plugin_id).ok_or_else(|| {
+                format!("插件 `{}` 重启后托管进程记录已丢失", launch.plugin_id)
+            })?;
+            if entry.pid != snap.pid {
+                return Err(format!(
+                    "插件 `{}` 重启后托管进程已被替换（当前 {:?}，重启结果 {:?}）",
+                    launch.plugin_id, entry.pid, snap.pid
+                ));
+            }
+            if let Ok(Some(exit)) = entry.child.try_wait() {
+                entry.state = "error".to_owned();
+                entry.pid = None;
+                entry.error = Some(format!("托管进程已退出（{exit}）"));
+                return Err(format!(
+                    "插件 `{}` 重启后托管进程立即退出（{exit}）",
+                    launch.plugin_id
+                ));
+            }
+        }
+        let base_url = snap
+            .base_url
+            .clone()
+            .ok_or_else(|| format!("插件 `{}` 重启后缺少监听地址", launch.plugin_id))?;
+        let health_url = health_probe_url(&launch.spec, &base_url);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(resp) = self.http.get(&health_url).send().await {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "插件 `{}` 重启后健康检查失败 ({health_url})",
+                    launch.plugin_id
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(HEALTH_POLL_INTERVAL_MS)).await;
+        }
     }
 
     pub async fn running_base_url(&self, plugin_id: &str) -> Option<String> {
@@ -1575,5 +1758,192 @@ mod env_scrub_tests {
         assert!(!is_sensitive_host_env_key("HOME"));
         assert!(!is_sensitive_host_env_key("LANG"));
         assert!(!is_sensitive_host_env_key("ASTMORA_ROOT"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod restart_lock_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_launch(tag: &str) -> (ManagedPluginLaunch, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "astmora-sup-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("fake-server.py");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env python3\n\
+import http.server, socketserver, sys\n\
+class H(http.server.BaseHTTPRequestHandler):\n\
+    def do_GET(self):\n\
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n\
+    def log_message(self, *a): pass\n\
+socketserver.TCPServer.allow_reuse_address = True\n\
+socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let launch = ManagedPluginLaunch {
+            plugin_id: "fb-restart-lock".to_owned(),
+            plugin_root: root.clone(),
+            spec: PluginRuntimeSpec {
+                kind: "http_service".to_owned(),
+                command: Some("./fake-server.py".to_owned()),
+                args: vec!["${PORT}".to_owned()],
+                health_path: Some("/health".to_owned()),
+                auto_start: true,
+                timeout_secs: Some(8),
+                ..Default::default()
+            },
+            config_values: BTreeMap::new(),
+        };
+        (launch, root, data_dir)
+    }
+
+    fn live_server_pids(script_path: &Path) -> Vec<u32> {
+        let needle = script_path.display().to_string();
+        let mut pids = Vec::new();
+        let Ok(rd) = std::fs::read_dir("/proc") else {
+            return pids;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+            if cmdline.contains(&needle) && !cmdline.contains("grep") {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable();
+        pids
+    }
+
+    fn supervisor_for(data_dir: PathBuf) -> PluginRuntimeSupervisor {
+        PluginRuntimeSupervisor::new(
+            data_dir,
+            CredentialStore::open_in_memory().expect("credential store"),
+            PluginEventBus::new(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_restart_and_reconcile_leave_single_live_instance() {
+        let (launch, root, data_dir) = make_launch("race");
+        let sup = supervisor_for(data_dir);
+        let first = sup.restart(&launch).await.expect("initial restart");
+        assert_eq!(first.state, "running");
+        assert!(first.pid.is_some() && first.base_url.is_some());
+
+        // Race one restart against several reconcile-style ensure passes (blocking and
+        // non-blocking), which previously could spawn a second instance in the
+        // stop → spawn window and clobber the snapshot returned by restart.
+        let restart_task = {
+            let sup = sup.clone();
+            let launch = launch.clone();
+            tokio::spawn(async move { sup.restart(&launch).await })
+        };
+        let mut ensure_tasks = Vec::new();
+        for i in 0..6u64 {
+            let sup = sup.clone();
+            let launch = launch.clone();
+            ensure_tasks.push(tokio::spawn(async move {
+                if i % 2 == 0 {
+                    tokio::time::sleep(Duration::from_millis(5 * (i + 1))).await;
+                    sup.ensure_started_nonblocking(&launch).await
+                } else {
+                    sup.ensure_started(&launch).await
+                }
+            }));
+        }
+
+        let restarted = restart_task.await.expect("join").expect("restart ok");
+        assert_eq!(restarted.state, "running");
+        let restarted_pid = restarted.pid.expect("restart pid");
+        let restarted_port = restarted.port.expect("restart port");
+
+        let mut observed_pids = vec![restarted_pid];
+        for task in ensure_tasks {
+            if let Ok(Ok(snap)) = task.await {
+                if let Some(pid) = snap.pid {
+                    observed_pids.push(pid);
+                }
+            }
+        }
+        assert!(
+            observed_pids.iter().all(|p| *p == restarted_pid),
+            "every concurrent ensure must observe the single restarted instance, got {observed_pids:?}"
+        );
+
+        {
+            let mut guard = sup.procs.lock().await;
+            assert_eq!(guard.len(), 1, "procs table must hold exactly one entry");
+            let entry = guard.get_mut(&launch.plugin_id).expect("procs entry");
+            assert_eq!(entry.pid, Some(restarted_pid));
+            assert_eq!(entry.port, restarted_port);
+            assert!(
+                entry.child.try_wait().unwrap().is_none(),
+                "recorded child must still be alive"
+            );
+        }
+        let live = live_server_pids(&root.join("fake-server.py"));
+        assert_eq!(
+            live,
+            vec![restarted_pid],
+            "exactly one live listening instance expected (no orphan duplicates)"
+        );
+        let health = format!("{}/health", restarted.base_url.clone().unwrap());
+        let resp = sup.http.get(&health).send().await.expect("health request");
+        assert!(resp.status().is_success(), "restarted instance must answer health");
+
+        sup.stop(&launch.plugin_id).await;
+        assert!(live_server_pids(&root.join("fake-server.py")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_restarts_serialize_and_report_final_instance() {
+        let (launch, root, data_dir) = make_launch("overlap");
+        let sup = supervisor_for(data_dir);
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let sup = sup.clone();
+            let launch = launch.clone();
+            handles.push(tokio::spawn(async move { sup.restart(&launch).await }));
+        }
+        let mut snaps = Vec::new();
+        for h in handles {
+            snaps.push(h.await.expect("join").expect("restart ok"));
+        }
+        assert!(snaps.iter().all(|s| s.state == "running"));
+        let last = snaps.last().expect("snapshot").clone();
+        let pid = last.pid.expect("pid");
+        let port = last.port.expect("port");
+
+        {
+            let mut guard = sup.procs.lock().await;
+            assert_eq!(guard.len(), 1);
+            let entry = guard.get_mut(&launch.plugin_id).expect("procs entry");
+            assert_eq!(entry.pid, Some(pid));
+            assert_eq!(entry.port, port);
+            assert!(entry.child.try_wait().unwrap().is_none());
+        }
+        let live = live_server_pids(&root.join("fake-server.py"));
+        assert_eq!(live, vec![pid], "final live instance must match last snapshot");
+
+        sup.stop(&launch.plugin_id).await;
+        assert!(live_server_pids(&root.join("fake-server.py")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
