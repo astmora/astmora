@@ -722,35 +722,104 @@ export function AppStorePane({
               )}
 
               <div className="flex flex-col gap-2 pt-2">
-                <button
-                  type="button"
-                  disabled={installingId === selectedApp.id}
-                  onClick={() =>
-                    installMutation.mutate({
-                      source_id: selectedApp.source_id,
-                      id: selectedApp.id,
-                    })
-                  }
-                  className="inline-flex h-8.5 w-full items-center justify-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-50"
-                >
-                  <Download size={13} />
-                  <span>
-                    {installingId === selectedApp.id
-                      ? '正在安全校验并安装…'
-                      : selectedApp.installed
-                        ? `安装 / 更新至 v${selectedApp.version}`
-                        : `安装应用 v${selectedApp.version}`}
-                  </span>
-                </button>
-                {selectedApp.installed && onJumpToInstalled && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpToInstalled(selectedApp.id)}
-                    className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-foreground hover:bg-muted"
-                  >
-                    <span>在应用中心管理与配置</span>
-                  </button>
-                )}
+                {(() => {
+                  const isInstalling = installingId === selectedApp.id
+                  const verCmp =
+                    selectedApp.installed && selectedApp.installed_version
+                      ? compareVersions(selectedApp.version, selectedApp.installed_version)
+                      : 1
+                  const hasUpgrade = Boolean(selectedApp.installed && verCmp > 0)
+                  const isLocalNewer = Boolean(selectedApp.installed && verCmp < 0)
+                  const needsMigration = Boolean(
+                    selectedApp.installed && selectedApp.installed_root === 'plugins',
+                  )
+                  const isUpToDate = Boolean(
+                    selectedApp.installed && !hasUpgrade && !isLocalNewer && !needsMigration,
+                  )
+
+                  return (
+                    <>
+                      {isUpToDate && (
+                        <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                          <Check size={13} className="shrink-0" />
+                          <span>当前已是最新版本 v{selectedApp.version}</span>
+                        </div>
+                      )}
+
+                      {isLocalNewer && (
+                        <div className="flex items-center gap-1.5 rounded-lg border border-border bg-muted/50 px-3 py-2 text-[11.5px] text-muted-foreground">
+                          <Check size={13} className="shrink-0 text-status-online" />
+                          <span>
+                            本机版本 v{selectedApp.installed_version} 高于当前商店版本 v
+                            {selectedApp.version}
+                          </span>
+                        </div>
+                      )}
+
+                      {(!selectedApp.installed || hasUpgrade || needsMigration) && (
+                        <button
+                          type="button"
+                          disabled={isInstalling}
+                          onClick={() =>
+                            installMutation.mutate({
+                              source_id: selectedApp.source_id,
+                              id: selectedApp.id,
+                              version: selectedApp.version,
+                            })
+                          }
+                          className="inline-flex h-8.5 w-full items-center justify-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-50"
+                        >
+                          {hasUpgrade ? <ArrowUpCircle size={13} /> : <Download size={13} />}
+                          <span>
+                            {isInstalling
+                              ? '正在安全校验并安装…'
+                              : hasUpgrade
+                                ? `升级至 v${selectedApp.version}`
+                                : needsMigration
+                                  ? `迁移重装至 _ai/apps (v${selectedApp.version})`
+                                  : `安装应用 v${selectedApp.version}`}
+                          </span>
+                        </button>
+                      )}
+
+                      {selectedApp.installed && onJumpToInstalled && (
+                        <button
+                          type="button"
+                          onClick={() => onJumpToInstalled(selectedApp.id)}
+                          className={
+                            isUpToDate || isLocalNewer
+                              ? 'inline-flex h-8.5 w-full items-center justify-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90'
+                              : 'inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-foreground hover:bg-muted'
+                          }
+                        >
+                          <span>在应用中心管理与配置</span>
+                        </button>
+                      )}
+
+                      {isUpToDate && (
+                        <button
+                          type="button"
+                          disabled={isInstalling}
+                          onClick={() =>
+                            installMutation.mutate({
+                              source_id: selectedApp.source_id,
+                              id: selectedApp.id,
+                              version: selectedApp.version,
+                            })
+                          }
+                          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                        >
+                          <RefreshCw size={12} className={isInstalling ? 'animate-spin' : ''} />
+                          <span>
+                            {isInstalling
+                              ? '正在重新校验并安装…'
+                              : `重新安装 v${selectedApp.version}`}
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )
+                })()}
               </div>
             </div>
           </aside>

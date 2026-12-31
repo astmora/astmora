@@ -1,7 +1,7 @@
 schema_version: 1
 id: ops-studio
 name: 运维工作台 (SSH · SQL · Redis · ES)
-version: 1.5.0
+version: 1.5.2
 category: ops
 tags:
 - ops
@@ -19,8 +19,8 @@ license: Apache-2.0
 authors:
 - astmora-official
 icon: server
-description: MoraLink 专业级一体化运维与数据工作台（单文件 JS，免编译、免安装依赖）：同屏集成 SSH 交互终端/SFTP/集群批量运维、MySQL/PostgreSQL/SQLite、Redis
-  与 Elasticsearch，100% 跟随 Astmora 明暗与品牌主题，支持分组与彩色标签筛选、SOCKS5 代理与 SSH 跳板机穿透，全部凭据加密托管在
+description: Astmora 专业级一体化运维与数据工作台（单文件 JS，免编译、免安装依赖）：同屏集成 SSH 交互终端/SFTP/集群批量运维、MySQL/PostgreSQL/SQLite、Redis
+  与 Elasticsearch，100% 跟随 Astmora 明暗与品牌主题，支持分组与彩色标签筛选、Mesh 节点、SOCKS5 代理与 SSH 跳板机穿透，全部凭据加密托管在
   Astmora 凭证库（Vault）。
 ui:
   url: ''
