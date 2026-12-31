@@ -3055,4 +3055,89 @@ mod tests {
         assert_eq!(fresh_after.task.status, "running");
         assert_eq!(fresh_after.steps[0].status, "running");
     }
+
+    #[test]
+    fn discard_cleanup_note_keeps_done_step_while_rework_reopens_it() {
+        let db = open_shared_in_memory().unwrap();
+        let store = WorkTaskStore::open(db).unwrap();
+        let created = store
+            .create_task(CreateWorkTaskInput {
+                title: "已合入后清理分支".into(),
+                steps: vec![CreateWorkTaskStepInput {
+                    title: "实现并合入".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let (_, done_task) = store
+            .update_step(
+                &created.steps[0].id,
+                UpdateWorkTaskStepInput {
+                    status: Some("done".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "agent",
+                "proj-astmora",
+                "Astmora 专家",
+                None,
+            )
+            .unwrap();
+        assert_eq!(done_task.status, "done");
+        assert_eq!(
+            store
+                .get_task_detail(&created.task.id)
+                .unwrap()
+                .unwrap()
+                .steps[0]
+                .status,
+            "done"
+        );
+
+        // Cleanup audit only: a non-empty discard note must not reopen the step.
+        store
+            .append_event(
+                &created.task.id,
+                Some(&created.steps[0].id),
+                "worktree_discarded",
+                "user",
+                "owner",
+                "主人",
+                "已丢弃隔离分支 `wt-merged`：清理已合入分支",
+                serde_json::json!({ "worktree_id": "wt-merged", "intent": "cleanup" }),
+            )
+            .unwrap();
+        let after_cleanup = store.get_task_detail(&created.task.id).unwrap().unwrap();
+        assert_eq!(after_cleanup.steps[0].status, "done");
+        assert_eq!(after_cleanup.task.status, "done");
+        assert!(after_cleanup
+            .events
+            .iter()
+            .any(|e| e.event_type == "worktree_discarded"));
+
+        let (_, reopened) = store
+            .update_step(
+                &created.steps[0].id,
+                UpdateWorkTaskStepInput {
+                    status: Some("pending".into()),
+                    error_message: Some("审查不通过".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "user",
+                "owner",
+                "主人",
+                Some("已丢弃分支并打回重修"),
+            )
+            .unwrap();
+        let after_rework = store.get_task_detail(&created.task.id).unwrap().unwrap();
+        // A single pending step (nothing else done/running) aggregates to queued,
+        // which is still an open rework — not the previous done status.
+        assert_eq!(after_rework.steps[0].status, "pending");
+        assert_eq!(after_rework.steps[0].error_message, "审查不通过");
+        assert_eq!(reopened.status, "queued");
+        assert_eq!(after_rework.task.status, "queued");
+        assert_ne!(after_rework.task.status, "done");
+    }
 }

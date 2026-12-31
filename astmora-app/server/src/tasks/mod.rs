@@ -933,13 +933,15 @@ impl TaskCenterService {
         }))
     }
 
-    /// Discards a bound worktree and optionally reopens the step for rework with owner feedback.
+    /// Discards a bound worktree. Only an explicit `rework_note` reopens the step;
+    /// a cleanup `note`/`summary` is audit text and must not change step or task status.
     pub fn discard_task_worktree(
         &self,
         task_id: &str,
         worktree_id: &str,
         force: bool,
         rework_note: Option<&str>,
+        cleanup_note: Option<&str>,
     ) -> Result<Value, String> {
         let detail = self
             .0
@@ -954,21 +956,47 @@ impl TaskCenterService {
             .iter()
             .find(|s| s.bound_worktree_id.as_deref() == Some(worktree_id))
             .cloned();
-        let next_status = if rework_note.is_some_and(|n| !n.trim().is_empty()) {
-            "pending"
-        } else {
-            "blocked"
-        };
-        let updated_task = if let Some(step) = matched_step {
-            let note = match rework_note.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(fb) => format!("已丢弃分支 `{worktree_id}` 并打回重修：{fb}"),
-                None => format!("已丢弃隔离分支 `{worktree_id}`"),
-            };
+        let rework = rework_note.map(str::trim).filter(|s| !s.is_empty());
+        let cleanup = cleanup_note.map(str::trim).filter(|s| !s.is_empty());
+        let updated_task = if let Some(fb) = rework {
+            if let Some(step) = matched_step {
+                let note = format!("已丢弃分支 `{worktree_id}` 并打回重修：{fb}");
+                let (_, t) = self.0.store.update_step(
+                    &step.id,
+                    UpdateWorkTaskStepInput {
+                        status: Some("pending".to_owned()),
+                        error_message: Some(fb.to_owned()),
+                        ..Default::default()
+                    },
+                    &ready_wt,
+                    "user",
+                    "owner",
+                    "主人",
+                    Some(&note),
+                )?;
+                t
+            } else {
+                detail.task
+            }
+        } else if let Some(cleanup) = cleanup {
+            let _ = self.0.store.append_event(
+                &detail.task.id,
+                matched_step.as_ref().map(|s| s.id.as_str()),
+                "worktree_discarded",
+                "user",
+                "owner",
+                "主人",
+                &format!("已丢弃隔离分支 `{worktree_id}`：{cleanup}"),
+                json!({ "worktree_id": worktree_id, "intent": "cleanup" }),
+            );
+            detail.task
+        } else if let Some(step) = matched_step {
+            let note = format!("已丢弃隔离分支 `{worktree_id}`");
             let (_, t) = self.0.store.update_step(
                 &step.id,
                 UpdateWorkTaskStepInput {
-                    status: Some(next_status.to_owned()),
-                    error_message: rework_note.map(|s| s.trim().to_owned()),
+                    status: Some("blocked".to_owned()),
+                    error_message: None,
                     ..Default::default()
                 },
                 &ready_wt,
