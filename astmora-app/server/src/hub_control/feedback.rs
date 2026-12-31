@@ -814,11 +814,250 @@ fn latest_resolved_cutoff_for_fingerprint(conn: &Connection, normalized_fp: &str
     .filter(|s| !s.is_empty())
 }
 
+/// One failed `tool_exec` trace span row feeding the cross-agent systemic defect detector.
+#[derive(Debug, Clone)]
+struct SystemicToolRow {
+    agent_id: String,
+    tool_name: String,
+    err_code: String,
+    output_summary_json: String,
+}
+
+/// Aggregated cross-agent failure bucket keyed by `(tool_name, error_code, body_digest)`.
+#[derive(Debug, Clone, Default)]
+struct SystemicToolGroup {
+    err_cnt: i64,
+    agents: std::collections::BTreeSet<String>,
+    sample_out: String,
+    sample_body: String,
+}
+
+/// Pull the upstream error text out of a `trace_spans.output_summary_json` blob
+/// (`{"ok":false,"excerpt":"{\"ok\":false,\"error\":\"Unknown column ... (HTTP 400)\"}"}`).
+fn extract_error_body_from_summary(output_summary_json: &str) -> String {
+    let trimmed = output_summary_json.trim();
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return trimmed.to_owned();
+    };
+    for ptr in [
+        "/excerpt",
+        "/output",
+        "/error/message",
+        "/error",
+        "/result/error",
+        "/message",
+    ] {
+        let Some(s) = v.pointer(ptr).and_then(Value::as_str) else {
+            continue;
+        };
+        let s = s.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // The excerpt may itself be a JSON error envelope (possibly truncated at 240 chars).
+        if let Some(msg) = extract_json_error_field(s) {
+            return msg;
+        }
+        return s.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Best-effort extraction of the `"error"`/`"message"` string from a (possibly truncated) JSON
+/// envelope; returns `None` when the text is not JSON-shaped.
+fn extract_json_error_field(text: &str) -> Option<String> {
+    if !text.starts_with('{') {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        for ptr in ["/error/message", "/error", "/result/error", "/message"] {
+            if let Some(s) = v.pointer(ptr).and_then(Value::as_str) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    for key in ["\"error\":\"", "\"message\":\""] {
+        if let Some(pos) = text.find(key) {
+            let rest = &text[pos + key.len()..];
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some(esc) = chars.next() {
+                            out.push(esc);
+                        }
+                    }
+                    '"' => return Some(out.trim().to_owned()).filter(|s| !s.is_empty()),
+                    _ => out.push(c),
+                }
+            }
+            // Truncated excerpt: keep what we have.
+            let out = out.trim().to_owned();
+            if !out.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+/// Normalize an upstream error body so *the same class* of upstream error shares one digest:
+/// lowercase, quoted values → `<v>`, digit/hex/id runs → `<n>`, whitespace collapsed, truncated
+/// to ~120 chars. Different error classes (`Unknown column` vs `ECONNREFUSED` vs contract
+/// errors) keep distinct normalized prefixes.
+fn normalize_body_for_digest(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len().min(160));
+    let mut chars = lower.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\'' | '"' | '`') {
+            // Skip the quoted literal (unclosed quotes consume the tail of a truncated excerpt).
+            for c in chars.by_ref() {
+                if c == ch {
+                    break;
+                }
+            }
+            out.push_str("<v>");
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            while let Some(c) = chars.peek().copied() {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '_' | '+') {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push_str("<n>");
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= 120 {
+            break;
+        }
+    }
+    let trimmed = out.trim().to_owned();
+    if trimmed.is_empty() {
+        "<empty>".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Short stable FNV-1a digest (12 hex chars) of the normalized upstream error body.
+fn short_body_digest(normalized: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in normalized.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let hex = format!("{hash:016x}");
+    hex[..12].to_owned()
+}
+
+/// Returns `(body_digest, sample_body)` for a `trace_spans.output_summary_json` blob.
+pub fn upstream_body_digest(output_summary_json: &str) -> (String, String) {
+    let body = extract_error_body_from_summary(output_summary_json);
+    let normalized = normalize_body_for_digest(&body);
+    let digest = short_body_digest(&normalized);
+    let sample: String = body.trim().chars().take(200).collect();
+    (digest, sample)
+}
+
+fn group_systemic_tool_rows(
+    rows: Vec<SystemicToolRow>,
+) -> std::collections::BTreeMap<(String, String, String), SystemicToolGroup> {
+    let mut groups: std::collections::BTreeMap<(String, String, String), SystemicToolGroup> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let (digest, sample_body) = upstream_body_digest(&row.output_summary_json);
+        let key = (row.tool_name, row.err_code, digest);
+        let entry = groups.entry(key).or_insert_with(|| SystemicToolGroup {
+            sample_out: row.output_summary_json.clone(),
+            ..SystemicToolGroup::default()
+        });
+        entry.err_cnt += 1;
+        entry.agents.insert(row.agent_id);
+        if entry.sample_body.is_empty() {
+            entry.sample_body = sample_body;
+        }
+        if entry.sample_out.is_empty() {
+            entry.sample_out = row.output_summary_json;
+        }
+    }
+    groups
+}
+
+/// Load recent failed `tool_exec` rows (optionally only those strictly newer than `after_ts`).
+fn fetch_systemic_tool_error_rows(
+    conn: &Connection,
+    after_ts: Option<&str>,
+) -> Vec<SystemicToolRow> {
+    let mut sql = String::from(
+        "SELECT agent_id, name, COALESCE(NULLIF(TRIM(error_code), ''), 'tool_error') AS err_code,
+                COALESCE(output_summary_json, '')
+         FROM trace_spans
+         WHERE kind = 'tool_exec'
+           AND status != 'ok'
+           AND agent_id != 'intelligence-hub'
+           AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-6 hours')
+           AND session_id NOT LIKE 'mind-%'
+           AND session_id NOT LIKE 'bg-%'
+           AND session_id NOT LIKE 'compact-%'
+           AND session_id NOT LIKE 'evolve-%'
+           AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
+           AND COALESCE(error_code, '') NOT IN ('file_not_found', 'edit_not_found')
+           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%security policy denied%'
+           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
+           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
+           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
+           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'",
+    );
+    if after_ts.is_some() {
+        sql.push_str(" AND julianday(created_at) > julianday(?1)");
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT 5000");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok(SystemicToolRow {
+            agent_id: r.get::<_, String>(0)?,
+            tool_name: r.get::<_, String>(1)?,
+            err_code: r.get::<_, String>(2)?,
+            output_summary_json: r.get::<_, String>(3).unwrap_or_default(),
+        })
+    };
+    match after_ts {
+        Some(ts) => match stmt.query_map(params![ts], map_row) {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        },
+        None => match stmt.query_map([], map_row) {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        },
+    }
+}
+
 /// Pure 0-Token detector scanning recent 6h telemetry for systemic platform defects and
 /// repeated tool-error bursts worthy of entering 「问题与优化反馈群」:
 /// 1. Cross-agent systemic tool defect (`>=2` distinct non-hub agents hitting the same
-///    `(tool_name, error_code)` with `>=3` total errors, excluding `file_not_found`, expected
-///    `read_only` security-policy denials, cancelled turns, and transient infra jitter).
+///    `(tool_name, error_code, body_digest)` with `>=3` total errors, excluding `file_not_found`,
+///    expected `read_only` security-policy denials, cancelled turns, and transient infra jitter).
+///    The upstream error body digest keeps distinct upstream-app error classes apart so a
+///    business-side 4xx (e.g. MySQL `Unknown column`) is not merged into a kernel/platform
+///    fingerprint.
 /// 2. Repeated `tool_error_burst` friction events (`>=2` bursts and `>=4` total hits on a
 ///    non-system session for the same agent within 6h).
 ///
@@ -834,126 +1073,63 @@ pub fn detect_systemic_feedback_candidates(db: &SharedSqlite) -> Vec<SubmitFeedb
     // 1. Cross-agent systemic tool errors in last 6 hours.
     // Note: keep non-hub specialists' `brain-ops` action sessions visible so platform bugs hitting
     // specialist back brains (like Attention Gate mis-blocking) are caught immediately.
-    let cross_sql = "\
-        SELECT name, COALESCE(NULLIF(TRIM(error_code), ''), 'tool_error') AS err_code,
-               COUNT(*) AS err_cnt,
-               COUNT(DISTINCT agent_id) AS agent_cnt,
-               GROUP_CONCAT(DISTINCT agent_id) AS agents_csv,
-               MAX(output_summary_json) AS sample_out
-        FROM trace_spans
-        WHERE kind = 'tool_exec'
-          AND status != 'ok'
-          AND agent_id != 'intelligence-hub'
-          AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-6 hours')
-          AND session_id NOT LIKE 'mind-%'
-          AND session_id NOT LIKE 'bg-%'
-          AND session_id NOT LIKE 'compact-%'
-          AND session_id NOT LIKE 'evolve-%'
-          AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-          AND COALESCE(error_code, '') NOT IN ('file_not_found', 'edit_not_found')
-          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%security policy denied%'
-          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
-          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
-          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
-          AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'
-        GROUP BY name, err_code
-        HAVING COUNT(DISTINCT agent_id) >= 2 AND COUNT(*) >= 3
-        ORDER BY err_cnt DESC
-        LIMIT 4";
-    if let Ok(mut stmt) = conn.prepare(cross_sql) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4).unwrap_or_default(),
-                r.get::<_, String>(5).unwrap_or_default(),
-            ))
-        }) {
-            for (tool_name, err_code, mut err_cnt, mut agent_cnt, mut agents_csv, mut sample_out) in
-                rows.filter_map(Result::ok)
-            {
-                let raw_fp = format!("systemic:tool:{tool_name}:{err_code}");
-                let norm_fp = normalize_fingerprint(Some(&raw_fp), "bug", "");
-                let mut post_resolution_wave = false;
-                if let Some(resolved_at) = latest_resolved_cutoff_for_fingerprint(&conn, &norm_fp) {
-                    let post_row = conn
-                        .query_row(
-                            "SELECT COUNT(*), COUNT(DISTINCT agent_id),
-                                    COALESCE(GROUP_CONCAT(DISTINCT agent_id), ''),
-                                    COALESCE(MAX(output_summary_json), '')
-                             FROM trace_spans
-                             WHERE kind = 'tool_exec'
-                               AND status != 'ok'
-                               AND agent_id != 'intelligence-hub'
-                               AND name = ?1
-                               AND COALESCE(NULLIF(TRIM(error_code), ''), 'tool_error') = ?2
-                               AND julianday(created_at) > julianday(?3)
-                               AND julianday(created_at) >= julianday('now', '-6 hours')
-                               AND session_id NOT LIKE 'mind-%'
-                               AND session_id NOT LIKE 'bg-%'
-                               AND session_id NOT LIKE 'compact-%'
-                               AND session_id NOT LIKE 'evolve-%'
-                               AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%security policy denied%'
-                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
-                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
-                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
-                               AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'",
-                            params![tool_name, err_code, resolved_at],
-                            |r| {
-                                Ok((
-                                    r.get::<_, i64>(0)?,
-                                    r.get::<_, i64>(1)?,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, String>(3)?,
-                                ))
-                            },
-                        )
-                        .ok();
-                    match post_row {
-                        Some((new_errs, new_agents, new_csv, new_sample))
-                            if new_agents >= 2 && new_errs >= 3 =>
-                        {
-                            err_cnt = new_errs;
-                            agent_cnt = new_agents;
-                            agents_csv = new_csv;
-                            sample_out = new_sample;
-                            post_resolution_wave = true;
-                        }
-                        _ => continue,
-                    }
+    let rows = fetch_systemic_tool_error_rows(&conn, None);
+    let groups = group_systemic_tool_rows(rows);
+    let mut hostile: Vec<((String, String, String), SystemicToolGroup)> = groups
+        .into_iter()
+        .filter(|(_, g)| g.agents.len() >= 2 && g.err_cnt >= 3)
+        .collect();
+    hostile.sort_by(|a, b| b.1.err_cnt.cmp(&a.1.err_cnt).then_with(|| a.0.cmp(&b.0)));
+    for ((tool_name, err_code, digest), mut group) in hostile.into_iter().take(4) {
+        let raw_fp = format!("systemic:tool:{tool_name}:{err_code}:{digest}");
+        let norm_fp = normalize_fingerprint(Some(&raw_fp), "bug", "");
+        let mut post_resolution_wave = false;
+        if let Some(resolved_at) = latest_resolved_cutoff_for_fingerprint(&conn, &norm_fp) {
+            let post_rows = fetch_systemic_tool_error_rows(&conn, Some(&resolved_at));
+            let post_groups = group_systemic_tool_rows(post_rows);
+            match post_groups.get(&(tool_name.clone(), err_code.clone(), digest.clone())) {
+                Some(pg) if pg.agents.len() >= 2 && pg.err_cnt >= 3 => {
+                    group = pg.clone();
+                    post_resolution_wave = true;
                 }
-                let sample_excerpt: String = sample_out.chars().take(360).collect();
-                if is_transient_infra_noise(&tool_name, &sample_excerpt).is_some() {
-                    continue;
-                }
-                let title = format!("跨智能体工具缺陷：`{tool_name}` 反复报错 `{err_code}`");
-                let detail = format!(
-                    "近 6 小时内有 {agent_cnt} 个智能体（{agents_csv}）在调用 `{tool_name}` 时累计报错 {err_cnt} 次（错误码 `{err_code}`），疑似平台工具/内核共性缺陷。\n样本输出：{sample_excerpt}"
-                );
-                out.push(SubmitFeedbackInput {
-                    title,
-                    detail,
-                    category: Some("bug".to_owned()),
-                    severity: Some("p1".to_owned()),
-                    fingerprint: Some(raw_fp),
-                    project: Some("astmora".to_owned()),
-                    evidence: Some(json!({
-                        "signal": "cross_agent_systemic_tool_error",
-                        "tool_name": tool_name,
-                        "error_code": err_code,
-                        "affected_agents": agents_csv,
-                        "total_errors_6h": err_cnt,
-                        "post_resolution_wave": post_resolution_wave,
-                    })),
-                    reporter_agent_id: "system".to_owned(),
-                    reporter_name: "系统 0-Token 诊断".to_owned(),
-                    existing_group_seq: None,
-                });
+                _ => continue,
             }
         }
+        let agents_csv = group.agents.iter().cloned().collect::<Vec<_>>().join(",");
+        let agent_cnt = group.agents.len();
+        let err_cnt = group.err_cnt;
+        let sample_out = group.sample_out.clone();
+        let sample_body = group.sample_body.clone();
+        let sample_excerpt: String = sample_out.chars().take(360).collect();
+        if is_transient_infra_noise(&tool_name, &sample_excerpt).is_some() {
+            continue;
+        }
+        let title =
+            format!("跨智能体工具缺陷：`{tool_name}` 反复报错 `{err_code}`（错误摘要 {digest}）");
+        let detail = format!(
+            "近 6 小时内有 {agent_cnt} 个智能体（{agents_csv}）在调用 `{tool_name}` 时累计报错 {err_cnt} 次（错误码 `{err_code}`，上游错误摘要 `{digest}`），疑似平台工具/内核共性缺陷。\n样本输出：{sample_excerpt}"
+        );
+        out.push(SubmitFeedbackInput {
+            title,
+            detail,
+            category: Some("bug".to_owned()),
+            severity: Some("p1".to_owned()),
+            fingerprint: Some(raw_fp),
+            project: Some("astmora".to_owned()),
+            evidence: Some(json!({
+                "signal": "cross_agent_systemic_tool_error",
+                "tool_name": tool_name,
+                "error_code": err_code,
+                "body_digest": digest,
+                "sample_body": sample_body,
+                "affected_agents": agents_csv,
+                "total_errors_6h": err_cnt,
+                "post_resolution_wave": post_resolution_wave,
+            })),
+            reporter_agent_id: "system".to_owned(),
+            reporter_name: "系统 0-Token 诊断".to_owned(),
+            existing_group_seq: None,
+        });
     }
 
     // 2. Repeated tool_error_burst friction events per agent in last 6 hours.
@@ -1274,9 +1450,10 @@ mod tests {
 
         let candidates = detect_systemic_feedback_candidates(&db);
         assert_eq!(candidates.len(), 2, "got {candidates:?}");
-        assert!(candidates
-            .iter()
-            .any(|c| c.fingerprint.as_deref() == Some("systemic:tool:bash:exec_nonzero")));
+        assert!(candidates.iter().any(|c| c
+            .fingerprint
+            .as_deref()
+            .is_some_and(|f| f.starts_with("systemic:tool:bash:exec_nonzero:"))));
         assert!(candidates
             .iter()
             .any(|c| c.fingerprint.as_deref() == Some("systemic:burst:comfyui-lead")));
@@ -1358,5 +1535,133 @@ mod tests {
             store.submit_with_guards(wave[0].clone()).unwrap(),
             FeedbackSubmitOutcome::Accepted { .. }
         ));
+    }
+
+    /// T-162: the cross-agent fingerprint must include a normalized upstream error-body digest.
+    /// Same upstream business error class (MySQL `Unknown column` with varying column names /
+    /// timestamps) collapses into ONE group; a different upstream error on the same
+    /// `(tool, error_code)` and local contract errors each form their own group.
+    #[test]
+    fn systemic_fingerprint_groups_by_upstream_error_body_digest() {
+        let db = open_shared_in_memory().unwrap();
+        let now = Utc::now();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trace_spans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error_code TEXT,
+                    output_summary_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let insert = |aid: &str, body: &str, secs_ago: i64| {
+                let summary = json!({
+                    "ok": false,
+                    "bytes": body.len(),
+                    "error_code": "tool_error",
+                    "excerpt": body,
+                })
+                .to_string();
+                let ts = (now - chrono::Duration::seconds(secs_ago))
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                conn.execute(
+                    "INSERT INTO trace_spans (agent_id, session_id, kind, name, status, error_code, output_summary_json, created_at)
+                     VALUES (?1, 'brain-ops', 'tool_exec', 'app_call', 'error', 'tool_error', ?2, ?3)",
+                    params![aid, summary, ts],
+                )
+                .unwrap();
+            };
+            // Group A: same upstream MySQL error class, different column names + timestamps.
+            insert(
+                "proj-a",
+                "app_call 失败: Unknown column 'deleted_at' in 'where clause' (HTTP 400)",
+                40,
+            );
+            insert(
+                "proj-a",
+                "app_call 失败: Unknown column 'board_sort_9' in 'where clause' (HTTP 400)",
+                30,
+            );
+            insert(
+                "proj-b",
+                "app_call 失败: Unknown column 'created_by_user' in 'where clause' (HTTP 400)",
+                20,
+            );
+            // Group B: same (tool, error_code) but a different upstream failure class.
+            for secs in [50, 45, 25] {
+                insert(
+                    if secs == 25 { "proj-b" } else { "proj-a" },
+                    "app_call 失败: Duplicate entry 'board-42' for key 'PRIMARY' (HTTP 409)",
+                    secs,
+                );
+            }
+            // Group C: local RPC contract error (missing required argument).
+            for secs in [60, 55, 35] {
+                insert(
+                    if secs == 35 { "proj-b" } else { "proj-a" },
+                    "app_call 失败: app_call(action='call') 缺少必填参数 `app_id`",
+                    secs,
+                );
+            }
+        }
+
+        let candidates = detect_systemic_feedback_candidates(&db);
+        let app_call: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.fingerprint.as_deref().is_some_and(|f| f.starts_with("systemic:tool:app_call:tool_error:")))
+            .collect();
+        assert_eq!(
+            app_call.len(),
+            3,
+            "expected exactly 3 distinct body-digest groups, got {:?}",
+            candidates.iter().map(|c| c.fingerprint.clone()).collect::<Vec<_>>()
+        );
+        let digests: std::collections::BTreeSet<String> = app_call
+            .iter()
+            .map(|c| {
+                c.evidence.as_ref().unwrap()["body_digest"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(digests.len(), 3, "digests must be distinct: {digests:?}");
+        // Each group must carry its own digest + readable sample body in the evidence.
+        for c in &app_call {
+            let ev = c.evidence.as_ref().unwrap();
+            let digest = ev["body_digest"].as_str().unwrap();
+            assert!((8..=16).contains(&digest.len()), "digest len: {digest}");
+            assert!(c.fingerprint.as_deref().unwrap().ends_with(digest));
+            let sample = ev["sample_body"].as_str().unwrap();
+            assert!(!sample.is_empty() && sample.chars().count() <= 200);
+        }
+        // Group A: the 3 MySQL `Unknown column` rows must collapse into ONE group of count 3
+        // (not merged with group B/C, not split 3 ways).
+        let mysql = app_call
+            .iter()
+            .find(|c| {
+                c.evidence.as_ref().unwrap()["sample_body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Unknown column")
+            })
+            .expect("MySQL group missing");
+        assert_eq!(mysql.evidence.as_ref().unwrap()["total_errors_6h"], 3);
+        let sample = mysql.evidence.as_ref().unwrap()["sample_body"].as_str().unwrap();
+        assert!(sample.contains("Unknown column"));
+        // Different column names must normalize to the same digest.
+        let (d1, _) = upstream_body_digest(&json!({"excerpt": "Unknown column 'a' in 'where clause' (HTTP 400)"}).to_string());
+        let (d2, _) = upstream_body_digest(&json!({"excerpt": "Unknown column 'zzz_9' in 'where clause' (HTTP 400)"}).to_string());
+        let (d3, _) = upstream_body_digest(&json!({"excerpt": "Duplicate entry 'board-42' for key 'PRIMARY' (HTTP 409)"}).to_string());
+        assert_eq!(d1, d2, "same upstream error class must share digest");
+        assert_ne!(d1, d3, "different upstream error classes must differ");
     }
 }
