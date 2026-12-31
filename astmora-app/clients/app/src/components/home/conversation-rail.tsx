@@ -44,6 +44,7 @@ import {
   type AgentDirectoryEntry,
   type CleanRecentSession,
 } from '@/lib/recent-sessions'
+import { collectProjectTeams } from '@/lib/project-badges'
 
 type RailTab = 'agents' | 'groups'
 
@@ -75,6 +76,7 @@ export function HomeConversationRail() {
   const [groupQuery, setGroupQuery] = useState('')
   const [includeSystem, setIncludeSystem] = useState(false)
   const [runningOnly, setRunningOnly] = useState(false)
+  const [projectFilter, setProjectFilter] = useState('')
   const [archivedSectionOpen, setArchivedSectionOpen] = useState(false)
   const [wakingAgentId, setWakingAgentId] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
@@ -178,15 +180,26 @@ export function HomeConversationRail() {
     return set
   }, [pendingApprovalsQuery.data?.items, pendingChoicesQuery.data?.items])
 
+  const projectTeams = useMemo(
+    () => collectProjectTeams(agentsQuery.data ?? []),
+    [agentsQuery.data],
+  )
+
+  const activeProjectTeam = useMemo(
+    () => projectTeams.find((t) => t.slug === projectFilter) ?? null,
+    [projectTeams, projectFilter],
+  )
+
   const directory = useMemo(
     () =>
       buildAgentDirectoryEntries(agentsQuery.data ?? [], {
         includeSystem,
         runningOnly,
         query: agentQuery,
+        projectSlug: projectFilter,
         pendingSessionKeys,
       }),
-    [agentQuery, agentsQuery.data, includeSystem, pendingSessionKeys, runningOnly],
+    [agentQuery, agentsQuery.data, includeSystem, pendingSessionKeys, projectFilter, runningOnly],
   )
 
   const archivedAgents = useMemo(
@@ -340,7 +353,13 @@ export function HomeConversationRail() {
         >
           <button
             type="button"
-            title={entry.roleName ? `${entry.label} · ${entry.roleName}` : entry.label}
+            title={
+              entry.projectTeam
+                ? `${entry.label} · 项目组：${entry.projectTeam.label}`
+                : entry.roleName
+                  ? `${entry.label} · ${entry.roleName}`
+                  : entry.label
+            }
             aria-current={isAgentSelected ? 'page' : undefined}
             onClick={() => {
               ensureMessagesRoster()
@@ -366,11 +385,27 @@ export function HomeConversationRail() {
                 <span className="absolute -right-0.5 -bottom-0.5 size-[7px] rounded-full bg-amber-500 ring-[1.5px] ring-sidebar" />
               ) : null}
             </span>
-            <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+            <span className="min-w-0 flex-1 truncate">{entry.compactLabel}</span>
           </button>
 
-          {/* Right side: live status / multi-window toggle + hover quick new window */}
-          <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
+          {/* Right side: project-team badge + live status / multi-window toggle + hover quick new window */}
+          <div className="flex shrink-0 items-center gap-1 pr-1.5">
+            {entry.projectTeam && !entry.running && !entry.pendingDecision && (
+              <button
+                type="button"
+                title={`项目组：${entry.projectTeam.label}（点击${projectFilter === entry.projectTeam.slug ? '取消' : ''}筛选）`}
+                onClick={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  const slug = entry.projectTeam!.slug
+                  setProjectFilter((prev) => (prev === slug ? '' : slug))
+                }}
+                className={`max-w-[82px] truncate rounded border px-1.5 py-[1px] text-[10px] font-medium leading-[15px] transition-all hover:opacity-85 group-hover/agent:max-w-[62px] ${entry.projectTeam.tone.badgeClass}`}
+              >
+                {entry.projectTeam.label}
+              </button>
+            )}
+
             {entry.running ? (
               <span className="px-1 text-[10.5px] font-normal text-status-running group-hover/agent:hidden">
                 运行中
@@ -616,10 +651,10 @@ export function HomeConversationRail() {
                 type="button"
                 aria-label="筛选智能体与窗口"
                 aria-expanded={filterOpen}
-                title="筛选活跃智能体或系统窗口"
+                title="按状态或项目组筛选"
                 onClick={() => setFilterOpen((v) => !v)}
                 className={`inline-flex size-[29px] items-center justify-center rounded-[8.5px] transition-colors ${
-                  includeSystem || runningOnly || filterOpen
+                  includeSystem || runningOnly || Boolean(projectFilter) || filterOpen
                     ? 'bg-sidebar-accent text-foreground'
                     : 'bg-foreground/[0.035] text-muted-foreground/75 hover:bg-sidebar-accent/70 hover:text-foreground dark:bg-white/[0.035]'
                 }`}
@@ -629,7 +664,7 @@ export function HomeConversationRail() {
               {filterOpen && (
                 <div
                   role="menu"
-                  className="absolute top-full right-0 z-50 mt-1.5 w-48 rounded-xl border border-border-accent/90 bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
+                  className="absolute top-full right-0 z-50 mt-1.5 max-h-80 w-52 overflow-y-auto rounded-xl border border-border-accent/90 bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
                 >
                   <button
                     type="button"
@@ -651,10 +686,77 @@ export function HomeConversationRail() {
                       <Check size={13} className="text-brand dark:text-brand-bright" />
                     )}
                   </button>
+                  {projectTeams.length > 0 && (
+                    <>
+                      <div className="my-1 border-t border-border/60" />
+                      <div className="px-2.5 py-1 text-[10.5px] font-medium text-muted-foreground/75">
+                        按项目组筛选
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProjectFilter('')
+                          setFilterOpen(false)
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-menu-hover"
+                      >
+                        <span>全部项目组</span>
+                        {!projectFilter && (
+                          <Check size={13} className="text-brand dark:text-brand-bright" />
+                        )}
+                      </button>
+                      {projectTeams.map((team) => {
+                        const active = projectFilter === team.slug
+                        return (
+                          <button
+                            key={team.slug}
+                            type="button"
+                            onClick={() => {
+                              setProjectFilter(active ? '' : team.slug)
+                              setFilterOpen(false)
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-menu-hover"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`size-1.5 shrink-0 rounded-full ${team.tone.dotClass}`}
+                              />
+                              <span className="truncate">{team.label}</span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground tabular-nums">
+                              <span>{team.count}</span>
+                              {active && (
+                                <Check size={12} className="text-brand dark:text-brand-bright" />
+                              )}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </>
+                  )}
                 </div>
               )}
             </div>
           </div>
+
+          {activeProjectTeam && (
+            <div className="mb-2 flex shrink-0 items-center justify-between gap-1.5 px-0.5">
+              <span
+                className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] ${activeProjectTeam.tone.activeFilterClass}`}
+              >
+                <span className={`size-1.5 shrink-0 rounded-full ${activeProjectTeam.tone.dotClass}`} />
+                <span className="truncate">项目组：{activeProjectTeam.label}</span>
+                <button
+                  type="button"
+                  aria-label="清除项目组筛选"
+                  onClick={() => setProjectFilter('')}
+                  className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-full opacity-75 hover:opacity-100"
+                >
+                  <X size={10} />
+                </button>
+              </span>
+            </div>
+          )}
 
           <div
             aria-label="智能体列表"
@@ -663,7 +765,7 @@ export function HomeConversationRail() {
             {directory.hubEntry && (
               <section>
                 <div className="mb-1 px-2 text-[11px] font-medium text-muted-foreground/65">
-                  中枢主脑
+                  智能中枢
                 </div>
                 {renderAgentItem(directory.hubEntry)}
               </section>
