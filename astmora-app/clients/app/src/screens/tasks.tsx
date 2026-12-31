@@ -65,7 +65,7 @@ import {
   type WorkTaskListItem,
   type WorkTaskStepRecord,
 } from '@/lib/tasks-api'
-import { cleanAgentName, sortAgents } from '@/people'
+import { cleanAgentName, hubDisplayName, sortAgents } from '@/people'
 
 type StatusTab = 'all' | 'attention' | 'running' | 'blocked' | 'done'
 
@@ -165,10 +165,12 @@ function StepStatusIcon({ status }: { status: string }) {
 function WorktreeReviewCard({
   taskId,
   wt,
+  hubName,
   onMutated,
 }: {
   taskId: string
   wt: TaskWorktreeRecord
+  hubName: string
   onMutated: (msg: string) => void
 }) {
   const [diffOpen, setDiffOpen] = useState(wt.status === 'ready_for_review')
@@ -203,10 +205,10 @@ function WorktreeReviewCard({
     mutationFn: () => requestHubWorktreeReview(taskId, wt.id),
     onSuccess: (res) => {
       onMutated(
-        `已派发智能中枢审查拍板${res.directive?.id ? `（${res.directive.id}）` : ''}，通过后将自动合入 ${res.dev_branch}`,
+        `已派发${hubName}审查拍板${res.directive?.id ? `（${res.directive.id}）` : ''}，通过后将自动合入 ${res.dev_branch}`,
       )
     },
-    onError: (e) => onMutated(e instanceof Error ? e.message : '派发中枢审查失败'),
+    onError: (e) => onMutated(e instanceof Error ? e.message : `派发${hubName}审查失败`),
   })
 
   const mergeMutation = useMutation({
@@ -514,6 +516,7 @@ export function TasksScreen() {
     retry: false,
   })
   const agents = useMemo(() => sortAgents(agentsQuery.data ?? []), [agentsQuery.data])
+  const hubName = useMemo(() => hubDisplayName(agents), [agents])
   const agentNameMap = useMemo(() => {
     const m = new Map<string, string>()
     for (const a of agents) m.set(a.id, cleanAgentName(a))
@@ -858,7 +861,7 @@ export function TasksScreen() {
               </>
             ) : (
               <span className="text-[11px] text-muted-foreground">
-                智能中枢拍板后的自进化代码会自动合入此本地开发分支，绝不触碰 {devBranchStatus.base_branch}；合入 main 与发版由主人统一拍板
+                {hubName}拍板后的自进化代码会自动合入此本地开发分支，绝不触碰 {devBranchStatus.base_branch}；合入 main 与发版由主人统一拍板
               </span>
             )}
             {devBranchStatus.main_dirty_files > 0 ? (
@@ -1260,6 +1263,7 @@ export function TasksScreen() {
                       key={wt.id}
                       taskId={detail.task.id}
                       wt={wt}
+                      hubName={hubName}
                       onMutated={(msg) => {
                         setToastMsg(msg)
                         refreshAll()
@@ -1971,7 +1975,7 @@ export function TasksScreen() {
               </span>
             </DialogTitle>
             <DialogDescription className="text-xs">
-              下列提交已由智能中枢审查并合入本地开发分支完成本地闭环；此处仅合入本地 main，不执行 git push，对外发版仍由你拍板决定。
+              下列提交已由{hubName}审查并合入本地开发分支完成本地闭环；此处仅合入本地 main，不执行 git push，对外发版仍由你拍板决定。
             </DialogDescription>
           </DialogHeader>
 

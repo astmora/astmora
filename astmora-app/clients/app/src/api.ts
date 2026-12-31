@@ -550,13 +550,13 @@ function asSessionWindow(value: unknown): AgentWindow | null {
     id === 'main'
       ? '主会话'
       : isPrimaryBrain
-        ? '智能中枢'
+        ? '后台记录'
         : explicitTitle ||
           goalText ||
           (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : '') ||
           fallbackSessionTitle
   const windowType = isPrimaryBrain
-    ? '中枢'
+    ? '后台'
     : kind === 'fork'
       ? '任务'
       : kind === 'background'

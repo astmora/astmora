@@ -307,9 +307,13 @@ export type FlatWindowTab<T extends WindowLike> = {
 }
 
 /**
- * Tile all top-level open windows flat in order (main first, fixed back brain `brain-ops` second,
- * then running/newest), while folding child/fork windows under their respective `parentSessionId`
- * parent tab (routing background evolution windows under `brain-ops` when present).
+ * Tile all top-level open windows flat in order (main first, then running/newest), while folding
+ * child/fork windows under their respective `parentSessionId` parent tab (routing background
+ * workers under `brain-ops` when present).
+ *
+ * Under Single-Brain v6, `brain-ops` is shared transparently across all tabs and is hidden from
+ * the top tab bar by default unless the user is actively inspecting `brain-ops` or one of its
+ * child windows (e.g. via the bottom floating activity pill).
  */
 export function buildFlatWindowTabs<T extends WindowLike>(
   openWindows: T[],
@@ -320,6 +324,7 @@ export function buildFlatWindowTabs<T extends WindowLike>(
   tabs: FlatWindowTab<T>[]
   archivedList: T[]
   activeArchivedWindow: T | null
+  backBrainTab: FlatWindowTab<T> | null
 } {
   const openById = new Map<string, T>()
   let mainWindow: T | null = null
@@ -440,7 +445,7 @@ export function buildFlatWindowTabs<T extends WindowLike>(
     }
   }
 
-  const tabs: FlatWindowTab<T>[] = topLevelWindows.map((win) => {
+  const allTabs: FlatWindowTab<T>[] = topLevelWindows.map((win) => {
     const children: WindowChildEntry<T>[] = []
     collectChildren(win.id.trim(), 1, children)
     const activeChild = activeSessionId
@@ -458,6 +463,15 @@ export function buildFlatWindowTabs<T extends WindowLike>(
     }
   })
 
+  const backBrainTab = allTabs.find((tab) => tab.isBackBrain) ?? null
+  const normalizedActiveId = activeSessionId.trim()
+  const tabs = allTabs.filter(
+    (tab) =>
+      !tab.isBackBrain ||
+      (Boolean(normalizedActiveId) && tab.window.id.trim() === normalizedActiveId) ||
+      tab.activeChild !== null,
+  )
+
   const archivedList = [...archivedWindows].sort(compareRunningThenNewest)
   const activeArchivedWindow = activeSessionId
     ? (archivedList.find((item) => item.id === activeSessionId) ?? null)
@@ -467,5 +481,6 @@ export function buildFlatWindowTabs<T extends WindowLike>(
     tabs,
     archivedList,
     activeArchivedWindow,
+    backBrainTab,
   }
 }

@@ -505,6 +505,14 @@ impl HubControlService {
             agent_id.trim()
         };
         let is_hub = aid == HUB_AGENT_ID;
+        let agent_display_name = self
+            .0
+            .runtime
+            .agents()
+            .get(aid)
+            .ok()
+            .map(|cfg| cfg.display_name().trim().to_owned())
+            .filter(|name| !name.is_empty());
         let sessions = self.0.runtime.sessions().list(aid).unwrap_or_default();
         let active_directives = self
             .0
@@ -531,11 +539,9 @@ impl HubControlService {
                         })
                     });
                 let role = HubBrainRole::from_session_id(sid);
-                let label = if is_hub {
-                    hub_mind_short_label(sid)
-                } else {
-                    "专职智能体"
-                };
+                let label = agent_display_name
+                    .as_deref()
+                    .unwrap_or(if is_hub { "智能中枢" } else { hub_mind_short_label(sid) });
                 let default_goal = if is_hub {
                     hub_mind_role_goal(sid)
                 } else {

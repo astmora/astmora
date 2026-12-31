@@ -28,6 +28,11 @@ export function cleanAgentName(agent: Agent, deviceNameOverride?: string) {
   return base.endsWith(suffix) ? base.slice(0, -suffix.length).trim() || base : base
 }
 
+export function hubDisplayName(agents?: readonly Agent[] | null): string {
+  const hub = agents?.find((agent) => agent.id === HUB)
+  return hub ? cleanAgentName(hub) : '智能中枢'
+}
+
 export function formatAgentDisplayName(
   base: string,
   deviceName?: string,

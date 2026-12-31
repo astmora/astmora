@@ -58,7 +58,7 @@ impl HubBrainRole {
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Ops => "智能中枢",
+            Self::Ops => "后台记录",
         }
     }
 
@@ -232,7 +232,7 @@ pub const SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS: &str = "\
 pub fn hub_mind_short_label(session_id: &str) -> &'static str {
     HubBrainRole::from_session_id(session_id)
         .map(HubBrainRole::short_label)
-        .unwrap_or("智能中枢")
+        .unwrap_or("后台记录")
 }
 
 pub fn hub_mind_role_goal(session_id: &str) -> &'static str {

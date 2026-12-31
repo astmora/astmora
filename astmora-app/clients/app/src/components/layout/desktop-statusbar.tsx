@@ -32,10 +32,12 @@ import {
   fetchRuntimeOverview,
   getAutonomyOverview,
   getComputeShare,
+  listAgents,
   listChoices,
   listCredentialRequests,
   listPendingApprovals,
 } from '@/api'
+import { hubDisplayName } from '@/people'
 import {
   APPS_QUERY_KEY,
   fetchAppsState,
@@ -311,6 +313,14 @@ export function DesktopStatusBar() {
   }, [uiLauncherOpen])
 
   // Reuse existing TanStack Query cache keys for zero duplicate network load
+  const agentsQuery = useQuery({
+    queryKey: ['agents'],
+    queryFn: listAgents,
+    enabled: visible,
+    staleTime: 30_000,
+    retry: false,
+  })
+  const hubName = hubDisplayName(agentsQuery.data)
   const pluginsQuery = useQuery({
     queryKey: ['plugins'],
     queryFn: fetchPlugins,
@@ -1082,8 +1092,8 @@ export function DesktopStatusBar() {
           type="button"
           title={
             evolutionAttentionCount > 0
-              ? `打开智能中枢 · 自动优化（${evolutionAttentionCount} 条建议待确认）`
-              : `打开智能中枢 · 自动优化（已生效 ${evolutionActiveGenesCount} 条规则）`
+              ? `打开${hubName} · 自动优化（${evolutionAttentionCount} 条建议待确认）`
+              : `打开${hubName} · 自动优化（已生效 ${evolutionActiveGenesCount} 条规则）`
           }
           onClick={() => openHubConsole('evolution')}
           className={`inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors ${

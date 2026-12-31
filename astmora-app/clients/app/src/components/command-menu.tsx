@@ -47,7 +47,7 @@ import {
 import { Face, GroupAvatar } from '@/face'
 import { searchWorkspaceFilesApi, type FileSearchHit } from '@/lib/file-ops'
 import { toggleStatusBarVisible, useStatusBarVisible } from '@/lib/status-bar'
-import { displayName, sortAgents, subtitle } from '@/people'
+import { displayName, hubDisplayName, sortAgents, subtitle } from '@/people'
 import {
   activeSpaceSummary,
   apiUrl,
@@ -95,6 +95,7 @@ export function CommandMenu() {
     },
   })
   const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents, enabled: open })
+  const hubName = hubDisplayName(agents.data)
   const groupsQuery = useQuery({
     queryKey: ['groups'],
     queryFn: () => listGroups('mine'),
@@ -583,14 +584,14 @@ export function CommandMenu() {
             <span className="ms-auto truncate text-xs text-muted-foreground">定时任务、外部 Webhook 与自动化脚本</span>
           </CommandItem>
           <CommandItem
-            value="智能中枢 自动优化 优化建议 检查 巡检 设置 hub console gatekeeper autonomy evolution patrol"
+            value={`${hubName} 智能中枢 自动优化 优化建议 检查 巡检 设置 hub console gatekeeper autonomy evolution patrol`}
             onSelect={() => {
               setOpen(false)
               openHubConsole('evolution')
             }}
           >
             <BrainCircuit size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>智能中枢 · 自动优化</span>
+            <span>{hubName} · 自动优化</span>
             <span className="ms-auto truncate text-xs text-muted-foreground">查看优化建议、自动处理与运行状态</span>
           </CommandItem>
           <CommandItem

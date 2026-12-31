@@ -1233,7 +1233,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       agentId: 'intelligence-hub',
       sessionId: 'main',
       name: 'Astmora · 接待台',
-      badge: '接待',
+      badge: '中枢',
       roleLabel: '接待台',
       roleCategory: 'hub',
       projectSlug: 'hub-core',

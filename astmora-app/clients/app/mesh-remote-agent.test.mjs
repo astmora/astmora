@@ -87,7 +87,7 @@ test('parseRemoteAgentSessionsResponse：过滤 compact 与 mesh-ask 内部会�
   assert.equal(sessions[0].status, 'running')
   assert.equal(formatRemoteSessionLabel(sessions[0]), '主会话 (main)')
   assert.equal(formatRemoteSessionLabel(sessions[1]), '排查跨设备同步')
-  assert.equal(formatRemoteSessionLabel(sessions[2]), '后台 (brain-ops)')
+  assert.equal(formatRemoteSessionLabel(sessions[2]), '后台记录')
 })
 
 test('parseSseLinesFromBuffer：支持分片到达、CRLF、注释心跳、DONE 以及 EOF 尾部刷出', () => {
