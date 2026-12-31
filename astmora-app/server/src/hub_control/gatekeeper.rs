@@ -1607,7 +1607,7 @@ impl HubControlService {
                 let triage_previously_failed = record.status == "open"
                     && record.resolution_summary.trim().starts_with("执行失败：");
                 let should_retry_triage =
-                    triage_previously_failed && matches!(record.hit_count, 2 | 5) && {
+                    triage_previously_failed && matches!(record.hit_count, 2 | 5 | 10 | 20) && {
                         let active = self.0.directives.list_active_directives().unwrap_or_default();
                         !active.iter().any(|d| {
                             d.context
@@ -1649,7 +1649,7 @@ impl HubControlService {
                     if let Ok(Some(wt_task)) =
                         tc.store().get_task_by_legacy_ref(&format!("fb:{}", record.id))
                     {
-                        let note = if matches!(record.hit_count, 2 | 5 | 10) {
+                        let note = if matches!(record.hit_count, 2 | 5 | 10 | 20) {
                             Some(format!(
                                 "24h 内同类问题累计复发 {} 次（{}）",
                                 record.hit_count,
@@ -1789,7 +1789,7 @@ impl HubControlService {
                             detail: clean_goal.map(ToOwned::to_owned),
                             executor_kind: Some("delegate_agent".to_owned()),
                             target_agent_id: Some(assignee.to_owned()),
-                            executor_role: Some("forge".to_owned()),
+                            executor_role: Some("action".to_owned()),
                             use_worktree: Some(true),
                             ..Default::default()
                         }],
@@ -1799,6 +1799,11 @@ impl HubControlService {
                         "智能中枢 · 后台",
                     ) {
                         if let Some(last_step) = steps.last() {
+                            let _ = tc.store().complete_preceding_triage_steps(
+                                &wt_task.id,
+                                last_step.seq,
+                                Some(summary.trim()),
+                            );
                             let ready_wt = tc.ready_worktree_ids();
                             let _ = tc.store().update_step(
                                 &last_step.id,
@@ -1812,7 +1817,7 @@ impl HubControlService {
                                 "agent",
                                 HUB_AGENT_ID,
                                 "智能中枢 · 后台",
-                                Some(&format!("已分诊直派 `{assignee}` 后脑执行（指令 `{}`）", d.id)),
+                                Some(&format!("已分诊直派 `{assignee}` 执行（指令 `{}`）", d.id)),
                             );
                         }
                     }
@@ -1865,10 +1870,27 @@ impl HubControlService {
                         artifacts.join(", ")
                     )
                 };
+                let ready_wt = tc.ready_worktree_ids();
+                let has_pending_worktree_step = next_st == "done"
+                    && tc
+                        .store()
+                        .get_task_detail(&wt_task.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|detail| {
+                            detail.steps.iter().any(|s| {
+                                s.status == "review"
+                                    || (s.status == "running" && s.bound_worktree_id.is_some())
+                                    || (s.status != "done"
+                                        && s.bound_worktree_id
+                                            .as_deref()
+                                            .is_some_and(|w| ready_wt.contains(w)))
+                            })
+                        });
                 let _ = tc.store().update_task(
                     &wt_task.id,
                     crate::tasks::UpdateWorkTaskInput {
-                        status: Some(next_st.to_owned()),
+                        status: (!has_pending_worktree_step).then(|| next_st.to_owned()),
                         summary: Some(full_summary),
                         ..Default::default()
                     },

@@ -521,8 +521,19 @@ impl TaskCenterService {
             .steps
             .iter()
             .find(|s| s.bound_worktree_id.as_deref() == Some(worktree_id))
+            .or_else(|| {
+                detail
+                    .steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.use_worktree && !matches!(s.status.as_str(), "done" | "skipped"))
+            })
             .cloned();
         let updated_task = if let Some(step) = matched_step {
+            let _ = self
+                .0
+                .store
+                .complete_preceding_triage_steps(&detail.task.id, step.seq, None);
             let note = format!(
                 "已一键合入隔离分支 `{}`（{} 个文件）",
                 merge_res.branch,
@@ -532,6 +543,7 @@ impl TaskCenterService {
                 &step.id,
                 UpdateWorkTaskStepInput {
                     status: Some("done".to_owned()),
+                    bound_worktree_id: Some(worktree_id.to_owned()),
                     output_summary: Some(if step.output_summary.is_empty() {
                         merge_res.summary.clone()
                     } else {
@@ -632,6 +644,13 @@ impl TaskCenterService {
             .steps
             .iter()
             .find(|s| s.bound_worktree_id.as_deref() == Some(worktree_id))
+            .or_else(|| {
+                detail
+                    .steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.use_worktree && !matches!(s.status.as_str(), "done" | "skipped"))
+            })
             .cloned();
         let review_suffix = review_note
             .map(str::trim)
@@ -645,10 +664,15 @@ impl TaskCenterService {
             review_suffix
         );
         let updated_task = if let Some(step) = matched_step {
+            let _ = self
+                .0
+                .store
+                .complete_preceding_triage_steps(&detail.task.id, step.seq, None);
             let (_, t) = self.0.store.update_step(
                 &step.id,
                 UpdateWorkTaskStepInput {
                     status: Some("done".to_owned()),
+                    bound_worktree_id: Some(worktree_id.to_owned()),
                     output_summary: Some(if step.output_summary.is_empty() {
                         merge_res.summary.clone()
                     } else {
