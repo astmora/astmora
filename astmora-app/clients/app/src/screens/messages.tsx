@@ -1755,13 +1755,20 @@ export function Messages() {
   }, [chatAgentId, sessionId])
 
   useEffect(() => {
-    if (!selected || !journal.data || mainSessionOf(selected) !== sessionId) return
-    const next = { text: previewOf(journal.data.entries), at: previewAt(journal.data.entries) }
+    if (!selected || !journal.data) return
+    const isHumanSession =
+      mainSessionOf(selected) === sessionId || sessionId.startsWith('chat-')
+    if (!isHumanSession) return
+    const text = previewOf(journal.data.entries)
+    if (!text) return
+    const next = { text, at: previewAt(journal.data.entries) }
+    const isLatestWindow = latestPreviewSessionOf(selected) === sessionId
     queryClient.setQueryData<Record<string, RosterPreview>>(
       ['previews', rosterKey],
       (current) => {
         const prev = current?.[selected.id]
         if (prev && prev.text === next.text && prev.at === next.at) return current
+        if (!isLatestWindow && prev?.at && next.at && next.at < prev.at) return current
         return { ...(current ?? {}), [selected.id]: next }
       },
     )
@@ -3805,6 +3812,9 @@ export function Messages() {
     const deviceLabel = agentObj ? resolvedDeviceName(agentObj, peer?.name) : ''
     const deviceOnline = peer?.online ?? false
     const baseTitle = agentObj ? cleanAgentName(agentObj, peer?.name) : entry.label
+    const preview = previews.data?.[entry.agentId]
+    const previewTimeIso = preview?.at || entry.updatedAt || agentObj?.updatedAt || ''
+    const previewTimeLabel = previewTimeIso ? listTime(previewTimeIso) : ''
     const tooltipTitle = agentObj
       ? [agentTitle(agentObj), entry.roleName, deviceLabel ? `设备：${deviceLabel}` : '']
           .filter(Boolean)
@@ -3816,6 +3826,13 @@ export function Messages() {
       liveBgMeta[`${entry.agentId}:main`] ??
       liveBgMeta[`${entry.agentId}:user:${entry.agentId}`] ??
       Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${entry.agentId}:`))?.[1]
+    const liveActionText = entry.running && agentMeta?.action ? agentMeta.action : ''
+    const latestMessageText =
+      liveActionText ||
+      preview?.text ||
+      (agentObj ? subtitle(agentObj) : '') ||
+      entry.roleName ||
+      '暂无消息'
     const avatarActivity = inferAvatarActivity({
       status: agentObj?.status ?? (entry.running ? 'running' : 'idle'),
       toolName: agentMeta?.toolName,
@@ -3845,11 +3862,11 @@ export function Messages() {
               y: event.clientY,
             })
           }}
-          className={`group/agent relative flex h-[36px] w-full items-center rounded-[9px] transition-colors ${
+          className={`group/agent relative flex min-h-[50px] w-full items-center rounded-[10px] transition-colors ${
             isMenuTarget
               ? 'bg-sidebar-hover ring-1 ring-brand/50'
               : isAgentSelected
-                ? 'bg-[var(--list-selected)] font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                ? 'bg-[var(--list-selected)] text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
                 : 'text-foreground/85 hover:bg-sidebar-accent/55 hover:text-foreground'
           }`}
         >
@@ -3863,7 +3880,7 @@ export function Messages() {
                 isAgentSelected && normalizedRouteWindow ? normalizedRouteWindow : '',
               )
             }
-            className="flex h-full min-w-0 flex-1 items-center gap-2 pl-2 pr-1 text-left text-[12.5px] tracking-[-0.008em]"
+            className="flex min-w-0 flex-1 items-center gap-2.5 py-1.5 pl-2 pr-1 text-left"
           >
             <span className="relative shrink-0">
               <Face
@@ -3872,54 +3889,90 @@ export function Messages() {
                 motion="lazy"
                 status={agentObj?.status}
                 activity={avatarActivity}
-                className="size-[21px] text-[9.5px]"
+                className="size-[30px] text-[11px]"
               />
               {entry.running ? (
-                <span className="absolute -right-0.5 -bottom-0.5 size-[7px] rounded-full bg-status-running ring-[1.5px] ring-sidebar" />
+                <span className="absolute -right-0.5 -bottom-0.5 size-[8px] rounded-full bg-status-running ring-[1.5px] ring-sidebar" />
               ) : entry.pendingDecision ? (
-                <span className="absolute -right-0.5 -bottom-0.5 size-[7px] rounded-full bg-amber-500 ring-[1.5px] ring-sidebar" />
+                <span className="absolute -right-0.5 -bottom-0.5 size-[8px] rounded-full bg-amber-500 ring-[1.5px] ring-sidebar" />
               ) : null}
             </span>
-            <span className="min-w-0 flex-1 truncate">{baseTitle}</span>
-            {deviceLabel && (
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="flex min-w-0 items-center gap-1">
+                <span
+                  className={`min-w-0 flex-1 truncate text-[13px] leading-[18px] tracking-[-0.008em] ${
+                    isAgentSelected ? 'font-medium text-foreground' : 'font-normal'
+                  }`}
+                >
+                  {baseTitle}
+                </span>
+                {deviceLabel && (
+                  <span
+                    title={`${deviceLabel}（${deviceOnline ? '在线' : '离线'}）`}
+                    className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-px text-[10px] ${
+                      deviceOnline
+                        ? 'text-muted-foreground/80'
+                        : 'text-muted-foreground/45'
+                    }`}
+                  >
+                    <span
+                      className={`size-1.5 rounded-full ${
+                        deviceOnline ? 'bg-emerald-500' : 'bg-muted-foreground/45'
+                      }`}
+                    />
+                    <Laptop size={10} strokeWidth={1.6} />
+                  </span>
+                )}
+              </span>
               <span
-                title={`${deviceLabel}（${deviceOnline ? '在线' : '离线'}）`}
-                className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-px text-[10px] ${
-                  deviceOnline
-                    ? 'text-muted-foreground/80'
-                    : 'text-muted-foreground/45'
+                className={`block truncate text-[11.5px] leading-[15px] font-normal ${
+                  liveActionText
+                    ? 'text-status-running/85'
+                    : 'text-muted-foreground/75'
                 }`}
               >
-                <span
-                  className={`size-1.5 rounded-full ${
-                    deviceOnline ? 'bg-emerald-500' : 'bg-muted-foreground/45'
-                  }`}
-                />
-                <Laptop size={10} strokeWidth={1.6} />
+                {latestMessageText}
               </span>
-            )}
+            </span>
           </button>
 
-          {/* Right side: live status / multi-window toggle + hover quick new window */}
-          <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
-            {entry.running ? (
-              <span className="px-1 text-[10.5px] font-normal text-status-running group-hover/agent:hidden">
-                运行中
-              </span>
-            ) : entry.pendingDecision ? (
-              <span className="px-1 text-[10.5px] font-normal text-amber-600 dark:text-amber-400 group-hover/agent:hidden">
-                待审批
-              </span>
-            ) : null}
+          {/* Right side: timestamp / live status on row 1, multi-window toggle on row 2 */}
+          <div className="flex shrink-0 flex-col items-end justify-center gap-0.5 py-1.5 pr-2 pl-0.5">
+            <div className="flex h-[18px] items-center justify-end">
+              {entry.running ? (
+                <span className="text-[10.5px] font-normal text-status-running group-hover/agent:hidden">
+                  运行中
+                </span>
+              ) : entry.pendingDecision ? (
+                <span className="text-[10.5px] font-normal text-amber-600 dark:text-amber-400 group-hover/agent:hidden">
+                  待审批
+                </span>
+              ) : previewTimeLabel ? (
+                <span className="text-[10.5px] font-normal tabular-nums text-muted-foreground/60 group-hover/agent:hidden">
+                  {previewTimeLabel}
+                </span>
+              ) : null}
 
-            {hasMultipleWindows && (
+              <button
+                type="button"
+                aria-label={`为 ${baseTitle} 新建窗口`}
+                title={`为 ${baseTitle} 新建独立窗口`}
+                disabled={creatingWindowForAgent === entry.agentId}
+                onClick={(e) => void handleRosterNewWindow(e, entry.agentId)}
+                className="hidden size-[18px] items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground group-hover/agent:inline-flex disabled:opacity-40"
+              >
+                <Plus size={12} strokeWidth={2} />
+              </button>
+            </div>
+
+            {hasMultipleWindows ? (
               <button
                 type="button"
                 aria-label={`${isExpanded ? '收起' : '展开'} ${baseTitle} 的 ${entry.openWindowCount} 个窗口`}
                 aria-expanded={isExpanded}
                 title={`查看 ${baseTitle} 的 ${entry.openWindowCount} 个打开窗口`}
                 onClick={(e) => toggleAgentExpanded(e, entry.agentId)}
-                className={`inline-flex h-[20px] items-center gap-0.5 rounded-md px-1.5 text-[10.5px] tabular-nums transition-colors ${
+                className={`inline-flex h-[17px] items-center gap-0.5 rounded px-1 text-[10px] tabular-nums transition-colors ${
                   isExpanded
                     ? 'bg-background/80 text-foreground'
                     : 'text-muted-foreground/75 hover:bg-background/70 hover:text-foreground'
@@ -3927,23 +3980,14 @@ export function Messages() {
               >
                 <span>{entry.openWindowCount}窗</span>
                 {isExpanded ? (
-                  <ChevronDown size={10} strokeWidth={2} />
+                  <ChevronDown size={9.5} strokeWidth={2} />
                 ) : (
-                  <ChevronRight size={10} strokeWidth={2} />
+                  <ChevronRight size={9.5} strokeWidth={2} />
                 )}
               </button>
+            ) : (
+              <span className="h-[15px]" aria-hidden />
             )}
-
-            <button
-              type="button"
-              aria-label={`为 ${baseTitle} 新建窗口`}
-              title={`为 ${baseTitle} 新建独立窗口`}
-              disabled={creatingWindowForAgent === entry.agentId}
-              onClick={(e) => void handleRosterNewWindow(e, entry.agentId)}
-              className="hidden size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground group-hover/agent:inline-flex disabled:opacity-40"
-            >
-              <Plus size={12} strokeWidth={2} />
-            </button>
           </div>
         </div>
 
@@ -10633,14 +10677,36 @@ function mainSessionOf(item: Agent) {
   )
 }
 
+function latestPreviewSessionOf(item: Agent) {
+  const candidates = item.windows.filter(
+    (window) =>
+      !window.closedAt &&
+      (window.id === 'main' ||
+        window.id === `user:${item.id}` ||
+        window.id.startsWith('chat-')),
+  )
+  if (candidates.length === 0) return mainSessionOf(item)
+  const sorted = [...candidates].sort((a, b) =>
+    (b.updatedAt || '').localeCompare(a.updatedAt || ''),
+  )
+  return sorted[0]?.id ?? mainSessionOf(item)
+}
+
 async function loadRosterPreviews(items: Agent[]) {
   const result: Record<string, RosterPreview> = {}
   await Promise.all(
     items.map(async (item) => {
       try {
-        const page = await loadJournal(item.id, mainSessionOf(item), { limit: PREVIEW_PAGE })
-        const text = previewOf(page.entries)
-        const at = previewAt(page.entries)
+        const primarySid = latestPreviewSessionOf(item)
+        const mainSid = mainSessionOf(item)
+        let page = await loadJournal(item.id, primarySid, { limit: PREVIEW_PAGE })
+        let text = previewOf(page.entries)
+        let at = previewAt(page.entries)
+        if (!text && primarySid !== mainSid) {
+          page = await loadJournal(item.id, mainSid, { limit: PREVIEW_PAGE })
+          text = previewOf(page.entries)
+          at = previewAt(page.entries)
+        }
         if (text) result[item.id] = { text, at }
       } catch {
         // A failed preview leaves the previous line in place.
