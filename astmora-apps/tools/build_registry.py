@@ -36,15 +36,31 @@ SANITIZE_PATTERNS = [
     ("private_key_block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 ]
 
-IGNORED_NAMES = {".git", "__pycache__", ".DS_Store", ".pytest_cache", ".market-meta.json", ".app-store-meta.json", "node_modules"}
+IGNORED_NAMES = {
+    ".git",
+    "__pycache__",
+    ".DS_Store",
+    ".pytest_cache",
+    ".market-meta.json",
+    ".app-store-meta.json",
+    "node_modules",
+}
+
+BUILD_MANIFEST_IGNORED_NAMES = IGNORED_NAMES | {
+    "dist",
+    ".studio-data",
+    "tsconfig.tsbuildinfo",
+    ".build-manifest.json",
+}
 
 APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 
 
-def compute_tree_sha256(root: Path) -> str:
+def compute_tree_sha256(root: Path, ignored_names: set[str] | None = None) -> str:
+    skip = ignored_names if ignored_names is not None else IGNORED_NAMES
     files: list[tuple[str, Path]] = []
     for p in root.rglob("*"):
-        if any(part in IGNORED_NAMES for part in p.relative_to(root).parts):
+        if any(part in skip for part in p.relative_to(root).parts):
             continue
         if p.is_symlink():
             raise ValueError(f"symlink forbidden in publishable app: {p}")
@@ -57,6 +73,55 @@ def compute_tree_sha256(root: Path) -> str:
         file_hex = hashlib.sha256(path.read_bytes()).hexdigest()
         outer.update(f"{rel}\0{file_hex}\n".encode("utf-8"))
     return "sha256:" + outer.hexdigest()
+
+
+def verify_source_build_integrity(repo_root: Path, app_id: str, app_dir: Path, expected_version: str) -> list[str]:
+    """Ensure generated app artifacts match their SSOT under `src/<app_id>` (blocks hand-edited bundles)."""
+    issues: list[str] = []
+    src_dir = repo_root / "src" / app_id
+    manifest_path = app_dir / ".build-manifest.json"
+    if not src_dir.is_dir() and not manifest_path.is_file():
+        return issues
+    if src_dir.is_dir() and not manifest_path.is_file():
+        return [f"source tree `src/{app_id}` exists but `.build-manifest.json` is missing; run its build.mjs"]
+    try:
+        bm = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid `.build-manifest.json`: {exc}"]
+    if str(bm.get("version") or "").strip() != expected_version:
+        issues.append(
+            f"build manifest version '{bm.get('version')}' != APP.yaml version '{expected_version}' (rebuild from src/{app_id})"
+        )
+    server_mjs = app_dir / "scripts" / "server.mjs"
+    if bm.get("server_mjs_sha256"):
+        if not server_mjs.is_file():
+            issues.append("missing `scripts/server.mjs` declared in .build-manifest.json")
+        else:
+            actual_srv = "sha256:" + hashlib.sha256(server_mjs.read_bytes()).hexdigest()
+            if actual_srv != bm["server_mjs_sha256"]:
+                issues.append(
+                    "hand-edited `scripts/server.mjs` detected (sha256 mismatch vs .build-manifest.json); "
+                    f"edit `src/{app_id}` and re-run build.mjs instead"
+                )
+    ui_dir = app_dir / "ui"
+    if bm.get("ui_tree_sha256"):
+        if not ui_dir.is_dir():
+            issues.append("missing `ui/` directory declared in .build-manifest.json")
+        else:
+            actual_ui = compute_tree_sha256(ui_dir, BUILD_MANIFEST_IGNORED_NAMES)
+            if actual_ui != bm["ui_tree_sha256"]:
+                issues.append(
+                    "hand-edited or stale `ui/` detected (tree sha256 mismatch vs .build-manifest.json); "
+                    f"rebuild from `src/{app_id}` instead of copying dist manually"
+                )
+    if src_dir.is_dir() and bm.get("source_tree_sha256"):
+        actual_src = compute_tree_sha256(src_dir, BUILD_MANIFEST_IGNORED_NAMES)
+        if actual_src != bm["source_tree_sha256"]:
+            issues.append(
+                f"unbuilt changes in `src/{app_id}` detected (source sha256 mismatch vs .build-manifest.json); "
+                f"re-run `node src/{app_id}/server/build.mjs --with-web`"
+            )
+    return issues
 
 
 def sanitize_directory(asset_dir: Path) -> list[str]:
@@ -136,6 +201,7 @@ def build_registry(repo_root: Path, store_name: str, repo_url: str) -> dict:
             version = str(manifest.get("version") or "1.0.0").strip()
 
             issues = sanitize_directory(app_dir)
+            issues.extend(verify_source_build_integrity(repo_root, app_id, app_dir, version))
             if issues:
                 all_issues.extend(f"[app:{app_id}] {i}" for i in issues)
 

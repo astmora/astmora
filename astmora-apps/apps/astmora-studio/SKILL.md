@@ -1,14 +1,14 @@
 ---
 name: astmora-studio
-description: "全流程多人协作产研项目管理工作台 v5.0.0（结构化 PRD / 立项目标与 Mermaid 流程图 / 需求追溯矩阵 RTM / 4 态交互原型画布与热点沉浸演示 / 实时 Design Token 与积木拼装 / 多视图工作项 / Cycles / Modules / Intake / API & Mock / 4 层 QA 门禁 / Git·CI·运维闭环 · Astmora 账号免登 SSO）。通过 Skill + CLI（`astmora app call astmora-studio <method>` 或远程 `/api/rpc`）操作 50+ 个产研协同命令。"
+description: "全流程多人协作产研项目管理工作台 v5.0.1（结构化 PRD / 立项目标与 Mermaid 流程图 / 需求追溯矩阵 RTM / 4 态交互原型画布与热点沉浸演示 / 实时 Design Token 与积木拼装 / 多视图工作项 / Cycles / Modules / Intake / API & Mock / 4 层 QA 门禁 / Git·CI·运维闭环 · Astmora 账号免登 SSO）。通过 Skill + CLI（`astmora app call astmora-studio <method>` 或远程 `/api/rpc`）操作 57 个产研协同命令。"
 tools:
   - read
   - bash
 ---
 
-# 项目管理 Studio (`astmora-studio` v5.0.0 · Skill + CLI)
+# 项目管理 Studio (`astmora-studio` v5.0.1 · Skill + CLI)
 
-本应用由 Astmora 自动托管运行（零外部依赖、SQLite WAL + FTS5），支持**本机独立运行**与**组网多人免登协作（Astmora SSO）**，对外统一采用 **Skill + CLI** 模式（不暴露 MCP），提供 **50+ 个 `studio_*` 产研协同命令**，调用后工作台界面通过 SSE 实时同步。
+本应用由 Astmora 自动托管运行（零外部依赖、SQLite WAL + FTS5），支持**本机独立运行**与**组网多人免登协作（Astmora SSO）**，对外统一采用 **Skill + CLI** 模式（不暴露 MCP），提供 **57 个 `studio_*` 产研协同命令**，调用后工作台界面通过 SSE 实时同步。
 
 ## 1. 本机 CLI 用法（推荐）
 
@@ -52,7 +52,7 @@ curl -fsS -X POST http://studio.workstation.mora/api/rpc \
   -d '{"method":"studio_list_projects","params":{}}'
 ```
 
-## 核心工作流（50 个协同命令）
+## 核心工作流（57 个协同命令）
 
 1. **项目与迭代上下文**：
    - `studio_list_projects` / `studio_create_project` / `studio_get_project` / `studio_list_epics` / `studio_create_epic`。

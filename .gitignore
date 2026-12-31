@@ -50,6 +50,8 @@
 /dist-packages/
 /astmora-app/dist/
 /astmora-app/clients/app/dist/
+/astmora-apps/src/*/web/dist/
+**/tsconfig.tsbuildinfo
 /astmora-hub/web/dist/
 /astmora-app/clients/app/android/build/
 /astmora-app/clients/app/android/app/build/

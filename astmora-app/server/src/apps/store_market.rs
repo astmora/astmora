@@ -38,6 +38,8 @@ use crate::{
 
 pub const CONFIG_KEY_APP_STORE_SOURCES_JSON: &str = "ASTMORA_APP_STORE_SOURCES_JSON";
 pub const APP_STORE_META_FILENAME: &str = ".app-store-meta.json";
+pub const LOCAL_DEV_SOURCE_ID: &str = "local-dev";
+pub const LOCAL_DEV_LOCK_FILENAME: &str = ".local-dev-lock";
 pub const HUB_STORE_SOURCE_ID: &str = "hub-store";
 pub const HUB_STORE_SOURCE_NAME: &str = "Astmora 开放平台商店";
 const DEFAULT_OFFICIAL_APP_STORE_URL: &str = "https://hub.astmora.ai/store/astmora-apps.git";
@@ -258,6 +260,75 @@ fn resolve_app_version_entry<'a>(
         format!("应用 `{app_id}` 不存在版本 `{version}`（可用版本: {known}）")
     })?;
     Ok((ver_entry, version))
+}
+
+fn read_installed_app_version(dest_dir: &Path) -> Option<String> {
+    let manifest_path = dest_dir.join(astmora_app_spec::APP_MANIFEST_FILENAME);
+    if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+        if let Ok(val) = serde_yaml_ng::from_str::<Value>(&raw) {
+            if let Some(ver) = val
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(ver.to_owned());
+            }
+        }
+    }
+    let meta_path = dest_dir.join(APP_STORE_META_FILENAME);
+    if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+        if let Ok(meta) = serde_json::from_str::<MarketInstalledMeta>(&raw) {
+            let ver = meta.version.trim();
+            if !ver.is_empty() {
+                return Some(ver.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Prevents store/hub sync from silently clobbering a local-dev working app directory
+/// or silently downgrading a newer installed version when an explicit rollback was not requested.
+pub(crate) fn guard_installed_app_overwrite(
+    dest_dir: &Path,
+    app_id: &str,
+    target_version: &str,
+    allow_downgrade: bool,
+) -> Result<(), String> {
+    if !dest_dir.exists() {
+        return Ok(());
+    }
+    if dest_dir.join(LOCAL_DEV_LOCK_FILENAME).exists() {
+        return Err(format!(
+            "应用 `{app_id}` 存在本地开发锁（{LOCAL_DEV_LOCK_FILENAME}），已拒绝被应用商店覆盖；如需改由商店托管请先移除该锁文件"
+        ));
+    }
+    let meta_path = dest_dir.join(APP_STORE_META_FILENAME);
+    if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+        if let Ok(meta) = serde_json::from_str::<MarketInstalledMeta>(&raw) {
+            if meta.source_id.trim().eq_ignore_ascii_case(LOCAL_DEV_SOURCE_ID) {
+                return Err(format!(
+                    "应用 `{app_id}` 当前处于本地开发态（source_id=local-dev），已拒绝被应用商店覆盖；如需改由商店托管请先移除 {APP_STORE_META_FILENAME}"
+                ));
+            }
+        }
+    }
+    if !allow_downgrade {
+        if let Some(installed_ver) = read_installed_app_version(dest_dir) {
+            if let (Some(cur), Some(target)) = (
+                parse_semver_triplet(&installed_ver),
+                parse_semver_triplet(target_version),
+            ) {
+                if target < cur {
+                    return Err(format!(
+                        "拒绝静默降级应用 `{app_id}`：当前已安装 v{installed_ver}，目标版本 v{target_version} 更低；如需回滚请显式指定目标版本号"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn replace_app_dir_atomically(
@@ -898,7 +969,27 @@ impl AppStoreManager {
         expected_sha256: Option<&str>,
         archive_bytes: &[u8],
     ) -> Result<String, String> {
+        self.install_hub_package_archive_with_options(
+            app_id,
+            version,
+            expected_sha256,
+            archive_bytes,
+            false,
+        )
+        .await
+    }
+
+    pub async fn install_hub_package_archive_with_options(
+        &self,
+        app_id: &str,
+        version: &str,
+        expected_sha256: Option<&str>,
+        archive_bytes: &[u8],
+        allow_downgrade: bool,
+    ) -> Result<String, String> {
         validate_id(app_id).map_err(|e| format!("无效应用 ID: {e}"))?;
+        let dest_dir = self.runtime.capabilities().apps_dir().join(app_id);
+        guard_installed_app_overwrite(&dest_dir, app_id, version, allow_downgrade)?;
         if archive_bytes.is_empty() {
             return Err("下载的应用包为空".to_owned());
         }
@@ -1158,8 +1249,11 @@ impl AppStoreManager {
             .apps
             .get(app_id)
             .ok_or_else(|| format!("应用商店源 `{}` 中未找到应用 `{app_id}`", source_meta.id))?;
+        let explicit_version = version.map(str::trim).is_some_and(|s| !s.is_empty());
         let (ver_entry, version) =
             resolve_app_version_entry(app_id, &entry.latest, &entry.versions, version)?;
+        let dest_dir = self.runtime.capabilities().apps_dir().join(app_id);
+        guard_installed_app_overwrite(&dest_dir, app_id, &version, explicit_version)?;
 
         if let Some(min_core) = ver_entry
             .min_core_version
@@ -1862,6 +1956,51 @@ permissions:
     }
 
     #[test]
+    fn overwrite_guard_blocks_local_dev_and_silent_downgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join("astmora-studio");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("APP.yaml"),
+            "schema_version: 1\nid: astmora-studio\nname: Studio\nversion: 5.0.1\n",
+        )
+        .unwrap();
+
+        // Silent downgrade (allow_downgrade = false) must be rejected
+        let err = guard_installed_app_overwrite(&app_dir, "astmora-studio", "2.2.2", false)
+            .unwrap_err();
+        assert!(err.contains("拒绝静默降级"), "got: {err}");
+
+        // Explicit rollback (allow_downgrade = true) and upgrades are permitted when unlocked
+        guard_installed_app_overwrite(&app_dir, "astmora-studio", "2.2.2", true)
+            .expect("explicit rollback allowed");
+        guard_installed_app_overwrite(&app_dir, "astmora-studio", "5.0.1", false)
+            .expect("same version allowed");
+        guard_installed_app_overwrite(&app_dir, "astmora-studio", "5.1.0", false)
+            .expect("upgrade allowed");
+
+        // source_id = local-dev blocks all store overwrites even on upgrade/rollback
+        let dev_meta = MarketInstalledMeta {
+            source_id: LOCAL_DEV_SOURCE_ID.to_owned(),
+            source_name: "本地源码开发".to_owned(),
+            version: "5.0.1".to_owned(),
+            tree_sha256: None,
+            installed_at: Utc::now().to_rfc3339(),
+        };
+        atomic_write_json(&app_dir.join(APP_STORE_META_FILENAME), &dev_meta).unwrap();
+        let err = guard_installed_app_overwrite(&app_dir, "astmora-studio", "6.0.0", true)
+            .unwrap_err();
+        assert!(err.contains("local-dev"), "got: {err}");
+
+        // Explicit .local-dev-lock file also blocks store overwrites
+        std::fs::remove_file(app_dir.join(APP_STORE_META_FILENAME)).unwrap();
+        std::fs::write(app_dir.join(LOCAL_DEV_LOCK_FILENAME), "locked\n").unwrap();
+        let err = guard_installed_app_overwrite(&app_dir, "astmora-studio", "6.0.0", true)
+            .unwrap_err();
+        assert!(err.contains(LOCAL_DEV_LOCK_FILENAME), "got: {err}");
+    }
+
+    #[test]
     fn semver_min_and_ed25519_store_signature_checks_work() {
         assert!(semver_satisfies_min("0.1.0", "0.1.0"));
         assert!(semver_satisfies_min("0.2.0", "0.1.9"));
@@ -1967,19 +2106,20 @@ permissions:
     }
 }
 
+pub(crate) fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
 /// Parses a `major.minor.patch` SemVer prefix (ignoring optional leading `v` or prerelease suffix)
 /// and returns `true` when `current >= min_required`.
 pub(crate) fn semver_satisfies_min(current: &str, min_required: &str) -> bool {
-    fn parse_triplet(raw: &str) -> Option<(u64, u64, u64)> {
-        let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
-        let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        Some((major, minor, patch))
-    }
-    match (parse_triplet(current), parse_triplet(min_required)) {
+    match (parse_semver_triplet(current), parse_semver_triplet(min_required)) {
         (Some(cur), Some(min)) => cur >= min,
         _ => true,
     }

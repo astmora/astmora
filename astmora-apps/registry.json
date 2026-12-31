@@ -3,8 +3,8 @@
   "store_name": "Astmora 官方应用商店",
   "repo_name": "astmora-apps",
   "repo_url": "https://github.com/astmora/astmora-apps",
-  "generated_at": "2026-12-31T15:20:00Z",
-  "git_commit": "121ed945f90d6a13fce14732b34319cdcf5d7dd7",
+  "generated_at": "2026-12-31T15:51:05Z",
+  "git_commit": "65c47dcb6cb5ce32497278148935d56cbe1fbcf9",
   "apps": {
     "astmora-pm": {
       "name": "Astmora 项目管理",
@@ -39,7 +39,7 @@
     },
     "astmora-studio": {
       "name": "项目管理 Studio",
-      "latest": "5.0.0",
+      "latest": "5.0.1",
       "app_type": "service",
       "category": "product",
       "tags": [
@@ -55,7 +55,7 @@
         "qa",
         "apifox"
       ],
-      "description": "全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成项目总览、需求收件箱、结构化 PRD 审批/立项目标/Mermaid 流程图与需求追溯矩阵 RTM、高保真 4 态交互原型画布（一键 PRD 转原型 / 可视化积木拼装 / 实时 Design Token 换肤 / 可点击热点跳转与沉浸演示）、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽与复盘、API 调试与 Mock 网关、4 层 QA 发布门禁、Git/CI/运维闭环以及 50+ 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
+      "description": "全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成项目总览、需求收件箱、结构化 PRD 审批/立项目标/Mermaid 流程图与需求追溯矩阵 RTM、高保真 4 态交互原型画布（一键 PRD 转原型 / 可视化积木拼装 / 实时 Design Token 换肤 / 可点击热点跳转与沉浸演示）、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽与复盘、API 调试与 Mock 网关、4 层 QA 发布门禁、Git/CI/运维闭环以及 57 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
       "license": "Apache-2.0",
       "has_native_ui": false,
       "has_agent_bridge": true,
@@ -115,9 +115,16 @@
           "path": "apps/astmora-studio",
           "tree_sha256": "sha256:7e40fd762359f68be5c26beb998e6525ad0443183de702a1b403b0112e8a83b8",
           "min_core_version": "0.1.0"
+        },
+        "5.0.1": {
+          "git_tag": "apps/astmora-studio/v5.0.1",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:dc91a13164b014baacd66365bbe202bc1ad888e2b85857b875f19f539b674b40",
+          "min_core_version": "0.1.0"
         }
       },
       "icon": "folder-kanban",
+      "icon_file": "ui/icon.svg",
       "accent_color": "#20744a"
     },
     "hello-workbench": {
@@ -381,7 +388,7 @@
         "1.5.0": {
           "git_tag": "apps/ops-studio/v1.5.0",
           "path": "apps/ops-studio",
-          "tree_sha256": "sha256:a83d945108763b6d603186924820aeb6ce9d40aaa2efaf662699cad36775a42d",
+          "tree_sha256": "sha256:9c7aea30999c8e593ccd621e0ea9d69e2139ac3db81ef9e86d46a186833da370",
           "min_core_version": "0.1.0"
         }
       },

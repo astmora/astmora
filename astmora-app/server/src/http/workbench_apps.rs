@@ -489,14 +489,20 @@ async fn install_app_store_item(
             .map_err(|e| {
                 ApiError::new(StatusCode::BAD_GATEWAY, format!("从 Hub 下载应用包失败：{e}"))
             })?;
+        let explicit_version = body
+            .version
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         // Stop any running process of this app before swapping its directory atomically.
         registry.stop_runtime_for(&body.id).await;
         store
-            .install_hub_package_archive(
+            .install_hub_package_archive_with_options(
                 &body.id,
                 &target_version,
                 meta_view.as_ref().map(|m| m.package_sha256.as_str()),
                 &archive_bytes,
+                explicit_version,
             )
             .await
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?

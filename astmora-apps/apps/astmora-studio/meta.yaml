@@ -1,6 +1,6 @@
 schema_version: 2.1.0
 skill_id: astmora-studio
-version: 5.0.0
+version: 5.0.1
 origin: native
 base_sha256: sha256:9f00f8ecedc44e68f6741451ed6dd58a5e4c194c35ef33f3b092e44f701b74ef
 audit:
