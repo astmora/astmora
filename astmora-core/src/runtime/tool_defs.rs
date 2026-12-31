@@ -947,7 +947,7 @@ fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
 fn def_codemode() -> ToolDefinition {
     ToolDefinition {
         name: "codemode".into(),
-        description: "Run sandboxed QuickJS script orchestrating `tools.read/glob/grep/symbols/bash/write/edit/apply_patch` and parallel `tools.batch([{tool,args}])`, filtering large results locally before returning (`return` / `text()` / `store()` / `load()`). Ideal for multi-file analysis & batch inspection.".into(),
+        description: "Run sandboxed QuickJS script orchestrating `tools.read/glob/grep/symbols/bash/write/edit/apply_patch` and parallel `tools.batch([{tool,args}])`, filtering large results locally before returning (`return` / `text()` / `store()` / `load()`). Ideal for multi-file analysis & batch inspection. `code` must be raw parseable JavaScript source (do not pass a JSON object or a markdown code fence).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -962,7 +962,7 @@ fn def_codemode() -> ToolDefinition {
 fn def_codemode_readonly() -> ToolDefinition {
     ToolDefinition {
         name: "codemode".into(),
-        description: "PREFERRED for 2+ file/anchor code audits: run read-only QuickJS with `tools.batch([{tool:'grep',args:{...}}])` then `tools.read({path,start_line,end_line})` to finish multi-hop lookups in 1 round (write/edit/bash forbidden). Example: `const [g1,g2]=tools.batch([{tool:'grep',args:{pattern:'foo',path:'src'}},{tool:'grep',args:{pattern:'bar',path:'src'}}]); return {g1,g2};`".into(),
+        description: "PREFERRED for 2+ file/anchor code audits: run read-only QuickJS with `tools.batch([{tool:'grep',args:{...}}])` then `tools.read({path,start_line,end_line})` to finish multi-hop lookups in 1 round (write/edit/bash forbidden). Example: `const [g1,g2]=tools.batch([{tool:'grep',args:{pattern:'foo',path:'src'}},{tool:'grep',args:{pattern:'bar',path:'src'}}]); return {g1,g2};` `code` must be raw parseable JavaScript source (do not pass a JSON object or a markdown code fence).".into(),
         parameters: json!({
             "type": "object",
             "properties": {

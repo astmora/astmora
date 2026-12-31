@@ -450,7 +450,11 @@ pub fn recovery_hint_for_error_with_body(
         }
         ToolErrorCode::ExecNonzero => exec_nonzero_recovery_hint(tool_name, raw_body, _args),
         ToolErrorCode::ToolError => {
-            format!("Inspect `{tool_name}` error message and verify inputs before retrying.")
+            if tool_name == "codemode" {
+                "codemode `code` must be raw JavaScript source, not a JSON object or a markdown code fence. The error's first line is `<Name>: <message>`; locate your script via the `eval_script:<line>:<col>` frame. Null-check `tools.*` return values before calling string methods on them.".to_owned()
+            } else {
+                format!("Inspect `{tool_name}` error message and verify inputs before retrying.")
+            }
         }
         ToolErrorCode::UnknownTool => {
             if tool_name == "apply_patch" {
@@ -1355,5 +1359,24 @@ mod tests {
             "expected benign no-match recovery hint, got: {hint}"
         );
         assert!(hint.len() <= EXEC_HINT_MAX_CHARS);
+    }
+
+    /// codemode failures get an actionable hint; other tools keep the generic one (no regression).
+    #[test]
+    fn codemode_tool_error_gets_specific_recovery_hint_while_other_tools_keep_generic() {
+        let body = json!({"ok": false, "error": "TypeError: x.matchAll is not a function"}).to_string();
+        let mut codemode_out = exec_out(body);
+        enrich_tool_error_output("codemode", &json!({"code": "x.matchAll('a')"}), None, &mut codemode_out);
+        let parsed: Value = serde_json::from_str(&codemode_out.content).unwrap();
+        let hint = parsed["recovery_hint"].as_str().unwrap_or("");
+        assert!(hint.contains("raw JavaScript source"), "codemode hint: {hint:?}");
+
+        // `bash`/`pty` failures are classified ExecNonzero unconditionally, so the generic
+        // ToolError arm is guarded with a non-exec tool and a body that matches no keyword.
+        let mut read_out = exec_out(json!({"ok": false, "error": "boom"}).to_string());
+        enrich_tool_error_output("read", &json!({"path": "a.rs"}), None, &mut read_out);
+        let parsed: Value = serde_json::from_str(&read_out.content).unwrap();
+        let hint = parsed["recovery_hint"].as_str().unwrap_or("");
+        assert!(hint.contains("Inspect `read` error message"), "generic hint regressed: {hint:?}");
     }
 }

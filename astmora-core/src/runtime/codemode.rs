@@ -441,7 +441,7 @@ fn run_codemode_blocking(
                if (v !== undefined) globalThis.text(v);\n\
                globalThis.__cm_done = true;\n\
              }}, (e) => {{\n\
-               globalThis.__cm_err = (e && e.stack) ? String(e.stack) : String(e);\n\
+               const m = (e && e.message) ? ((e.name || 'Error') + ': ' + e.message) : String(e); const s = (e && e.stack) ? String(e.stack) : ''; const nl = String.fromCharCode(10); globalThis.__cm_err = s ? (m + nl + s) : m;\n\
                globalThis.__cm_done = true;\n\
              }});"
         );
@@ -580,13 +580,29 @@ fn format_js_exception(
     if let rquickjs::Error::Exception = err {
         let caught = ctx.catch();
         if let Some(exc) = caught.as_exception() {
+            // rquickjs Exception exposes only message()/stack(); the error name lives on the
+            // caught value itself, so read it there rather than inventing an Exception::name().
+            let name = caught
+                .as_object()
+                .and_then(|o| o.get::<_, Option<String>>("name").ok().flatten())
+                .unwrap_or_default();
             let msg = exc.message().unwrap_or_default();
             let stack = exc.stack().unwrap_or_default();
+            let head = match (name.trim().is_empty(), msg.trim().is_empty()) {
+                (false, false) => format!("{name}: {msg}"),
+                (false, true) => name,
+                (true, false) => msg,
+                (true, true) => String::new(),
+            };
             if !stack.trim().is_empty() {
-                return format!("{msg}\n{stack}");
+                return if head.is_empty() {
+                    format!("JavaScript exception\n{stack}")
+                } else {
+                    format!("{head}\n{stack}")
+                };
             }
-            if !msg.trim().is_empty() {
-                return msg;
+            if !head.is_empty() {
+                return head;
             }
         }
         return format!("JavaScript exception: {caught:?}");
@@ -743,5 +759,48 @@ mod tests {
         .await;
         assert!(!loop_outcome.output.ok);
         assert!(loop_outcome.output.content.contains("timed out"));
+    }
+
+    async fn failing_codemode_content(code: &str) -> String {
+        let store = CodemodeStore::new();
+        let (_tx, rx) = watch::channel(false);
+        let single: SubtoolExecutor = Arc::new(|name, _args| {
+            ToolExecutionOutput::err(format!("unexpected {name}"))
+        });
+        let batch: BatchSubtoolExecutor = Arc::new(|_calls| Vec::new());
+        let outcome = execute_codemode(
+            &json!({"code": code}),
+            "sess-err".into(),
+            store,
+            single,
+            batch,
+            rx,
+        )
+        .await;
+        assert!(!outcome.output.ok, "expected failure, got: {}", outcome.output.content);
+        outcome.output.content
+    }
+
+    /// Runtime rejections must keep `<Name>: <message>` ahead of the stack. QuickJS stacks omit
+    /// both, so a stack-only envelope leaves the model with bare frames like `at matchAll (native)`.
+    #[tokio::test]
+    async fn codemode_runtime_error_envelope_keeps_name_and_message() {
+        let content = failing_codemode_content("const x = undefined; x.matchAll('a');").await;
+        assert!(
+            content.contains("TypeError") && content.contains("matchAll"),
+            "runtime error envelope lost name/message: {content:?}"
+        );
+    }
+
+    /// Compile failures must be readable. A bare stack (`at <input>:1:1 / at parse (native) ...`)
+    /// is not distinguishable; require a named error or the explicit exception fallback.
+    #[tokio::test]
+    async fn codemode_syntax_error_envelope_is_readable() {
+        let content = failing_codemode_content("{").await;
+        let readable = content.contains("SyntaxError") || content.starts_with("JavaScript exception");
+        assert!(
+            readable,
+            "syntax error envelope is a bare stack: {content:?}"
+        );
     }
 }
