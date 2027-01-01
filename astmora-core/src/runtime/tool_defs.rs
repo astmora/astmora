@@ -904,7 +904,7 @@ fn bash_shell_description_prefix() -> &'static str {
 
 fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
     let prefix = bash_shell_description_prefix();
-    let batch_hint = "For reading/searching files, prefer parallel native `read`/`grep`/`glob` batches in one turn (faster and parallelized); reserve `bash` for builds, tests, git, and compound commands.";
+    let batch_hint = "Do NOT use `bash` to serially run `grep`/`rg`/`sed`/`cat`/`head`/`tail`/`find`/`ls` for file inspection. For 2 or more independent read-only lookups, emit concurrent native `read`/`grep`/`symbols`/`glob` calls in the SAME turn; reserve `bash` for builds, tests, git, and compound commands.";
     if include_credentials {
         return ToolDefinition {
             name: "bash".into(),
