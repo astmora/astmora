@@ -4,7 +4,7 @@ Astmora 将产品扩展彻底划分为两套独立体系，**人用界面与 AI 
 
 | 体系 | 面向谁 | 清单与安装目录 | 商店仓库与 API | SDK / 脚手架 / Skill |
 | :--- | :--- | :--- | :--- | :--- |
-| **工作台应用（Apps）** | 人直接使用（强烈推荐附带 `SKILL.md` + CLI 让 AI 同步操作） | `APP.yaml` · `_ai/apps/<id>/` | `astmora-apps` · `/api/apps/workbench/*` & `/api/apps/store/*` | `@astmora/app-sdk` · `astmora_app_tool.py` · **`astmora-app-dev` Skill** |
+| **工作台应用（Apps）** | 人直接使用（应用目录内自带 `SKILL.md` + CLI 让 AI 同步操作） | `APP.yaml` + `SKILL.md` · `_ai/apps/<id>/` | `astmora-apps` · `/api/apps/workbench/*` & `/api/apps/store/*` | `@astmora/app-sdk` · `astmora_app_tool.py` · **`astmora-app-dev` 插件** |
 | **智能体能力（Capabilities）** | Agent / 系统内核（无独立界面：技能、SOP、守卫、通道） | `PLUGIN.yaml` / `SKILL.md` · `_ai/plugins/<id>/` | `astmora-plugins` · `/api/plugins/*` & `/api/plugins/market/*` | `@astmora/plugin-sdk` · `astmora_plugin_tool.py` |
 
 两套体系仅共享底层安全与运行时原语：零信任静态扫描（`static_scan_pack`）、`tree_sha256` 树哈希、加密凭证库（Vault）、受管进程监督器与事件总线。
@@ -13,14 +13,14 @@ Astmora 将产品扩展彻底划分为两套独立体系，**人用界面与 AI 
 
 ## 0. 一套内核，双入口共创（推荐方式）
 
-无论你是普通 Astmora 用户还是专业开源开发者，都基于同一套单一事实来源（`@astmora/app-sdk` + [`astmora-app-dev` Skill](../../astmora-apps/skills/astmora-app-dev/SKILL.md)）：
+无论你是普通 Astmora 用户还是专业开源开发者，都基于同一套单一事实来源（`@astmora/app-sdk` + 官方插件 `astmora-plugins/plugins/astmora-app-dev/`）：
 
-1. **Astmora 内置共创体验（零门槛）**：安装/启用 `astmora-app-dev` Skill（或使用 [应用工坊 `app-builder` 专职角色模板](../../astmora-apps/skills/astmora-app-dev/templates/app-builder-agent.md)），直接用自然语言描述需求，AI 自动生成骨架、编写深浅双色零 iframe UI 与后端、自动跑通 `--strict` 校验并写入 `_ai/apps/<id>/` 热加载预览，满意后在工作台点「发布本地应用」直通审核队列。
-2. **外部跨工具共创（Claude Code / Codex / Antigravity / Cursor）**：
+1. **Astmora 内部（插件 + 蓝图原生体系）**：在插件市场安装 **`astmora-app-dev` 插件**（装入 `_ai/plugins/astmora-app-dev/`），或在蓝图市场一键拉起 **`应用工坊（app-builder）`** 专职智能体。描述需求即可自动建骨架、写深浅双色零 iframe UI 与后端、跑通 `--strict` 校验并写入 `_ai/apps/<id>/` 热预览。
+2. **外部 AI 编程工具（Claude Code / Codex / Antigravity / OpenCode）**：
    ```bash
-   bash astmora-apps/skills/astmora-app-dev/scripts/install-skill.sh
+   bash astmora-apps/tools/install-dev-plugin.sh
    ```
-   装完后即可在任意 AI 编程工具中开发并向 `astmora-apps` 提交 PR（PR 自动触发 `verify-apps.yml` 严格校验）。
+   每个应用自身的外部 `SKILL.md` 直接保存在应用目录内（`astmora-apps/apps/<id>/SKILL.md`），不单独拆分仓库目录。
 
 ---
 
@@ -118,7 +118,7 @@ permissions:
 
 ## 4. 官方零依赖 SDK（`@astmora/app-sdk`）
 
-详见 [`packages/astmora-app-sdk/`](../../packages/astmora-app-sdk/README.md) 与 [SDK 完整速查手册](../../astmora-apps/skills/astmora-app-dev/references/sdk-api-reference.md)：
+详见 [`packages/astmora-app-sdk/`](../../packages/astmora-app-sdk/README.md) 与 [SDK 完整速查手册](./sdk-api-reference.md)：
 
 - **前端零构建注入**：宿主调用 `mount(container, sdk)` 直接注入运行时能力：
   - 数据与后端：`sdk.storage`（带 `expectedVersion` 乐观锁防跨端覆盖）、`sdk.rpc.call`、`sdk.hostFetch`
@@ -132,10 +132,10 @@ permissions:
 
 ## 5. 视觉统一与零信任安全红线
 
-- **统一 Design System**：详见 [design-tokens.md](../../astmora-apps/skills/astmora-app-dev/references/design-tokens.md)
+- **统一 Design System**：详见 [design-tokens.md](./design-tokens.md)
   - 始终读取 `--astmora-*` 变量并监听 `sdk.theme.onChange`，确保亮色（`#f6f8fa/#ffffff`）、暗色（侧边栏 `#0b0e0e` → 画布 `#121515` → 卡片 `#181d1d`）、象牙白三主题无缝一致；
   - 必须使用 **Shadow DOM** 或 `.app-<id>` 前缀隔离样式，禁止任何裸全局选择器（`*`、`body`、`button` 等）。
-- **零信任红线**：详见 [security-and-review-gates.md](../../astmora-apps/skills/astmora-app-dev/references/security-and-review-gates.md)
+- **零信任红线**：详见 [security-and-review-gates.md](./security-and-review-gates.md)
   - 严禁 `html_entry` / `<iframe>`、软链接、硬编码密钥/个人路径/私网主机 IP、未声明的外网域名、以及 `node_modules/` / `.data/` 等运行产物。
 - **人机共生最佳实践**：所有 L1/L2 应用都应附带 `SKILL.md` 说明全部 `astmora app call <id> <method>` 用法，做到“造一个应用 = 给人类一个好界面 + 教会 AI 一项新能力”。
 

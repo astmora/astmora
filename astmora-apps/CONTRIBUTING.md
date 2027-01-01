@@ -2,20 +2,15 @@
 
 Welcome! Anyone (humans and AI coding agents alike) can build and publish Astmora Workbench Apps.
 
-## 1. Fastest Way: Co-Create with the `astmora-app-dev` Skill
+## 1. Fastest Way: Co-Create with the `astmora-app-dev` Plugin
 
-Install the official cross-agent developer skill into Astmora Workbench, Claude Code, Codex,
-Antigravity, or OpenCode in one command:
+In Astmora Workbench, install the official **`astmora-app-dev`** plugin (or spawn the **`app-builder` / 应用工坊** blueprint from `astmora-plugins`). To install it locally into `_ai/plugins/` and export to external AI coding tools (Claude Code / Codex / Antigravity / OpenCode):
 
 ```bash
-bash skills/astmora-app-dev/scripts/install-skill.sh
+bash tools/install-dev-plugin.sh
 ```
 
-Then ask your AI assistant:
-> "帮我开发一个 Astmora 工作台应用：……"
-
-The skill automatically guides tier selection (`L0`/`L1`/`L2`/`Service`), scaffolding, zero-iframe
-ESM UI with Astmora Design Tokens, companion `SKILL.md` for `astmora app call`, and strict validation.
+Each app's own companion `SKILL.md` lives directly inside the app's directory (`apps/<id>/SKILL.md`).
 
 ## 2. Manual Quickstart
 

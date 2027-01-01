@@ -9,15 +9,17 @@ Astmora 官方开放应用商店与共创仓库（Independent App Store），与
 
 ---
 
-## 一键安装 AI 共创开发 Skill（推荐）
+## 一键安装官方应用开发插件（推荐）
 
-内置官方跨 Agent 开发 Skill **[`skills/astmora-app-dev/`](./skills/astmora-app-dev/SKILL.md)**（支持 Astmora Workbench、Claude Code、Codex、Antigravity、OpenCode），自带 `APP.yaml` JSON Schema、`@astmora/app-sdk` 速查、统一玉石绿 Design Tokens、零信任安全红线与独立脚手架工具：
+官方应用共创能力以标准 **Astmora 插件** 维护在 `astmora-plugins/plugins/astmora-app-dev/`（配套专职蓝图 `astmora-plugins/blueprints/app-builder.yaml`）；每个应用自身的 AI 协同手册 `SKILL.md` 直接保存在各自应用目录下（`apps/<app-id>/SKILL.md`）。
+
+一键安装至本机 Astmora 插件目录（`_ai/plugins/astmora-app-dev/`）并同步导出给外部 AI 工具（Claude Code / Codex / Antigravity / OpenCode）：
 
 ```bash
-bash skills/astmora-app-dev/scripts/install-skill.sh
+bash tools/install-dev-plugin.sh
 ```
 
-安装后直接向你的 AI 助手提出需求（如 *「帮我开发一个 Astmora 应用……」*），即可自动完成选型、脚手架生成、深浅主题 UI、后端与 `SKILL.md` 编写及 `--strict` 校验。
+完整开发者文档见 [`docs/app-developer-guide.md`](./docs/app-developer-guide.md)。
 
 ---
 
@@ -31,12 +33,16 @@ astmora-apps/
 │       ├── ui/               # 原生零 iframe ESM 模块（entry.mjs / panel.mjs / *.css）
 │       ├── scripts/          # 可选托管后端（L1 script_rpc / L2 http_service）
 │       ├── tests/            # 推荐：RPC 与核心逻辑自动化测试
-│       └── SKILL.md          # 推荐：AI 协同使用手册（astmora app call <id> <method>）
-├── skills/
-│   └── astmora-app-dev/      # 官方跨 Agent 应用共创 Skill（含 references/templates/scripts）
+│       └── SKILL.md          # 推荐：应用自带 AI 协同手册（astmora app call <id> <method>）
+├── docs/
+│   ├── app-developer-guide.md
+│   ├── sdk-api-reference.md
+│   ├── design-tokens.md
+│   └── security-and-review-gates.md
 ├── tools/
 │   ├── astmora_app_tool.py   # 独立版脚手架（init）与严格校验器（validate --strict）
 │   ├── build_registry.py     # 脱敏扫描 + SHA-256 校验 + 生成 registry.json
+│   ├── install-dev-plugin.sh # 一键安装官方开发插件到 Astmora 与外部工具
 │   ├── app-yaml-schema.json  # APP.yaml v1 JSON Schema（IDE 自动补全）
 │   └── sdk/                  # 零依赖 @astmora/app-sdk（前端 + Node + Python）
 ├── CONTRIBUTING.md           # 社区共创与 PR 审核指南
