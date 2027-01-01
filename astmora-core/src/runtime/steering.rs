@@ -500,13 +500,19 @@ impl TurnFrictionTracker {
         if is_non_coding_walkthrough_category(agent_category) {
             return None;
         }
-        if self.serial_bash_nudges_fired == 0 && self.consecutive_serial_inspect_bash >= 2 {
+        if self.serial_bash_nudges_fired == 0
+            && !self.cumulative_inspect_bash_nudge_fired
+            && self.consecutive_serial_inspect_bash >= 2
+        {
             self.serial_bash_nudges_fired = 1;
             return Some(
                 "[System efficiency] You ran 2 consecutive single-tool `bash` file-search/read calls (grep/sed/cat/find). Each serial round costs ~4-5s of LLM latency and consumes round budget. Switch to native `read`/`grep`/`symbols` and BATCH 3-8 independent calls in ONE round (executed concurrently in milliseconds). Reserve `bash` for builds, tests, and `git`.",
             );
         }
-        if self.serial_bash_nudges_fired == 1 && self.consecutive_serial_inspect_bash >= 6 {
+        if (self.serial_bash_nudges_fired == 1
+            || (self.cumulative_inspect_bash_nudge_fired && self.serial_bash_nudges_fired < 2))
+            && self.consecutive_serial_inspect_bash >= 6
+        {
             self.serial_bash_nudges_fired = 2;
             return Some(
                 "[System efficiency] Still running serial single-tool `bash` read/search calls (6 in a row). STOP using `bash` for `sed`/`grep`/`cat`/`find`: emit parallel native `read`/`grep`/`symbols` batches or start applying edits with `apply_patch`/`edit` now so you stay well within time budget.",
