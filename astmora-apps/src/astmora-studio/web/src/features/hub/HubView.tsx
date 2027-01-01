@@ -90,8 +90,9 @@ export function HubView() {
       await qc.invalidateQueries({ queryKey: ["projects"] });
       if (res.projects[0]) {
         setSelectedProjectId(res.projects[0].id);
+        setActiveSection("canvas");
       }
-      notifyToast("已载入示范项目，可立即体验全流程协作", "success");
+      notifyToast("已载入示范项目，已进入无限画布工作台", "success");
     } catch (err) {
       notifyToast(err instanceof Error ? err.message : "载入示范项目失败", "error");
     } finally {
@@ -259,10 +260,10 @@ export function HubView() {
             )}
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {filteredProjects.map((p) => {
-              const prdPct = p.prdCount ? Math.round((p.approvedPrdCount * 100) / p.prdCount) : 100;
+              const prdPct = p.prdCount ? Math.round((p.approvedPrdCount * 100) / p.prdCount) : null;
               const qaPct = p.testCaseCount
                 ? Math.round((p.testPassedCount * 100) / p.testCaseCount)
-                : 100;
+                : null;
               return (
                 <div
                   key={p.id}
@@ -290,13 +291,13 @@ export function HubView() {
                         <div className="flex justify-between text-[var(--muted)]">
                           <span>PRD 批准率</span>
                           <span className="font-medium text-[var(--text)] tabular-nums">
-                            {prdPct}%
+                            {prdPct === null ? "待开始" : `${prdPct}%`}
                           </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
                           <div
                             className="h-full bg-[var(--accent)] rounded-full"
-                            style={{ width: `${prdPct}%` }}
+                            style={{ width: `${prdPct ?? 0}%` }}
                           />
                         </div>
                       </div>
@@ -304,13 +305,13 @@ export function HubView() {
                         <div className="flex justify-between text-[var(--muted)]">
                           <span>测试通过率</span>
                           <span className="font-medium text-[var(--text)] tabular-nums">
-                            {qaPct}%
+                            {qaPct === null ? "待开始" : `${qaPct}%`}
                           </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
                           <div
                             className="h-full bg-emerald-500 rounded-full"
-                            style={{ width: `${qaPct}%` }}
+                            style={{ width: `${qaPct ?? 0}%` }}
                           />
                         </div>
                       </div>
@@ -353,21 +354,21 @@ export function HubView() {
                         type="button"
                         onClick={() => {
                           setSelectedProjectId(p.id);
-                          setActiveSection("canvas");
+                          setActiveSection("prd");
                         }}
                         className="studio-btn-secondary !h-7 !px-2.5 !text-[12px]"
                       >
-                        交互画布
+                        文档阅读
                       </button>
                       <button
                         type="button"
                         onClick={() => {
                           setSelectedProjectId(p.id);
-                          setActiveSection("prd");
+                          setActiveSection("canvas");
                         }}
                         className="studio-btn-primary !h-7 !px-3 !text-[12px]"
                       >
-                        进入工作台 <ArrowRight className="w-3 h-3" />
+                        进入画布工作台 <ArrowRight className="w-3 h-3" />
                       </button>
                     </div>
                   </div>

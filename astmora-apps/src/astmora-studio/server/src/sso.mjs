@@ -24,6 +24,11 @@ export function computeSsoSignature(secret, pluginId, ts, userId, handle, role, 
   return crypto.createHmac("sha256", secret).update(payload, "utf8").digest("hex");
 }
 
+function isLoopbackAddress(addr) {
+  const ip = String(addr || "").trim().toLowerCase();
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
 function timingSafeHexEqual(a, b) {
   const sa = String(a || "").trim().toLowerCase();
   const sb = String(b || "").trim().toLowerCase();
@@ -68,6 +73,12 @@ export function resolveRequestActor(req, repo, workspaceId) {
   );
 
   if (!hasAnySsoHeader) {
+    const requireSso = String(process.env.ASTMORA_STUDIO_REQUIRE_SSO || "").trim() === "1";
+    const remoteAddr = req.socket?.remoteAddress || "";
+    const nonLoopbackWithSecret = Boolean(ssoSecret && remoteAddr && !isLoopbackAddress(remoteAddr));
+    if (requireSso || nonLoopbackWithSecret) {
+      throw httpErr(401, "协作模式拒绝无签名身份请求，请通过 Astmora 网关免登访问");
+    }
     return repo.localActor(wsId);
   }
 

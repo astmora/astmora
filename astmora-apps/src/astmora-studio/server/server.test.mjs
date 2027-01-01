@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import zlib from "node:zlib";
+import { CLI_METHODS, isProjectScopedWriteMethod } from "./src/mcp.mjs";
 import { StudioRepo } from "./src/repo.mjs";
 import { attachRepoExtensions } from "./src/repo_ext.mjs";
 import { createRequestHandler } from "./src/routes.mjs";
@@ -1300,13 +1301,13 @@ describe("Astmora Studio v2.3 Server Security & Core Engine", () => {
     assert.equal(afterClear.json.history.length, 0);
   });
 
-  test("24. v5.0.1 CLI RPC: 57 unique methods, explicit project_id guard, batch RPCs, soft-delete TC & headless lint", async () => {
+  test("24. v5.0.1 CLI RPC: 63 unique methods, explicit project_id guard, batch RPCs, soft-delete TC & headless lint", async () => {
     const meta = await localSrv.req("/api/cli/methods");
     assert.equal(meta.status, 200);
     assert.equal(meta.json.version, "5.0.1");
-    assert.equal(meta.json.method_count, 57);
+    assert.equal(meta.json.method_count, 63);
     const names = meta.json.methods.map((m) => m.name);
-    assert.equal(new Set(names).size, 57);
+    assert.equal(new Set(names).size, 63);
 
     // studio_get_traceability_matrix RPC works
     const rpcRtm = await localSrv.req("/api/rpc", {
@@ -1487,5 +1488,485 @@ describe("Astmora Studio v2.3 Server Security & Core Engine", () => {
     assert.ok(savedEdge, "Hotspot edge must persist in epic edges");
     const parsedHotspot = JSON.parse(savedEdge.condition);
     assert.deepEqual(parsedHotspot.hotspot, { x: 18.5, y: 62.0, w: 32.0, h: 11.5 });
+  });
+
+  test("26. Security: cross-project/workspace IDOR overwrite & test-run isolation blocked", async () => {
+    const alphaHeaders = signSsoHeaders({
+      userId: "u-alpha",
+      handle: "alpha",
+      name: "Alpha Owner",
+      role: "owner",
+      workspaceId: "ws-alpha",
+    });
+    const betaHeaders = signSsoHeaders({
+      userId: "u-beta",
+      handle: "beta",
+      name: "Beta Owner",
+      role: "owner",
+      workspaceId: "ws-beta",
+    });
+
+    // Alpha MUST NOT hijack Beta's project via POST /api/projects with colliding id
+    const hijackProj = await collabSrv.req("/api/projects", {
+      method: "POST",
+      headers: alphaHeaders,
+      body: { id: "proj-beta", name: "Hijacked Project" },
+    });
+    assert.equal(hijackProj.status, 409);
+
+    const betaCheck = await collabSrv.req("/api/projects/proj-beta", { headers: betaHeaders });
+    assert.equal(betaCheck.status, 200);
+    assert.equal(betaCheck.json.project.name, "Beta Secret Project");
+
+    // Create a second local project to verify cross-project entity ID collision & TestRun isolation
+    const p2 = await localSrv.req("/api/projects", {
+      method: "POST",
+      body: { id: "proj-isolated-b", name: "Isolated Project B" },
+    });
+    assert.equal(p2.status, 200);
+
+    // Module / Cycle / API Request created in proj-core MUST NOT be overwritable from proj-isolated-b
+    const modA = await localSrv.req("/api/v2/projects/proj-core/modules", {
+      method: "POST",
+      body: { id: "MOD-OWNED-A", name: "Core Module A" },
+    });
+    assert.equal(modA.status, 200);
+    const modHijack = await localSrv.req("/api/v2/projects/proj-isolated-b/modules", {
+      method: "POST",
+      body: { id: "MOD-OWNED-A", name: "Overwritten From B" },
+    });
+    assert.equal(modHijack.status, 409);
+
+    const apiHijack = await localSrv.req("/api/v2/projects/proj-isolated-b/api-requests", {
+      method: "POST",
+      body: { id: "API-MOCK-EXACT", name: "Hijacked API", method: "GET", url: "/evil" },
+    });
+    assert.equal(apiHijack.status, 409);
+
+    // TestRun created in proj-core MUST NOT be readable or writable from proj-isolated-b
+    const runA = await localSrv.req("/api/v2/projects/proj-core/test-runs", {
+      method: "POST",
+      body: { name: "Isolated Run A", environment: "staging" },
+    });
+    assert.equal(runA.status, 200);
+    const runId = runA.json.run.id;
+
+    const crossReadRun = await localSrv.req(`/api/v2/projects/proj-isolated-b/test-runs/${runId}`);
+    assert.equal(crossReadRun.status, 404);
+
+    const crossWriteRun = await localSrv.req(
+      `/api/v2/projects/proj-isolated-b/test-runs/${runId}/results`,
+      {
+        method: "POST",
+        body: { testCaseId: "TC-FAKE", status: "passed" },
+      }
+    );
+    assert.equal(crossWriteRun.status, 404);
+  });
+
+  test("27. Security: Blob responses enforce nosniff, sandbox CSP for SVG/HTML, and historical version access", async () => {
+    const uploadMultipart = async (filename, mimeType, content) => {
+      const boundary = "----StudioSecBoundary999";
+      const body = [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="file"; filename="${filename}"`,
+        `Content-Type: ${mimeType}`,
+        "",
+        content,
+        `--${boundary}--`,
+        "",
+      ].join("\r\n");
+      return localSrv.req("/api/v2/projects/proj-core/drive/upload", {
+        method: "POST",
+        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body,
+      });
+    };
+
+    // SVG upload v1 -> then overwrite same filename with v2
+    const svgV1 = await uploadMultipart(
+      "diagram.svg",
+      "image/svg+xml",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    );
+    assert.equal(svgV1.status, 200);
+    const shaV1 = svgV1.json.version.blobSha256;
+
+    const svgV2 = await uploadMultipart(
+      "diagram.svg",
+      "image/svg+xml",
+      '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>'
+    );
+    assert.equal(svgV2.status, 200);
+    const shaV2 = svgV2.json.version.blobSha256;
+    assert.notEqual(shaV1, shaV2);
+
+    // Fetch SVG blob: MUST emit nosniff + sandbox CSP
+    const svgResp = await localSrv.req(`/api/v2/blobs/${shaV2}`);
+    assert.equal(svgResp.status, 200);
+    assert.equal(svgResp.headers.get("x-content-type-options"), "nosniff");
+    assert.match(svgResp.headers.get("content-security-policy") || "", /sandbox/i);
+    assert.match(svgResp.headers.get("content-security-policy") || "", /default-src 'none'/i);
+
+    // Historical v1 blob remains accessible within the same workspace
+    const v1Resp = await localSrv.req(`/api/v2/blobs/${shaV1}`);
+    assert.equal(v1Resp.status, 200);
+
+    // HTML upload MUST force attachment + sandbox CSP + nosniff
+    const htmlUp = await uploadMultipart(
+      "report.html",
+      "text/html",
+      "<!doctype html><script>alert(1)</script>"
+    );
+    assert.equal(htmlUp.status, 200);
+    const htmlResp = await localSrv.req(`/api/v2/blobs/${htmlUp.json.version.blobSha256}`);
+    assert.equal(htmlResp.status, 200);
+    assert.equal(htmlResp.headers.get("x-content-type-options"), "nosniff");
+    assert.match(htmlResp.headers.get("content-security-policy") || "", /sandbox/i);
+    assert.match(htmlResp.headers.get("content-disposition") || "", /attachment/i);
+  });
+
+  test("28. Security: ALL project-scoped write CLI RPCs require explicit project_id in schema & runtime", async () => {
+    const writeMethods = CLI_METHODS.filter((m) => isProjectScopedWriteMethod(m.name));
+    assert.ok(writeMethods.length >= 30, `Expected >=30 project-scoped write methods, got ${writeMethods.length}`);
+
+    for (const m of writeMethods) {
+      assert.ok(
+        Array.isArray(m.inputSchema?.required) && m.inputSchema.required.includes("project_id"),
+        `${m.name} inputSchema.required must include project_id`
+      );
+      const res = await localSrv.req("/api/rpc", {
+        method: "POST",
+        body: { method: m.name, params: {} },
+      });
+      assert.equal(
+        res.status,
+        400,
+        `${m.name} without project_id must fail with 400, got ${res.status}`
+      );
+    }
+  });
+
+  test("29. Security: ASTMORA_STUDIO_REQUIRE_SSO=1 rejects headerless fallback to local owner", async () => {
+    const prev = process.env.ASTMORA_STUDIO_REQUIRE_SSO;
+    process.env.ASTMORA_STUDIO_REQUIRE_SSO = "1";
+    try {
+      const anon = await collabSrv.req("/api/v2/auth/me");
+      assert.equal(anon.status, 401);
+
+      const signed = await collabSrv.req("/api/v2/auth/me", {
+        headers: signSsoHeaders({
+          userId: "u-strict",
+          handle: "strict",
+          name: "Strict User",
+          workspaceId: "ws-alpha",
+        }),
+      });
+      assert.equal(signed.status, 200);
+      assert.equal(signed.json.ssoAuthenticated, true);
+    } finally {
+      if (prev === undefined) delete process.env.ASTMORA_STUDIO_REQUIRE_SSO;
+      else process.env.ASTMORA_STUDIO_REQUIRE_SSO = prev;
+    }
+  });
+
+  test("30. Wave 2 Canvas Concurrency: atomic edge delete & batch screen positions preserve concurrent content", async () => {
+    const wsBefore = await localSrv.req("/api/projects/proj-core");
+    assert.equal(wsBefore.status, 200);
+    const epic0 = wsBefore.json.epics[0];
+    const eid = epic0.id;
+    const origPrdCount = epic0.prdBlocks.length;
+    const origScrA = epic0.screens.find((s) => s.id === "SCR-V5-A");
+    assert.ok(origScrA, "Expected SCR-V5-A from test 25");
+
+    // Create two edges so deleting one must leave the other intact
+    const eKeep = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/edges`, {
+      method: "POST",
+      body: {
+        id: "edge-atomic-keep",
+        source: "SCR-V5-A",
+        target: "SCR-V5-B",
+        label: "保留跳转",
+      },
+    });
+    assert.equal(eKeep.status, 200);
+    const eDel = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/edges`, {
+      method: "POST",
+      body: {
+        id: "edge-atomic-del",
+        source: "SCR-V5-B",
+        target: "SCR-V5-A",
+        label: "待删除跳转",
+      },
+    });
+    assert.equal(eDel.status, 200);
+
+    // Atomic DELETE removes only edge-atomic-del
+    const delRes = await localSrv.req(
+      `/api/v2/projects/proj-core/epics/${eid}/edges/edge-atomic-del`,
+      { method: "DELETE" }
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.ok, true);
+    assert.equal(delRes.json.id, "edge-atomic-del");
+
+    // Deleting a non-existent edge returns 404
+    const delMiss = await localSrv.req(
+      `/api/v2/projects/proj-core/epics/${eid}/edges/edge-does-not-exist`,
+      { method: "DELETE" }
+    );
+    assert.equal(delMiss.status, 404);
+
+    // Atomic batch screen positions update only x/y without touching screen HTML or PRD blocks
+    const posRes = await localSrv.req(
+      `/api/v2/projects/proj-core/epics/${eid}/screens/positions`,
+      {
+        method: "POST",
+        body: {
+          positions: [
+            { id: "SCR-V5-A", x: 123, y: 234 },
+            { id: "SCR-V5-B", x: 567, y: 345 },
+            { id: "SCR-NON-EXISTENT", x: 999, y: 999 },
+          ],
+        },
+      }
+    );
+    assert.equal(posRes.status, 200);
+    assert.equal(posRes.json.updated, 2);
+
+    const wsAfter = await localSrv.req("/api/projects/proj-core");
+    const epicAfter = wsAfter.json.epics.find((e) => e.id === eid);
+    assert.equal(epicAfter.prdBlocks.length, origPrdCount, "PRD blocks must remain intact");
+    assert.ok(epicAfter.edges.some((e) => e.id === "edge-atomic-keep"), "Unrelated edge preserved");
+    assert.ok(!epicAfter.edges.some((e) => e.id === "edge-atomic-del"), "Deleted edge removed");
+
+    const scrA = epicAfter.screens.find((s) => s.id === "SCR-V5-A");
+    const scrB = epicAfter.screens.find((s) => s.id === "SCR-V5-B");
+    assert.equal(scrA.x, 123);
+    assert.equal(scrA.y, 234);
+    assert.equal(scrB.x, 567);
+    assert.equal(scrB.y, 345);
+    assert.equal(scrA.title, origScrA.title);
+    assert.equal(scrA.htmlCode, origScrA.htmlCode);
+  });
+
+  test("31. All-in-Canvas Spatial Blocks: CRUD, Blob image storage, atomic layout, AI RPC, trash & undo", async () => {
+    const ws0 = await localSrv.req("/api/projects/proj-core");
+    assert.equal(ws0.status, 200);
+    const eid = ws0.json.epics[0].id;
+
+    // 1. Create visual Table block via REST
+    const tblRes = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/canvas-blocks`, {
+      method: "POST",
+      body: {
+        id: "BLK-TBL-1",
+        blockType: "table",
+        title: "订单字段字典",
+        x: 100,
+        y: 120,
+        width: 520,
+        height: 280,
+        data: {
+          columns: ["字段", "类型", "说明"],
+          rows: [
+            ["order_id", "string", "主键"],
+            ["amount_cents", "int", "金额（分）"],
+          ],
+        },
+      },
+    });
+    assert.equal(tblRes.status, 200);
+    assert.equal(tblRes.json.block.blockType, "table");
+    assert.equal(tblRes.json.block.data.columns.length, 3);
+
+    // 2. Create Image block with base64 PNG -> auto-stored in BlobStore and served via /api/v2/blobs/:sha
+    const tinyPng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const imgRes = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/canvas-blocks`, {
+      method: "POST",
+      body: {
+        id: "BLK-IMG-1",
+        blockType: "image",
+        title: "竞品结算页截图",
+        x: 700,
+        y: 120,
+        width: 400,
+        height: 300,
+        imageDataUrl: tinyPng,
+      },
+    });
+    assert.equal(imgRes.status, 200);
+    assert.ok(imgRes.json.block.blobSha256);
+    assert.match(imgRes.json.block.imageUrl, /^\/api\/v2\/blobs\/[0-9a-f]{64}$/);
+    const blobResp = await localSrv.req(imgRes.json.block.imageUrl);
+    assert.equal(blobResp.status, 200);
+
+    // 3. Atomic layout update changes x/y/width/height without touching table data
+    const layoutRes = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/canvas-blocks/layout`, {
+      method: "POST",
+      body: {
+        items: [{ id: "BLK-TBL-1", x: 240, y: 180, width: 600, height: 340 }],
+      },
+    });
+    assert.equal(layoutRes.status, 200);
+    assert.equal(layoutRes.json.updated, 1);
+
+    const listAfterLayout = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/canvas-blocks`);
+    const tblAfter = listAfterLayout.json.canvasBlocks.find((b) => b.id === "BLK-TBL-1");
+    assert.equal(tblAfter.x, 240);
+    assert.equal(tblAfter.width, 600);
+    assert.equal(tblAfter.data.rows.length, 2);
+
+    // 4. AI RPC creates a Code block with agentRunId, list filters by block_type, then undo reverts it
+    const rpcUpsert = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: {
+        method: "studio_upsert_canvas_block",
+        agentRunId: "run-canvas-blk-1",
+        params: {
+          project_id: "proj-core",
+          epic_id: eid,
+          id: "BLK-CODE-AI",
+          block_type: "code",
+          title: "SQL DDL",
+          content: "CREATE TABLE orders (id TEXT PRIMARY KEY);",
+          data: { language: "sql" },
+          x: 120,
+          y: 480,
+        },
+      },
+    });
+    assert.equal(rpcUpsert.status, 200);
+    assert.equal(rpcUpsert.json.result.block.data.language, "sql");
+
+    const rpcListCode = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: {
+        method: "studio_list_canvas_blocks",
+        params: { project_id: "proj-core", epic_id: eid, block_type: "code" },
+      },
+    });
+    assert.equal(rpcListCode.status, 200);
+    assert.ok(rpcListCode.json.result.canvasBlocks.some((b) => b.id === "BLK-CODE-AI"));
+
+    // Undo agent run removes BLK-CODE-AI cleanly
+    const undoRes = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: {
+        method: "studio_undo_agent_run",
+        params: { project_id: "proj-core", agent_run_id: "run-canvas-blk-1" },
+      },
+    });
+    assert.equal(undoRes.status, 200);
+    assert.ok(undoRes.json.result.reverted >= 1);
+
+    // Soft-delete & restore via trash for BLK-IMG-1
+    const delRpc = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: {
+        method: "studio_delete_canvas_block",
+        params: { project_id: "proj-core", epic_id: eid, id: "BLK-IMG-1" },
+      },
+    });
+    assert.equal(delRpc.status, 200);
+    const trash = await localSrv.req("/api/v2/projects/proj-core/trash");
+    assert.ok(trash.json.items.some((it) => it.entityType === "canvas_block" && it.entityId === "BLK-IMG-1"));
+
+    const restore = await localSrv.req("/api/v2/projects/proj-core/trash/restore", {
+      method: "POST",
+      body: { entityType: "canvas_block", entityId: "BLK-IMG-1" },
+    });
+    assert.equal(restore.status, 200);
+
+    // Workspace payload includes restored canvasBlocks
+    const wsEnd = await localSrv.req("/api/projects/proj-core");
+    const epicEnd = wsEnd.json.epics.find((e) => e.id === eid);
+    assert.ok(epicEnd.canvasBlocks.some((b) => b.id === "BLK-TBL-1"));
+    assert.ok(epicEnd.canvasBlocks.some((b) => b.id === "BLK-IMG-1"));
+    assert.ok(!epicEnd.canvasBlocks.some((b) => b.id === "BLK-CODE-AI"));
+  });
+
+  test("32. Multi-File Canvas Boards & Folders: isolation by board_id, safe folder delete, RPC & undo", async () => {
+    const ws0 = await localSrv.req("/api/projects/proj-core");
+    const eid = ws0.json.epics[0].id;
+    assert.ok(ws0.json.epics[0].canvasBoards.some((b) => b.id === "board-main"));
+
+    // Create folder + child board via AI RPC
+    const fldRes = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: {
+        method: "studio_upsert_board",
+        params: { project_id: "proj-core", epic_id: eid, id: "FLD-ARCH", node_type: "folder", name: "03 架构设计" },
+      },
+    });
+    assert.equal(fldRes.status, 200);
+    assert.equal(fldRes.json.result.board.nodeType, "folder");
+
+    const brdRes = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: {
+        method: "studio_upsert_board",
+        agentRunId: "run-board-test-1",
+        params: {
+          project_id: "proj-core",
+          epic_id: eid,
+          id: "BRD-PAY-ARCH",
+          parent_id: "FLD-ARCH",
+          name: "支付架构画布",
+          icon: "arch",
+        },
+      },
+    });
+    assert.equal(brdRes.status, 200);
+    assert.equal(brdRes.json.result.board.parentId, "FLD-ARCH");
+
+    // Put a canvas block onto BRD-PAY-ARCH -> must be isolated from board-main
+    const blkOnArch = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: {
+        method: "studio_upsert_canvas_block",
+        params: {
+          project_id: "proj-core",
+          epic_id: eid,
+          board_id: "BRD-PAY-ARCH",
+          id: "BLK-ARCH-ONLY",
+          block_type: "mermaid",
+          title: "支付时序图",
+          content: "sequenceDiagram\n  A->>B: pay",
+        },
+      },
+    });
+    assert.equal(blkOnArch.status, 200);
+    assert.equal(blkOnArch.json.result.block.boardId, "BRD-PAY-ARCH");
+
+    const listArch = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/canvas-blocks?boardId=BRD-PAY-ARCH`);
+    assert.equal(listArch.json.canvasBlocks.length, 1);
+    const listMain = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/canvas-blocks?boardId=board-main`);
+    assert.ok(!listMain.json.canvasBlocks.some((b) => b.id === "BLK-ARCH-ONLY"));
+
+    // Deleting folder FLD-ARCH re-parents BRD-PAY-ARCH safely to root (parentId === null)
+    const delFld = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: { method: "studio_delete_board", params: { project_id: "proj-core", epic_id: eid, id: "FLD-ARCH" } },
+    });
+    assert.equal(delFld.status, 200);
+
+    const boardsAfter = await localSrv.req("/api/rpc", {
+      method: "POST",
+      body: { method: "studio_list_boards", params: { project_id: "proj-core", epic_id: eid } },
+    });
+    const payBoard = boardsAfter.json.result.canvasBoards.find((b) => b.id === "BRD-PAY-ARCH");
+    assert.ok(payBoard, "Child board must survive folder deletion");
+    assert.equal(payBoard.parentId, null);
+
+    // Deleting BRD-PAY-ARCH works; then attempting to delete the last remaining board-main returns 400
+    const delPay = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/boards/BRD-PAY-ARCH`, {
+      method: "DELETE",
+    });
+    assert.equal(delPay.status, 200);
+    const delLast = await localSrv.req(`/api/v2/projects/proj-core/epics/${eid}/boards/board-main`, {
+      method: "DELETE",
+    });
+    assert.equal(delLast.status, 400);
   });
 });

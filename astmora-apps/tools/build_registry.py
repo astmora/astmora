@@ -147,6 +147,13 @@ def sanitize_directory(asset_dir: Path) -> list[str]:
                 snippet = match.group(0)
                 if "example" in snippet.lower() or "placeholder" in snippet.lower():
                     continue
+                # Standard RFC 1918 CIDR base blocks (e.g. `10.0.0.0/8`, `192.168.0.0/16`) used in
+                # firewall/iptables LAN bypass rules are not personal host IPs.
+                tail = content[match.end() : match.end() + 4]
+                if (snippet == "10.0.0.0" and tail.startswith("/8")) or (
+                    snippet == "192.168.0.0" and tail.startswith("/16")
+                ):
+                    continue
                 issues.append(f"{rel}: sanitize rule '{rule_name}' matched '{snippet[:32]}'")
     return issues
 

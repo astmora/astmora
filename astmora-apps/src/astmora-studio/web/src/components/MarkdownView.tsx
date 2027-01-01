@@ -362,14 +362,19 @@ export function MarkdownView({
         <label
           key={i}
           style={{ paddingLeft: `${indentPx}px` }}
-          className="flex items-start gap-2 my-1 cursor-pointer text-[13px]"
+          onMouseDown={(e) => {
+            if (onToggleCheckbox) e.stopPropagation();
+          }}
+          className={`flex items-start gap-2 my-1 cursor-pointer text-[13px] ${
+            onToggleCheckbox ? "nodrag" : ""
+          }`}
         >
           <input
             type="checkbox"
             checked={checked}
             disabled={!onToggleCheckbox}
             onChange={(e) => onToggleCheckbox?.(lineIndex, e.target.checked)}
-            className="mt-0.5 accent-[var(--accent)]"
+            className="nodrag mt-0.5 accent-[var(--accent)]"
           />
           <span className={checked ? "line-through text-[var(--muted)]" : "text-[var(--text)]"}>
             {renderInline(checkMatch[3], handleRefClick, handleImageClick)}

@@ -77,6 +77,18 @@ export class StudioRepo {
     if (!intakeCols.includes("occurrence_count")) {
       this.db.exec("ALTER TABLE intake_items ADD COLUMN occurrence_count INTEGER NOT NULL DEFAULT 1");
     }
+    const screenCols = this.db.prepare("PRAGMA table_info(screens)").all().map((c) => c.name);
+    if (!screenCols.includes("board_id")) {
+      this.db.exec("ALTER TABLE screens ADD COLUMN board_id TEXT NOT NULL DEFAULT ''");
+    }
+    const edgeCols = this.db.prepare("PRAGMA table_info(flow_edges)").all().map((c) => c.name);
+    if (!edgeCols.includes("board_id")) {
+      this.db.exec("ALTER TABLE flow_edges ADD COLUMN board_id TEXT NOT NULL DEFAULT ''");
+    }
+    const cbCols = this.db.prepare("PRAGMA table_info(canvas_blocks)").all().map((c) => c.name);
+    if (!cbCols.includes("board_id")) {
+      this.db.exec("ALTER TABLE canvas_blocks ADD COLUMN board_id TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   _validateRepoPath(actor, nextRepoPath, currentRepoPath = "") {
@@ -152,6 +164,29 @@ export class StudioRepo {
       .run(newId("csnap"), cycleId, projectId, date, items.length, remaining.length, remainingHours, now);
   }
 
+  assertScopedId(table, id, scopeCol, scopeVal) {
+    const ALLOWED = {
+      projects: "workspace_id",
+      modules: "project_id",
+      cycles: "project_id",
+      intake_items: "project_id",
+      saved_views: "project_id",
+      test_suites: "project_id",
+      test_plans: "project_id",
+      api_environments: "project_id",
+      api_collections: "project_id",
+      api_requests: "project_id",
+      test_scenarios: "project_id",
+    };
+    if (ALLOWED[table] !== scopeCol) {
+      throw httpErr(500, `Invalid scoped table check: ${table}.${scopeCol}`);
+    }
+    const owner = this.db.prepare(`SELECT ${scopeCol} AS scope FROM ${table} WHERE id = ?`).get(id);
+    if (owner && owner.scope !== scopeVal) {
+      throw httpErr(409, `实体 ID「${id}」已被其他空间或项目占用，拒绝越权覆盖`);
+    }
+  }
+
   verifyBlobInWorkspace(workspaceId, sha256) {
     const ws = workspaceId || this.defaultWorkspaceId();
     const clean = String(sha256 || "").trim().toLowerCase();
@@ -175,7 +210,28 @@ export class StudioRepo {
          LIMIT 1`
       )
       .get(ws, clean);
-    return Boolean(inDrive);
+    if (inDrive) return true;
+    const inDriveVersion = this.db
+      .prepare(
+        `SELECT 1 FROM drive_file_versions v
+         JOIN drive_nodes d ON d.id = v.node_id
+         JOIN projects p ON p.id = v.project_id
+         WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND d.deleted_at IS NULL
+           AND v.blob_sha256 = ?
+         LIMIT 1`
+      )
+      .get(ws, clean);
+    if (inDriveVersion) return true;
+    const inCanvasBlock = this.db
+      .prepare(
+        `SELECT 1 FROM canvas_blocks cb
+         JOIN projects p ON p.id = cb.project_id
+         WHERE p.workspace_id = ? AND p.deleted_at IS NULL AND cb.deleted_at IS NULL
+           AND cb.blob_sha256 = ?
+         LIMIT 1`
+      )
+      .get(ws, clean);
+    return Boolean(inCanvasBlock);
   }
 
   defaultWorkspaceId() {
@@ -543,6 +599,7 @@ export class StudioRepo {
       id: r.id,
       projectId: r.project_id,
       epicId: r.epic_id,
+      boardId: r.board_id || "board-main",
       title: r.title,
       route: r.route || "",
       viewport: r.viewport || "mobile",
@@ -570,6 +627,7 @@ export class StudioRepo {
       id: r.id,
       projectId: r.project_id,
       epicId: r.epic_id,
+      boardId: r.board_id || "board-main",
       source: r.source,
       target: r.target,
       label: r.label || "",
@@ -669,6 +727,53 @@ export class StudioRepo {
     return map;
   }
 
+  _rowToCanvasBoard(r) {
+    return {
+      id: r.id,
+      projectId: r.project_id,
+      epicId: r.epic_id,
+      parentId: r.parent_id || null,
+      nodeType: r.node_type === "folder" ? "folder" : "board",
+      name: r.name || "主画布",
+      icon: r.icon || (r.node_type === "folder" ? "folder" : "canvas"),
+      description: r.description || "",
+      sortOrder: Number(r.sort_order || 0),
+      version: Number(r.version || 1),
+      deletedAt: r.deleted_at || null,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  _rowToCanvasBlock(r) {
+    const data = safeJsonParse(r.data_json, {});
+    const blobSha256 = r.blob_sha256 || null;
+    return {
+      id: r.id,
+      projectId: r.project_id,
+      epicId: r.epic_id,
+      boardId: r.board_id || "board-main",
+      blockType: r.block_type || "doc",
+      title: r.title || "",
+      x: Number(r.x || 0),
+      y: Number(r.y || 0),
+      width: Number(r.width || 360),
+      height: Number(r.height || 260),
+      zIndex: Number(r.z_index || 0),
+      color: r.color || "",
+      content: r.content || "",
+      data: data && typeof data === "object" ? data : {},
+      blobSha256,
+      imageUrl: blobSha256 ? `/api/v2/blobs/${blobSha256}` : (typeof data?.imageUrl === "string" ? data.imageUrl : null),
+      linkedBlockId: r.linked_block_id || null,
+      sortOrder: Number(r.sort_order || 0),
+      version: Number(r.version || 1),
+      deletedAt: r.deleted_at || null,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
   _assembleEpic(projectId, epicRow) {
     const eid = epicRow.id;
     const prdBlocks = this.db
@@ -680,6 +785,13 @@ export class StudioRepo {
       .prepare("SELECT * FROM screens WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC")
       .all(projectId, eid)
       .map((r) => this._rowToScreen(r));
+
+    const canvasBlocks = this.db
+      .prepare("SELECT * FROM canvas_blocks WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC")
+      .all(projectId, eid)
+      .map((r) => this._rowToCanvasBlock(r));
+
+    const canvasBoards = this.listCanvasBoards(projectId, eid);
 
     const edges = this.db
       .prepare("SELECT * FROM flow_edges WHERE project_id = ? AND epic_id = ?")
@@ -794,6 +906,8 @@ export class StudioRepo {
       stateMachineMermaid: epicRow.state_machine_mermaid || "",
       prdBlocks,
       screens,
+      canvasBoards,
+      canvasBlocks,
       edges,
       pins,
       stories,
@@ -899,6 +1013,7 @@ export class StudioRepo {
     const tokens = defaultTokens(platform, input.brandColor || "#20744a");
     const epicId = "epic-01-mvp";
     const wsId = actor?.workspaceId || this.defaultWorkspaceId();
+    this.assertScopedId("projects", id, "workspace_id", wsId);
     const safeRepoPath = input.repoPath ? this._validateRepoPath(actor, input.repoPath, "") : "";
 
     this.db
@@ -955,19 +1070,39 @@ export class StudioRepo {
       `${name} 核心业务入口`,
       platform === "web-saas" ? "desktop" : "mobile",
       [
-        { id: "s1", type: "banner", title: name, subtitle: input.tagline || "统一产研工作空间" },
-        { id: "s2", type: "stats", title: "核心指标", items: ["需求 4", "原型 1", "任务 2"] },
+        { id: "s1", type: "banner", title: name, subtitle: input.tagline || "全链路需求与原型工作空间" },
+        {
+          id: "s2",
+          type: "list",
+          title: "快速起步指南",
+          items: [
+            "双击画布空白处，直接新建 Markdown 文档卡",
+            "Ctrl+V 智能粘贴截图、Excel 表格、代码或 Mermaid",
+            "点击右上角「AI 共创」让智能体扩写需求与原型",
+          ],
+        },
+        { id: "s3", type: "cta", title: "开始核心业务流程" },
       ],
       []
     );
     const htmlBlob = this.blobs.put(Buffer.from(htmlCode, "utf8"), "text/html");
     this.db
       .prepare(
+        `INSERT OR IGNORE INTO canvas_boards (
+          id, project_id, epic_id, parent_id, node_type, name, icon, description, sort_order, version, deleted_at, created_at, updated_at
+        ) VALUES ('board-main', ?, ?, NULL, 'board', '主画布', 'canvas', '默认画布文件', 0, 1, NULL, ?, ?)`
+      )
+      .run(id, epicId, now, now);
+
+    const screenX = input.skipStarterCanvas ? 80 : 1024;
+    const screenY = input.skipStarterCanvas ? 80 : 104;
+    this.db
+      .prepare(
         `INSERT OR IGNORE INTO screens (
-          id, project_id, epic_id, sort_order, title, route, viewport, template, summary, x, y,
+          id, project_id, epic_id, board_id, sort_order, title, route, viewport, template, summary, x, y,
           linked_block_ids_json, stale, stale_reason, html_blob_sha256, image_blob_sha256,
           states_json, custom_sections_json, revisions_json, version, deleted_at, created_at, updated_at
-        ) VALUES ('scr-home',?,?,0,?,?,?,'live-html',?,80,80,'[]',0,NULL,?,NULL,?,NULL,?,1,NULL,?,?)`
+        ) VALUES ('scr-home',?,?,'board-main',0,?,?,?,'live-html',?,?,?,'[]',0,NULL,?,NULL,?,NULL,?,1,NULL,?,?)`
       )
       .run(
         id,
@@ -976,12 +1111,111 @@ export class StudioRepo {
         "/home",
         platform === "web-saas" ? "desktop" : "mobile",
         `${name} 核心业务入口`,
+        screenX,
+        screenY,
         htmlBlob.sha256,
         JSON.stringify(defaultScreenStates()),
         JSON.stringify([{ version: 1, note: "初始化首页原型", at: now }]),
         now,
         now
       );
+
+    if (!input.skipStarterCanvas) {
+      const insertBlock = this.db.prepare(
+        `INSERT OR IGNORE INTO canvas_blocks (
+          id, project_id, epic_id, board_id, block_type, title, x, y, width, height, z_index,
+          color, content, data_json, blob_sha256, linked_block_id, sort_order,
+          version, deleted_at, created_at, updated_at
+        ) VALUES (?,?,?,'board-main',?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,1,NULL,?,?)`
+      );
+      const taglineLine = input.tagline
+        ? `${input.tagline}`
+        : "统一承载产品需求、业务流程、数据表格、代码片段与可交互 UI 原型。";
+      insertBlock.run(
+        "BLK-START-FRAME",
+        id,
+        epicId,
+        "frame",
+        `01 · ${name} 空间起步`,
+        48,
+        48,
+        920,
+        668,
+        -10,
+        "emerald",
+        "",
+        "{}",
+        0,
+        now,
+        now
+      );
+      insertBlock.run(
+        "BLK-START-DOC",
+        id,
+        epicId,
+        "doc",
+        "项目目标与定位",
+        84,
+        104,
+        406,
+        262,
+        1,
+        "",
+        `### ${name}\n${taglineLine}\n\n### 核心里程碑\n- [ ] 梳理核心业务流程与字段模型\n- [ ] 评审首期可交互 UI 原型\n- [ ] 拆解研发任务并进入迭代交付`,
+        "{}",
+        1,
+        now,
+        now
+      );
+      insertBlock.run(
+        "BLK-START-FLOW",
+        id,
+        epicId,
+        "mermaid",
+        "核心业务流程图",
+        530,
+        104,
+        404,
+        262,
+        1,
+        "",
+        `flowchart LR\n  A[用户进入 ${name.replace(/[\[\]()]/g, "").slice(0, 12)}] --> B{核验状态}\n  B -->|正常| C[核心业务处理]\n  B -->|异常| D[兜底引导与提示]\n  C --> E[结果反馈与沉淀]`,
+        "{}",
+        2,
+        now,
+        now
+      );
+      insertBlock.run(
+        "BLK-START-TABLE",
+        id,
+        epicId,
+        "table",
+        "核心模块与范围表",
+        84,
+        400,
+        850,
+        276,
+        1,
+        "",
+        "",
+        JSON.stringify({
+          columns: ["模块 / 功能", "优先级", "负责角色", "核心验收标准"],
+          rows: [
+            ["核心主流程", "P0", "产品 / 研发", "端到端链路可走通、数据落库一致"],
+            ["异常兜底与权限", "P1", "研发 / QA", "空态/错误态可恢复、越权拦截通过"],
+          ],
+        }),
+        3,
+        now,
+        now
+      );
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO flow_edges (id, project_id, epic_id, board_id, source, target, label, condition)
+           VALUES ('EDGE-START-HOME', ?, ?, 'board-main', 'BLK-START-FLOW', 'scr-home', '对应首屏', NULL)`
+        )
+        .run(id, epicId);
+    }
 
     this.upsertSearchIndex("project", id, id, name, input.tagline || "");
     this.emitChange(actor, id, epicId, "project", id, "create", `创建项目「${name}」`);
@@ -1613,14 +1847,17 @@ export class StudioRepo {
     }
     const stale = typeof screen.stale === "boolean" ? (screen.stale ? 1 : 0) : 0;
 
+    const boardId = String(screen.boardId ?? existing?.board_id ?? "").trim() || "board-main";
+
     this.db
       .prepare(
         `INSERT INTO screens (
-          id, project_id, epic_id, sort_order, title, route, viewport, template, summary, x, y,
+          id, project_id, epic_id, board_id, sort_order, title, route, viewport, template, summary, x, y,
           linked_block_ids_json, stale, stale_reason, html_blob_sha256, image_blob_sha256,
           states_json, custom_sections_json, revisions_json, version, deleted_at, created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)
         ON CONFLICT(project_id, epic_id, id) DO UPDATE SET
+          board_id=excluded.board_id,
           sort_order=excluded.sort_order, title=excluded.title, route=excluded.route,
           viewport=excluded.viewport, template=excluded.template, summary=excluded.summary,
           x=excluded.x, y=excluded.y, linked_block_ids_json=excluded.linked_block_ids_json,
@@ -1633,6 +1870,7 @@ export class StudioRepo {
         id,
         projectId,
         epicId,
+        boardId,
         screen.sortOrder ?? existing?.sort_order ?? 0,
         screen.title ?? existing?.title ?? id,
         screen.route ?? existing?.route ?? `/${id}`,
@@ -1827,25 +2065,350 @@ export class StudioRepo {
     this.emitChange(actor, projectId, epicId, "screen", screenId, "delete", `删除屏幕 ${screenId}`);
   }
 
+  updateScreenPositions(actor, projectId, epicId, positions = []) {
+    if (!Array.isArray(positions)) throw httpErr(400, "positions must be an array");
+    const now = nowIso();
+    const stmt = this.db.prepare(
+      "UPDATE screens SET x = ?, y = ?, updated_at = ? WHERE project_id = ? AND epic_id = ? AND id = ? AND deleted_at IS NULL"
+    );
+    let updated = 0;
+    for (const item of positions) {
+      const id = String(item?.id || "").trim();
+      const x = Number(item?.x);
+      const y = Number(item?.y);
+      if (!id || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const res = stmt.run(Math.round(x), Math.round(y), now, projectId, epicId, id);
+      if (res.changes > 0) updated += 1;
+    }
+    this.emitChange(actor, projectId, epicId, "screen", epicId, "layout", `整理 ${updated} 个画布节点位置`);
+    return { updated };
+  }
+
   upsertEdge(actor, projectId, epicId, edge, opts = {}) {
     const id = edge.id || `edge-${edge.source}-${edge.target}`;
     const existing = this.db
       .prepare("SELECT * FROM flow_edges WHERE project_id = ? AND epic_id = ? AND id = ?")
       .get(projectId, epicId, id);
     const before = existing ? this._rowToEdge(existing) : null;
+    const boardId = String(edge.boardId ?? existing?.board_id ?? "").trim() || "board-main";
     this.db
       .prepare(
-        `INSERT INTO flow_edges (id, project_id, epic_id, source, target, label, condition)
-         VALUES (?,?,?,?,?,?,?)
+        `INSERT INTO flow_edges (id, project_id, epic_id, board_id, source, target, label, condition)
+         VALUES (?,?,?,?,?,?,?,?)
          ON CONFLICT(project_id, epic_id, id) DO UPDATE SET
-           source=excluded.source, target=excluded.target, label=excluded.label, condition=excluded.condition`
+           board_id=excluded.board_id, source=excluded.source, target=excluded.target, label=excluded.label, condition=excluded.condition`
       )
-      .run(id, projectId, epicId, edge.source, edge.target, edge.label || "", edge.condition || null);
-    const saved = { id, projectId, epicId, source: edge.source, target: edge.target, label: edge.label || "", condition: edge.condition || null };
+      .run(id, projectId, epicId, boardId, edge.source, edge.target, edge.label || "", edge.condition || null);
+    const saved = { id, projectId, epicId, boardId, source: edge.source, target: edge.target, label: edge.label || "", condition: edge.condition || null };
     if (!opts.silent) {
       this.emitChange(actor, projectId, epicId, "edge", id, existing ? "update" : "create", `连线 ${edge.source} -> ${edge.target}`, before, saved);
     }
     return saved;
+  }
+
+  deleteEdge(actor, projectId, epicId, edgeId) {
+    const existing = this.db
+      .prepare("SELECT * FROM flow_edges WHERE project_id = ? AND epic_id = ? AND id = ?")
+      .get(projectId, epicId, edgeId);
+    if (!existing) throw httpErr(404, `Edge not found: ${edgeId}`);
+    const before = this._rowToEdge(existing);
+    this.db
+      .prepare("DELETE FROM flow_edges WHERE project_id = ? AND epic_id = ? AND id = ?")
+      .run(projectId, epicId, edgeId);
+    this.emitChange(actor, projectId, epicId, "edge", edgeId, "delete", `删除连线 ${before.source} -> ${before.target}`, before, null);
+    return { ok: true, id: edgeId };
+  }
+
+  // ---- Multi-File Canvas Boards & Folders ----
+  listCanvasBoards(projectId, epicId) {
+    let rows = this.db
+      .prepare(
+        "SELECT * FROM canvas_boards WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC"
+      )
+      .all(projectId, epicId);
+    const hasBoard = rows.some((r) => r.node_type !== "folder");
+    if (!hasBoard) {
+      const now = nowIso();
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO canvas_boards (
+            id, project_id, epic_id, parent_id, node_type, name, icon, description, sort_order, version, deleted_at, created_at, updated_at
+          ) VALUES ('board-main', ?, ?, NULL, 'board', '主画布', 'canvas', '默认画布文件', 0, 1, NULL, ?, ?)`
+        )
+        .run(projectId, epicId, now, now);
+      rows = this.db
+        .prepare(
+          "SELECT * FROM canvas_boards WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC"
+        )
+        .all(projectId, epicId);
+    }
+    return rows.map((r) => this._rowToCanvasBoard(r));
+  }
+
+  upsertCanvasBoard(actor, projectId, epicId, board, opts = {}) {
+    const now = nowIso();
+    const nodeType = board.nodeType === "folder" || board.node_type === "folder" ? "folder" : "board";
+    const id = board.id ? sanitizeId(board.id) : newId(nodeType === "folder" ? "fld" : "brd");
+    const existing = this.db
+      .prepare("SELECT * FROM canvas_boards WHERE project_id = ? AND epic_id = ? AND id = ?")
+      .get(projectId, epicId, id);
+    const before = existing ? this._rowToCanvasBoard(existing) : null;
+
+    const parentIdRaw = board.parentId !== undefined ? board.parentId : board.parent_id !== undefined ? board.parent_id : existing?.parent_id ?? null;
+    const parentId = parentIdRaw && parentIdRaw !== id ? String(parentIdRaw).trim() : null;
+    const name = String(board.name !== undefined ? board.name : existing?.name || (nodeType === "folder" ? "新建文件夹" : "未命名画布")).trim() || "未命名画布";
+    const icon = String(board.icon !== undefined ? board.icon : existing?.icon || (nodeType === "folder" ? "folder" : "canvas")).trim();
+    const description = String(board.description !== undefined ? board.description : existing?.description || "");
+    const sortOrder = Number.isFinite(Number(board.sortOrder ?? board.sort_order))
+      ? Number(board.sortOrder ?? board.sort_order)
+      : Number(existing?.sort_order ?? 0);
+    const version = existing ? Number(existing.version || 1) + 1 : 1;
+
+    this.db
+      .prepare(
+        `INSERT INTO canvas_boards (
+          id, project_id, epic_id, parent_id, node_type, name, icon, description,
+          sort_order, version, deleted_at, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,?)
+        ON CONFLICT(project_id, epic_id, id) DO UPDATE SET
+          parent_id=excluded.parent_id, node_type=excluded.node_type, name=excluded.name,
+          icon=excluded.icon, description=excluded.description, sort_order=excluded.sort_order,
+          version=excluded.version, deleted_at=NULL, updated_at=excluded.updated_at`
+      )
+      .run(id, projectId, epicId, parentId, nodeType, name, icon, description, sortOrder, version, existing?.created_at || now, now);
+
+    const saved = this._rowToCanvasBoard(
+      this.db.prepare("SELECT * FROM canvas_boards WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id)
+    );
+    if (!opts.silent) {
+      this.emitChange(
+        actor,
+        projectId,
+        epicId,
+        "canvas_board",
+        id,
+        existing ? "update" : "create",
+        `${existing ? "更新" : "新建"}${nodeType === "folder" ? "画布文件夹" : "画布文件"}「${name}」`,
+        before,
+        saved
+      );
+    }
+    return saved;
+  }
+
+  deleteCanvasBoard(actor, projectId, epicId, boardId) {
+    const existing = this.db
+      .prepare("SELECT * FROM canvas_boards WHERE project_id = ? AND epic_id = ? AND id = ? AND deleted_at IS NULL")
+      .get(projectId, epicId, boardId);
+    if (!existing) throw httpErr(404, `Canvas board not found: ${boardId}`);
+    if (existing.node_type !== "folder") {
+      const boardCount = this.db
+        .prepare("SELECT COUNT(*) AS c FROM canvas_boards WHERE project_id = ? AND epic_id = ? AND node_type != 'folder' AND deleted_at IS NULL")
+        .get(projectId, epicId).c;
+      if (boardCount <= 1) {
+        throw httpErr(400, "至少需要保留 1 张画布文件，无法删除最后一张画布");
+      }
+    } else {
+      // Deleting a folder safely moves child boards to root rather than orphaning them
+      this.db
+        .prepare("UPDATE canvas_boards SET parent_id = NULL, updated_at = ? WHERE project_id = ? AND epic_id = ? AND parent_id = ?")
+        .run(nowIso(), projectId, epicId, boardId);
+    }
+    const before = this._rowToCanvasBoard(existing);
+    const now = nowIso();
+    this.db
+      .prepare("UPDATE canvas_boards SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND epic_id = ? AND id = ?")
+      .run(now, now, projectId, epicId, boardId);
+    this.emitChange(actor, projectId, epicId, "canvas_board", boardId, "delete", `删除画布${before.nodeType === "folder" ? "文件夹" : "文件"}「${before.name}」`, before, null);
+    return { ok: true, id: boardId };
+  }
+
+  // ---- Infinite Canvas Spatial Blocks (doc / table / code / image / mermaid / sticky / frame) ----
+  listCanvasBlocks(projectId, epicId, boardId = null) {
+    const all = this.db
+      .prepare(
+        "SELECT * FROM canvas_blocks WHERE project_id = ? AND epic_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC"
+      )
+      .all(projectId, epicId)
+      .map((r) => this._rowToCanvasBlock(r));
+    if (boardId) {
+      const target = String(boardId).trim();
+      return all.filter((b) => (b.boardId || "board-main") === target);
+    }
+    return all;
+  }
+
+  upsertCanvasBlock(actor, projectId, epicId, block, opts = {}) {
+    const ALLOWED_TYPES = new Set(["doc", "table", "code", "image", "mermaid", "sticky", "frame"]);
+    const now = nowIso();
+    const id = block.id ? sanitizeId(block.id) : newId("blk");
+    const existing = this.db
+      .prepare("SELECT * FROM canvas_blocks WHERE project_id = ? AND epic_id = ? AND id = ?")
+      .get(projectId, epicId, id);
+    const before = existing ? this._rowToCanvasBlock(existing) : null;
+
+    const rawType = String(block.blockType || block.type || existing?.block_type || "doc").trim();
+    const blockType = ALLOWED_TYPES.has(rawType) ? rawType : "doc";
+    const title = block.title !== undefined ? String(block.title || "") : existing?.title || "";
+    const content = block.content !== undefined ? String(block.content ?? "") : existing?.content || "";
+    const color = block.color !== undefined ? String(block.color || "") : existing?.color || "";
+    const x = Number.isFinite(Number(block.x)) ? Math.round(Number(block.x)) : Number(existing?.x ?? 80);
+    const y = Number.isFinite(Number(block.y)) ? Math.round(Number(block.y)) : Number(existing?.y ?? 80);
+    const defaultDims = {
+      doc: [380, 300],
+      table: [520, 300],
+      code: [460, 300],
+      image: [400, 300],
+      mermaid: [460, 320],
+      sticky: [240, 200],
+      frame: [840, 560],
+    }[blockType] || [360, 260];
+    const width = Number.isFinite(Number(block.width)) && Number(block.width) >= 120
+      ? Math.round(Number(block.width))
+      : Number(existing?.width ?? defaultDims[0]);
+    const height = Number.isFinite(Number(block.height)) && Number(block.height) >= 80
+      ? Math.round(Number(block.height))
+      : Number(existing?.height ?? defaultDims[1]);
+    const zIndex = Number.isFinite(Number(block.zIndex))
+      ? Math.round(Number(block.zIndex))
+      : existing
+        ? Number(existing.z_index || 0)
+        : blockType === "frame"
+          ? -10
+          : 0;
+    const linkedBlockId =
+      block.linkedBlockId !== undefined
+        ? block.linkedBlockId || null
+        : existing?.linked_block_id || null;
+    const sortOrder = Number.isFinite(Number(block.sortOrder))
+      ? Number(block.sortOrder)
+      : Number(existing?.sort_order ?? 0);
+
+    const prevData = safeJsonParse(existing?.data_json, {});
+    const incomingData = block.data && typeof block.data === "object" ? { ...prevData, ...block.data } : { ...prevData };
+    let blobSha = block.blobSha256 ?? existing?.blob_sha256 ?? null;
+    const rawImageDataUrl =
+      typeof block.imageDataUrl === "string"
+        ? block.imageDataUrl
+        : typeof incomingData.imageDataUrl === "string"
+          ? incomingData.imageDataUrl
+          : "";
+    if (rawImageDataUrl && rawImageDataUrl.startsWith("data:")) {
+      const parsed = parseDataUrl(rawImageDataUrl);
+      if (parsed) {
+        blobSha = this.blobs.put(parsed.buf, parsed.mime).sha256;
+        delete incomingData.imageDataUrl;
+      }
+    }
+
+    const version = existing ? Number(existing.version || 1) + 1 : 1;
+    const boardId = String(block.boardId ?? block.board_id ?? existing?.board_id ?? "").trim() || "board-main";
+    this.db
+      .prepare(
+        `INSERT INTO canvas_blocks (
+          id, project_id, epic_id, board_id, block_type, title, x, y, width, height, z_index,
+          color, content, data_json, blob_sha256, linked_block_id, sort_order,
+          version, deleted_at, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)
+        ON CONFLICT(project_id, epic_id, id) DO UPDATE SET
+          board_id=excluded.board_id,
+          block_type=excluded.block_type, title=excluded.title, x=excluded.x, y=excluded.y,
+          width=excluded.width, height=excluded.height, z_index=excluded.z_index,
+          color=excluded.color, content=excluded.content, data_json=excluded.data_json,
+          blob_sha256=excluded.blob_sha256, linked_block_id=excluded.linked_block_id,
+          sort_order=excluded.sort_order, version=excluded.version, deleted_at=NULL,
+          updated_at=excluded.updated_at`
+      )
+      .run(
+        id,
+        projectId,
+        epicId,
+        boardId,
+        blockType,
+        title,
+        x,
+        y,
+        width,
+        height,
+        zIndex,
+        color,
+        content,
+        JSON.stringify(incomingData),
+        blobSha,
+        linkedBlockId,
+        sortOrder,
+        version,
+        existing?.created_at || now,
+        now
+      );
+
+    const saved = this._rowToCanvasBlock(
+      this.db.prepare("SELECT * FROM canvas_blocks WHERE project_id = ? AND epic_id = ? AND id = ?").get(projectId, epicId, id)
+    );
+    const searchableBody = [
+      content,
+      Array.isArray(incomingData.columns) ? incomingData.columns.join(" ") : "",
+      Array.isArray(incomingData.rows) ? incomingData.rows.flat().join(" ") : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    this.upsertSearchIndex("canvas_block", id, projectId, title || `${blockType}:${id}`, searchableBody);
+    if (!opts.silent) {
+      this.emitChange(
+        actor,
+        projectId,
+        epicId,
+        "canvas_block",
+        id,
+        existing ? "update" : "create",
+        `${existing ? "更新" : "新增"}画布${blockType}卡片「${title || id}」`,
+        before,
+        saved
+      );
+    }
+    return saved;
+  }
+
+  updateCanvasBlockLayout(actor, projectId, epicId, items = []) {
+    if (!Array.isArray(items)) throw httpErr(400, "items must be an array");
+    const now = nowIso();
+    let updated = 0;
+    for (const item of items) {
+      const id = String(item?.id || "").trim();
+      if (!id) continue;
+      const existing = this.db
+        .prepare("SELECT x, y, width, height, z_index FROM canvas_blocks WHERE project_id = ? AND epic_id = ? AND id = ? AND deleted_at IS NULL")
+        .get(projectId, epicId, id);
+      if (!existing) continue;
+      const nx = Number.isFinite(Number(item.x)) ? Math.round(Number(item.x)) : existing.x;
+      const ny = Number.isFinite(Number(item.y)) ? Math.round(Number(item.y)) : existing.y;
+      const nw = Number.isFinite(Number(item.width)) && Number(item.width) >= 120 ? Math.round(Number(item.width)) : existing.width;
+      const nh = Number.isFinite(Number(item.height)) && Number(item.height) >= 80 ? Math.round(Number(item.height)) : existing.height;
+      const nz = Number.isFinite(Number(item.zIndex)) ? Math.round(Number(item.zIndex)) : existing.z_index;
+      const res = this.db
+        .prepare("UPDATE canvas_blocks SET x = ?, y = ?, width = ?, height = ?, z_index = ?, updated_at = ? WHERE project_id = ? AND epic_id = ? AND id = ? AND deleted_at IS NULL")
+        .run(nx, ny, nw, nh, nz, now, projectId, epicId, id);
+      if (res.changes > 0) updated += 1;
+    }
+    if (updated > 0) {
+      this.emitChange(actor, projectId, epicId, "canvas_block", epicId, "layout", `调整 ${updated} 个画布卡片布局`);
+    }
+    return { updated };
+  }
+
+  deleteCanvasBlock(actor, projectId, epicId, blockId) {
+    const existing = this.db
+      .prepare("SELECT * FROM canvas_blocks WHERE project_id = ? AND epic_id = ? AND id = ? AND deleted_at IS NULL")
+      .get(projectId, epicId, blockId);
+    if (!existing) throw httpErr(404, `Canvas block not found: ${blockId}`);
+    const before = this._rowToCanvasBlock(existing);
+    const now = nowIso();
+    this.db
+      .prepare("UPDATE canvas_blocks SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND epic_id = ? AND id = ?")
+      .run(now, now, projectId, epicId, blockId);
+    this.deleteSearchIndex("canvas_block", blockId, projectId);
+    this.emitChange(actor, projectId, epicId, "canvas_block", blockId, "delete", `删除画布卡片「${before.title || blockId}」`, before, null);
+    return { ok: true, id: blockId };
   }
 
   upsertPin(actor, projectId, epicId, pin, opts = {}) {
@@ -2216,6 +2779,7 @@ export class StudioRepo {
   upsertModule(actor, projectId, mod, opts = {}) {
     const now = nowIso();
     const id = mod.id ? String(mod.id).trim() : newId("mod");
+    this.assertScopedId("modules", id, "project_id", projectId);
     const existing = this.db.prepare("SELECT * FROM modules WHERE project_id = ? AND id = ?").get(projectId, id);
     const before = existing
       ? {
@@ -2285,6 +2849,7 @@ export class StudioRepo {
   upsertCycle(actor, projectId, cycle, opts = {}) {
     const now = nowIso();
     const id = cycle.id ? String(cycle.id).trim() : newId("cyc");
+    this.assertScopedId("cycles", id, "project_id", projectId);
     const existing = this.db.prepare("SELECT * FROM cycles WHERE project_id = ? AND id = ?").get(projectId, id);
     const before = existing
       ? {
@@ -2439,6 +3004,7 @@ export class StudioRepo {
   upsertIntake(actor, projectId, item, opts = {}) {
     const now = nowIso();
     const id = item.id ? String(item.id).trim() : newId("in");
+    this.assertScopedId("intake_items", id, "project_id", projectId);
     const existing = this.db.prepare("SELECT * FROM intake_items WHERE project_id = ? AND id = ?").get(projectId, id);
     const before = existing
       ? {
@@ -2545,7 +3111,8 @@ export class StudioRepo {
   upsertSavedView(actor, projectId, view) {
     const now = nowIso();
     const id = view.id ? String(view.id).trim() : newId("view");
-    const existing = this.db.prepare("SELECT created_at FROM saved_views WHERE id = ?").get(id);
+    this.assertScopedId("saved_views", id, "project_id", projectId);
+    const existing = this.db.prepare("SELECT created_at FROM saved_views WHERE project_id = ? AND id = ?").get(projectId, id);
     this.db
       .prepare(
         `INSERT INTO saved_views (id, project_id, name, layout, filters_json, group_by, created_by, created_at, updated_at)
@@ -2590,7 +3157,8 @@ export class StudioRepo {
   upsertTestSuite(actor, projectId, suite) {
     const now = nowIso();
     const id = suite.id ? String(suite.id).trim() : newId("suite");
-    const existing = this.db.prepare("SELECT created_at FROM test_suites WHERE id = ?").get(id);
+    this.assertScopedId("test_suites", id, "project_id", projectId);
+    const existing = this.db.prepare("SELECT created_at FROM test_suites WHERE project_id = ? AND id = ?").get(projectId, id);
     this.db
       .prepare(
         `INSERT INTO test_suites (id, project_id, parent_id, name, description, deleted_at, created_at, updated_at)
@@ -2713,7 +3281,8 @@ export class StudioRepo {
   upsertTestPlan(actor, projectId, plan) {
     const now = nowIso();
     const id = plan.id ? String(plan.id).trim() : newId("plan");
-    const existing = this.db.prepare("SELECT created_at FROM test_plans WHERE id = ?").get(id);
+    this.assertScopedId("test_plans", id, "project_id", projectId);
+    const existing = this.db.prepare("SELECT created_at FROM test_plans WHERE project_id = ? AND id = ?").get(projectId, id);
     this.db
       .prepare(
         `INSERT INTO test_plans (id, project_id, name, description, test_case_ids_json, deleted_at, created_at, updated_at)
@@ -2806,7 +3375,11 @@ export class StudioRepo {
     return { run, results };
   }
 
-  getTestRunResults(runId) {
+  getTestRunResults(projectId, runId) {
+    const run = this.db
+      .prepare("SELECT id FROM test_runs WHERE project_id = ? AND id = ?")
+      .get(projectId, runId);
+    if (!run) throw httpErr(404, `TestRun not found: ${runId}`);
     return this.db
       .prepare("SELECT * FROM test_run_results WHERE test_run_id = ? ORDER BY test_case_id ASC")
       .all(runId)
@@ -2824,6 +3397,10 @@ export class StudioRepo {
   }
 
   recordTestRunResult(actor, projectId, runId, payload) {
+    const run = this.db
+      .prepare("SELECT id FROM test_runs WHERE project_id = ? AND id = ?")
+      .get(projectId, runId);
+    if (!run) throw httpErr(404, `TestRun not found: ${runId}`);
     const now = nowIso();
     const tc = this.db.prepare("SELECT title FROM test_cases WHERE project_id = ? AND id = ?").get(projectId, payload.testCaseId);
     const runner = actor?.actorName || "本地开发者";
@@ -2842,7 +3419,7 @@ export class StudioRepo {
     this.db
       .prepare("UPDATE test_cases SET status = ?, last_runner = ?, last_run_at = ?, updated_at = ? WHERE project_id = ? AND id = ?")
       .run(payload.status || "passed", runner, now, now, projectId, payload.testCaseId);
-    const saved = this.getTestRunResults(runId).find((r) => r.testCaseId === payload.testCaseId);
+    const saved = this.getTestRunResults(projectId, runId).find((r) => r.testCaseId === payload.testCaseId);
     this.emitChange(actor, projectId, null, "test_run", runId, "record", `用例 ${payload.testCaseId} -> ${payload.status}`);
     return saved;
   }
@@ -3112,6 +3689,25 @@ export class StudioRepo {
         if (before && eid) this.upsertEdge(actor, projectId, eid, before, { silent: true });
         else this.db.prepare("DELETE FROM flow_edges WHERE project_id = ? AND id = ?").run(projectId, ev.entity_id);
         reverted++;
+      } else if (et === "canvas_block") {
+        const eid = before?.epicId || after?.epicId;
+        if (before && eid) {
+          this.upsertCanvasBlock(actor, projectId, eid, before, { silent: true });
+          reverted++;
+        } else if (!before) {
+          this.db.prepare("UPDATE canvas_blocks SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+          this.deleteSearchIndex("canvas_block", ev.entity_id, projectId);
+          reverted++;
+        }
+      } else if (et === "canvas_board") {
+        const eid = before?.epicId || after?.epicId;
+        if (before && eid) {
+          this.upsertCanvasBoard(actor, projectId, eid, before, { silent: true });
+          reverted++;
+        } else if (!before) {
+          this.db.prepare("UPDATE canvas_boards SET deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?").run(now, now, projectId, ev.entity_id);
+          reverted++;
+        }
       }
     }
     this.emitChange(actor, projectId, null, "project", projectId, "undo", `撤销 Agent Run ${runId}（回滚 ${reverted} 项）`);
@@ -3124,6 +3720,8 @@ export class StudioRepo {
       ["work_item", "SELECT id, title, deleted_at FROM work_items WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["prd_block", "SELECT id, title, deleted_at FROM prd_blocks WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["screen", "SELECT id, title, deleted_at FROM screens WHERE project_id = ? AND deleted_at IS NOT NULL"],
+      ["canvas_block", "SELECT id, title, deleted_at FROM canvas_blocks WHERE project_id = ? AND deleted_at IS NOT NULL"],
+      ["canvas_board", "SELECT id, name AS title, deleted_at FROM canvas_boards WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["test_case", "SELECT id, title, deleted_at FROM test_cases WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["module", "SELECT id, name AS title, deleted_at FROM modules WHERE project_id = ? AND deleted_at IS NOT NULL"],
       ["cycle", "SELECT id, name AS title, deleted_at FROM cycles WHERE project_id = ? AND deleted_at IS NOT NULL"],
@@ -3143,6 +3741,8 @@ export class StudioRepo {
       work_item: "work_items",
       prd_block: "prd_blocks",
       screen: "screens",
+      canvas_block: "canvas_blocks",
+      canvas_board: "canvas_boards",
       test_case: "test_cases",
       module: "modules",
       cycle: "cycles",
@@ -3169,6 +3769,9 @@ export class StudioRepo {
     } else if (entityType === "screen") {
       const r = this.db.prepare("SELECT * FROM screens WHERE project_id = ? AND id = ?").get(projectId, entityId);
       if (r) this.upsertSearchIndex("screen", entityId, projectId, r.title, `${r.route || ""} ${r.summary || ""}`);
+    } else if (entityType === "canvas_block") {
+      const r = this.db.prepare("SELECT * FROM canvas_blocks WHERE project_id = ? AND id = ?").get(projectId, entityId);
+      if (r) this.upsertSearchIndex("canvas_block", entityId, projectId, r.title || entityId, r.content || "");
     } else if (entityType === "test_case") {
       const r = this.db.prepare("SELECT * FROM test_cases WHERE project_id = ? AND id = ?").get(projectId, entityId);
       if (r) this.upsertSearchIndex("test_case", entityId, projectId, r.title, `${r.precondition || ""} ${r.expected || ""}`);

@@ -3,6 +3,9 @@
   "version": "5.0.1",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test server.test.mjs"

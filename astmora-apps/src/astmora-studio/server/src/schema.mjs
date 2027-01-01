@@ -195,6 +195,7 @@ CREATE TABLE IF NOT EXISTS screens (
     id TEXT NOT NULL,
     project_id TEXT NOT NULL,
     epic_id TEXT NOT NULL,
+    board_id TEXT NOT NULL DEFAULT '',
     sort_order INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
     route TEXT NOT NULL DEFAULT '',
@@ -222,12 +223,57 @@ CREATE TABLE IF NOT EXISTS flow_edges (
     id TEXT NOT NULL,
     project_id TEXT NOT NULL,
     epic_id TEXT NOT NULL,
+    board_id TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     target TEXT NOT NULL,
     label TEXT NOT NULL DEFAULT '',
     condition TEXT,
     PRIMARY KEY (project_id, epic_id, id)
 );
+
+CREATE TABLE IF NOT EXISTS canvas_boards (
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    epic_id TEXT NOT NULL,
+    parent_id TEXT,
+    node_type TEXT NOT NULL DEFAULT 'board',
+    name TEXT NOT NULL DEFAULT '主画布',
+    icon TEXT NOT NULL DEFAULT 'canvas',
+    description TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, epic_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_canvas_boards_epic ON canvas_boards(project_id, epic_id, deleted_at);
+
+CREATE TABLE IF NOT EXISTS canvas_blocks (
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    epic_id TEXT NOT NULL,
+    board_id TEXT NOT NULL DEFAULT '',
+    block_type TEXT NOT NULL DEFAULT 'doc',
+    title TEXT NOT NULL DEFAULT '',
+    x REAL NOT NULL DEFAULT 0,
+    y REAL NOT NULL DEFAULT 0,
+    width REAL NOT NULL DEFAULT 360,
+    height REAL NOT NULL DEFAULT 260,
+    z_index INTEGER NOT NULL DEFAULT 0,
+    color TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL DEFAULT '{}',
+    blob_sha256 TEXT,
+    linked_block_id TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, epic_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_canvas_blocks_epic ON canvas_blocks(project_id, epic_id, deleted_at);
 
 CREATE TABLE IF NOT EXISTS annotation_pins (
     id TEXT NOT NULL,

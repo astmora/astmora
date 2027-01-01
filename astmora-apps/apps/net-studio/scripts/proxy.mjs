@@ -353,11 +353,23 @@ class PrependSocketDuplex extends Duplex {
   }
 }
 
+export function classifyTlsHandshakeFailure(msg) {
+  const text = String(msg || '')
+  if (/unknown ca|certificate unknown|bad certificate|0A000416|0A000418|alert/i.test(text)) {
+    return 'client_ca_reject'
+  }
+  if (/no application protocol|ERR_SSL_NO_APPLICATION_PROTOCOL|0A0000EB/i.test(text)) {
+    return 'alpn_mismatch'
+  }
+  return 'other'
+}
+
 export class CaptureProxyEngine {
-  constructor({ store, ca, onEvent, resolvePeerName, getMeshExitProxyAddr }) {
+  constructor({ store, ca, onEvent, onIngest, resolvePeerName, getMeshExitProxyAddr }) {
     this.store = store
     this.ca = ca
     this.onEvent = onEvent || (() => {})
+    this.onIngest = onIngest || null
     this.resolvePeerName = resolvePeerName || ((id) => id)
     this.getMeshExitProxyAddr = getMeshExitProxyAddr || (() => null)
 
@@ -576,7 +588,8 @@ export class CaptureProxyEngine {
   }
 
   /**
-   * Auto-detect SOCKS5 (first byte 0x05) vs HTTP / CONNECT on the same listening port.
+   * Auto-detect SOCKS5 (0x05), transparent TLS ClientHello (0x16 0x03, e.g. via iptables REDIRECT),
+   * vs HTTP / CONNECT on the same listening port.
    */
   dispatchRawConnection(socket) {
     socket.setNoDelay(true)
@@ -593,12 +606,76 @@ export class CaptureProxyEngine {
             // ignore
           }
         })
+      } else if (chunk.length >= 2 && chunk[0] === 0x16 && chunk[1] === 0x03) {
+        this.handleTransparentTls(socket, chunk).catch(() => {
+          try {
+            socket.destroy()
+          } catch {
+            // ignore
+          }
+        })
       } else {
         socket.unshift(chunk)
         this.mitmHttpServer.emit('connection', socket)
       }
     }
     socket.once('data', onFirstChunk)
+  }
+
+  /**
+   * Handles raw transparent TLS connections (e.g. Android Root `iptables -j REDIRECT` without HTTP CONNECT).
+   * Buffers until the full TLS ClientHello record is available, extracts SNI, and delegates to `inspectTunnelStream`.
+   */
+  async handleTransparentTls(socket, firstChunk) {
+    let buf = Buffer.from(firstChunk)
+    const needLen = () => (buf.length >= 5 ? Math.min(4096, 5 + buf.readUInt16BE(3)) : 5)
+    if (buf.length < needLen()) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          cleanup()
+          resolve()
+        }, 1500)
+        const onData = (d) => {
+          buf = Buffer.concat([buf, d])
+          if (buf.length >= needLen() || buf.length >= 4096) {
+            cleanup()
+            resolve()
+          }
+        }
+        const onDone = () => {
+          cleanup()
+          resolve()
+        }
+        const cleanup = () => {
+          clearTimeout(timer)
+          socket.off('data', onData)
+          socket.off('end', onDone)
+          socket.off('close', onDone)
+          socket.off('error', onDone)
+        }
+        socket.on('data', onData)
+        socket.once('end', onDone)
+        socket.once('close', onDone)
+        socket.once('error', onDone)
+      })
+    }
+
+    const sni = extractTlsSni(buf)
+    if (!sni) {
+      socket.destroy()
+      return
+    }
+    const defSrc = socket.__astmoraDefaultSource || {}
+    await this.inspectTunnelStream({
+      clientSocket: socket,
+      initialHead: buf,
+      targetHost: sni,
+      targetPort: 443,
+      sourceKind: defSrc.sourceKind || 'local_proxy',
+      peerId: defSrc.peerId || '',
+      peerName: defSrc.peerName || '',
+      clientAddr: socket.remoteAddress || '',
+    })
   }
 
   // -------------------------------------------------------------------------
@@ -917,16 +994,24 @@ export class CaptureProxyEngine {
     tlsSocket.on('error', (err) => {
       if (!handshaked) {
         const msg = formatNetError(err)
-        const isClientCaReject = /unknown ca|certificate unknown|bad certificate|0A000416|0A000418|alert/i.test(msg)
+        const failureKind = classifyTlsHandshakeFailure(msg)
         const settings = this.store.getSettings()
         let hint
-        if (isClientCaReject) {
+        if (failureKind === 'client_ca_reject') {
           if (settings.autoBypassPinning !== false && host) {
             this.autoBypassHosts.add(String(host).toLowerCase())
             this.onEvent('proxy_status', this.status())
             hint = `客户端拒绝本机 CA（未信任 CA 或启用了 SSL Pinning），已自动将 ${host} 加入本次会话透传白名单，重试将自动恢复：${msg}`
           } else {
             hint = `TLS 握手被客户端拒绝（未信任本机 CA 或应用启用了 SSL Pinning，可点击一键加入透传白名单）：${msg}`
+          }
+        } else if (failureKind === 'alpn_mismatch') {
+          if (settings.autoBypassPinning !== false && host) {
+            this.autoBypassHosts.add(String(host).toLowerCase())
+            this.onEvent('proxy_status', this.status())
+            hint = `客户端仅协商非 HTTP/1.1 协议（ALPN 不匹配，可能为纯 HTTP/2 或私有 TLS 协议），已自动将 ${host} 加入本次会话透传白名单，重试将自动恢复：${msg}`
+          } else {
+            hint = `TLS 握手 ALPN 不匹配（非 HTTP/1.1 协议，可点击一键加入透传白名单）：${msg}`
           }
         } else {
           hint = `TLS 握手失败：${msg}`
@@ -1407,6 +1492,48 @@ ol{padding-left:20px;color:#cbd5e1;font-size:14px}
       const parsedHost = parseAuthority(req.headers.host || '', scheme === 'https' ? 443 : 80)
       host = parsedHost.host
       port = parsedHost.port
+    }
+
+    // Zero-root App SDK direct ingest on the fixed proxy port (`POST /_net_studio/ingest`).
+    // Allows Android/iOS/Web debug builds to report plaintext HTTP/HTTPS over `adb reverse` or LAN
+    // without setting http_proxy, installing any CA cert, or requiring root.
+    if (!meta.scheme && (reqPath === '/_net_studio/ingest' || reqPath.startsWith('/_net_studio/ingest?'))) {
+      const corsHeaders = {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'content-type',
+        'cache-control': 'no-store',
+      }
+      if ((req.method || '').toUpperCase() === 'OPTIONS') {
+        res.writeHead(204, corsHeaders)
+        res.end()
+        return
+      }
+      if ((req.method || '').toUpperCase() !== 'POST') {
+        res.writeHead(405, { ...corsHeaders, 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }))
+        return
+      }
+      try {
+        const chunks = []
+        let total = 0
+        for await (const chunk of req) {
+          const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          total += b.length
+          if (total > 4 * 1024 * 1024) throw new Error('Ingest body too large')
+          chunks.push(b)
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        const result = this.onIngest ? this.onIngest(parsed) : { ok: false, error: 'Ingest handler unavailable' }
+        const body = JSON.stringify(result)
+        res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) })
+        res.end(body)
+      } catch (err) {
+        const body = JSON.stringify({ ok: false, error: err?.message || String(err) })
+        res.writeHead(400, { ...corsHeaders, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) })
+        res.end(body)
+      }
+      return
     }
 
     if (

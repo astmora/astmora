@@ -32,6 +32,64 @@ function pemToDer(pemText) {
   return Buffer.from(body, 'base64')
 }
 
+function readDerTlv(buf, offset) {
+  if (!Buffer.isBuffer(buf) || offset + 2 > buf.length) {
+    throw new Error('Invalid DER TLV: truncated header')
+  }
+  const tag = buf[offset]
+  const first = buf[offset + 1]
+  let len = 0
+  let headerLen = 2
+  if (first < 0x80) {
+    len = first
+  } else {
+    const count = first & 0x7f
+    if (count === 0 || count > 4 || offset + 2 + count > buf.length) {
+      throw new Error('Invalid DER TLV: unsupported length encoding')
+    }
+    headerLen = 2 + count
+    for (let i = 0; i < count; i += 1) {
+      len = (len << 8) | buf[offset + 2 + i]
+    }
+  }
+  const contentStart = offset + headerLen
+  const end = contentStart + len
+  if (end > buf.length) {
+    throw new Error('Invalid DER TLV: length exceeds buffer')
+  }
+  return { tag, start: offset, contentStart, end }
+}
+
+/**
+ * Computes OpenSSL `X509_NAME_hash_old` (`openssl x509 -subject_hash_old`) from DER X.509 bytes:
+ * MD5 of the raw DER-encoded Subject DN, first 4 bytes interpreted as unsigned 32-bit little-endian.
+ * Android `/system/etc/security/cacerts/<8hex>.0` requires this exact hash.
+ */
+export function computeSubjectHashOld(certDer) {
+  const der = Buffer.isBuffer(certDer) ? certDer : pemToDer(String(certDer || ''))
+  const cert = readDerTlv(der, 0)
+  if (cert.tag !== 0x30) throw new Error('Invalid X.509 DER: outer SEQUENCE missing')
+  const tbs = readDerTlv(der, cert.contentStart)
+  if (tbs.tag !== 0x30) throw new Error('Invalid X.509 DER: TBSCertificate SEQUENCE missing')
+  let pos = tbs.contentStart
+  // Optional [0] EXPLICIT version
+  if (der[pos] === 0xa0) pos = readDerTlv(der, pos).end
+  // serialNumber
+  pos = readDerTlv(der, pos).end
+  // signature AlgorithmIdentifier
+  pos = readDerTlv(der, pos).end
+  // issuer Name
+  pos = readDerTlv(der, pos).end
+  // validity Validity
+  pos = readDerTlv(der, pos).end
+  // subject Name
+  const subj = readDerTlv(der, pos)
+  if (subj.tag !== 0x30) throw new Error('Invalid X.509 DER: Subject SEQUENCE missing')
+  const subjDer = der.subarray(subj.start, subj.end)
+  const md5 = crypto.createHash('md5').update(subjDer).digest()
+  return md5.readUInt32LE(0).toString(16).padStart(8, '0')
+}
+
 // ---------------------------------------------------------------------------
 // Minimal ASN.1 DER encoder (RFC 5280 X.509v3)
 // ---------------------------------------------------------------------------
@@ -404,16 +462,23 @@ export class LocalCertificateAuthority {
       .digest('hex')
       .toUpperCase()
       .replace(/(.{2})(?=.)/g, '$1:')
+    const subjectHashOld = this.getSubjectHashOld()
     return {
       commonName: 'Astmora Net Studio Local Debug CA',
       organization: 'Astmora Net Studio',
       certPath: this.certPath,
       sha256Fingerprint: sha256,
       sha1Fingerprint: sha1,
+      subjectHashOld,
+      androidCertFilename: `${subjectHashOld}.0`,
       createdAt: this.createdAt,
       cachedLeafCount: this.leafCache.size,
       certPem: this.caCertPem,
     }
+  }
+
+  getSubjectHashOld() {
+    return computeSubjectHashOld(this.caCertDer)
   }
 
   getCertPem() {

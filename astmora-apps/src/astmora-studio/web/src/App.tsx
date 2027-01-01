@@ -140,7 +140,12 @@ export function App() {
 
   useEffect(() => {
     const projects = projectsData?.projects;
-    if (!projects?.length) return;
+    if (!projects) return;
+    if (projects.length === 0) {
+      if (selectedProjectId) setSelectedProjectId("");
+      if (activeSection !== "hub" && activeSection !== "my-work") setActiveSection("hub");
+      return;
+    }
     const requested = pendingHostProjectRef.current;
     if (requested) {
       const matched = projects.find(
@@ -152,13 +157,19 @@ export function App() {
       pendingHostProjectRef.current = null;
       return;
     }
-    if (!selectedProjectId) {
+    if (!selectedProjectId || !projects.some((p) => p.id === selectedProjectId)) {
       setSelectedProjectId(projects[0].id);
     }
-  }, [selectedProjectId, projectsData?.projects, setSelectedProjectId]);
+  }, [selectedProjectId, projectsData?.projects, activeSection, setSelectedProjectId, setActiveSection]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
+      const isEmbedded = Boolean(window.parent && window.parent !== window);
+      if (isEmbedded) {
+        if (event.source !== window.parent) return;
+      } else if (event.origin !== window.location.origin) {
+        return;
+      }
       const data = event.data;
       if (!data || typeof data !== "object" || data.type !== "astmora:context") {
         return;

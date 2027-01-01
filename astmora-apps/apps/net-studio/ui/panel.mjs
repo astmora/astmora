@@ -64,7 +64,8 @@ export function mount(container, sdk) {
         rpc('status'),
         rpc('flows.list', {
           q: state.q,
-          sourceKind: state.onlyMobile ? 'mesh_peer' : 'all',
+          sourceKind: state.onlyMobile ? 'mobile' : 'all',
+          hideRawTcp: true,
           limit: 60,
         }),
       ])
@@ -92,8 +93,11 @@ export function mount(container, sdk) {
 
   function render() {
     if (destroyed) return
+    const activeEl = document.activeElement
+    const keepFocus = activeEl && root.contains(activeEl) && activeEl.getAttribute('data-nsp-search') === '1'
+    const selStart = keepFocus && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null
     const meshOn = Boolean(state.mesh.captureProxyPort)
-    const adbCount = (state.adb.active || []).length
+    const adbCount = (state.adb.active || []).length + (state.adb.logcatActive || []).length
     root.innerHTML = ''
     root.appendChild(
       h(
@@ -142,7 +146,8 @@ export function mount(container, sdk) {
           h('input', {
             className: 'a-net-studio-panel-input',
             type: 'search',
-            placeholder: 'FTS5 实时搜 URL / 正文...',
+            'data-nsp-search': '1',
+            placeholder: '搜 URL / 入参 / 出参...',
             value: state.q,
             onInput: (e) => {
               state.q = e.target.value
@@ -240,10 +245,33 @@ export function mount(container, sdk) {
           h(
             'pre',
             { className: 'a-net-studio-panel-pre' },
-            f.errorText || f.aiMeta?.assistantText || f.resBodyText || f.reqBodyText || f.url,
+            (() => {
+              const parts = []
+              if (f.errorText) parts.push(`错误: ${f.errorText}`)
+              if (f.reqBodyText) parts.push(`↑ 入参:\n${f.reqBodyText.slice(0, 600)}`)
+              const outText = f.aiMeta?.assistantText || f.resBodyText || ''
+              if (outText) {
+                try {
+                  parts.push(`↓ 出参:\n${JSON.stringify(JSON.parse(outText), null, 2).slice(0, 1400)}`)
+                } catch {
+                  parts.push(`↓ 出参:\n${outText.slice(0, 1400)}`)
+                }
+              }
+              return parts.length > 0 ? parts.join('\n\n') : f.url
+            })(),
           ),
         ),
       )
+    }
+
+    if (keepFocus) {
+      const inp = root.querySelector('[data-nsp-search="1"]')
+      if (inp) {
+        inp.focus()
+        if (selStart !== null) {
+          try { inp.setSelectionRange(selStart, selStart) } catch {}
+        }
+      }
     }
   }
 

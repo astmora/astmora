@@ -20,6 +20,11 @@ const VAR_BRIDGE: ReadonlyArray<[string, string[]]> = [
   ["--astmora-status-warning", ["--warning"]],
 ];
 
+function isSafeCssVarValue(val: string): boolean {
+  const s = val.trim();
+  return Boolean(s) && s.length <= 96 && !/[;{}<>\\\r\n\0]|url\s*\(|expression\s*\(/i.test(s);
+}
+
 export function applyAstmoraThemeVars(msg: AstmoraThemeMessage) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -32,14 +37,14 @@ export function applyAstmoraThemeVars(msg: AstmoraThemeMessage) {
   if (!vars || typeof vars !== "object") return;
   for (const [src, targets] of VAR_BRIDGE) {
     const val = vars[src];
-    if (typeof val === "string" && val.trim()) {
+    if (typeof val === "string" && isSafeCssVarValue(val)) {
       for (const dst of targets) {
         root.style.setProperty(dst, val.trim());
       }
     }
   }
   const brand = vars["--astmora-brand"];
-  if (typeof brand === "string" && brand.trim()) {
+  if (typeof brand === "string" && isSafeCssVarValue(brand)) {
     root.style.setProperty("--accent-soft", `color-mix(in srgb, ${brand.trim()} 12%, transparent)`);
     root.style.setProperty("--brand-soft", `color-mix(in srgb, ${brand.trim()} 14%, transparent)`);
   }
@@ -48,6 +53,12 @@ export function applyAstmoraThemeVars(msg: AstmoraThemeMessage) {
 export function initAstmoraThemeSync(onModeChange?: (mode: "light" | "dark") => void): () => void {
   if (typeof window === "undefined") return () => {};
   const handler = (ev: MessageEvent) => {
+    const isEmbedded = Boolean(window.parent && window.parent !== window);
+    if (isEmbedded) {
+      if (ev.source !== window.parent) return;
+    } else if (ev.origin !== window.location.origin) {
+      return;
+    }
     const data = ev.data as AstmoraThemeMessage | null;
     if (!data || typeof data !== "object" || data.type !== "astmora:theme") return;
     applyAstmoraThemeVars(data);

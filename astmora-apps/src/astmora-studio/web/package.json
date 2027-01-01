@@ -3,7 +3,7 @@
   "version": "5.0.1",
   "private": true,
   "type": "module",
-  "description": "Astmora Studio v2.3 SPA Client (Plane R&D + Lanhu Canvas + Apifox API & Automation + Release Gate)",
+  "description": "Astmora Studio v5.0.1 SPA Client (PRD + Live Prototype Canvas + WorkItems + Cycles + API/Mock + 4-Layer QA & Release Gate)",
   "scripts": {
     "dev": "vite --port 3741 --host 0.0.0.0",
     "build": "tsc -b && vite build",
@@ -21,9 +21,7 @@
     "mermaid": "^11.6.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "react-router-dom": "^7.5.0",
     "recharts": "^2.15.2",
-    "zod": "^3.24.2",
     "zustand": "^5.0.3"
   },
   "devDependencies": {

@@ -1,0 +1,13 @@
+schema_version: 1
+skill_id: train-studio
+version: 1.3.0
+origin: native
+base_sha256: ''
+audit:
+  status: passed
+  auditor: intelligence-hub
+  audited_at: '2027-01-01T00:00:00Z'
+  static_scan_version: '1.0'
+  risk_level: low
+  findings_count: 0
+stale_trained_policy: fallback_generic

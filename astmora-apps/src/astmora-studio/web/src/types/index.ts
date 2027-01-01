@@ -186,6 +186,7 @@ export interface ScreenNodeData {
   id: string;
   projectId: string;
   epicId: string;
+  boardId?: string;
   title: string;
   route: string;
   viewport: "mobile" | "desktop";
@@ -211,10 +212,76 @@ export interface FlowEdgeData {
   id: string;
   projectId: string;
   epicId: string;
+  boardId?: string;
   source: string;
   target: string;
   label: string;
   condition?: string | null;
+}
+
+export type CanvasBoardNodeType = "board" | "folder";
+export type CanvasBoardIcon = "canvas" | "prd" | "ui" | "arch" | "meeting" | "folder" | string;
+
+export interface CanvasBoard {
+  id: string;
+  projectId: string;
+  epicId: string;
+  parentId?: string | null;
+  nodeType: CanvasBoardNodeType;
+  name: string;
+  icon: CanvasBoardIcon;
+  description: string;
+  sortOrder: number;
+  version: number;
+  deletedAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type CanvasBlockType =
+  | "doc"
+  | "table"
+  | "code"
+  | "image"
+  | "mermaid"
+  | "sticky"
+  | "frame";
+
+export interface CanvasBlockDataPayload {
+  language?: string;
+  columns?: string[];
+  rows?: string[][];
+  imageUrl?: string;
+  imageDataUrl?: string;
+  caption?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  [key: string]: unknown;
+}
+
+export interface CanvasBlock {
+  id: string;
+  projectId: string;
+  epicId: string;
+  boardId?: string;
+  blockType: CanvasBlockType;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zIndex: number;
+  color: string;
+  content: string;
+  data: CanvasBlockDataPayload;
+  blobSha256?: string | null;
+  imageUrl?: string | null;
+  linkedBlockId?: string | null;
+  sortOrder?: number;
+  version: number;
+  deletedAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface AnnotationPin {
@@ -593,6 +660,8 @@ export interface StudioEpic {
   stateMachineMermaid: string;
   prdBlocks: PrdBlock[];
   screens: ScreenNodeData[];
+  canvasBoards?: CanvasBoard[];
+  canvasBlocks?: CanvasBlock[];
   edges: FlowEdgeData[];
   pins: AnnotationPin[];
   stories: DevStory[];

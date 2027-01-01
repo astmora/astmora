@@ -214,6 +214,7 @@ export function createRequestHandler({ repo, staticDir, pluginDir }) {
       res.writeHead(200, {
         "Content-Type": guessMime(real),
         "Cache-Control": cache,
+        "X-Content-Type-Options": "nosniff",
       });
       res.end(bytes);
       return true;
@@ -239,7 +240,12 @@ export function createRequestHandler({ repo, staticDir, pluginDir }) {
       return;
     }
 
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    let url;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    } catch {
+      return sendJson(req, res, 400, { ok: false, error: "Invalid request URL" });
+    }
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
     const wsHeader = req.headers["x-studio-workspace"] || req.headers["x-astmora-workspace-id"];
@@ -716,6 +722,15 @@ export function createRequestHandler({ repo, staticDir, pluginDir }) {
           release: await repo.createRelease(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)),
         });
       }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/screens/positions", pathname))) {
+        const body = await readJsonBody(req);
+        return sendJson(
+          req,
+          res,
+          200,
+          repo.updateScreenPositions(actor, resolvePid(m.pid), m.eid, body.positions || [])
+        );
+      }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/screens", pathname))) {
         const body = await readJsonBody(req);
         return sendJson(req, res, 200, { screen: repo.upsertScreen(actor, resolvePid(m.pid), m.eid, body.screen || body, body.revisionNote) });
@@ -732,6 +747,44 @@ export function createRequestHandler({ repo, staticDir, pluginDir }) {
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/edges", pathname))) {
         return sendJson(req, res, 200, { edge: repo.upsertEdge(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
+      }
+      if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/edges/:edgeId", pathname))) {
+        return sendJson(req, res, 200, repo.deleteEdge(actor, resolvePid(m.pid), m.eid, m.edgeId));
+      }
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/boards", pathname))) {
+        return sendJson(req, res, 200, { canvasBoards: repo.listCanvasBoards(resolvePid(m.pid), m.eid) });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/boards", pathname))) {
+        const body = await readJsonBody(req);
+        return sendJson(req, res, 200, {
+          board: repo.upsertCanvasBoard(actor, resolvePid(m.pid), m.eid, body.board || body),
+        });
+      }
+      if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/boards/:boardId", pathname))) {
+        return sendJson(req, res, 200, repo.deleteCanvasBoard(actor, resolvePid(m.pid), m.eid, m.boardId));
+      }
+      if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/canvas-blocks", pathname))) {
+        return sendJson(req, res, 200, {
+          canvasBlocks: repo.listCanvasBlocks(resolvePid(m.pid), m.eid, url.searchParams.get("boardId")),
+        });
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/canvas-blocks/layout", pathname))) {
+        const body = await readJsonBody(req);
+        return sendJson(
+          req,
+          res,
+          200,
+          repo.updateCanvasBlockLayout(actor, resolvePid(m.pid), m.eid, body.items || body.positions || [])
+        );
+      }
+      if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/canvas-blocks", pathname))) {
+        const body = await readJsonBody(req);
+        return sendJson(req, res, 200, {
+          block: repo.upsertCanvasBlock(actor, resolvePid(m.pid), m.eid, body.block || body),
+        });
+      }
+      if (method === "DELETE" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/canvas-blocks/:bid", pathname))) {
+        return sendJson(req, res, 200, repo.deleteCanvasBlock(actor, resolvePid(m.pid), m.eid, m.bid));
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/epics/:eid/pins", pathname))) {
         return sendJson(req, res, 200, { pin: repo.upsertPin(actor, resolvePid(m.pid), m.eid, await readJsonBody(req)) });
@@ -884,7 +937,7 @@ export function createRequestHandler({ repo, staticDir, pluginDir }) {
         if (method === "POST") return sendJson(req, res, 200, repo.createTestRun(actor, pid, await readJsonBody(req)));
       }
       if (method === "GET" && (m = matchPath("/api/v2/projects/:pid/test-runs/:rid", pathname))) {
-        return sendJson(req, res, 200, { results: repo.getTestRunResults(m.rid) });
+        return sendJson(req, res, 200, { results: repo.getTestRunResults(resolvePid(m.pid), m.rid) });
       }
       if (method === "POST" && (m = matchPath("/api/v2/projects/:pid/test-runs/:rid/results", pathname))) {
         return sendJson(req, res, 200, { result: repo.recordTestRunResult(actor, resolvePid(m.pid), m.rid, await readJsonBody(req)) });
@@ -960,12 +1013,38 @@ export function createRequestHandler({ repo, staticDir, pluginDir }) {
         const blob = repo.blobs.get(m.sha);
         if (!blob) throw httpErr(404, "Blob not found");
         const dl = url.searchParams.get("download");
+        const baseMime = String(blob.mimeType || "application/octet-stream")
+          .split(";")[0]
+          .trim()
+          .toLowerCase();
+        const isScriptableBlob =
+          baseMime === "image/svg+xml" ||
+          baseMime === "text/html" ||
+          baseMime === "application/xhtml+xml" ||
+          baseMime === "text/javascript" ||
+          baseMime === "application/javascript" ||
+          baseMime === "application/xml" ||
+          baseMime === "text/xml";
+        const forceAttachment =
+          baseMime === "text/html" ||
+          baseMime === "application/xhtml+xml" ||
+          baseMime === "text/javascript" ||
+          baseMime === "application/javascript";
         const hdrs = {
           "Content-Type": blob.mimeType,
           "Cache-Control": "public, max-age=31536000, immutable",
+          "X-Content-Type-Options": "nosniff",
           ...corsHeadersFor(req),
         };
-        if (dl) hdrs["Content-Disposition"] = `attachment; filename="${encodeURIComponent(dl)}"`;
+        if (isScriptableBlob) {
+          hdrs["Content-Security-Policy"] =
+            "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'";
+        }
+        if (dl) {
+          hdrs["Content-Disposition"] = `attachment; filename="${encodeURIComponent(dl)}"`;
+        } else if (forceAttachment) {
+          hdrs["Content-Disposition"] = "attachment";
+        }
         res.writeHead(200, hdrs);
         res.end(blob.bytes);
         return;

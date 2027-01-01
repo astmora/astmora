@@ -30,18 +30,22 @@ export function compileVisualSectionsToHtml(
     if (sec.type === "hero") {
       return `<header class="vb-hero" data-inspect="hero-${key}">
         <div class="vb-row">
-          <div><h1 class="vb-h1">${secTitle}</h1>${sub ? `<div class="vb-hero-sub">${sub}</div>` : ""}</div>
+          <div class="vb-hero-left">
+            <span class="vb-brand-dot"></span>
+            <div><h1 class="vb-h1">${secTitle}</h1>${sub ? `<div class="vb-hero-sub">${sub}</div>` : ""}</div>
+          </div>
           ${badge ? `<span class="vb-hero-badge">${badge}</span>` : ""}
         </div>
       </header>`;
     }
     if (sec.type === "kpi") {
-      const kpiCards = (items.length ? items : ["活跃指标: 98.5%", "转化率: 42.1%", "耗时: 120ms"])
-        .map((it) => {
+      const kpiCards = (items.length ? items : ["活跃指标: 98.5%", "转化率: 42.1%", "P95 延迟: 118ms"])
+        .map((it, i) => {
           const [lbl, val] = it.includes(":") || it.includes("：")
             ? it.split(/[:：]/, 2)
             : [it, "—"];
-          return `<div class="vb-kpi"><div class="vb-muted">${esc(lbl.trim())}</div><div class="vb-kpi-val">${esc((val || "—").trim())}</div></div>`;
+          const delta = i === 0 ? "+12.4%" : i === 1 ? "+4.8%" : "-18ms";
+          return `<div class="vb-kpi"><div class="vb-kpi-top"><span class="vb-muted">${esc(lbl.trim())}</span><span class="vb-delta">${delta}</span></div><div class="vb-kpi-val">${esc((val || "—").trim())}</div></div>`;
         })
         .join("");
       return `<section class="vb-kpi-grid" data-inspect="kpi-${key}">${kpiCards}</section>`;
@@ -54,7 +58,10 @@ export function compileVisualSectionsToHtml(
         )
         .join("");
       return `<section class="vb-card vb-search-bar" data-inspect="search-${key}">
-        <input class="vb-input" placeholder="${sub || "输入关键词实时筛选..."}" oninput="vbFilterCards(this.value)" />
+        <div class="vb-search-wrap">
+          <svg class="vb-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input class="vb-search-input" placeholder="${sub || "输入关键词实时筛选..."}" oninput="vbFilterCards(this.value)" />
+        </div>
         <div class="vb-pills">${tags}</div>
       </section>`;
     }
@@ -67,7 +74,7 @@ export function compileVisualSectionsToHtml(
         .join("");
       return `<section class="vb-card" data-inspect="form-${key}">
         <div class="vb-card-head"><strong>${secTitle}</strong>${badge ? `<span class="vb-tag">${badge}</span>` : ""}</div>
-        ${sub ? `<p class="vb-muted" style="margin:0 0 10px">${sub}</p>` : ""}
+        ${sub ? `<p class="vb-muted" style="margin:0 0 12px">${sub}</p>` : ""}
         <div class="vb-form-grid">${fields}</div>
       </section>`;
     }
@@ -75,7 +82,7 @@ export function compileVisualSectionsToHtml(
       const rows = (items.length ? items : ["业务记录示例 #1", "业务记录示例 #2", "业务记录示例 #3"])
         .map(
           (it, i) =>
-            `<div class="vb-list-row" data-vb-row="1"><div><strong>${esc(it)}</strong><div class="vb-muted" style="font-size:11px">记录 #${i + 1} · 可点击体验交互</div></div><button type="button" class="vb-mini-btn" data-toast="已选中：${esc(it)}" onclick="vbToast(this.dataset.toast)">查看</button></div>`
+            `<div class="vb-list-row" data-vb-row="1"><div class="vb-list-main"><span class="vb-row-idx">${String(i + 1).padStart(2, "0")}</span><div><div class="vb-row-title">${esc(it)}</div><div class="vb-muted" style="font-size:11px">点击右侧按钮预览业务操作反馈</div></div></div><button type="button" class="vb-mini-btn" data-toast="已选中：${esc(it)}" onclick="vbToast(this.dataset.toast)">查看详情</button></div>`
         )
         .join("");
       return `<section class="vb-card" data-inspect="list-${key}">
@@ -118,43 +125,56 @@ export function compileVisualSectionsToHtml(
     ? ""
     : `<header class="vb-hero" data-inspect="page-header">
         <div class="vb-row">
-          <div><h1 class="vb-h1">${esc(title)}</h1><div class="vb-hero-sub">${esc(route)}</div></div>
+          <div class="vb-hero-left"><span class="vb-brand-dot"></span><div><h1 class="vb-h1">${esc(title)}</h1><div class="vb-hero-sub">${esc(route)}</div></div></div>
         </div>
       </header>`;
 
   return `<style>
-  .vb-app { min-height: 100vh; display: flex; flex-direction: column; background: var(--studio-surface); color: var(--studio-text); }
-  .vb-hero { background: linear-gradient(135deg, var(--studio-brand), var(--studio-brand-2)); color: #fff; padding: ${viewport === "desktop" ? "18px 22px" : "15px 14px"}; }
-  .vb-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .vb-h1 { margin: 0; font-size: ${viewport === "desktop" ? "18px" : "16px"}; font-weight: 800; }
-  .vb-hero-sub { font-size: 11.5px; opacity: 0.88; margin-top: 3px; font-family: ui-monospace, monospace; }
-  .vb-hero-badge { padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,0.2); font-size: 11px; font-weight: 600; white-space: nowrap; }
-  .vb-main { flex: 1; padding: ${pad}; display: flex; flex-direction: column; gap: 12px; }
-  .vb-card { background: var(--studio-card); border-radius: var(--studio-radius); border: 1px solid rgba(0,0,0,0.07); padding: 14px; }
-  .vb-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; margin-bottom: 8px; }
-  .vb-tag { padding: 2px 8px; border-radius: 999px; background: rgba(32,116,74,0.12); color: var(--studio-brand); font-size: 10.5px; font-weight: 600; }
-  .vb-muted { color: var(--studio-muted); font-size: 12px; line-height: 1.5; }
-  .vb-kpi-grid { display: grid; grid-template-columns: repeat(${viewport === "desktop" ? 3 : 2}, minmax(0,1fr)); gap: 10px; }
-  .vb-kpi { background: var(--studio-card); border-radius: var(--studio-radius); border: 1px solid rgba(0,0,0,0.07); padding: 12px; }
-  .vb-kpi-val { font-size: 19px; font-weight: 800; margin-top: 4px; color: var(--studio-brand); font-family: ui-monospace, monospace; }
-  .vb-search-bar { display: flex; flex-direction: column; gap: 8px; }
-  .vb-input { width: 100%; border: 1px solid rgba(0,0,0,0.14); border-radius: 8px; padding: 8px 10px; font-size: 12px; outline: none; background: transparent; color: var(--studio-text); }
+  .vb-app { min-height: 100vh; display: flex; flex-direction: column; background: var(--studio-surface); color: var(--studio-text); font-size: calc(13px * var(--studio-font-scale, 1)); }
+  .vb-hero { position: sticky; top: 0; z-index: 10; background: var(--studio-card); border-bottom: 1px solid rgba(148,163,184,0.22); padding: ${viewport === "desktop" ? "16px 24px" : "14px 16px"}; backdrop-filter: blur(10px); }
+  .vb-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 920px; margin: 0 auto; width: 100%; }
+  .vb-hero-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .vb-brand-dot { width: 10px; height: 28px; border-radius: 999px; background: linear-gradient(180deg, var(--studio-brand), var(--studio-brand-2)); flex-shrink: 0; }
+  .vb-h1 { margin: 0; font-size: ${viewport === "desktop" ? "17px" : "15.5px"}; font-weight: 700; letter-spacing: -0.015em; }
+  .vb-hero-sub { font-size: 11px; color: var(--studio-muted); margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .vb-hero-badge { padding: 3px 10px; border-radius: 999px; background: color-mix(in srgb, var(--studio-brand) 12%, transparent); color: var(--studio-brand); border: 1px solid color-mix(in srgb, var(--studio-brand) 22%, transparent); font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .vb-main { flex: 1; padding: ${pad}; display: flex; flex-direction: column; gap: 14px; max-width: 920px; width: 100%; margin: 0 auto; }
+  .vb-card { background: var(--studio-card); border-radius: var(--studio-radius); border: 1px solid rgba(148,163,184,0.2); box-shadow: 0 1px 2px rgba(15,23,42,0.04), 0 6px 20px -12px rgba(15,23,42,0.08); padding: 16px; }
+  .vb-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13.5px; font-weight: 650; letter-spacing: -0.01em; margin-bottom: 10px; }
+  .vb-tag { padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--studio-brand) 12%, transparent); color: var(--studio-brand); font-size: 10.5px; font-weight: 600; }
+  .vb-muted { color: var(--studio-muted); font-size: 12px; line-height: 1.55; }
+  .vb-kpi-grid { display: grid; grid-template-columns: repeat(${viewport === "desktop" ? 3 : 2}, minmax(0,1fr)); gap: 12px; }
+  .vb-kpi { background: var(--studio-card); border-radius: var(--studio-radius); border: 1px solid rgba(148,163,184,0.2); box-shadow: 0 1px 2px rgba(15,23,42,0.04); padding: 14px; }
+  .vb-kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .vb-delta { font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: rgba(16,185,129,0.12); color: #059669; font-family: ui-monospace, monospace; }
+  .vb-kpi-val { font-size: 22px; font-weight: 750; margin-top: 6px; letter-spacing: -0.02em; color: var(--studio-text); font-variant-numeric: tabular-nums; }
+  .vb-search-bar { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; }
+  .vb-search-wrap { display: flex; align-items: center; gap: 8px; border: 1px solid rgba(148,163,184,0.26); border-radius: 10px; padding: 0 10px; background: var(--studio-surface); }
+  .vb-ico { width: 14px; height: 14px; color: var(--studio-muted); flex-shrink: 0; }
+  .vb-search-input { width: 100%; border: 0; padding: 8px 0; font-size: 12.5px; outline: none; background: transparent; color: var(--studio-text); }
+  .vb-input { width: 100%; border: 1px solid rgba(148,163,184,0.28); border-radius: 9px; padding: 8px 11px; font-size: 12.5px; outline: none; background: var(--studio-surface); color: var(--studio-text); transition: border-color .15s, box-shadow .15s; }
+  .vb-input:focus { border-color: var(--studio-brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--studio-brand) 16%, transparent); }
   .vb-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-  .vb-pill { border: 1px solid rgba(0,0,0,0.1); background: transparent; padding: 4px 10px; border-radius: 999px; font-size: 11px; cursor: pointer; color: var(--studio-muted); }
+  .vb-pill { border: 1px solid rgba(148,163,184,0.24); background: transparent; padding: 4px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 500; cursor: pointer; color: var(--studio-muted); transition: all .15s; }
   .vb-pill.active { background: var(--studio-brand); color: #fff; border-color: var(--studio-brand); font-weight: 600; }
-  .vb-form-grid { display: grid; grid-template-columns: ${viewport === "desktop" ? "1fr 1fr" : "1fr"}; gap: 10px; }
-  .vb-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; font-weight: 600; }
+  .vb-form-grid { display: grid; grid-template-columns: ${viewport === "desktop" ? "1fr 1fr" : "1fr"}; gap: 12px; }
+  .vb-field { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; font-weight: 600; color: var(--studio-text); }
   .vb-list { display: flex; flex-direction: column; }
-  .vb-list-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 0; border-bottom: 1px solid rgba(0,0,0,0.06); font-size: 12.5px; }
-  .vb-list-row:last-child { border-bottom: 0; }
-  .vb-mini-btn { border: 1px solid rgba(0,0,0,0.12); background: transparent; color: var(--studio-brand); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; }
-  .vb-checks { display: flex; flex-direction: column; gap: 8px; }
-  .vb-check { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
-  .vb-ul { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.7; }
-  .vb-cta { position: sticky; bottom: 0; background: var(--studio-card); border-top: 1px solid rgba(0,0,0,0.08); padding: 10px ${pad} var(--studio-safe-bottom); display: flex; gap: 10px; }
-  .vb-btn-pri { flex: 1; border: 0; border-radius: var(--studio-radius); background: var(--studio-brand); color: #fff; padding: 10px 16px; font-size: 13px; font-weight: 700; cursor: pointer; }
-  .vb-btn-sec { border: 1px solid rgba(0,0,0,0.14); border-radius: var(--studio-radius); background: transparent; color: var(--studio-text); padding: 10px 14px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
-  #vb-toast { position: fixed; bottom: 68px; left: 50%; transform: translateX(-50%); background: #18181b; color: #fff; padding: 7px 14px; border-radius: 999px; font-size: 11.5px; display: none; z-index: 99; white-space: nowrap; }
+  .vb-list-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; border-bottom: 1px solid rgba(148,163,184,0.16); font-size: 12.5px; }
+  .vb-list-row:last-child { border-bottom: 0; padding-bottom: 2px; }
+  .vb-list-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .vb-row-idx { font-family: ui-monospace, monospace; font-size: 10.5px; font-weight: 700; width: 24px; height: 24px; border-radius: 7px; background: color-mix(in srgb, var(--studio-brand) 10%, transparent); color: var(--studio-brand); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .vb-row-title { font-weight: 600; color: var(--studio-text); }
+  .vb-mini-btn { border: 1px solid rgba(148,163,184,0.28); background: var(--studio-surface); color: var(--studio-text); padding: 5px 11px; border-radius: 8px; font-size: 11px; font-weight: 600; cursor: pointer; flex-shrink: 0; transition: border-color .15s; }
+  .vb-mini-btn:hover { border-color: var(--studio-brand); color: var(--studio-brand); }
+  .vb-checks { display: flex; flex-direction: column; gap: 9px; }
+  .vb-check { display: flex; align-items: center; gap: 9px; font-size: 12.5px; cursor: pointer; padding: 6px 8px; border-radius: 8px; background: var(--studio-surface); }
+  .vb-check input { accent-color: var(--studio-brand); width: 15px; height: 15px; }
+  .vb-ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.75; }
+  .vb-cta { position: sticky; bottom: 0; background: var(--studio-card); border-top: 1px solid rgba(148,163,184,0.22); padding: 12px ${pad} var(--studio-safe-bottom); display: flex; justify-content: flex-end; gap: 10px; }
+  .vb-btn-pri { ${viewport === "desktop" ? "min-width: 150px;" : "flex: 1;"} border: 0; border-radius: var(--studio-radius); background: var(--studio-brand); color: #fff; padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--studio-brand) 55%, transparent); }
+  .vb-btn-sec { border: 1px solid rgba(148,163,184,0.3); border-radius: var(--studio-radius); background: transparent; color: var(--studio-text); padding: 10px 15px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+  #vb-toast { position: fixed; bottom: 68px; left: 50%; transform: translateX(-50%); background: #0f172a; color: #f8fafc; padding: 8px 16px; border-radius: 999px; font-size: 12px; font-weight: 500; box-shadow: 0 10px 28px rgba(0,0,0,0.3); display: none; z-index: 99; white-space: nowrap; }
 </style>
 <div class="vb-app">
   ${defaultHeader}

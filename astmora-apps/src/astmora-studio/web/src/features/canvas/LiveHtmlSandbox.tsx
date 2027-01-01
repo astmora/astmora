@@ -20,6 +20,7 @@ export interface SandboxRedlineMeasure {
   padding: string;
   cssSnippet: string;
   tailwindHint: string;
+  outerHtmlSnippet?: string;
 }
 
 interface LiveHtmlSandboxProps {
@@ -33,15 +34,39 @@ interface LiveHtmlSandboxProps {
   onRedlineHover?: (measure: SandboxRedlineMeasure | null) => void;
   onRedlineLock?: (measure: SandboxRedlineMeasure) => void;
   onNavigate?: (targetScreenId: string) => void;
+  onResetState?: () => void;
+}
+
+function sanitizeCssToken(raw: unknown, fallback: string): string {
+  const s = String(raw ?? "").trim();
+  if (!s || /[;{}<>\\]|url\s*\(|expression\s*\(|@import/i.test(s) || /[\r\n\0]/.test(s)) {
+    return fallback;
+  }
+  return s.slice(0, 64);
+}
+
+function clampTokenNumber(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
 }
 
 function buildSandboxedDocument(
   screenId: string,
   htmlCode: string,
   tokens: DesignTokens,
-  interactive: boolean
+  interactive: boolean,
+  allowScroll: boolean
 ): string {
   const safeBottom = tokens.safeAreaBottom ? "18px" : "8px";
+  const brandColor = sanitizeCssToken(tokens.brandColor, "#20744a");
+  const brandSecondary = sanitizeCssToken(tokens.brandSecondary, "#239956");
+  const surfaceBg = sanitizeCssToken(tokens.surfaceBg, "#F4F4F4");
+  const cardBg = sanitizeCssToken(tokens.cardBg, "#FFFFFF");
+  const textPrimary = sanitizeCssToken(tokens.textPrimary, "#1A1A1E");
+  const textMuted = sanitizeCssToken(tokens.textMuted, "#6C6D76");
+  const radiusPx = clampTokenNumber(tokens.radiusPx, 0, 64, 12);
+  const fontScale = clampTokenNumber(tokens.fontScale, 0.7, 2.0, 1.0);
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -49,14 +74,14 @@ function buildSandboxedDocument(
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <style>
   :root {
-    --studio-brand: ${tokens.brandColor};
-    --studio-brand-2: ${tokens.brandSecondary};
-    --studio-surface: ${tokens.surfaceBg};
-    --studio-card: ${tokens.cardBg};
-    --studio-text: ${tokens.textPrimary};
-    --studio-muted: ${tokens.textMuted};
-    --studio-radius: ${tokens.radiusPx}px;
-    --studio-font-scale: ${tokens.fontScale};
+    --studio-brand: ${brandColor};
+    --studio-brand-2: ${brandSecondary};
+    --studio-surface: ${surfaceBg};
+    --studio-card: ${cardBg};
+    --studio-text: ${textPrimary};
+    --studio-muted: ${textMuted};
+    --studio-radius: ${radiusPx}px;
+    --studio-font-scale: ${fontScale};
     --studio-safe-bottom: ${safeBottom};
   }
   * { box-sizing: border-box; }
@@ -66,7 +91,7 @@ function buildSandboxedDocument(
     width: 100%;
     height: 100%;
     overflow-x: hidden;
-    ${interactive ? "" : "overflow: hidden;"}
+    ${interactive || allowScroll ? "overflow-y: auto;" : "overflow: hidden;"}
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
     background: var(--studio-surface);
     color: var(--studio-text);
@@ -195,11 +220,13 @@ ${htmlCode}
         'border-radius: ' + cs.borderRadius + ';',
         'padding: ' + cs.padding + ';'
       ].join('\\n'),
-      tailwindHint: 'w-[' + width + 'px] h-[' + height + 'px] text-[' + cs.fontSize + '] rounded-[' + cs.borderRadius + '] text-[' + color + ']'
+      tailwindHint: 'w-[' + width + 'px] h-[' + height + 'px] text-[' + cs.fontSize + '] rounded-[' + cs.borderRadius + '] text-[' + color + ']',
+      outerHtmlSnippet: String(node.outerHTML || '').replace(/\\s+/g, ' ').slice(0, 360)
     };
   }
 
   window.addEventListener('message', function(ev) {
+    if (ev.source !== window.parent) return;
     var d = ev.data || {};
     if (d.screenId !== SCREEN_ID) return;
     if (d.type === 'STUDIO_SET_REDLINE') {
@@ -267,13 +294,14 @@ export const LiveHtmlSandbox = React.memo(function LiveHtmlSandbox({
   onRedlineHover,
   onRedlineLock,
   onNavigate,
+  onResetState,
 }: LiveHtmlSandboxProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
   const initialTokensRef = useRef(tokens);
   const srcDoc = useMemo(
-    () => buildSandboxedDocument(screenId, htmlCode, initialTokensRef.current, interactive),
-    [screenId, htmlCode, interactive]
+    () => buildSandboxedDocument(screenId, htmlCode, initialTokensRef.current, interactive, redlineEnabled),
+    [screenId, htmlCode, interactive, redlineEnabled]
   );
 
   const stateDesc = stateDescriptions?.[previewState] || "";
@@ -298,6 +326,7 @@ export const LiveHtmlSandbox = React.memo(function LiveHtmlSandbox({
 
   useEffect(() => {
     const handler = (ev: MessageEvent) => {
+      if (ev.source !== iframeRef.current?.contentWindow) return;
       const data = ev.data as
         | {
             type?: string;
@@ -313,11 +342,13 @@ export const LiveHtmlSandbox = React.memo(function LiveHtmlSandbox({
         onRedlineLock?.(data.measure);
       } else if (data.type === "STUDIO_NAVIGATE" && data.targetScreenId) {
         onNavigate?.(data.targetScreenId);
+      } else if (data.type === "STUDIO_RESET_STATE") {
+        onResetState?.();
       }
     };
     window.addEventListener("message", handler);
     return () => window.removeEventListener("message", handler);
-  }, [screenId, redlineEnabled, onRedlineHover, onRedlineLock, onNavigate]);
+  }, [screenId, redlineEnabled, onRedlineHover, onRedlineLock, onNavigate, onResetState]);
 
   const handleLoad = () => {
     const win = iframeRef.current?.contentWindow;

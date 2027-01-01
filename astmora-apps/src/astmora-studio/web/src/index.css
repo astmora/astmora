@@ -3,26 +3,26 @@
 
 :root {
   color-scheme: light;
-  --sidebar-bg: #f8f9fa;
-  --canvas-bg: #ffffff;
-  --surface-subtle: #f4f5f7;
+  --sidebar-bg: #f6f7f9;
+  --canvas-bg: #fafbfc;
+  --surface-subtle: #f1f3f6;
   --panel: #ffffff;
   --card: #ffffff;
-  --line: #e5e7eb;
-  --border: #e5e7eb;
-  --line-strong: #d1d5db;
-  --border-accent: #d1d5db;
+  --line: #e6e8ee;
+  --border: #e6e8ee;
+  --line-strong: #d3d7e0;
+  --border-accent: #d3d7e0;
   --text: #111827;
   --foreground: #111827;
-  --muted: #6b7280;
-  --muted-foreground: #6b7280;
-  --subtle: #9ca3af;
-  --accent: #1f7a4c;
-  --accent-hover: #18633d;
-  --accent-soft: rgba(31, 122, 76, 0.10);
-  --brand: #1f7a4c;
-  --brand-bright: #259e63;
-  --brand-soft: #e7f4ed;
+  --muted: #647082;
+  --muted-foreground: #647082;
+  --subtle: #94a0b2;
+  --accent: #18794e;
+  --accent-hover: #146441;
+  --accent-soft: rgba(24, 121, 78, 0.10);
+  --brand: #18794e;
+  --brand-bright: #229a64;
+  --brand-soft: #e6f4ec;
   --danger: #dc2626;
   --warning: #b7791f;
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
@@ -30,20 +30,20 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --sidebar-bg: #111318;
-  --canvas-bg: #0c0e12;
-  --surface-subtle: #171a21;
-  --panel: #13161d;
-  --card: #161922;
-  --line: #232732;
-  --border: #232732;
-  --line-strong: #323846;
-  --border-accent: #323846;
-  --text: #f3f4f6;
-  --foreground: #f3f4f6;
-  --muted: #9ca3af;
-  --muted-foreground: #9ca3af;
-  --subtle: #6b7280;
+  --sidebar-bg: #101319;
+  --canvas-bg: #0b0d12;
+  --surface-subtle: #161a22;
+  --panel: #131720;
+  --card: #161b25;
+  --line: #222734;
+  --border: #222734;
+  --line-strong: #313849;
+  --border-accent: #313849;
+  --text: #f3f5f8;
+  --foreground: #f3f5f8;
+  --muted: #939eae;
+  --muted-foreground: #939eae;
+  --subtle: #667085;
   --accent: #2db473;
   --accent-hover: #259e63;
   --accent-soft: rgba(45, 180, 115, 0.15);
@@ -234,6 +234,16 @@ textarea:focus {
   color: var(--text);
 }
 
+.studio-prose p {
+  font-size: 13.5px;
+  line-height: 1.72;
+}
+
+.studio-prose h2,
+.studio-prose h3 {
+  margin-top: 0.9rem;
+}
+
 :root[data-theme="dark"] .bg-white,
 :root[data-theme="dark"] .bg-white\/95,
 :root[data-theme="dark"] .bg-white\/90 {
@@ -328,7 +338,21 @@ textarea:focus {
   border-radius: 16px;
 }
 
-.react-flow__node.dragging {
+/* Figma / BoardMix Frame semantics: Frames ALWAYS stay behind cards and never block clicks/marquee inside */
+.react-flow__node-block_frame {
+  z-index: -10 !important;
+  pointer-events: none !important;
+}
+
+.react-flow__node-block_frame .react-flow__resize-control {
+  pointer-events: auto !important;
+}
+
+.react-flow__node.selected:not(.react-flow__node-block_frame) {
+  z-index: 25 !important;
+}
+
+.react-flow__node.dragging:not(.react-flow__node-block_frame) {
   will-change: transform;
   z-index: 1000 !important;
 }

@@ -7,6 +7,124 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { normalizeTransparentPorts, validatePackageName } from './adb.mjs'
+
+const VALID_PROFILE_MODES = new Set(['logcat', 'transparent', 'proxy'])
+const DEFAULT_PROFILE_LOGCAT_TAGS = ['okhttp', 'OkHttp', 'okhttp.OkHttpClient']
+const MAX_CUSTOM_REGEX_LEN = 300
+
+function validateOptionalRegex(raw, fieldLabel) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  if (s.length > MAX_CUSTOM_REGEX_LEN) {
+    throw new Error(`${fieldLabel}长度不能超过 ${MAX_CUSTOM_REGEX_LEN} 字符`)
+  }
+  try {
+    // Compile once to verify syntax before saving
+    new RegExp(s, 'i')
+  } catch (err) {
+    throw new Error(`${fieldLabel}语法无效: ${err?.message || err}`)
+  }
+  return s
+}
+
+export function normalizeCustomPatterns(raw = {}) {
+  if (!raw || typeof raw !== 'object') {
+    return { reqRegex: '', resRegex: '', errRegex: '', resBodyPrefix: '' }
+  }
+  const resBodyPrefix = String(raw.resBodyPrefix || '')
+  if (resBodyPrefix.length > 120) {
+    throw new Error('响应体前缀长度不能超过 120 字符')
+  }
+  return {
+    reqRegex: validateOptionalRegex(raw.reqRegex, '请求行正则 (reqRegex)'),
+    resRegex: validateOptionalRegex(raw.resRegex, '响应行正则 (resRegex)'),
+    errRegex: validateOptionalRegex(raw.errRegex, '失败行正则 (errRegex)'),
+    resBodyPrefix,
+  }
+}
+
+export function normalizeLogcatTags(rawTags) {
+  const list = Array.isArray(rawTags)
+    ? rawTags
+    : typeof rawTags === 'string'
+      ? rawTags.split(/[\s,]+/)
+      : []
+  const out = []
+  for (const item of list) {
+    const t = String(item || '').trim()
+    if (!t) continue
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(t)) {
+      throw new Error(`Logcat 标签格式非法: ${t}`)
+    }
+    if (!out.includes(t)) out.push(t)
+  }
+  if (out.length > 24) {
+    throw new Error('Logcat 标签数量不能超过 24 个')
+  }
+  return out.length > 0 ? out : [...DEFAULT_PROFILE_LOGCAT_TAGS]
+}
+
+export function normalizeAppProfile(raw = {}, existing = null, { preserveUpdatedAt = false } = {}) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('无效的应用抓包配置档')
+  }
+  const now = Date.now()
+  const rawId = String(raw.id || existing?.id || '').trim()
+  const id = rawId && /^[A-Za-z0-9_-]{3,64}$/.test(rawId)
+    ? rawId
+    : `prof_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`
+
+  const rawPkg = String(raw.packageName ?? existing?.packageName ?? '').trim()
+  const packageName = rawPkg ? validatePackageName(rawPkg) : ''
+
+  const mode = String(raw.mode || existing?.mode || 'logcat').trim().toLowerCase()
+  if (!VALID_PROFILE_MODES.has(mode)) {
+    throw new Error(`不支持的抓包模式: ${mode}（仅支持 logcat / transparent / proxy）`)
+  }
+
+  const rawName = String(raw.name ?? existing?.name ?? '').trim()
+  const name = (rawName || packageName || '未命名配置档').slice(0, 80)
+
+  const logcatTags = raw.logcatTags !== undefined
+    ? normalizeLogcatTags(raw.logcatTags)
+    : existing?.logcatTags
+      ? normalizeLogcatTags(existing.logcatTags)
+      : [...DEFAULT_PROFILE_LOGCAT_TAGS]
+
+  const customPatterns = raw.customPatterns !== undefined
+    ? normalizeCustomPatterns(raw.customPatterns)
+    : existing?.customPatterns
+      ? normalizeCustomPatterns(existing.customPatterns)
+      : { reqRegex: '', resRegex: '', errRegex: '', resBodyPrefix: '' }
+
+  const ports = raw.ports !== undefined && raw.ports !== ''
+    ? normalizeTransparentPorts(raw.ports)
+    : existing?.ports
+      ? normalizeTransparentPorts(existing.ports)
+      : [80, 443, 8080]
+
+  const rawBackfill = raw.backfillLines !== undefined ? raw.backfillLines : (existing?.backfillLines ?? 200)
+  const backfillLines = rawBackfill === false ? 0 : Math.max(0, Math.min(2000, Number.parseInt(String(rawBackfill), 10) || 0))
+
+  return {
+    id,
+    name,
+    packageName,
+    mode,
+    logcatTags,
+    customPatterns,
+    ports,
+    autoUnpin: raw.autoUnpin !== undefined ? Boolean(raw.autoUnpin) : Boolean(existing?.autoUnpin),
+    backfillLines,
+    notes: String(raw.notes ?? existing?.notes ?? '').trim().slice(0, 400),
+    createdAt: Number(existing?.createdAt) || Number(raw.createdAt) || now,
+    updatedAt:
+      preserveUpdatedAt && (Number(existing?.updatedAt) || Number(raw.updatedAt))
+        ? Number(existing?.updatedAt) || Number(raw.updatedAt)
+        : now,
+  }
+}
 
 const DEFAULT_SETTINGS = {
   proxyPort: 18888,
@@ -23,6 +141,7 @@ const DEFAULT_SETTINGS = {
   maxStoredFlows: 15000,
   verifyUpstreamTls: false,
   allowMeshLocalDev: false,
+  appProfiles: [],
 }
 
 const DEFAULT_BYPASS_DOMAINS = [
@@ -211,9 +330,57 @@ export class NetStudioStore {
     `)
     for (const [k, v] of Object.entries(patch)) {
       if (!(k in DEFAULT_SETTINGS)) continue
-      stmt.run(k, JSON.stringify(v), now)
+      const val = k === 'appProfiles' && Array.isArray(v)
+        ? v.map((p) => normalizeAppProfile(p))
+        : v
+      stmt.run(k, JSON.stringify(val), now)
     }
     return this.getSettings()
+  }
+
+  // ---- Per-App Capture Profiles CRUD (persisted in settings JSON, zero schema migration) ----
+
+  listAppProfiles() {
+    const raw = this.getSettings().appProfiles
+    if (!Array.isArray(raw)) return []
+    const valid = []
+    for (const item of raw) {
+      try {
+        valid.push(normalizeAppProfile(item, item, { preserveUpdatedAt: true }))
+      } catch {
+        // skip corrupted entries gracefully
+      }
+    }
+    return valid.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  }
+
+  getAppProfile(id) {
+    const targetId = String(id || '').trim()
+    if (!targetId) return null
+    return this.listAppProfiles().find((p) => p.id === targetId) || null
+  }
+
+  upsertAppProfile(profile = {}) {
+    const list = this.listAppProfiles()
+    const rawId = String(profile.id || '').trim()
+    const existing = rawId ? list.find((p) => p.id === rawId) || null : null
+    const normalized = normalizeAppProfile(profile, existing)
+    const next = existing
+      ? list.map((p) => (p.id === normalized.id ? normalized : p))
+      : [normalized, ...list]
+    if (next.length > 100) {
+      throw new Error('应用抓包配置档最多保存 100 个')
+    }
+    this.updateSettings({ appProfiles: next })
+    return normalized
+  }
+
+  deleteAppProfile(id) {
+    const targetId = String(id || '').trim()
+    const list = this.listAppProfiles()
+    const next = list.filter((p) => p.id !== targetId)
+    this.updateSettings({ appProfiles: next })
+    return next
   }
 
   insertFlow(flow) {
@@ -460,16 +627,43 @@ export class NetStudioStore {
     }
 
     if (filter.sourceKind && filter.sourceKind !== 'all') {
-      where.push('flows.source_kind = ?')
-      params.push(filter.sourceKind)
+      if (filter.sourceKind === 'noroot') {
+        where.push("flows.source_kind IN ('adb_logcat', 'app_sdk')")
+      } else if (filter.sourceKind === 'mobile') {
+        where.push("flows.source_kind IN ('mesh_peer', 'adb_device', 'adb_logcat', 'app_sdk')")
+      } else {
+        where.push('flows.source_kind = ?')
+        params.push(filter.sourceKind)
+      }
     }
     if (filter.peerId) {
       where.push('flows.peer_id = ?')
       params.push(filter.peerId)
     }
-    if (filter.host) {
+    if (filter.exactHost) {
+      where.push('flows.host = ?')
+      params.push(String(filter.exactHost).trim())
+    } else if (filter.host) {
       where.push('flows.host LIKE ?')
       params.push(`%${filter.host}%`)
+    }
+    if (Array.isArray(filter.excludeHosts) && filter.excludeHosts.length > 0) {
+      const cleaned = filter.excludeHosts
+        .map((h) => String(h || '').trim())
+        .filter(Boolean)
+        .slice(0, 60)
+      if (cleaned.length > 0) {
+        where.push(`flows.host NOT IN (${cleaned.map(() => '?').join(', ')})`)
+        params.push(...cleaned)
+      }
+    }
+    if (filter.hideRawTcp) {
+      where.push("flows.protocol != 'tcp'")
+    }
+    if (filter.contentTypeKind === 'json') {
+      where.push("(LOWER(flows.content_type) LIKE '%json%' OR flows.res_body_text LIKE '{%' OR flows.res_body_text LIKE '[%')")
+    } else if (filter.contentTypeKind === 'image') {
+      where.push("LOWER(flows.content_type) LIKE 'image/%'")
     }
     if (filter.method && filter.method !== 'all') {
       where.push('flows.method = ?')
@@ -569,8 +763,11 @@ export class NetStudioStore {
       .prepare(`
         SELECT
           COUNT(*) AS total,
+          SUM(CASE WHEN protocol != 'tcp' THEN 1 ELSE 0 END) AS api_total,
+          SUM(CASE WHEN protocol = 'tcp' THEN 1 ELSE 0 END) AS tcp_total,
           SUM(CASE WHEN source_kind = 'mesh_peer' THEN 1 ELSE 0 END) AS mesh_total,
           SUM(CASE WHEN source_kind = 'adb_device' THEN 1 ELSE 0 END) AS adb_total,
+          SUM(CASE WHEN source_kind IN ('adb_logcat', 'app_sdk') THEN 1 ELSE 0 END) AS sdk_total,
           SUM(CASE WHEN source_kind = 'local_proxy' THEN 1 ELSE 0 END) AS local_total,
           SUM(CASE WHEN status_code >= 400 OR error_text != '' THEN 1 ELSE 0 END) AS error_total,
           SUM(CASE WHEN ai_meta_json IS NOT NULL AND ai_meta_json LIKE '%"isAi":true%' THEN 1 ELSE 0 END) AS ai_total,
@@ -590,18 +787,26 @@ export class NetStudioStore {
       .all()
     const topHosts = this.db
       .prepare(`
-        SELECT host, COUNT(*) AS count, AVG(duration_ms) AS avg_ms
+        SELECT
+          host,
+          COUNT(*) AS count,
+          SUM(CASE WHEN protocol != 'tcp' THEN 1 ELSE 0 END) AS http_count,
+          AVG(duration_ms) AS avg_ms,
+          MAX(started_at) AS last_seen
         FROM flows
         WHERE host != ''
         GROUP BY host
-        ORDER BY count DESC
-        LIMIT 15
+        ORDER BY http_count DESC, count DESC
+        LIMIT 40
       `)
       .all()
     return {
       total: Number(totals?.total) || 0,
+      apiTotal: Number(totals?.api_total) || 0,
+      tcpTotal: Number(totals?.tcp_total) || 0,
       meshTotal: Number(totals?.mesh_total) || 0,
       adbTotal: Number(totals?.adb_total) || 0,
+      sdkTotal: Number(totals?.sdk_total) || 0,
       localTotal: Number(totals?.local_total) || 0,
       errorTotal: Number(totals?.error_total) || 0,
       aiTotal: Number(totals?.ai_total) || 0,
@@ -616,7 +821,9 @@ export class NetStudioStore {
       topHosts: topHosts.map((h) => ({
         host: h.host,
         count: Number(h.count) || 0,
+        httpCount: Number(h.http_count) || 0,
         avgMs: Math.round(Number(h.avg_ms) || 0),
+        lastSeen: Number(h.last_seen) || 0,
       })),
     }
   }

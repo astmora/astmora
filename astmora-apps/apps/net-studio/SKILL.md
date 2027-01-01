@@ -30,12 +30,36 @@ astmora app call net-studio <method> --json '<params>'
 
 ### 3. 重放、构造与规则控制
 - `flows.replay`：`{"id": "fl_xxx"}` 原样重放或覆盖 method/url/headers/body 重发请求。
+- `flows.repeat`：`{"id": "fl_xxx", "count": 5, "intervalMs": 150, "concurrency": 1}` 批量/并发重放请求并返回成功数及最快/最慢/均值耗时统计（上限 30 次、5 并发）。
 - `composer.send`：`{"method": "POST", "url": "https://api.example.com/v1/test", "headers": {}, "body": "{}"}` 直接发起测试请求并落库。
 - `rules.list` / `rules.upsert` / `rules.delete`：管理 `mock`、`rewrite`、`map_remote`、`breakpoint`、`decrypt_allow`、`decrypt_bypass` 规则。
 - `scripts.list` / `scripts.upsert` / `scripts.delete`：管理 `onRequest(ctx)` / `onResponse(ctx)` JS 拦截脚本。
 - `breakpoints.list` / `breakpoints.resolve`：查看和放行/修改被断点暂停的实时请求。
-- `ca.info`：获取本机调试 CA 证书指纹与手机安装入口信息。
+- `ca.info`：获取本机调试 CA 证书指纹（含 Android 系统信任库 `subjectHashOld`）与手机安装入口信息。
 - `export.har`：`{"limit": 100}` 导出标准 HAR 1.2 数据。
+
+### 4. Android ADB 与 Root 抓包就绪联动
+- `adb.devices`：列出 USB/无线 ADB 设备，并自动探测 Root 状态、`astmora_ca_trust` 系统 CA 覆盖状态及 `astmora_unpin` 白名单。
+- `adb.start` / `adb.stop`：`{"serial": "...", "mode": "proxy|transparent", "packageName": "可选包名", "ports": [80, 443, 8080]}` 一键开启/停止抓包。`proxy` 模式配置 `adb reverse` + 全局代理；`transparent`（Root 透明模式）通过 `iptables REDIRECT` 转发流量，**不设 `http_proxy` 也不起 VPN**，支持按 `packageName` 精准限定只抓单个 App。
+- `adb.rescueNetwork`：`{"serial": "..."}` 手机网络一键急救还原（清空全局代理、移除失效 `adb reverse` 与清理残留 `ASTMORA_NS_CAP` 透明链，防止手机断网）。
+- `adb.meshStatus` / `adb.configureMeshCapture`：`{"serial": "...", "action": "enable|restore"}` 查看手机 Mesh 状态，或一键将手机 Mesh 出口切至本机开启 TUN 抓包（自动备份原配置并避让共存 VPN 如 `easytier` 防止 DNS 冲突），测完可一键 `restore` 还原原出口。
+- `adb.pushCa`：`{"serial": "..."}` 推送用户 CA 到 `/sdcard/Download/astmora-net-studio-ca.crt`（无 Root 流程）。
+- `adb.installSystemCa` / `adb.removeSystemCa`：`{"serial": "..."}` 通过 `astmora_capture` 合集模块或 `astmora_ca_trust` 独立模块将当前 `net-studio` CA 一键热注入/移出 Android 系统信任库（Root 流程；注入后自动清空会话透传缓存）。
+- `adb.unpin`：`{"serial": "...", "action": "status|add|remove|clear", "target": "com.example.app", "forceStop": true}` 管理 `astmora_capture` / `astmora_unpin` 平台层白名单（默认拒绝，仅对已授权目标使用）。
+- `modules.list` / `adb.pushModule` / `adb.installModule`：`{"serial": "...", "kind": "capture|ca-trust|unpin"}` 列出、推送至 `/sdcard/Download/` 或通过 Root 一键部署合集模块 `astmora-capture.zip`（系统 CA + 白名单 Unpin 二合一）及独立版模块，并支持通过 `GET /modules/astmora-capture.zip` 下载。
+- `adb.inspectApp`：`{"serial": "...", "packageName": "com.example.app"}` 检查目标 App 的 `targetSdk`、系统 CA 就绪度与 Unpin 状态并给出 HTTPS 排障归因。
+
+### 5. 无 Root 抓包（测试 APK 一键 CA 注入 · Logcat · SDK 直推）
+- `apk.status` / `apk.inspect` / `apk.patch`：`{"apkPath": "/path/to/app.apk"}` 或 `{"serial": "...", "packageName": "com.example.app", "embedCa": true, "allowCleartext": true, "makeDebuggable": false, "install": true, "reinstallClean": false}`。在宿主机直接对自有/已授权测试 APK（自动兼容 Split APK）注入信任 `system` + `user` + 当前 `net-studio` CA 的 `network_security_config`（同时清理原 `<pin-set>`），并完成 16KB 页对齐与持久化调试密钥重签名；安装到任意无 Root Android 7–17 手机即可原生解密 HTTPS，无需手动安装用户证书。
+- `adb.logcatStart` / `adb.logcatStop` / `adb.logcatStatus`：`{"serial": "...", "packageName": "可选包名", "tags": ["okhttp", "OkHttp", "okhttp.OkHttpClient"], "customPatterns": {"reqRegex": "", "resRegex": "", "errRegex": "", "resBodyPrefix": ""}, "backfillLines": 200}` 直接实时解析手机 `adb logcat` 中的 OkHttp 或自定义格式请求/响应明文入库（`sourceKind: "adb_logcat"`），**无需 Root、不设 `http_proxy`、不装 CA 证书、不触发防代理闪退**。
+- `flows.ingest` / `POST http://127.0.0.1:18888/_net_studio/ingest`：供任意端（Android/iOS/Web Debug SDK）直推明文流量入库（`sourceKind: "app_sdk"`），支持单条与批量 `{items: [...]}`。
+- `sdk.snippet`：获取即插即用的 Android Kotlin `NetStudioIngestInterceptor` 接入代码与上报地址。
+
+### 6. 应用抓包配置档（App Capture Profiles · 动态配置无需改代码）
+- `profiles.list`：列出已持久化的各应用抓包配置档（按 `updatedAt` 降序）。
+- `profiles.upsert`：`{"name": "密友测试包", "packageName": "com.datalink.miyi", "mode": "logcat|transparent|proxy", "logcatTags": ["okhttp"], "customPatterns": {"reqRegex": "", "resRegex": "", "errRegex": "", "resBodyPrefix": ""}, "ports": [80, 443, 8080], "autoUnpin": false}` 新增或更新某应用的抓包模式、Logcat 标签、非 OkHttp 自定义日志正则、透明拦截端口与 Unpin 选项。
+- `profiles.delete`：`{"id": "prof_xxx"}` 删除指定应用抓包配置档。
+- `adb.startProfile`：`{"serial": "...", "profileId": "prof_xxx"}` 按指定应用配置档一键启动对应模式的抓包（自动按配置档的 `mode`、`packageName`、`logcatTags` / `customPatterns` / `ports` / `autoUnpin` 下发，切换应用时无需重改代码）。
 
 ## 排查建议流程
 1. 先调用 `status` 确认抓包代理与 Mesh 手机引流是否就绪；

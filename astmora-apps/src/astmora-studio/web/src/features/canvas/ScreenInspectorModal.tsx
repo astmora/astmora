@@ -17,18 +17,21 @@ import {
   MapPin,
   Monitor,
   MousePointerClick,
+  Pencil,
   Play,
   Plug,
   RefreshCw,
   RotateCcw,
   Ruler,
   Save,
+  Send,
   Smartphone,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import { MarkdownView } from "@/components/MarkdownView";
+import { publishStudioContext } from "@/lib/astmoraHostBridge";
 import { confirmDialog, notifyToast, useFeedbackStore } from "@/stores/feedbackStore";
 import type {
   AnnotationPin,
@@ -47,49 +50,18 @@ import { LiveScreenRenderer } from "@/features/canvas/LiveScreenRenderer";
 import { compileVisualSectionsToHtml } from "@/features/canvas/prdToPrototype";
 import { getTemplatesForViewport } from "@/features/canvas/screenTemplates";
 import { VisualBlockBuilderPanel } from "@/features/canvas/VisualBlockBuilderPanel";
+import {
+  computeRelativeGuides,
+  generateReactCodeExport,
+  parseEdgeHotspot,
+  rgbToHex,
+  serializeEdgeHotspot,
+  type HotspotRect,
+} from "@/features/canvas/screenInspectorUtils";
 
 export type InspectorMode = "interact" | "pin" | "redline" | "hotspot";
 
-interface HotspotRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-function parseEdgeHotspot(condition?: string | null): HotspotRect | null {
-  if (!condition) return null;
-  try {
-    const parsed = JSON.parse(condition) as { hotspot?: HotspotRect };
-    const h = parsed?.hotspot;
-    if (
-      h &&
-      typeof h.x === "number" &&
-      typeof h.y === "number" &&
-      typeof h.w === "number" &&
-      typeof h.h === "number"
-    ) {
-      return h;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function serializeEdgeHotspot(rect: HotspotRect): string {
-  return JSON.stringify({ hotspot: rect });
-}
-
 type RedlineMeasurement = SandboxRedlineMeasure;
-
-interface RelativeGuideLine {
-  orientation: "h" | "v";
-  x: number;
-  y: number;
-  length: number;
-  label: string;
-}
 
 const PREVIEW_STATE_META: { id: PrototypePreviewState; label: string }[] = [
   { id: "normal", label: "正常态" },
@@ -97,133 +69,6 @@ const PREVIEW_STATE_META: { id: PrototypePreviewState; label: string }[] = [
   { id: "loading", label: "加载态" },
   { id: "error", label: "异常态" },
 ];
-
-function computeRelativeGuides(
-  a: RedlineMeasurement,
-  b: RedlineMeasurement
-): RelativeGuideLine[] {
-  const lines: RelativeGuideLine[] = [];
-  const aRight = a.left + a.width;
-  const aBottom = a.top + a.height;
-  const bRight = b.left + b.width;
-  const bBottom = b.top + b.height;
-
-  const aCenterX = Math.round(a.left + a.width / 2);
-  const aCenterY = Math.round(a.top + a.height / 2);
-  const bCenterX = Math.round(b.left + b.width / 2);
-  const bCenterY = Math.round(b.top + b.height / 2);
-
-  const bInsideA =
-    b.left >= a.left && bRight <= aRight && b.top >= a.top && bBottom <= aBottom;
-  const aInsideB =
-    a.left >= b.left && aRight <= bRight && a.top >= b.top && aBottom <= bBottom;
-
-  if (bInsideA || aInsideB) {
-    const outer = bInsideA ? a : b;
-    const inner = bInsideA ? b : a;
-    const outerRight = outer.left + outer.width;
-    const outerBottom = outer.top + outer.height;
-    const innerRight = inner.left + inner.width;
-    const innerBottom = inner.top + inner.height;
-    const midX = Math.round(inner.left + inner.width / 2);
-    const midY = Math.round(inner.top + inner.height / 2);
-
-    const topGap = inner.top - outer.top;
-    const bottomGap = outerBottom - innerBottom;
-    const leftGap = inner.left - outer.left;
-    const rightGap = outerRight - innerRight;
-
-    if (topGap > 0) lines.push({ orientation: "v", x: midX, y: outer.top, length: topGap, label: `${topGap}` });
-    if (bottomGap > 0) lines.push({ orientation: "v", x: midX, y: innerBottom, length: bottomGap, label: `${bottomGap}` });
-    if (leftGap > 0) lines.push({ orientation: "h", x: outer.left, y: midY, length: leftGap, label: `${leftGap}` });
-    if (rightGap > 0) lines.push({ orientation: "h", x: innerRight, y: midY, length: rightGap, label: `${rightGap}` });
-    return lines;
-  }
-
-  if (b.top >= aBottom) {
-    const gap = b.top - aBottom;
-    if (gap > 0) lines.push({ orientation: "v", x: bCenterX, y: aBottom, length: gap, label: `${gap}` });
-  } else if (a.top >= bBottom) {
-    const gap = a.top - bBottom;
-    if (gap > 0) lines.push({ orientation: "v", x: bCenterX, y: bBottom, length: gap, label: `${gap}` });
-  } else {
-    const diff = Math.abs(b.top - a.top);
-    if (diff > 0) {
-      lines.push({
-        orientation: "v",
-        x: Math.min(aCenterX, bCenterX),
-        y: Math.min(a.top, b.top),
-        length: diff,
-        label: `Δy ${diff}`,
-      });
-    }
-  }
-
-  if (b.left >= aRight) {
-    const gap = b.left - aRight;
-    if (gap > 0) lines.push({ orientation: "h", x: aRight, y: bCenterY, length: gap, label: `${gap}` });
-  } else if (a.left >= bRight) {
-    const gap = a.left - bRight;
-    if (gap > 0) lines.push({ orientation: "h", x: bRight, y: bCenterY, length: gap, label: `${gap}` });
-  } else {
-    const diff = Math.abs(b.left - a.left);
-    if (diff > 0) {
-      lines.push({
-        orientation: "h",
-        x: Math.min(a.left, b.left),
-        y: Math.min(aCenterY, bCenterY),
-        length: diff,
-        label: `Δx ${diff}`,
-      });
-    }
-  }
-
-  return lines;
-}
-
-function rgbToHex(rgb: string): string {
-  const m = rgb.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-  if (!m) return rgb;
-  const toHex = (v: string) => Number(v).toString(16).padStart(2, "0");
-  return `#${toHex(m[1])}${toHex(m[2])}${toHex(m[3])}`.toUpperCase();
-}
-
-function generateReactCodeExport(screen: ScreenNodeData, tokens: DesignTokens): string {
-  const compName = screen.id.replace(/[^a-zA-Z0-9]/g, "") || "Screen";
-  return `// Auto-exported from Astmora Studio (${screen.title} · ${screen.route})
-// Viewport: ${screen.viewport} | Brand: ${tokens.brandColor} | Radius: ${tokens.radiusPx}px
-
-export function ${compName}Page() {
-  return (
-    <main
-      className="min-h-screen flex flex-col"
-      style={{ backgroundColor: "${tokens.surfaceBg}", color: "${tokens.textPrimary}" }}
-    >
-      {/* Linked PRD Blocks: ${screen.linkedBlockIds.join(", ") || "None"} */}
-      <section className="flex-1 p-4 space-y-3">
-        <div
-          className="p-4 border"
-          style={{ backgroundColor: "${tokens.cardBg}", borderRadius: "${tokens.radiusPx}px" }}
-        >
-          <h1 className="font-bold text-base">${screen.title}</h1>
-          <p className="text-xs mt-1" style={{ color: "${tokens.textMuted}" }}>
-            ${screen.summary || "页面说明"}
-          </p>
-        </div>
-      </section>
-      <footer className="border-t px-4 pt-2 ${tokens.safeAreaBottom ? "pb-4" : "pb-2"}">
-        <button
-          className="w-full py-2.5 text-white font-semibold rounded-full"
-          style={{ backgroundColor: "${tokens.brandColor}" }}
-        >
-          主操作按钮
-        </button>
-      </footer>
-    </main>
-  );
-}
-`;
-}
 
 interface ScreenInspectorModalProps {
   projectId: string;
@@ -248,15 +93,17 @@ interface ScreenInspectorModalProps {
     sourceId: string,
     targetId: string,
     label: string,
-    condition: string
+    condition: string,
+    edgeId?: string
   ) => Promise<void>;
   onDeleteEdge?: (edgeId: string) => Promise<void>;
   onOpenPrdBlock: (blockId: string) => void;
+  onUpdatePrdBlock?: (block: PrdBlock) => Promise<void>;
   onAddPin: (pin: Omit<AnnotationPin, "id" | "projectId" | "epicId" | "createdAt">) => void;
   onResolvePin: (pinId: string) => void;
   onConvertPinToBug?: (pin: AnnotationPin) => void;
   onMarkScreenSynced: (screenId: string) => void;
-  onCopyAgentTask: (prompt: string) => void;
+  onCopyAgentTask: (prompt: string, label?: string) => void;
   onClose: () => void;
 }
 
@@ -278,6 +125,7 @@ export function ScreenInspectorModal({
   onSaveHotspotEdge,
   onDeleteEdge,
   onOpenPrdBlock,
+  onUpdatePrdBlock,
   onAddPin,
   onResolvePin,
   onConvertPinToBug,
@@ -301,6 +149,7 @@ export function ScreenInspectorModal({
   const [draftPinText, setDraftPinText] = useState("");
   const [draftAuthorRole, setDraftAuthorRole] = useState<"pm" | "ui" | "dev" | "qa">("pm");
   const [draftHotspot, setDraftHotspot] = useState<{
+    edgeId?: string;
     x: number;
     y: number;
     w: number;
@@ -308,6 +157,15 @@ export function ScreenInspectorModal({
     targetId: string;
     label: string;
   } | null>(null);
+  const [hotspotDrag, setHotspotDrag] = useState<{
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+  } | null>(null);
+  const [elementAiPrompt, setElementAiPrompt] = useState("");
+  const [editingPrdId, setEditingPrdId] = useState<string | null>(null);
+  const [editingPrdContent, setEditingPrdContent] = useState("");
   const [agentTaskNote, setAgentTaskNote] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -380,18 +238,6 @@ export function ScreenInspectorModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, presentMode, initialPresent, mode, allScreens, screen.id, onSelectScreen]);
 
-  // Listen for sandbox state reset button
-  useEffect(() => {
-    const handler = (ev: MessageEvent) => {
-      const data = ev.data as { type?: string; screenId?: string } | undefined;
-      if (data?.type === "STUDIO_RESET_STATE" && data.screenId === screen.id) {
-        setPreviewState("normal");
-      }
-    };
-    window.addEventListener("message", handler);
-    return () => window.removeEventListener("message", handler);
-  }, [screen.id]);
-
   const stageRef = useRef<HTMLDivElement>(null);
   const compiledBlocksHtml = useMemo(
     () =>
@@ -461,6 +307,23 @@ export function ScreenInspectorModal({
   const statesDirty = JSON.stringify(statesDraft) !== JSON.stringify(screen.states);
 
   const activeMeasure = hoveredMeasure ?? lockedMeasure;
+
+  // Publish live screen & selected UI element focus to Astmora host AI
+  useEffect(() => {
+    const details: Record<string, string> = {
+      项目ID: projectId,
+      迭代ID: epicId,
+      精审原型屏: `${screen.title} (${screen.id} · ${screen.route})`,
+      当前模式: mode,
+    };
+    if (lockedMeasure) {
+      details["已选中UI元素"] = `${lockedMeasure.inspectKey} <${lockedMeasure.tag}> (${lockedMeasure.width}×${lockedMeasure.height})`;
+    }
+    publishStudioContext({
+      subtitle: `交互精审 · ${screen.title}`,
+      details,
+    });
+  }, [projectId, epicId, screen.id, screen.title, screen.route, mode, lockedMeasure]);
   const showingRelative =
     mode === "redline" &&
     lockedMeasure !== null &&
@@ -549,6 +412,49 @@ export function ScreenInspectorModal({
     if (m) setHoveredMeasure(m);
   };
 
+  const handleHotspotPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (mode !== "hotspot" || !canWrite) return;
+    if ((e.target as HTMLElement)?.closest("[data-hotspot-ui='1']")) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const px = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+    const py = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+    setHotspotDrag({ startX: px, startY: py, curX: px, curY: py });
+  };
+
+  const handleHotspotPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!hotspotDrag) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const px = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+    const py = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+    setHotspotDrag((prev) => (prev ? { ...prev, curX: px, curY: py } : null));
+  };
+
+  const handleHotspotPointerUp = () => {
+    if (!hotspotDrag) return;
+    const { startX, startY, curX, curY } = hotspotDrag;
+    setHotspotDrag(null);
+    const dx = Math.abs(curX - startX);
+    const dy = Math.abs(curY - startY);
+    const defaultTarget = allScreens.find((s) => s.id !== screen.id)?.id ?? "";
+    if (dx >= 4 && dy >= 3) {
+      const x = Math.round(Math.min(startX, curX));
+      const y = Math.round(Math.min(startY, curY));
+      const w = Math.max(6, Math.min(100 - x, Math.round(dx)));
+      const h = Math.max(4, Math.min(100 - y, Math.round(dy)));
+      setDraftHotspot({ x, y, w, h, targetId: defaultTarget, label: "点击跳转" });
+    } else {
+      const w = 34;
+      const h = 9;
+      const x = Math.round(Math.max(2, Math.min(100 - w - 2, startX - w / 2)));
+      const y = Math.round(Math.max(2, Math.min(100 - h - 2, startY - h / 2)));
+      setDraftHotspot({ x, y, w, h, targetId: defaultTarget, label: "点击跳转" });
+    }
+  };
+
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -562,28 +468,6 @@ export function ScreenInspectorModal({
     }
 
     if (mode === "hotspot") {
-      if (!canWrite) {
-        notifyToast("当前账号为只读访客，无法创建交互热区", "warning");
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      const rect = stage.getBoundingClientRect();
-      const clickX = ((e.clientX - rect.left) / rect.width) * 100;
-      const clickY = ((e.clientY - rect.top) / rect.height) * 100;
-      const w = 36;
-      const h = 9;
-      const x = Math.round(Math.max(2, Math.min(100 - w - 2, clickX - w / 2)));
-      const y = Math.round(Math.max(2, Math.min(100 - h - 2, clickY - h / 2)));
-      const defaultTarget = allScreens.find((s) => s.id !== screen.id)?.id ?? "";
-      setDraftHotspot({
-        x,
-        y,
-        w,
-        h,
-        targetId: defaultTarget,
-        label: "点击跳转",
-      });
       return;
     }
 
@@ -661,6 +545,14 @@ export function ScreenInspectorModal({
 
   const saveVisualBlocks = async () => {
     if (!canWrite || savingDraft || sectionsDraft.length === 0) return;
+    if (htmlDraft.trim() && !sectionsLiveActive && (screen.customSections?.length ?? 0) === 0) {
+      const ok = await confirmDialog({
+        title: "使用积木覆盖当前自定义 HTML？",
+        description: "当前页面包含手写或 AI 生成的 HTML，保存积木编译结果将替换它（历史版本可随时回滚）。",
+        confirmLabel: "确认编译覆盖",
+      });
+      if (!ok) return;
+    }
     setSavingDraft(true);
     try {
       const compiled = compileVisualSectionsToHtml(
@@ -699,10 +591,14 @@ export function ScreenInspectorModal({
         y: draftHotspot.y,
         w: draftHotspot.w,
         h: draftHotspot.h,
-      })
+      }),
+      draftHotspot.edgeId
     );
     setDraftHotspot(null);
-    notifyToast("已绑定交互热点热区并同步画布连线", "success");
+    notifyToast(
+      draftHotspot.edgeId ? "已更新交互热点热区" : "已绑定交互热点热区并同步画布连线",
+      "success"
+    );
   };
 
   const saveStates = async () => {
@@ -725,11 +621,22 @@ export function ScreenInspectorModal({
     await onUpdateScreen(screen.id, { linkedBlockIds: nextIds });
   };
 
-  const dispatchToAstmora = (instruction: string) => {
+  const dispatchToAstmora = (instruction: string, label?: string) => {
     const linked = linkedPrdBlocks.map((b) => b.id).join(", ") || "无";
-    const fullPrompt = `请先阅读 astmora-studio 的 SKILL.md，通过 Skill + CLI（\`astmora app call astmora-studio <method>\` 或在线 \`/api/rpc\`）改造项目 ${projectId} 迭代 ${epicId} 的页面「${screen.title}」(screenId=${screen.id}, route=${screen.route}, viewport=${screen.viewport}, 关联 PRD=${linked})。\n修改要求：${instruction}\n完成后请调用 studio_upsert_screen 写回完整 htmlCode（使用 --studio-brand / --studio-radius CSS 变量并带 data-inspect 属性），画布会自动实时刷新。`;
-    onCopyAgentTask(fullPrompt);
+    const fullPrompt = `请先阅读 astmora-studio 的 SKILL.md，通过 Skill + CLI（\`astmora app call astmora-studio <method>\` 或在线 \`/api/rpc\`）改造项目 ${projectId} 迭代 ${epicId} 的页面「${screen.title}」(screenId=${screen.id}, route=${screen.route}, viewport=${screen.viewport}, 关联 PRD=${linked})。\n修改要求：${instruction}\n设计规范：请使用现代简洁的 Apple/Linear 风格布局，使用 --studio-brand / --studio-radius CSS 变量并保留 data-inspect 属性。完成后调用 studio_upsert_screen 写回完整 htmlCode，画布会自动实时刷新。`;
+    onCopyAgentTask(fullPrompt, label || `已派发「${screen.title}」AI 原型修改任务`);
     setAgentTaskNote("");
+  };
+
+  const dispatchElementPrompt = (measure: RedlineMeasurement, instruction: string) => {
+    const clean = instruction.trim();
+    if (!clean) return;
+    const snippet = measure.outerHtmlSnippet ? `\n选中元素 HTML 片段：${measure.outerHtmlSnippet}` : "";
+    dispatchToAstmora(
+      `请精准局部修改元素 \`data-inspect="${measure.inspectKey}"\`（<${measure.tag}>，当前尺寸 ${measure.width}×${measure.height}，色值 ${measure.color} / 背景 ${measure.backgroundColor}）：\n${clean}${snippet}\n请保持页面其余结构稳定，仅优化该目标区域。`,
+      `已派发元素「${measure.inspectKey}」AI 局部修改任务`
+    );
+    setElementAiPrompt("");
   };
 
   const latestVersion =
@@ -1160,7 +1067,7 @@ export function ScreenInspectorModal({
 
               <span className="text-[11.5px] text-[var(--muted)]">
                 {mode === "interact" && "可实时交互体验原型 · 点击蓝框热区可跳转下一页 (按 H 显隐热区)"}
-                {mode === "hotspot" && "点击画面任意按钮区域绘制可点击跳转热区，自动同步画布箭头连线"}
+                {mode === "hotspot" && "按住鼠标直接在画面上拖拉框选热区，或点击已有蓝框二次编辑"}
                 {mode === "pin" && "点击画面任意坐标扎编号图钉，支持一键转 Bug 单"}
                 {mode === "redline" &&
                   (lockedMeasure
@@ -1190,9 +1097,12 @@ export function ScreenInspectorModal({
                   ref={stageRef}
                   onMouseMove={handleStageMouseMove}
                   onMouseLeave={() => mode === "redline" && setHoveredMeasure(null)}
+                  onPointerDown={handleHotspotPointerDown}
+                  onPointerMove={handleHotspotPointerMove}
+                  onPointerUp={handleHotspotPointerUp}
                   onClickCapture={handleStageClick}
                   className={`relative overflow-hidden bg-white transition-all ${stageSizeClass} ${
-                    mode === "pin"
+                    mode === "pin" || mode === "hotspot"
                       ? "cursor-crosshair"
                       : mode === "redline"
                         ? "cursor-pointer"
@@ -1221,13 +1131,28 @@ export function ScreenInspectorModal({
                       hotspot && targetScreen ? (
                         <div
                           key={edge.id}
+                          data-hotspot-ui="1"
                           onClick={(e) => {
                             e.stopPropagation();
                             if (mode === "interact") {
                               navigateWithHistory(targetScreen.id);
+                            } else if (mode === "hotspot" && canWrite) {
+                              setDraftHotspot({
+                                edgeId: edge.id,
+                                x: hotspot.x,
+                                y: hotspot.y,
+                                w: hotspot.w,
+                                h: hotspot.h,
+                                targetId: targetScreen.id,
+                                label: edge.label,
+                              });
                             }
                           }}
-                          title={`${edge.label} → ${targetScreen.title}`}
+                          title={
+                            mode === "hotspot"
+                              ? `点击编辑热区：${edge.label} → ${targetScreen.title}`
+                              : `${edge.label} → ${targetScreen.title}`
+                          }
                           style={{
                             left: `${hotspot.x}%`,
                             top: `${hotspot.y}%`,
@@ -1262,6 +1187,19 @@ export function ScreenInspectorModal({
                       ) : null
                     )}
 
+                  {/* Live Drag-to-Draw Marquee Preview */}
+                  {hotspotDrag && mode === "hotspot" && (
+                    <div
+                      style={{
+                        left: `${Math.min(hotspotDrag.startX, hotspotDrag.curX)}%`,
+                        top: `${Math.min(hotspotDrag.startY, hotspotDrag.curY)}%`,
+                        width: `${Math.abs(hotspotDrag.curX - hotspotDrag.startX)}%`,
+                        height: `${Math.abs(hotspotDrag.curY - hotspotDrag.startY)}%`,
+                      }}
+                      className="absolute z-35 rounded-lg border-2 border-sky-500 bg-sky-500/20 pointer-events-none"
+                    />
+                  )}
+
                   {/* Draft Hotspot Box + Config Popover */}
                   {draftHotspot && mode === "hotspot" && (
                     <>
@@ -1275,11 +1213,14 @@ export function ScreenInspectorModal({
                         className="absolute z-30 rounded-lg border-2 border-dashed border-sky-500 bg-sky-500/25 pointer-events-none"
                       />
                       <div
+                        data-hotspot-ui="1"
                         onClick={(e) => e.stopPropagation()}
                         className="absolute z-40 left-3 right-3 bottom-3 bg-[var(--card)] text-[var(--text)] rounded-xl shadow-2xl border border-[var(--line-strong)] p-3 space-y-2 text-xs"
                       >
                         <div className="flex items-center justify-between font-semibold">
-                          <span>配置跳转热区 ({draftHotspot.x}%, {draftHotspot.y}%)</span>
+                          <span>
+                            {draftHotspot.edgeId ? "编辑跳转热区" : "配置跳转热区"} ({draftHotspot.x}%, {draftHotspot.y}%)
+                          </span>
                           <span className="font-mono text-[10.5px] text-[var(--muted)]">
                             {draftHotspot.w}% × {draftHotspot.h}%
                           </span>
@@ -1742,6 +1683,36 @@ export function ScreenInspectorModal({
                         </div>
                       </div>
 
+                      {/* Point-and-Prompt Human-AI Element Co-Creation */}
+                      <div className="p-3 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/45 space-y-2">
+                        <div className="text-[11.5px] font-semibold text-[var(--accent)] flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          点选元素 → 直连 Astmora AI 局部修改
+                        </div>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            dispatchElementPrompt(activeMeasure, elementAiPrompt);
+                          }}
+                          className="flex items-center gap-1.5"
+                        >
+                          <input
+                            value={elementAiPrompt}
+                            onChange={(e) => setElementAiPrompt(e.target.value)}
+                            placeholder={`怎么改「${activeMeasure.inspectKey}」？如：加个图标、换双列布局...`}
+                            className="studio-input flex-1 !h-7 !text-[11.5px]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!elementAiPrompt.trim()}
+                            className="studio-btn-primary !h-7 !px-2.5 disabled:opacity-40"
+                            title="直连 Astmora AI 局部改造该元素"
+                          >
+                            <Send className="w-3 h-3" />
+                          </button>
+                        </form>
+                      </div>
+
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-medium">CSS 标注代码</span>
@@ -1957,38 +1928,103 @@ export function ScreenInspectorModal({
                     )}
                   </div>
 
-                  {/* Side-by-side PRD content review */}
+                  {/* Side-by-side PRD content review & inline editing */}
                   {linkedPrdBlocks.length > 0 && (
                     <div className="space-y-2.5 pt-2 border-t border-[var(--line)]">
-                      <div className="text-xs font-semibold text-[var(--text)]">
-                        对照验收 PRD 正文（图稿联审）
-                      </div>
-                      {linkedPrdBlocks.map((b) => (
-                        <div
-                          key={b.id}
-                          className="p-3 rounded-xl bg-[var(--surface-subtle)] border border-[var(--line)] space-y-2"
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-[var(--text)]">
+                          对照验收 & 就地编辑 PRD
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCopyAgentTask(
+                              `请阅读 astmora-studio 的 SKILL.md，对照项目 ${projectId} 迭代 ${epicId} 的当前原型屏「${screen.title}」(screenId=${screen.id}, route=${screen.route})，反向检查并同步更新其关联的 PRD 规格块（${linkedPrdBlocks.map((x) => x.id).join(", ")}），确保文档规则与界面交互完全一致。`,
+                              `已派发「${screen.title}」反向同步 PRD 任务`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline font-medium"
                         >
-                          <div className="flex items-center justify-between gap-2 text-xs">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span className="font-mono font-semibold text-[var(--accent)] shrink-0">
-                                {b.id}
-                              </span>
-                              <span className="font-semibold truncate">{b.title}</span>
+                          <Sparkles className="w-3 h-3" />
+                          AI 按画面反向同步 PRD
+                        </button>
+                      </div>
+                      {linkedPrdBlocks.map((b) => {
+                        const isEditingThis = editingPrdId === b.id;
+                        return (
+                          <div
+                            key={b.id}
+                            className="p-3 rounded-xl bg-[var(--surface-subtle)] border border-[var(--line)] space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-mono font-semibold text-[var(--accent)] shrink-0">
+                                  {b.id}
+                                </span>
+                                <span className="font-semibold truncate">{b.title}</span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {canWrite && onUpdatePrdBlock && !isEditingThis && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingPrdId(b.id);
+                                      setEditingPrdContent(b.content);
+                                    }}
+                                    className="inline-flex items-center gap-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--accent)]"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    就地改
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onClose();
+                                    onOpenPrdBlock(b.id);
+                                  }}
+                                  className="text-[11px] text-[var(--accent)] hover:underline"
+                                >
+                                  详情
+                                </button>
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onClose();
-                                onOpenPrdBlock(b.id);
-                              }}
-                              className="text-[11px] text-[var(--accent)] hover:underline shrink-0"
-                            >
-                              打开详情
-                            </button>
+                            {isEditingThis ? (
+                              <div className="space-y-2">
+                                <textarea
+                                  rows={6}
+                                  value={editingPrdContent}
+                                  onChange={(e) => setEditingPrdContent(e.target.value)}
+                                  className="studio-textarea font-mono !text-[11.5px] bg-[var(--panel)]"
+                                />
+                                <div className="flex justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingPrdId(null)}
+                                    className="studio-btn-secondary !h-7 !text-[11px]"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (!onUpdatePrdBlock) return;
+                                      await onUpdatePrdBlock({ ...b, content: editingPrdContent });
+                                      setEditingPrdId(null);
+                                    }}
+                                    className="studio-btn-primary !h-7 !text-[11px]"
+                                  >
+                                    <Save className="w-3 h-3" />
+                                    保存 PRD
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <MarkdownView content={b.content} />
+                            )}
                           </div>
-                          <MarkdownView content={b.content} />
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

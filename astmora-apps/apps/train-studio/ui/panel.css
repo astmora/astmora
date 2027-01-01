@@ -1,0 +1,44 @@
+/* Astmora Train Studio — Right-Side Workbench Panel Styles (`ui/panel.css`) */
+.a-train-studio-panel {
+  --ts-bg: var(--astmora-bg, #ffffff);
+  --ts-fg: var(--astmora-fg, #1a1a1e);
+  --ts-panel: var(--astmora-panel, #f7f7f8);
+  --ts-card: var(--astmora-card, #fbfbfc);
+  --ts-muted-fg: var(--astmora-muted-fg, #6c6d76);
+  --ts-border: var(--astmora-border, #e5e7eb);
+  --ts-brand: var(--astmora-brand, #16774e);
+  --ts-ok: var(--astmora-status-online, #16a34a);
+  --ts-info: var(--astmora-status-running, #0284c7);
+  --ts-warn: var(--astmora-status-warning, #d97706);
+  --ts-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--ts-bg);
+  color: var(--ts-fg);
+  font-size: 12.5px;
+  padding: 12px;
+  gap: 10px;
+  overflow: auto;
+  box-sizing: border-box;
+}
+
+.a-train-studio-panel-card {
+  background: var(--ts-card);
+  border: 1px solid var(--ts-border);
+  border-radius: 9px;
+  padding: 10px 12px;
+}
+
+.a-train-studio-panel-btn {
+  appearance: none;
+  border: 1px solid var(--ts-brand);
+  background: var(--ts-brand);
+  color: #fff;
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}

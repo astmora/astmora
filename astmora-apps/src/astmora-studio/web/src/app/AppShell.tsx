@@ -11,7 +11,6 @@ import {
   Code2,
   Database,
   Download,
-  FileText,
   FolderKanban,
   Inbox,
   KanbanSquare,
@@ -30,7 +29,9 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { EngineeringStageBar } from "@/components/EngineeringStageBar";
 import { apiClient } from "@/lib/apiClient";
+import { publishStudioContext } from "@/lib/astmoraHostBridge";
 import { formatShortTime } from "@/lib/studioHelpers";
 import { notifyToast } from "@/stores/feedbackStore";
 import { useWorkbenchStore } from "@/stores/workbenchStore";
@@ -49,8 +50,8 @@ const SECTION_LABELS: Record<WorkbenchSection, string> = {
   cycles: "迭代周期",
   modules: "功能模块",
   intake: "需求收件箱",
-  prd: "文档与 PRD",
-  canvas: "交互画布",
+  prd: "文档阅读流",
+  canvas: "无限画布 · 文档",
   "api-specs": "接口管理与调试",
   qa: "测试与质量",
 };
@@ -84,6 +85,7 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
   const [newEpicName, setNewEpicName] = useState("");
   const [addingEpic, setAddingEpic] = useState(false);
   const [notifPopoverOpen, setNotifPopoverOpen] = useState(false);
+  const [forceFullSidebar, setForceFullSidebar] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
 
   const { data: authMeData } = useQuery({
@@ -130,6 +132,12 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
     enabled: Boolean(selectedProjectId),
   });
 
+  const { data: stageWorkItemsData } = useQuery({
+    queryKey: ["workItems", selectedProjectId],
+    queryFn: () => apiClient.listWorkItems(selectedProjectId),
+    enabled: Boolean(selectedProjectId),
+  });
+
   const projects = projectsData?.projects ?? [];
   const activeProject = projects.find((p) => p.id === selectedProjectId) ?? projects[0];
   const epics = workspace?.epics ?? [];
@@ -151,6 +159,24 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
       syncProjectFeatures(workspace.project.id, workspace.project.featureFlags);
     }
   }, [workspace?.project?.id, workspace?.project?.featureFlags, syncProjectFeatures]);
+
+  useEffect(() => {
+    const details: Record<string, string> = {
+      当前视图: SECTION_LABELS[activeSection],
+    };
+    if (activeProject) {
+      details["当前项目"] = `${activeProject.name} (${activeProject.id})`;
+    }
+    if (activeEpic) {
+      details["当前迭代"] = `${activeEpic.name} (${activeEpic.id})`;
+    }
+    publishStudioContext({
+      subtitle: activeProject
+        ? `${activeProject.name} · ${SECTION_LABELS[activeSection]}`
+        : `项目管理 Studio · ${SECTION_LABELS[activeSection]}`,
+      details,
+    });
+  }, [activeSection, activeProject, activeEpic]);
 
   useEffect(() => {
     if (!notifPopoverOpen) return;
@@ -211,13 +237,37 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
     }[];
   }[] = [
     {
-      title: "核心研发",
+      title: "产研主线",
       items: [
+        {
+          id: "canvas",
+          label: SECTION_LABELS.canvas,
+          icon: <Layers className="w-4 h-4" />,
+          badge: (activeProject?.screenCount ?? 0) + (activeProject?.prdCount ?? 0),
+          warn: (activeProject?.staleScreenCount ?? 0) > 0,
+        },
         {
           id: "work-items",
           label: SECTION_LABELS["work-items"],
           icon: <KanbanSquare className="w-4 h-4" />,
           badge: activeProject?.workItemCount,
+        },
+        {
+          id: "qa",
+          label: SECTION_LABELS.qa,
+          icon: <ShieldCheck className="w-4 h-4" />,
+          badge: activeProject?.openBugCount,
+          warn: (activeProject?.openBugCount ?? 0) > 0,
+        },
+      ],
+    },
+    {
+      title: "工程支撑",
+      items: [
+        {
+          id: "api-specs",
+          label: SECTION_LABELS["api-specs"],
+          icon: <Code2 className="w-4 h-4" />,
         },
         {
           id: "cycles",
@@ -232,36 +282,6 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
           badge: modulesNavData?.modules?.length,
         },
         { id: "intake", label: SECTION_LABELS.intake, icon: <Inbox className="w-4 h-4" /> },
-        {
-          id: "prd",
-          label: SECTION_LABELS.prd,
-          icon: <FileText className="w-4 h-4" />,
-          badge: activeProject?.prdCount,
-        },
-      ],
-    },
-    {
-      title: "设计与交付",
-      items: [
-        {
-          id: "canvas",
-          label: SECTION_LABELS.canvas,
-          icon: <Layers className="w-4 h-4" />,
-          badge: activeProject?.screenCount,
-          warn: (activeProject?.staleScreenCount ?? 0) > 0,
-        },
-        {
-          id: "api-specs",
-          label: SECTION_LABELS["api-specs"],
-          icon: <Code2 className="w-4 h-4" />,
-        },
-        {
-          id: "qa",
-          label: SECTION_LABELS.qa,
-          icon: <ShieldCheck className="w-4 h-4" />,
-          badge: activeProject?.openBugCount,
-          warn: (activeProject?.openBugCount ?? 0) > 0,
-        },
       ],
     },
   ];
@@ -281,7 +301,8 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
     warn?: boolean;
     pulse?: boolean;
   }) => {
-    const active = activeSection === item.id;
+    const active =
+      activeSection === item.id || (item.id === "canvas" && activeSection === "prd");
     return (
       <button
         key={item.id}
@@ -321,10 +342,99 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
     );
   };
 
+  const useSlimRail =
+    !embedMode && navigatorOpen && !forceFullSidebar && activeSection === "canvas";
+
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-[var(--canvas-bg)] text-[var(--text)]">
+      {/* Slim 52px BoardMix Icon Rail when in Infinite Canvas mode */}
+      {useSlimRail && (
+        <aside className="w-[52px] shrink-0 border-r border-[var(--line)] bg-[var(--sidebar-bg)] flex flex-col items-center justify-between py-2.5 select-none z-20">
+          <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
+            <button
+              type="button"
+              onClick={() => setForceFullSidebar(true)}
+              title="Astmora Studio（点击展开完整侧边栏）"
+              className="relative w-8 h-8 rounded-xl bg-[var(--accent)] text-white font-bold text-[11px] flex items-center justify-center mb-1.5 shadow-xs hover:opacity-90 transition"
+            >
+              AS
+              <span
+                className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--sidebar-bg)] ${
+                  sseConnected ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+            </button>
+
+            {[
+              { id: "hub" as WorkbenchSection, label: SECTION_LABELS.hub, icon: <FolderKanban className="w-4 h-4" /> },
+              { id: "my-work" as WorkbenchSection, label: SECTION_LABELS["my-work"], icon: <Bell className="w-4 h-4" /> },
+            ].map((it) => {
+              const active = activeSection === it.id;
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  title={it.label}
+                  onClick={() => setActiveSection(it.id)}
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center transition ${
+                    active
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "text-[var(--muted)] hover:bg-black/5 dark:hover:bg-white/5 hover:text-[var(--text)]"
+                  }`}
+                >
+                  {it.icon}
+                </button>
+              );
+            })}
+
+            <div className="w-6 h-px bg-[var(--line)] my-1" />
+
+            {navGroups.flatMap((g) => g.items).map((it) => {
+              const active = activeSection === it.id;
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  title={it.label}
+                  onClick={() => setActiveSection(it.id)}
+                  className={`relative w-9 h-9 rounded-xl flex items-center justify-center transition ${
+                    active
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "text-[var(--muted)] hover:bg-black/5 dark:hover:bg-white/5 hover:text-[var(--text)]"
+                  }`}
+                >
+                  {it.icon}
+                  {it.warn && (
+                    <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-col items-center gap-1 w-full px-1.5">
+            <button
+              type="button"
+              onClick={() => setMcpModalOpen(true)}
+              title="Skill · CLI (63 个智能体协同命令)"
+              className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--muted)] hover:bg-black/5 dark:hover:bg-white/5 hover:text-[var(--accent)] transition"
+            >
+              <Terminal className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setForceFullSidebar(true)}
+              title="展开完整侧边栏"
+              className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--muted)] hover:bg-black/5 dark:hover:bg-white/5 hover:text-[var(--text)] transition"
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+          </div>
+        </aside>
+      )}
+
       {/* Unified Left Sidebar (Plane + Linear Style, 244px) */}
-      {navigatorOpen && (
+      {navigatorOpen && !useSlimRail && (
         <aside className="w-[244px] shrink-0 border-r border-[var(--line)] bg-[var(--sidebar-bg)] flex flex-col justify-between select-none">
           <div className="flex-1 min-h-0 flex flex-col">
             {/* Workspace Brand & Collaboration Header Row */}
@@ -375,8 +485,14 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={toggleNavigator}
-                  title="收起侧边栏"
+                  onClick={() => {
+                    if (activeSection === "canvas" && forceFullSidebar) {
+                      setForceFullSidebar(false);
+                    } else {
+                      toggleNavigator();
+                    }
+                  }}
+                  title={activeSection === "canvas" ? "收起为极简图标栏" : "收起侧边栏"}
                   className="p-1.5 rounded-lg text-[var(--muted)] hover:bg-black/5 hover:text-[var(--text)]"
                 >
                   <PanelLeftClose className="w-3.5 h-3.5" />
@@ -580,7 +696,7 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
                 <PanelLeft className="w-3.5 h-3.5" />
               </button>
             )}
-            {embedMode ? (
+            {embedMode || useSlimRail ? (
               <div className="flex items-center gap-1.5 min-w-0">
                 <select
                   aria-label="切换项目"
@@ -588,7 +704,7 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
                   onChange={(e) => {
                     if (e.target.value) setSelectedProjectId(e.target.value);
                   }}
-                  className="h-7 max-w-[160px] rounded-md border border-[var(--line)] bg-[var(--panel)] px-2 text-[12px] font-medium text-[var(--text)] outline-none hover:border-[var(--line-strong)] truncate"
+                  className="h-7 max-w-[180px] rounded-md border border-[var(--line)] bg-[var(--panel)] px-2 text-[12px] font-semibold text-[var(--text)] outline-none hover:border-[var(--line-strong)] truncate"
                 >
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -596,19 +712,40 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
                     </option>
                   ))}
                 </select>
-                <span className="text-[var(--subtle)] text-xs">/</span>
-                <select
-                  aria-label="切换模块"
-                  value={activeSection}
-                  onChange={(e) => setActiveSection(e.target.value as WorkbenchSection)}
-                  className="h-7 max-w-[128px] rounded-md border border-[var(--line)] bg-[var(--panel)] px-2 text-[12px] font-medium text-[var(--accent)] outline-none hover:border-[var(--line-strong)] truncate"
-                >
-                  {(Object.keys(SECTION_LABELS) as WorkbenchSection[]).map((sec) => (
-                    <option key={sec} value={sec}>
-                      {SECTION_LABELS[sec]}
-                    </option>
-                  ))}
-                </select>
+                {activeEpic && !embedMode && (
+                  <>
+                    <span className="text-[var(--subtle)] text-xs">/</span>
+                    <select
+                      aria-label="切换迭代"
+                      value={activeEpic.id}
+                      onChange={(e) => setSelectedEpicId(e.target.value)}
+                      className="h-7 max-w-[170px] rounded-md border border-[var(--line)] bg-[var(--surface-subtle)] px-2 text-[12px] font-medium text-[var(--muted)] outline-none hover:border-[var(--line-strong)] truncate"
+                    >
+                      {epics.map((ep) => (
+                        <option key={ep.id} value={ep.id}>
+                          {ep.name}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
+                {embedMode && (
+                  <>
+                    <span className="text-[var(--subtle)] text-xs">/</span>
+                    <select
+                      aria-label="切换模块"
+                      value={activeSection}
+                      onChange={(e) => setActiveSection(e.target.value as WorkbenchSection)}
+                      className="h-7 max-w-[128px] rounded-md border border-[var(--line)] bg-[var(--panel)] px-2 text-[12px] font-medium text-[var(--accent)] outline-none hover:border-[var(--line-strong)] truncate"
+                    >
+                      {(Object.keys(SECTION_LABELS) as WorkbenchSection[]).map((sec) => (
+                        <option key={sec} value={sec}>
+                          {SECTION_LABELS[sec]}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
               </div>
             ) : (
               <div className="flex items-center gap-1.5 text-[13px] min-w-0 truncate">
@@ -770,7 +907,7 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
               {!embedMode && <span className="hidden lg:inline">活动/撤销</span>}
             </button>
 
-            {!embedMode && activeProject && (
+            {!embedMode && activeProject && activeSection !== "canvas" && (
               <a
                 href={apiClient.downloadBundleUrl(activeProject.id)}
                 title="导出本地归档包 (.gz)"
@@ -811,6 +948,22 @@ export function AppShell({ sseConnected, children }: AppShellProps) {
             </button>
           </div>
         </header>
+
+        {!embedMode &&
+          workspace?.project &&
+          activeEpic &&
+          activeSection !== "hub" &&
+          activeSection !== "my-work" &&
+          activeSection !== "canvas" &&
+          activeSection !== "prd" && (
+            <EngineeringStageBar
+              project={workspace.project}
+              epic={activeEpic}
+              workItems={stageWorkItemsData?.workItems ?? []}
+              activeSection={activeSection}
+              onSelectSection={setActiveSection}
+            />
+          )}
 
         <div className="flex-1 min-h-0 flex overflow-hidden">
           <main className="flex-1 min-w-0 min-h-0 overflow-auto bg-[var(--canvas-bg)]">

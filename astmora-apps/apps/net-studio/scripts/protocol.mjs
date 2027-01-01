@@ -527,6 +527,113 @@ export function buildCurlCommand(flow) {
   return parts.join(' \\\n  ')
 }
 
+function cleanSnippetHeaders(headers = {}) {
+  const skip = new Set(['content-length', 'host', 'connection', 'proxy-connection', 'accept-encoding'])
+  const out = []
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (skip.has(k.toLowerCase())) continue
+    if (Array.isArray(v)) {
+      out.push([k, v.join(', ')])
+    } else if (v !== undefined && v !== null) {
+      out.push([k, String(v)])
+    }
+  }
+  return out
+}
+
+function pyStr(s) {
+  return JSON.stringify(String(s ?? ''))
+}
+
+function ktStr(s) {
+  return JSON.stringify(String(s ?? '')).replace(/\$/g, '\\$')
+}
+
+export function buildCodeSnippets(flow) {
+  const curl = buildCurlCommand(flow)
+  const method = String(flow.method || 'GET').toUpperCase()
+  const url = String(flow.url || '')
+  const headers = cleanSnippetHeaders(flow.reqHeaders)
+  const body = String(flow.reqBodyText || '')
+  const parsedJson = safeJsonParse(body)
+  const hasBody = Boolean(body) && method !== 'GET' && method !== 'HEAD'
+
+  // 1. JavaScript fetch
+  const fetchOpts = [`  method: ${JSON.stringify(method)},`]
+  if (headers.length > 0) {
+    fetchOpts.push('  headers: {')
+    for (const [k, v] of headers) {
+      fetchOpts.push(`    ${JSON.stringify(k)}: ${JSON.stringify(v)},`)
+    }
+    fetchOpts.push('  },')
+  }
+  if (hasBody) {
+    fetchOpts.push(
+      parsedJson !== null
+        ? `  body: JSON.stringify(${JSON.stringify(parsedJson, null, 2).split('\n').join('\n  ')}),`
+        : `  body: ${JSON.stringify(body)},`,
+    )
+  }
+  const fetchCode = `const res = await fetch(${JSON.stringify(url)}, {\n${fetchOpts.join('\n')}\n});\nconst text = await res.text();\nconsole.log(res.status, text);`
+
+  // 2. Python requests
+  const pyLines = ['import requests', '']
+  pyLines.push(`url = ${pyStr(url)}`)
+  if (headers.length > 0) {
+    pyLines.push('headers = {')
+    for (const [k, v] of headers) {
+      pyLines.push(`    ${pyStr(k)}: ${pyStr(v)},`)
+    }
+    pyLines.push('}')
+  }
+  const pyArgs = [pyStr(method), 'url']
+  if (headers.length > 0) pyArgs.push('headers=headers')
+  if (hasBody) {
+    if (parsedJson !== null) {
+      pyLines.push(`payload = ${JSON.stringify(parsedJson, null, 4).replace(/\btrue\b/g, 'True').replace(/\bfalse\b/g, 'False').replace(/\bnull\b/g, 'None')}`)
+      pyArgs.push('json=payload')
+    } else {
+      pyLines.push(`payload = ${pyStr(body)}`)
+      pyArgs.push('data=payload')
+    }
+  }
+  pyLines.push(`resp = requests.request(${pyArgs.join(', ')}, timeout=15)`)
+  pyLines.push('print(resp.status_code, resp.text)')
+  const pythonCode = pyLines.join('\n')
+
+  // 3. Kotlin OkHttp
+  const ct = String(flow.reqHeaders?.['content-type'] || (parsedJson !== null ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8'))
+  const ktLines = [
+    'import okhttp3.MediaType.Companion.toMediaType',
+    'import okhttp3.OkHttpClient',
+    'import okhttp3.Request',
+    ...(hasBody ? ['import okhttp3.RequestBody.Companion.toRequestBody'] : []),
+    '',
+    'val client = OkHttpClient()',
+  ]
+  if (hasBody) {
+    ktLines.push(`val body = ${ktStr(body)}.toRequestBody(${ktStr(ct)}.toMediaType())`)
+  }
+  ktLines.push('val request = Request.Builder()')
+  ktLines.push(`    .url(${ktStr(url)})`)
+  for (const [k, v] of headers) {
+    ktLines.push(`    .addHeader(${ktStr(k)}, ${ktStr(v)})`)
+  }
+  ktLines.push(`    .method(${ktStr(method)}, ${hasBody ? 'body' : 'null'})`)
+  ktLines.push('    .build()')
+  ktLines.push('client.newCall(request).execute().use { resp ->')
+  ktLines.push('    println("${resp.code} ${resp.body?.string()}")')
+  ktLines.push('}')
+  const kotlinCode = ktLines.join('\n')
+
+  return {
+    curl,
+    fetch: fetchCode,
+    python: pythonCode,
+    kotlin: kotlinCode,
+  }
+}
+
 export function buildHarExport(flows) {
   return {
     log: {

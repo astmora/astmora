@@ -3,7 +3,7 @@
   "app_id": "astmora-studio",
   "version": "5.0.1",
   "source_dir": "src/astmora-studio",
-  "source_tree_sha256": "sha256:7cb5c4c070a76d6ea50ea45508212757aaaa5ccc89a382d16d32fab9ffc1358d",
-  "server_mjs_sha256": "sha256:7c9cd6e245a90e9df305c4e463aef04cc723e590eda18ca7c618423382adedbf",
-  "ui_tree_sha256": "sha256:67d6a8d8aea444fce87ad4e49b62cc8b5d100a0a3b9312cb17240f56d1304f2e"
+  "source_tree_sha256": "sha256:eaf23ab8ff4ced06d983913f1aefc9bee942d5aa7156a96b8b39a6feae897f35",
+  "server_mjs_sha256": "sha256:3b2d3916adb54c7243410ece6b2b9749880000cc491b78d74cb80080ea707305",
+  "ui_tree_sha256": "sha256:b6435d35d96c7adc8b332aa6c6f2e9e05e93ab04e726b1858e3fcafbd2865282"
 }

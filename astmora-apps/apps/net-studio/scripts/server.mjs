@@ -16,9 +16,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { AdbCaptureBridge } from './adb.mjs'
+import { AdbCaptureBridge, resolveModuleArtifact } from './adb.mjs'
+import { ApkDebugPatcher } from './apk_patch.mjs'
 import { generateQrSvg, LocalCertificateAuthority } from './ca.mjs'
+import { AdbLogcatCaptureManager, buildAndroidOkHttpSdkSnippet } from './logcat.mjs'
 import {
+  buildCodeSnippets,
   buildCurlCommand,
   buildHarExport,
   decodeProtobufSchemaless,
@@ -113,6 +116,7 @@ export async function createNetStudioRuntime(overrides = {}) {
   const store = new NetStudioStore(env.dataDir)
   const ca = new LocalCertificateAuthority(env.dataDir)
   const adb = new AdbCaptureBridge({ dataDir: env.dataDir, ca })
+  const apkPatcher = new ApkDebugPatcher({ dataDir: env.dataDir, ca })
 
   // Live Mesh snapshot synced from Astmora Host server
   const meshState = {
@@ -154,44 +158,168 @@ export async function createNetStudioRuntime(overrides = {}) {
     return peerId.slice(0, 12)
   }
 
+  function buildFlowSummary(payload) {
+    return {
+      seq: payload.seq,
+      id: payload.id,
+      startedAt: payload.startedAt,
+      durationMs: payload.durationMs,
+      sourceKind: payload.sourceKind,
+      peerId: payload.peerId,
+      peerName: payload.peerName,
+      protocol: payload.protocol,
+      method: payload.method,
+      scheme: payload.scheme,
+      host: payload.host,
+      port: payload.port,
+      path: payload.path,
+      url: payload.url,
+      statusCode: payload.statusCode,
+      statusText: payload.statusText,
+      contentType: payload.contentType,
+      reqSize: payload.reqSize,
+      resSize: payload.resSize,
+      mitmMode: payload.mitmMode,
+      upstreamMode: payload.upstreamMode,
+      matchedRules: payload.matchedRules,
+      errorText: payload.errorText,
+      starred: payload.starred,
+      isAi: Boolean(payload.aiMeta?.isAi),
+      aiModel: payload.aiMeta?.model || null,
+      aiTokens: payload.aiMeta?.usage?.totalTokens || null,
+      ttftMs: payload.aiMeta?.ttftMs ?? null,
+    }
+  }
+
+  function normalizeHeadersObj(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out = {}
+    for (const [k, v] of Object.entries(raw)) {
+      if (!k) continue
+      out[String(k).toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v ?? '')
+    }
+    return out
+  }
+
+  function ingestSingleFlow(item = {}) {
+    const rawUrl = String(item.url || '').trim()
+    if (!rawUrl) throw new Error('缺少 url 字段')
+    let scheme = String(item.scheme || '').toLowerCase()
+    let host = String(item.host || '')
+    let port = Number(item.port) || 0
+    let reqPath = String(item.path || '/')
+    try {
+      const parsed = new URL(rawUrl)
+      scheme = scheme || parsed.protocol.replace(':', '').toLowerCase()
+      host = host || parsed.hostname
+      port = port || Number(parsed.port) || (scheme === 'https' ? 443 : 80)
+      reqPath = `${parsed.pathname}${parsed.search}`
+    } catch {
+      scheme = scheme || 'http'
+      port = port || (scheme === 'https' ? 443 : 80)
+    }
+
+    const reqHeaders = normalizeHeadersObj(item.reqHeaders)
+    const resHeaders = normalizeHeadersObj(item.resHeaders)
+    const reqBodyText = typeof item.reqBodyText === 'string' ? item.reqBodyText : String(item.reqBody ?? '')
+    const resBodyText = typeof item.resBodyText === 'string' ? item.resBodyText : String(item.resBody ?? '')
+    const resTrim = resBodyText.trim()
+    const contentType =
+      String(item.contentType || resHeaders['content-type'] || '') ||
+      (resTrim.startsWith('{') || resTrim.startsWith('[') ? 'application/json; charset=utf-8' : '')
+
+    const startedAt = Number(item.startedAt) || Date.now()
+    const durationMs = Math.max(0, Number(item.durationMs) || 0)
+    const endedAt = Number(item.endedAt) || startedAt + durationMs
+    const sourceKind = ['adb_logcat', 'app_sdk', 'adb_device', 'mesh_peer', 'local_proxy'].includes(item.sourceKind)
+      ? item.sourceKind
+      : 'app_sdk'
+
+    const { id, seq } = store.insertFlow({
+      startedAt,
+      endedAt,
+      durationMs,
+      sourceKind,
+      peerId: String(item.peerId || (sourceKind === 'app_sdk' ? 'app-sdk' : '')),
+      peerName: String(item.peerName || (sourceKind === 'app_sdk' ? 'App SDK' : '')),
+      clientAddr: String(item.clientAddr || ''),
+      protocol: String(item.protocol || (scheme === 'https' ? 'https' : 'http')),
+      method: String(item.method || 'GET').toUpperCase(),
+      scheme,
+      host,
+      port,
+      path: reqPath,
+      url: rawUrl,
+      statusCode: Number(item.statusCode) || 0,
+      statusText: String(item.statusText || (Number(item.statusCode) === 200 ? 'OK' : '')),
+      contentType,
+      reqSize: Number(item.reqSize) || Buffer.byteLength(reqBodyText, 'utf8'),
+      resSize: Number(item.resSize) || Buffer.byteLength(resBodyText, 'utf8'),
+      reqHeaders,
+      resHeaders,
+      reqBodyText,
+      resBodyText,
+      mitmMode: String(item.mitmMode || (sourceKind === 'adb_logcat' ? 'logcat' : 'sdk')),
+      upstreamMode: String(item.upstreamMode || 'app_direct'),
+      errorText: String(item.errorText || ''),
+      notes: String(item.notes || ''),
+    })
+    const full = store.getFlow(id)
+    if (full) broadcast('flow_updated', buildFlowSummary(full))
+    return { id, seq }
+  }
+
+  function ingestFlows(payload = {}) {
+    if (Array.isArray(payload.items)) {
+      const inserted = payload.items.slice(0, 200).map((it) => ingestSingleFlow(it))
+      return { ok: true, count: inserted.length, items: inserted }
+    }
+    const one = ingestSingleFlow(payload)
+    return { ok: true, count: 1, ...one }
+  }
+
+  const logcat = new AdbLogcatCaptureManager({
+    onFlow: (flow) => {
+      try {
+        ingestSingleFlow(flow)
+      } catch {
+        // ignore malformed logcat line
+      }
+    },
+  })
+
+  async function listAdbWithLogcat() {
+    const info = await adb.listDevices()
+    const logcatSessions = logcat.listSessions()
+    const logcatBySerial = new Map(logcatSessions.map((s) => [s.serial, s]))
+    return {
+      ...info,
+      logcatActive: logcatSessions,
+      devices: (info.devices || []).map((d) => {
+        const lc =
+          logcatBySerial.get(d.serial) ||
+          (d.aliasSerials || []).map((s) => logcatBySerial.get(s)).find(Boolean) ||
+          null
+        return {
+          ...d,
+          logcatCapturing: Boolean(lc),
+          logcatPackage: lc?.packageName || '',
+          logcatProfileId: lc?.profileId || '',
+          logcatProfileName: lc?.profileName || '',
+          logcatCapturedCount: lc?.capturedCount || 0,
+        }
+      }),
+    }
+  }
+
   const proxy = new CaptureProxyEngine({
     store,
     ca,
+    onIngest: (payload) => ingestFlows(payload),
     onEvent: (eventType, payload) => {
       if (eventType === 'flow_started' || eventType === 'flow_updated') {
         if (!payload) return
-        // Send compact summary over SSE to keep UI snappy
-        const summary = {
-          seq: payload.seq,
-          id: payload.id,
-          startedAt: payload.startedAt,
-          durationMs: payload.durationMs,
-          sourceKind: payload.sourceKind,
-          peerId: payload.peerId,
-          peerName: payload.peerName,
-          protocol: payload.protocol,
-          method: payload.method,
-          scheme: payload.scheme,
-          host: payload.host,
-          port: payload.port,
-          path: payload.path,
-          url: payload.url,
-          statusCode: payload.statusCode,
-          statusText: payload.statusText,
-          contentType: payload.contentType,
-          reqSize: payload.reqSize,
-          resSize: payload.resSize,
-          mitmMode: payload.mitmMode,
-          upstreamMode: payload.upstreamMode,
-          matchedRules: payload.matchedRules,
-          errorText: payload.errorText,
-          starred: payload.starred,
-          isAi: Boolean(payload.aiMeta?.isAi),
-          aiModel: payload.aiMeta?.model || null,
-          aiTokens: payload.aiMeta?.usage?.totalTokens || null,
-          ttftMs: payload.aiMeta?.ttftMs ?? null,
-        }
-        broadcast(eventType, summary)
+        broadcast(eventType, buildFlowSummary(payload))
       } else {
         broadcast(eventType, payload)
       }
@@ -331,30 +459,33 @@ export async function createNetStudioRuntime(overrides = {}) {
         ? decodeProtobufSchemaless(resBuf, flow.contentType)
         : null,
       curl: buildCurlCommand(flow),
+      codeSnippets: buildCodeSnippets(flow),
     }
   }
 
   const rpcHandlers = {
     async status() {
       if (env.hostToken) await callHostCaptureSink('GET')
-      const adbInfo = await adb.listDevices().catch(() => ({ available: false, devices: [], mdns: [], active: [] }))
+      const adbInfo = await listAdbWithLogcat().catch(() => ({ available: false, devices: [], mdns: [], active: [], logcatActive: [] }))
       return {
         ok: true,
         proxy: proxy.status(),
         mesh: meshState,
         adb: adbInfo,
         settings: store.getSettings(),
+        appProfiles: store.listAppProfiles(),
         stats: store.getStats(),
         ca: {
           commonName: 'Astmora Net Studio Local Debug CA',
           sha256Fingerprint: ca.getInfo().sha256Fingerprint,
+          subjectHashOld: ca.getSubjectHashOld(),
           virtualCaUrl: 'http://net-studio.ca/',
         },
       }
     },
 
     async 'adb.devices'() {
-      const info = await adb.listDevices()
+      const info = await listAdbWithLogcat()
       return { ok: true, adb: info }
     },
 
@@ -377,17 +508,145 @@ export async function createNetStudioRuntime(overrides = {}) {
         peerId: serial,
         peerName: label,
       })
-      const res = await adb.startCapture(serial, proxy.boundPort, taggedPort)
-      broadcast('adb_status', res.state)
-      return { ok: true, session: res.session, adb: res.state, proxy: proxy.status() }
+      const res = await adb.startCapture(serial, proxy.boundPort, taggedPort, {
+        mode: params.mode === 'transparent' ? 'transparent' : 'proxy',
+        ports: params.ports,
+        packageName: params.packageName || params.pkg || '',
+      })
+      const adbState = await listAdbWithLogcat().catch(() => res.state)
+      broadcast('adb_status', adbState)
+      return { ok: true, session: res.session, warning: res.warning || '', adb: adbState, proxy: proxy.status() }
     },
 
     async 'adb.stop'(params = {}) {
       const serial = String(params.serial || '').trim()
       const res = await adb.stopCapture(serial)
       await proxy.stopTaggedListener(serial)
-      broadcast('adb_status', res.state)
-      return { ok: true, serial: res.serial, adb: res.state }
+      const adbState = await listAdbWithLogcat().catch(() => res.state)
+      broadcast('adb_status', adbState)
+      return { ok: true, serial: res.serial, adb: adbState }
+    },
+
+    async 'adb.rescueNetwork'(params = {}) {
+      const serial = String(params.serial || '').trim()
+      await proxy.stopTaggedListener(serial).catch(() => {})
+      const res = await adb.rescueNetwork(serial, {
+        proxyPort: proxy.boundPort || store.getSettings().proxyPort || 18888,
+      })
+      const adbState = await listAdbWithLogcat().catch(() => res.state)
+      broadcast('adb_status', adbState)
+      return { ...res, adb: adbState }
+    },
+
+    async 'adb.meshStatus'(params = {}) {
+      const serial = String(params.serial || '').trim()
+      const phoneMesh = await adb.getPhoneMeshStatus(serial)
+      return { ok: true, phoneMesh, hostNodeId: meshState.selfNodeId, hostDeviceName: meshState.deviceName }
+    },
+
+    async 'adb.configureMeshCapture'(params = {}) {
+      const serial = String(params.serial || '').trim()
+      const action = String(params.action || 'enable').trim().toLowerCase()
+      if (action === 'enable') {
+        await setMeshCaptureEnabled(true, true)
+      }
+      const res = await adb.configureMeshCapture(serial, {
+        action,
+        hostNodeId: meshState.selfNodeId,
+        hostDeviceName: meshState.deviceName || '本机',
+      })
+      return { ...res, mesh: meshState, proxy: proxy.status() }
+    },
+
+    async 'profiles.list'() {
+      return { ok: true, items: store.listAppProfiles() }
+    },
+
+    async 'profiles.upsert'(params = {}) {
+      const profile = store.upsertAppProfile(params)
+      const items = store.listAppProfiles()
+      broadcast('profiles_updated', { items })
+      return { ok: true, profile, items }
+    },
+
+    async 'profiles.delete'(params = {}) {
+      const items = store.deleteAppProfile(String(params.id || ''))
+      broadcast('profiles_updated', { items })
+      return { ok: true, items }
+    },
+
+    async 'adb.startProfile'(params = {}) {
+      const serial = String(params.serial || '').trim()
+      if (!serial) throw new Error('缺少 ADB 设备序列号 (serial)')
+      const profileId = String(params.profileId || params.id || '').trim()
+      const profile = store.getAppProfile(profileId)
+      if (!profile) throw new Error(`未找到指定的应用抓包配置档: ${profileId || '(空)'}`)
+
+      const warnings = []
+      if (profile.autoUnpin && profile.packageName && profile.mode !== 'logcat') {
+        try {
+          await adb.manageUnpin(serial, {
+            action: 'add',
+            target: profile.packageName,
+            forceStop: false,
+          })
+          proxy.clearAutoBypassHosts()
+        } catch (err) {
+          warnings.push(`自动加入 Unpin 跳过：${err?.message || err}`)
+        }
+      }
+
+      const current = await adb.listDevices().catch(() => ({ devices: [] }))
+      const found = (current.devices || []).find((d) => d.serial === serial)
+      const label = found ? [found.brand, found.model].filter(Boolean).join(' ') || serial : serial
+
+      if (profile.mode === 'logcat') {
+        const res = await logcat.start(serial, {
+          packageName: profile.packageName,
+          tags: profile.logcatTags,
+          customPatterns: profile.customPatterns,
+          backfillLines: profile.backfillLines,
+          peerName: label,
+          profileId: profile.id,
+          profileName: profile.name,
+        })
+        const adbState = await listAdbWithLogcat()
+        broadcast('adb_status', adbState)
+        return {
+          ok: true,
+          mode: 'logcat',
+          profile,
+          session: res.session,
+          warning: warnings.join('；'),
+          adb: adbState,
+        }
+      }
+
+      if (!proxy.running) {
+        await proxy.start()
+      }
+      const taggedPort = await proxy.startTaggedListener({
+        sourceKind: 'adb_device',
+        peerId: serial,
+        peerName: profile.name ? `${label} · ${profile.name}` : label,
+      })
+      const res = await adb.startCapture(serial, proxy.boundPort, taggedPort, {
+        mode: profile.mode === 'transparent' ? 'transparent' : 'proxy',
+        ports: profile.ports,
+        packageName: profile.mode === 'transparent' ? profile.packageName : '',
+      })
+      if (res.warning) warnings.unshift(res.warning)
+      const adbState = await listAdbWithLogcat().catch(() => res.state)
+      broadcast('adb_status', adbState)
+      return {
+        ok: true,
+        mode: profile.mode,
+        profile,
+        session: res.session,
+        warning: warnings.join('；'),
+        adb: adbState,
+        proxy: proxy.status(),
+      }
     },
 
     async 'mitm.clearAutoBypass'() {
@@ -397,6 +656,133 @@ export async function createNetStudioRuntime(overrides = {}) {
 
     async 'adb.pushCa'(params = {}) {
       return await adb.pushCaCert(params.serial)
+    },
+
+    async 'adb.installSystemCa'(params = {}) {
+      const res = await adb.installSystemCa(params.serial)
+      if (res.ok) proxy.clearAutoBypassHosts()
+      const adbState = await listAdbWithLogcat().catch(() => res.state)
+      if (adbState) broadcast('adb_status', adbState)
+      return { ...res, adb: adbState, proxy: proxy.status() }
+    },
+
+    async 'modules.list'() {
+      return { ok: true, items: adb.listModuleArtifacts() }
+    },
+
+    async 'adb.pushModule'(params = {}) {
+      return await adb.pushModule(params.serial, params.kind || 'capture')
+    },
+
+    async 'adb.installModule'(params = {}) {
+      const res = await adb.installModule(params.serial, params.kind || 'capture', {
+        injectCaAfter: params.injectCaAfter !== false,
+      })
+      if (res.ok) proxy.clearAutoBypassHosts()
+      const adbState = await listAdbWithLogcat().catch(() => res.state)
+      if (adbState) broadcast('adb_status', adbState)
+      return { ...res, adb: adbState, proxy: proxy.status() }
+    },
+
+    async 'adb.removeSystemCa'(params = {}) {
+      const res = await adb.removeSystemCa(params.serial, {
+        removeAllByHash: Boolean(params.removeAllByHash),
+      })
+      if (res.state) broadcast('adb_status', res.state)
+      return { ...res, adb: res.state }
+    },
+
+    async 'adb.unpin'(params = {}) {
+      const action = params.action || 'status'
+      const res = await adb.manageUnpin(params.serial, {
+        action,
+        target: params.target || '',
+        forceStop: Boolean(params.forceStop),
+      })
+      // Clearing auto-bypass hosts ensures a newly unpinned app's previously rejected domains
+      // immediately attempt MITM decryption on the next launch instead of staying passthrough.
+      if (action === 'add') {
+        proxy.clearAutoBypassHosts()
+      }
+      if (res.state) broadcast('adb_status', res.state)
+      return { ...res, adb: res.state, proxy: proxy.status() }
+    },
+
+    async 'adb.inspectApp'(params = {}) {
+      return await adb.inspectApp(params.serial, params.packageName || params.pkg || '')
+    },
+
+    async 'adb.logcatStart'(params = {}) {
+      const serial = String(params.serial || '').trim()
+      const current = await adb.listDevices().catch(() => ({ devices: [] }))
+      const found = (current.devices || []).find((d) => d.serial === serial)
+      const label = found ? [found.brand, found.model].filter(Boolean).join(' ') || serial : serial
+      const res = await logcat.start(serial, {
+        packageName: params.packageName || params.pkg || '',
+        tags: params.tags,
+        customPatterns: params.customPatterns || null,
+        backfillLines: params.backfillLines ?? 200,
+        peerName: label,
+        profileId: params.profileId || '',
+        profileName: params.profileName || '',
+      })
+      const adbState = await listAdbWithLogcat()
+      broadcast('adb_status', adbState)
+      return { ...res, adb: adbState }
+    },
+
+    async 'adb.logcatStop'(params = {}) {
+      const serial = String(params.serial || '').trim()
+      const res = await logcat.stop(serial)
+      const adbState = await listAdbWithLogcat()
+      broadcast('adb_status', adbState)
+      return { ...res, adb: adbState }
+    },
+
+    async 'adb.logcatStatus'() {
+      return { ok: true, sessions: logcat.listSessions() }
+    },
+
+    async 'flows.ingest'(params = {}) {
+      return ingestFlows(params)
+    },
+
+    async 'sdk.snippet'() {
+      const lanIp = detectLanIpv4()
+      const port = proxy.boundPort || store.getSettings().proxyPort || 18888
+      return {
+        ok: true,
+        localEndpoint: `http://127.0.0.1:${port}/_net_studio/ingest`,
+        lanEndpoint: `http://${lanIp}:${port}/_net_studio/ingest`,
+        adbReverseCmd: `adb reverse tcp:${port} tcp:${port}`,
+        kotlinOkHttp: buildAndroidOkHttpSdkSnippet({ host: '127.0.0.1', port }),
+      }
+    },
+
+    async 'apk.status'() {
+      return { ok: true, apk: apkPatcher.getStatus() }
+    },
+
+    async 'apk.inspect'(params = {}) {
+      return { ok: true, info: apkPatcher.inspectLocalApk(params.apkPath || params.path || '') }
+    },
+
+    async 'apk.patch'(params = {}) {
+      const res = await apkPatcher.patchApk({
+        apkPath: params.apkPath || params.path || '',
+        serial: params.serial || '',
+        packageName: params.packageName || params.pkg || '',
+        embedCa: params.embedCa !== false,
+        allowCleartext: params.allowCleartext !== false,
+        makeDebuggable: Boolean(params.makeDebuggable),
+        install: Boolean(params.install),
+        reinstallClean: Boolean(params.reinstallClean),
+        outputPath: params.outputPath || '',
+      })
+      if (res.installResult?.installed) {
+        proxy.clearAutoBypassHosts()
+      }
+      return { ...res, status: apkPatcher.getStatus() }
     },
 
     async 'proxy.start'(params = {}) {
@@ -502,6 +888,70 @@ export async function createNetStudioRuntime(overrides = {}) {
         body: params.body !== undefined ? params.body : orig.reqBodyText,
       })
       return { ok: true, flow: enrichFlowDetail(flow) }
+    },
+
+    async 'flows.repeat'(params = {}) {
+      const orig = store.getFlow(String(params.id || ''))
+      if (!orig) throw new Error('未找到要批量重放的流量')
+      const count = Math.max(1, Math.min(30, Number.parseInt(String(params.count ?? 5), 10) || 5))
+      const concurrency = Math.max(1, Math.min(5, Number.parseInt(String(params.concurrency ?? 1), 10) || 1))
+      const intervalMs = Math.max(0, Math.min(5000, Number.parseInt(String(params.intervalMs ?? 150), 10) || 0))
+      const reqPayload = {
+        method: params.method || orig.method,
+        url: params.url || orig.url,
+        headers: params.headers || orig.reqHeaders,
+        body: params.body !== undefined ? params.body : orig.reqBodyText,
+      }
+
+      const results = new Array(count)
+      let nextIdx = 0
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+      const worker = async () => {
+        while (true) {
+          const i = nextIdx
+          if (i >= count) return
+          nextIdx += 1
+          if (i > 0 && intervalMs > 0) await sleep(intervalMs)
+          try {
+            const fl = await proxy.sendComposerRequest(reqPayload)
+            results[i] = {
+              run: i + 1,
+              id: fl.id,
+              seq: fl.seq,
+              statusCode: fl.statusCode || 0,
+              durationMs: fl.durationMs || 0,
+              resSize: fl.resSize || 0,
+              errorText: fl.errorText || '',
+            }
+          } catch (err) {
+            results[i] = {
+              run: i + 1,
+              id: '',
+              seq: 0,
+              statusCode: 0,
+              durationMs: 0,
+              resSize: 0,
+              errorText: err?.message || String(err),
+            }
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, count) }, () => worker()))
+      const durations = results.map((r) => r.durationMs).filter((d) => d > 0)
+      const succeeded = results.filter((r) => r.statusCode >= 200 && r.statusCode < 400 && !r.errorText).length
+      return {
+        ok: true,
+        count,
+        concurrency,
+        succeeded,
+        failed: count - succeeded,
+        minMs: durations.length ? Math.min(...durations) : 0,
+        maxMs: durations.length ? Math.max(...durations) : 0,
+        avgMs: durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0,
+        items: results,
+      }
     },
 
     async 'composer.send'(params = {}) {
@@ -632,6 +1082,58 @@ export async function createNetStudioRuntime(overrides = {}) {
         return
       }
 
+      if (req.method === 'GET' && pathname.startsWith('/modules/')) {
+        const fname = pathname.slice('/modules/'.length)
+        const kindByFile = {
+          'astmora-capture.zip': 'capture',
+          'astmora-ca-trust.zip': 'ca-trust',
+          'astmora-unpin.zip': 'unpin',
+        }
+        const kind = kindByFile[fname]
+        if (!kind) {
+          sendJson(res, 404, { ok: false, error: '未找到指定模块包' })
+          return
+        }
+        const art = resolveModuleArtifact(kind)
+        if (!art.available) {
+          sendJson(res, 404, { ok: false, error: `模块包未构建: ${fname}` })
+          return
+        }
+        const buf = await import('node:fs').then((m) => m.readFileSync(art.path))
+        res.writeHead(200, {
+          'content-type': 'application/zip',
+          'content-disposition': `attachment; filename="${art.filename}"`,
+          'content-length': buf.length,
+          'cache-control': 'no-store',
+        })
+        res.end(buf)
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/apk-patch/download') {
+        const fsMod = await import('node:fs')
+        const rawFile = url.searchParams.get('file') || ''
+        const safeName = path.basename(rawFile)
+        if (!safeName || safeName !== rawFile || !safeName.endsWith('.apk')) {
+          sendJson(res, 400, { ok: false, error: '无效的 APK 文件名' })
+          return
+        }
+        const fullPath = path.join(apkPatcher.outputDir, safeName)
+        if (!fsMod.existsSync(fullPath) || !fsMod.statSync(fullPath).isFile()) {
+          sendJson(res, 404, { ok: false, error: `未找到已生成的 APK: ${safeName}` })
+          return
+        }
+        const buf = fsMod.readFileSync(fullPath)
+        res.writeHead(200, {
+          'content-type': 'application/vnd.android.package-archive',
+          'content-disposition': `attachment; filename="${safeName}"`,
+          'content-length': buf.length,
+          'cache-control': 'no-store',
+        })
+        res.end(buf)
+        return
+      }
+
       if (req.method === 'GET' && pathname === '/export/har') {
         const idsParam = url.searchParams.get('ids')
         const ids = idsParam ? idsParam.split(',').filter(Boolean) : []
@@ -643,6 +1145,30 @@ export async function createNetStudioRuntime(overrides = {}) {
           'content-length': Buffer.byteLength(body),
         })
         res.end(body)
+        return
+      }
+
+      if (req.method === 'OPTIONS' && pathname === '/ingest') {
+        res.writeHead(204, {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'POST, OPTIONS',
+          'access-control-allow-headers': 'content-type',
+        })
+        res.end()
+        return
+      }
+
+      if (req.method === 'POST' && pathname === '/ingest') {
+        const body = await readJsonBody(req)
+        const result = ingestFlows(body)
+        const json = JSON.stringify(result)
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(json),
+          'access-control-allow-origin': '*',
+          'cache-control': 'no-store',
+        })
+        res.end(json)
         return
       }
 
@@ -725,6 +1251,7 @@ export async function createNetStudioRuntime(overrides = {}) {
     if (meshState.captureProxyPort && env.hostToken) {
       await callHostCaptureSink('POST', { port: null }).catch(() => {})
     }
+    await logcat.stopAll().catch(() => {})
     await adb.stopAll().catch(() => {})
     await proxy.stop().catch(() => {})
     await new Promise((resolve) => appServer.close(() => resolve()))

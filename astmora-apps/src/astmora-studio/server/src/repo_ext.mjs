@@ -166,7 +166,8 @@ export function attachRepoExtensions(repo, getLocalPort) {
   repo.upsertApiEnvironment = (actor, projectId, env) => {
     const now = nowIso();
     const id = env.id ? String(env.id).trim() : newId("env");
-    const existing = db.prepare("SELECT created_at FROM api_environments WHERE id = ?").get(id);
+    repo.assertScopedId("api_environments", id, "project_id", projectId);
+    const existing = db.prepare("SELECT created_at FROM api_environments WHERE project_id = ? AND id = ?").get(projectId, id);
     if (env.isDefault) {
       db.prepare("UPDATE api_environments SET is_default = 0 WHERE project_id = ?").run(projectId);
     }
@@ -213,7 +214,8 @@ export function attachRepoExtensions(repo, getLocalPort) {
   repo.upsertApiCollection = (actor, projectId, coll) => {
     const now = nowIso();
     const id = coll.id ? String(coll.id).trim() : newId("coll");
-    const existing = db.prepare("SELECT created_at FROM api_collections WHERE id = ?").get(id);
+    repo.assertScopedId("api_collections", id, "project_id", projectId);
+    const existing = db.prepare("SELECT created_at FROM api_collections WHERE project_id = ? AND id = ?").get(projectId, id);
     db.prepare(
       `INSERT INTO api_collections (id, project_id, parent_id, name, description, sort_order, deleted_at, created_at, updated_at)
        VALUES (?,?,?,?,?,?,NULL,?,?)
@@ -272,6 +274,7 @@ export function attachRepoExtensions(repo, getLocalPort) {
   repo.upsertApiRequest = (actor, projectId, req, opts = {}) => {
     const now = nowIso();
     const id = req.id ? String(req.id).trim() : newId("api");
+    repo.assertScopedId("api_requests", id, "project_id", projectId);
     const existing = db.prepare("SELECT * FROM api_requests WHERE project_id = ? AND id = ?").get(projectId, id);
     const before = existing ? rowToApiReq(existing) : null;
     const method = String(req.method || "GET").trim().toUpperCase() || "GET";
@@ -678,7 +681,8 @@ export function attachRepoExtensions(repo, getLocalPort) {
   repo.upsertTestScenario = (actor, projectId, sc) => {
     const now = nowIso();
     const id = sc.id ? String(sc.id).trim() : newId("scen");
-    const existing = db.prepare("SELECT created_at FROM test_scenarios WHERE id = ?").get(id);
+    repo.assertScopedId("test_scenarios", id, "project_id", projectId);
+    const existing = db.prepare("SELECT created_at FROM test_scenarios WHERE project_id = ? AND id = ?").get(projectId, id);
     db.prepare(
       `INSERT INTO test_scenarios (id, project_id, name, description, environment_id, steps_json, deleted_at, created_at, updated_at)
        VALUES (?,?,?,?,?,?,NULL,?,?)
@@ -987,6 +991,9 @@ export function attachRepoExtensions(repo, getLocalPort) {
         if (scr.htmlBlobSha256) blobHashes.add(scr.htmlBlobSha256);
         if (scr.imageBlobSha256) blobHashes.add(scr.imageBlobSha256);
       }
+      for (const blk of epic.canvasBlocks || []) {
+        if (blk.blobSha256) blobHashes.add(blk.blobSha256);
+      }
     }
     for (const d of db
       .prepare("SELECT current_blob_sha256 FROM drive_nodes WHERE project_id = ? AND deleted_at IS NULL AND current_blob_sha256 IS NOT NULL")
@@ -1051,6 +1058,7 @@ export function attachRepoExtensions(repo, getLocalPort) {
       repoPath: "", // Never auto-bind arbitrary repo paths from untrusted bundles
       astmoraProjectId: ws.project.astmoraProjectId,
       brandColor: ws.project.tokens?.brandColor,
+      skipStarterCanvas: true,
     });
     const pid = created.project.id;
     if (ws.project.tokens || ws.project.userRoles) {
@@ -1060,7 +1068,15 @@ export function attachRepoExtensions(repo, getLocalPort) {
         activeEpicId: ws.project.activeEpicId,
       });
     }
-    for (const epic of ws.epics || []) repo.saveEpic(actor, pid, epic);
+    for (const epic of ws.epics || []) {
+      repo.saveEpic(actor, pid, epic);
+      for (const bd of epic.canvasBoards || []) {
+        repo.upsertCanvasBoard(actor, pid, epic.id, bd, { silent: true });
+      }
+      for (const cb of epic.canvasBlocks || []) {
+        repo.upsertCanvasBlock(actor, pid, epic.id, cb, { silent: true });
+      }
+    }
     for (const m of parsed.modules || []) repo.upsertModule(actor, pid, m, { silent: true });
     for (const c of parsed.cycles || []) repo.upsertCycle(actor, pid, c, { silent: true });
     for (const w of parsed.workItems || []) repo.upsertWorkItem(actor, pid, w, { silent: true });

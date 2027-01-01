@@ -29,12 +29,12 @@ export function GlobalFeedbackHost() {
 
   return (
     <>
-      {/* Global Toast Stack */}
+      {/* Global Toast Stack (top-center so it never collides with bottom canvas Dock) */}
       {toasts.length > 0 && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[70] flex flex-col items-center gap-2 pointer-events-none max-w-[92vw]"
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-[70] flex flex-col items-center gap-2 pointer-events-none max-w-[92vw]"
         >
           {toasts.map((t) => (
             <div

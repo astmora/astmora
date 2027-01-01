@@ -251,53 +251,56 @@ export function buildFallbackLiveHtml(title, route, summary, viewport, customSec
 
   return `<div class="studio-app ${isDesktop ? "is-desktop" : "is-mobile"}">
   <style>
-    .studio-app { min-height: 100%; display: flex; flex-direction: column; background: var(--studio-surface, #f4f5f7); color: var(--studio-text, #1a1a1e); font-size: calc(13px * var(--studio-font-scale, 1)); }
-    .top-bar { background: linear-gradient(135deg, var(--studio-brand, #20744a), var(--studio-brand-2, #239956)); color: #fff; padding: ${topPad}; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    .top-title { font-weight: 700; font-size: ${topSize}; }
-    .top-route { font-size: 10px; opacity: .82; font-family: monospace; margin-top: 2px; }
-    .top-pill { background: rgba(255,255,255,.22); padding: 3px 9px; border-radius: 999px; font-size: 10px; font-weight: 600; }
-    .tab-strip { background: var(--studio-card, #fff); border-bottom: 1px solid rgba(0,0,0,.07); padding: 0 14px; display: flex; gap: 16px; }
-    .tab-btn { border: 0; background: transparent; padding: 9px 2px; font-size: 11px; color: var(--studio-muted, #6c6d76); cursor: pointer; border-bottom: 2px solid transparent; font-weight: 500; }
-    .tab-btn.active { color: var(--studio-brand, #20744a); border-bottom-color: var(--studio-brand, #20744a); font-weight: 700; }
-    .body-wrap { flex: 1; padding: ${bodyPad}; display: flex; flex-direction: column; gap: 10px; ${bodyMax} }
-    .search-box { background: var(--studio-card, #fff); border-radius: 999px; padding: 6px 8px 6px 12px; display: flex; align-items: center; gap: 8px; border: 1px solid rgba(0,0,0,.08); }
-    .search-box input { flex: 1; border: 0; outline: none; background: transparent; font-size: 12px; color: inherit; }
-    .pill-btn { border: 0; background: var(--studio-brand, #20744a); color: #fff; border-radius: 999px; padding: 4px 11px; font-size: 11px; font-weight: 600; cursor: pointer; }
-    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-    .stat-card { background: var(--studio-card, #fff); border-radius: var(--studio-radius, 12px); padding: 10px; text-align: center; border: 1px solid rgba(0,0,0,.05); }
-    .stat-val { font-size: 17px; font-weight: 800; color: var(--studio-brand, #20744a); }
-    .stat-label { font-size: 10px; color: var(--studio-muted, #6c6d76); margin-top: 2px; }
-    .hero-banner { background: linear-gradient(135deg, var(--studio-brand, #20744a), var(--studio-brand-2, #239956)); color: #fff; border-radius: var(--studio-radius, 12px); padding: 12px 14px; }
-    .hero-title { font-weight: 700; font-size: 13px; }
-    .hero-sub { font-size: 11px; opacity: .9; margin-top: 4px; }
-    .rev-banner { background: #eaf5ef; color: #20744a; border: 1px solid rgba(32,116,74,.2); border-radius: var(--studio-radius, 12px); padding: 8px 12px; font-size: 11px; font-weight: 600; }
-    .card { background: var(--studio-card, #fff); border-radius: var(--studio-radius, 12px); padding: 12px; border: 1px solid rgba(0,0,0,.06); display: flex; flex-direction: column; gap: 8px; }
+    .studio-app { min-height: 100%; display: flex; flex-direction: column; background: var(--studio-surface, #f7f8fa); color: var(--studio-text, #111827); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: calc(13px * var(--studio-font-scale, 1)); }
+    .top-bar { background: var(--studio-card, #ffffff); color: var(--studio-text, #111827); border-bottom: 1px solid rgba(15,23,42,.08); padding: ${topPad}; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .top-title-row { display: flex; align-items: center; gap: 8px; }
+    .brand-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--studio-brand, #20744a); box-shadow: 0 0 0 3px rgba(32,116,74,.14); flex-shrink: 0; }
+    .top-title { font-weight: 700; font-size: ${topSize}; letter-spacing: -0.01em; }
+    .top-route { font-size: 11px; color: var(--studio-muted, #6b7280); font-family: ui-monospace, SFMono-Regular, monospace; margin-top: 2px; }
+    .top-pill { background: rgba(32,116,74,.1); color: var(--studio-brand, #20744a); border: 1px solid rgba(32,116,74,.2); padding: 3px 10px; border-radius: 999px; font-size: 10.5px; font-weight: 600; }
+    .tab-strip { background: var(--studio-card, #ffffff); border-bottom: 1px solid rgba(15,23,42,.07); padding: 6px 14px; display: flex; gap: 6px; }
+    .tab-btn { border: 0; background: transparent; padding: 5px 11px; border-radius: 8px; font-size: 11.5px; color: var(--studio-muted, #6b7280); cursor: pointer; font-weight: 500; transition: background .15s, color .15s; }
+    .tab-btn.active { background: rgba(32,116,74,.1); color: var(--studio-brand, #20744a); font-weight: 600; }
+    .body-wrap { flex: 1; padding: ${bodyPad}; display: flex; flex-direction: column; gap: 12px; ${bodyMax} }
+    .search-box { background: var(--studio-card, #fff); border-radius: 10px; padding: 6px 8px 6px 12px; display: flex; align-items: center; gap: 8px; border: 1px solid rgba(15,23,42,.1); }
+    .search-box input { flex: 1; border: 0; outline: none; background: transparent; font-size: 12.5px; color: inherit; }
+    .pill-btn { border: 0; background: var(--studio-brand, #20744a); color: #fff; border-radius: 9px; padding: 6px 13px; font-size: 11.5px; font-weight: 600; cursor: pointer; box-shadow: 0 2px 6px rgba(32,116,74,.22); }
+    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .stat-card { background: var(--studio-card, #fff); border-radius: var(--studio-radius, 12px); padding: 12px; text-align: left; border: 1px solid rgba(15,23,42,.07); box-shadow: 0 1px 2px rgba(15,23,42,.04); }
+    .stat-val { font-size: 19px; font-weight: 800; color: var(--studio-text, #111827); letter-spacing: -0.02em; }
+    .stat-label { font-size: 11px; color: var(--studio-muted, #6b7280); margin-top: 3px; }
+    .hero-banner { background: linear-gradient(135deg, rgba(32,116,74,.08), rgba(16,185,129,.04)); color: var(--studio-text, #111827); border: 1px solid rgba(32,116,74,.18); border-radius: var(--studio-radius, 12px); padding: 14px 16px; }
+    .hero-title { font-weight: 700; font-size: 14px; color: var(--studio-text, #111827); }
+    .hero-sub { font-size: 12px; color: var(--studio-muted, #4b5563); margin-top: 4px; line-height: 1.5; }
+    .rev-banner { background: #ecfdf5; color: #047857; border: 1px solid rgba(16,185,129,.25); border-radius: var(--studio-radius, 12px); padding: 8px 12px; font-size: 11.5px; font-weight: 600; }
+    .card { background: var(--studio-card, #fff); border-radius: var(--studio-radius, 12px); padding: 14px; border: 1px solid rgba(15,23,42,.07); box-shadow: 0 1px 3px rgba(15,23,42,.04); display: flex; flex-direction: column; gap: 10px; }
     .card-head { display: flex; align-items: center; justify-content: space-between; }
-    .card-title { font-weight: 700; font-size: 12px; }
-    .chip { font-size: 10px; padding: 2px 7px; border-radius: 999px; background: rgba(0,0,0,.05); color: var(--studio-muted, #6c6d76); }
-    .list-stack { display: flex; flex-direction: column; gap: 6px; }
+    .card-title { font-weight: 700; font-size: 12.5px; color: var(--studio-text, #111827); }
+    .chip { font-size: 10.5px; padding: 2px 8px; border-radius: 999px; background: rgba(15,23,42,.05); color: var(--studio-muted, #6b7280); font-weight: 500; }
+    .list-stack { display: flex; flex-direction: column; gap: 7px; }
     .two-col { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
-    .list-item { padding: 9px 10px; border-radius: calc(var(--studio-radius, 12px) * 0.7); background: rgba(0,0,0,.025); display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-size: 11.5px; }
-    .field-group { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--studio-muted, #6c6d76); }
-    .field-group input { border: 1px solid rgba(0,0,0,.12); border-radius: 8px; padding: 7px 10px; font-size: 12px; outline: none; color: var(--studio-text, #1a1a1e); background: #fff; }
-    .rule-row { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 8px; background: rgba(0,0,0,.025); }
-    .rule-badge { font-family: monospace; font-size: 10px; font-weight: 700; color: var(--studio-brand, #20744a); background: rgba(32,116,74,.1); padding: 2px 6px; border-radius: 5px; flex-shrink: 0; }
+    .list-item { padding: 10px 12px; border-radius: 9px; background: var(--studio-surface, #f8fafc); border: 1px solid rgba(15,23,42,.06); display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-size: 12px; font-weight: 500; }
+    .item-arrow { color: var(--studio-muted, #9ca3af); font-size: 14px; }
+    .field-group { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--studio-muted, #6b7280); }
+    .field-group input { border: 1px solid rgba(15,23,42,.12); border-radius: 9px; padding: 8px 10px; font-size: 12.5px; outline: none; color: var(--studio-text, #111827); background: #fff; }
+    .rule-row { display: flex; align-items: center; gap: 8px; padding: 9px; border-radius: 9px; background: var(--studio-surface, #f8fafc); border: 1px solid rgba(15,23,42,.05); }
+    .rule-badge { font-family: ui-monospace, monospace; font-size: 10px; font-weight: 700; color: var(--studio-brand, #20744a); background: rgba(32,116,74,.1); padding: 2px 6px; border-radius: 6px; flex-shrink: 0; }
     .rule-body { flex: 1; min-width: 0; }
-    .rule-title { font-size: 11px; font-weight: 600; }
-    .rule-desc { font-size: 10px; color: var(--studio-muted, #6c6d76); margin-top: 2px; }
-    .mini-btn { border: 1px solid rgba(0,0,0,.12); background: #fff; border-radius: 6px; padding: 3px 7px; font-size: 10px; cursor: pointer; }
-    .primary-cta { border: 0; background: linear-gradient(90deg, var(--studio-brand-2, #239956), var(--studio-brand, #20744a)); color: #fff; border-radius: 999px; padding: 10px 16px; font-size: 12.5px; font-weight: 700; cursor: pointer; width: 100%; }
-    .footer-bar { background: var(--studio-card, #fff); border-top: 1px solid rgba(0,0,0,.07); padding: 8px 14px var(--studio-safe-bottom, 16px); display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--studio-muted, #6c6d76); }
-    #studio-toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: rgba(24,24,27,.9); color: #fff; font-size: 11px; padding: 7px 14px; border-radius: 999px; display: none; z-index: 99; white-space: nowrap; }
+    .rule-title { font-size: 11.5px; font-weight: 600; }
+    .rule-desc { font-size: 10.5px; color: var(--studio-muted, #6b7280); margin-top: 2px; }
+    .mini-btn { border: 1px solid rgba(15,23,42,.12); background: #fff; border-radius: 7px; padding: 4px 8px; font-size: 10.5px; cursor: pointer; }
+    .primary-cta { border: 0; background: var(--studio-brand, #20744a); color: #fff; border-radius: 10px; padding: 10px 16px; font-size: 12.5px; font-weight: 600; cursor: pointer; width: 100%; box-shadow: 0 4px 12px rgba(32,116,74,.22); }
+    .footer-bar { background: var(--studio-card, #fff); border-top: 1px solid rgba(15,23,42,.07); padding: 10px 16px var(--studio-safe-bottom, 14px); display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--studio-muted, #6b7280); }
+    #studio-toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: rgba(17,24,39,.92); color: #fff; font-size: 11.5px; padding: 7px 14px; border-radius: 999px; display: none; z-index: 99; white-space: nowrap; }
   </style>
   <header class="top-bar" data-inspect="screen-header">
-    <div><div class="top-title">${escapeHtml(title)}</div><div class="top-route">${escapeHtml(route)} · ${vpLabel}</div></div>
-    <span class="top-pill">活原型</span>
+    <div><div class="top-title-row"><span class="brand-dot"></span><div class="top-title">${escapeHtml(title)}</div></div><div class="top-route">${escapeHtml(route)} · ${vpLabel}</div></div>
+    <span class="top-pill">交互原型</span>
   </header>
   <nav class="tab-strip" data-inspect="screen-tabs">
-    <button class="tab-btn active" onclick="window.__studioTab(this, 'main')">主流程视图</button>
-    <button class="tab-btn" onclick="window.__studioTab(this, 'rules')">关联规则 (${linked.length})</button>
-    <button class="tab-btn" onclick="window.__studioTab(this, 'states')">异常兜底态</button>
+    <button class="tab-btn active" onclick="window.__studioTab(this, 'main')">主视图</button>
+    <button class="tab-btn" onclick="window.__studioTab(this, 'rules')">规则 (${linked.length})</button>
+    <button class="tab-btn" onclick="window.__studioTab(this, 'states')">多状态</button>
   </nav>
   <main class="body-wrap">
     <div data-tab-panel="main" style="display:flex;flex-direction:column;gap:10px">${noteBlock}${mainBody}${linkedCard}</div>

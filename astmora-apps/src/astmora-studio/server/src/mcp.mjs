@@ -6,19 +6,47 @@ const httpErr = (status, msg) => Object.assign(new Error(msg), { status });
 const PROJECT_ID_DESC_READ = "Studio 项目 ID 或绑定的 Astmora project_id（只读接口可省略：省略=最近更新项目，仅限只读）";
 const PROJECT_ID_DESC_WRITE = "Studio 项目 ID 或绑定的 Astmora project_id（写接口必填；未传直接拒绝，禁止默认落到最近更新的项目）";
 const PROJECT_ID_DESC = PROJECT_ID_DESC_READ;
-const PROJECT_SCOPED_WRITE_METHODS = new Set([
-  "studio_batch_upsert_test_cases",
-  "studio_upsert_test_case",
-  "studio_delete_test_case",
-  "studio_batch_record_test_results",
-  "studio_record_test_result",
-  "studio_upsert_bug",
-  "studio_upsert_prd_block",
-  "studio_batch_upsert_prd_blocks",
-  "studio_upsert_work_item",
-  "studio_upsert_story",
-  "studio_create_test_run",
+const NON_PROJECT_SCOPED_WRITE_METHODS = new Set(["studio_create_project"]);
+
+const READ_ONLY_STUDIO_METHODS = new Set([
+  "rpc.methods",
+  "health",
+  "ping",
+  "studio_list_projects",
+  "studio_list_test_runs",
+  "studio_get_test_run",
+  "studio_get_project",
+  "studio_list_epics",
+  "studio_list_prd_blocks",
+  "studio_audit_prd",
+  "studio_list_screens",
+  "studio_list_boards",
+  "studio_list_canvas_blocks",
+  "studio_list_stale_items",
+  "studio_export_handoff_markdown",
+  "studio_list_test_cases",
+  "studio_list_bugs",
+  "studio_list_work_items",
+  "studio_list_intake",
+  "studio_list_cycles",
+  "studio_list_modules",
+  "studio_list_test_suites",
+  "studio_search",
+  "studio_generate_changelog",
+  "studio_get_engineering_metrics",
+  "studio_get_traceability_matrix",
 ]);
+
+export function isReadOnlyStudioMethod(methodName) {
+  const norm = String(methodName || "").trim();
+  if (READ_ONLY_STUDIO_METHODS.has(norm)) return true;
+  if (READ_ONLY_STUDIO_METHODS.has(`studio_${norm}`)) return true;
+  return false;
+}
+
+export function isProjectScopedWriteMethod(name) {
+  return !isReadOnlyStudioMethod(name) && !NON_PROJECT_SCOPED_WRITE_METHODS.has(name);
+}
 
 function explicitProjectCandidate(args) {
   return String(args?.project_id || args?.projectId || args?.studio_project_id || "").trim();
@@ -46,7 +74,7 @@ function withResolvedProject(repo, projectId, payload) {
 
 const EPIC_ID_DESC = "迭代 Epic ID（省略则取该项目的默认活跃迭代）";
 
-export const CLI_METHODS = [
+const RAW_CLI_METHODS = [
   // ---- Legacy 26 tools (100% compatible) ----
   { name: "studio_list_projects", description: "列出 Astmora Studio 全部项目空间的摘要（含绑定 Astmora ID、迭代数、PRD/屏数/图钉数）。", inputSchema: { type: "object", properties: {} } },
   {
@@ -122,13 +150,14 @@ export const CLI_METHODS = [
   },
   {
     name: "studio_upsert_screen",
-    description: "在指定项目迭代画布上新增或更新活原型屏幕（支持自包含 htmlCode），自动清除 stale 状态并实时刷新浏览器。",
+    description: "在指定项目迭代画布（可选 board_id 指定画布文件）上新增或更新活原型屏幕（支持自包含 htmlCode），自动清除 stale 状态并实时刷新浏览器。",
     inputSchema: {
       type: "object",
       required: ["id", "title", "route"],
       properties: {
         project_id: { type: "string", description: PROJECT_ID_DESC },
         epic_id: { type: "string", description: EPIC_ID_DESC },
+        board_id: { type: "string", description: "目标画布文件 ID（省略默认写入主画布 board-main）" },
         id: { type: "string" },
         title: { type: "string" },
         route: { type: "string" },
@@ -144,11 +173,108 @@ export const CLI_METHODS = [
   },
   {
     name: "studio_upsert_edge",
-    description: "新增或更新指定项目迭代中两块画布屏幕之间的跳转箭头连线。",
+    description: "新增或更新指定项目迭代中任意两个画布节点（原型屏/文档卡/表格/代码/图表/便签）之间的箭头连线。",
     inputSchema: {
       type: "object",
       required: ["source", "target", "label"],
-      properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, id: { type: "string" }, source: { type: "string" }, target: { type: "string" }, label: { type: "string" } },
+      properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, epic_id: { type: "string", description: EPIC_ID_DESC }, board_id: { type: "string", description: "目标画布文件 ID（省略默认 board-main）" }, id: { type: "string" }, source: { type: "string" }, target: { type: "string" }, label: { type: "string" }, condition: { type: "string" } },
+    },
+  },
+  {
+    name: "studio_list_boards",
+    description: "列出指定项目迭代下的全部画布文件与文件夹目录树（支持多画布文件管理）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: PROJECT_ID_DESC },
+        epic_id: { type: "string", description: EPIC_ID_DESC },
+      },
+    },
+  },
+  {
+    name: "studio_upsert_board",
+    description: "新建或更新多文件无限画布目录中的文件夹（folder）或画布文件（board），支持按 parent_id 归类到文件夹。",
+    inputSchema: {
+      type: "object",
+      required: ["project_id", "name"],
+      properties: {
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
+        epic_id: { type: "string", description: EPIC_ID_DESC },
+        id: { type: "string" },
+        node_type: { type: "string", enum: ["board", "folder"], description: "board=画布文件（默认），folder=目录文件夹" },
+        parent_id: { type: "string", description: "父文件夹 ID（根目录可省略或传 null）" },
+        name: { type: "string" },
+        icon: { type: "string", enum: ["canvas", "prd", "ui", "arch", "meeting", "folder"] },
+        description: { type: "string" },
+        sort_order: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "studio_delete_board",
+    description: "软删除指定画布文件或文件夹（文件夹内画布将自动安全移回根目录，禁止删除最后一张画布）。",
+    inputSchema: {
+      type: "object",
+      required: ["project_id", "id"],
+      properties: {
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
+        epic_id: { type: "string", description: EPIC_ID_DESC },
+        id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "studio_list_canvas_blocks",
+    description: "列出指定项目迭代无限画布中的全部空间富内容卡片（支持按 board_id 和 block_type 过滤）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: PROJECT_ID_DESC },
+        epic_id: { type: "string", description: EPIC_ID_DESC },
+        board_id: { type: "string", description: "按画布文件 ID 过滤（省略则返回全部画布卡片）" },
+        block_type: { type: "string", enum: ["doc", "table", "code", "image", "mermaid", "sticky", "frame"] },
+      },
+    },
+  },
+  {
+    name: "studio_upsert_canvas_block",
+    description: "在指定画布文件（board_id，省略=主画布）上新增或更新空间富内容卡片（doc/table/code/mermaid/image/sticky/frame），支持坐标与宽高持久化并 SSE 实时刷新画布。",
+    inputSchema: {
+      type: "object",
+      required: ["project_id", "block_type"],
+      properties: {
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
+        epic_id: { type: "string", description: EPIC_ID_DESC },
+        board_id: { type: "string", description: "目标画布文件 ID（省略默认 board-main）" },
+        id: { type: "string" },
+        block_type: { type: "string", enum: ["doc", "table", "code", "image", "mermaid", "sticky", "frame"] },
+        title: { type: "string" },
+        content: { type: "string", description: "doc/sticky 为 Markdown 文本，code 为源码，mermaid 为 Mermaid 语法，image/frame 为说明文案" },
+        color: { type: "string", description: "可选主题色标（如 amber / emerald / sky / rose / violet）" },
+        x: { type: "number" },
+        y: { type: "number" },
+        width: { type: "number" },
+        height: { type: "number" },
+        zIndex: { type: "number" },
+        linkedBlockId: { type: "string", description: "可选关联的结构化 PRD 块 ID（如 FEAT-01）" },
+        data: {
+          type: "object",
+          description: "结构化扩展载荷：table 用 {columns: string[], rows: string[][]}；code 用 {language: string}；image 用 {imageDataUrl?: string, imageUrl?: string, caption?: string}",
+        },
+      },
+    },
+  },
+  {
+    name: "studio_delete_canvas_block",
+    description: "软删除无限画布中的某张空间卡片（移入回收站，必须显式传 project_id 与 id）。",
+    inputSchema: {
+      type: "object",
+      required: ["project_id", "id"],
+      properties: {
+        project_id: { type: "string", description: PROJECT_ID_DESC_WRITE },
+        epic_id: { type: "string", description: EPIC_ID_DESC },
+        id: { type: "string" },
+      },
     },
   },
   {
@@ -335,10 +461,32 @@ export const CLI_METHODS = [
   { name: "studio_trigger_workflow_event", description: "向 Astmora 产研流转总线发送阶段交接事件（如立项冻结、评审通过、提测、Bug 通知、QA 通过），自动路由给项目专属智能体组。", inputSchema: { type: "object", required: ["event_type"], properties: { project_id: { type: "string", description: PROJECT_ID_DESC }, event_type: { type: "string", enum: ["project.initiated", "prd.snapshot_frozen", "prd.changed_stale", "review.approved", "dev.ready_for_qa", "bug.created", "bug.reopened", "qa.passed"] }, summary: { type: "string" }, ref_id: { type: "string" }, bounce_count: { type: "number" }, pm_agent_id: { type: "string" }, has_ui: { type: "boolean" } } } },
 ];
 
+export const CLI_METHODS = RAW_CLI_METHODS.map((method) => {
+  if (!isProjectScopedWriteMethod(method.name) || !method.inputSchema?.properties?.project_id) {
+    return method;
+  }
+  const existingReq = Array.isArray(method.inputSchema.required) ? method.inputSchema.required : [];
+  const required = existingReq.includes("project_id") ? existingReq : ["project_id", ...existingReq];
+  return {
+    ...method,
+    inputSchema: {
+      ...method.inputSchema,
+      required,
+      properties: {
+        ...method.inputSchema.properties,
+        project_id: {
+          ...method.inputSchema.properties.project_id,
+          description: PROJECT_ID_DESC_WRITE,
+        },
+      },
+    },
+  };
+});
+
 export async function dispatchStudioTool(repo, actor, name, args = {}) {
   const wsId = actor?.workspaceId || repo.defaultWorkspaceId();
   const pid = () =>
-    PROJECT_SCOPED_WRITE_METHODS.has(name)
+    isProjectScopedWriteMethod(name)
       ? requireExplicitProjectId(repo, wsId, args)
       : repo.resolveProjectId(wsId, explicitProjectCandidate(args) || undefined);
   const eid = (p) => repo.resolveEpicId(p, args.epic_id || args.epicId);
@@ -412,7 +560,16 @@ export async function dispatchStudioTool(repo, actor, name, args = {}) {
       const p = pid();
       const e = eid(p);
       const epic = repo.getWorkspace(p).epics.find((x) => x.id === e);
-      return { projectId: p, epicId: e, screens: epic?.screens || [], edges: epic?.edges || [], pins: epic?.pins || [] };
+      const bid = args.board_id || args.boardId || null;
+      const filterByBoard = (arr) =>
+        bid ? (arr || []).filter((it) => (it.boardId || "board-main") === bid) : arr || [];
+      return {
+        projectId: p,
+        epicId: e,
+        screens: filterByBoard(epic?.screens),
+        edges: filterByBoard(epic?.edges),
+        pins: epic?.pins || [],
+      };
     }
     case "studio_upsert_screen": {
       const p = pid();
@@ -420,12 +577,20 @@ export async function dispatchStudioTool(repo, actor, name, args = {}) {
       const htmlCode =
         args.htmlCode ||
         buildFallbackLiveHtml(args.title || args.id, args.route || `/${args.id}`, args.summary || "", args.viewport || "mobile", null, []);
-      return { screen: repo.upsertScreen(actor, p, e, { ...args, htmlCode }, args.revisionNote || "Agent 更新原型") };
+      return {
+        screen: repo.upsertScreen(
+          actor,
+          p,
+          e,
+          { ...args, boardId: args.board_id ?? args.boardId, htmlCode },
+          args.revisionNote || "Agent 更新原型"
+        ),
+      };
     }
     case "studio_upsert_edge": {
       const p = pid();
       const e = eid(p);
-      return { edge: repo.upsertEdge(actor, p, e, args) };
+      return { edge: repo.upsertEdge(actor, p, e, { ...args, boardId: args.board_id ?? args.boardId }) };
     }
     case "studio_update_tokens": {
       const p = pid();
@@ -626,7 +791,7 @@ export async function dispatchStudioTool(repo, actor, name, args = {}) {
     case "studio_list_test_runs": {
       const p = pid();
       const runs = repo.listTestRuns(p).map((run) => {
-        const results = repo.getTestRunResults(run.id);
+        const results = repo.getTestRunResults(p, run.id);
         const passed = results.filter((r) => r.status === "passed").length;
         const failed = results.filter((r) => r.status === "failed").length;
         const blocked = results.filter((r) => r.status === "blocked").length;
@@ -648,7 +813,7 @@ export async function dispatchStudioTool(repo, actor, name, args = {}) {
       const runId = args.test_run_id || args.testRunId || args.id;
       const run = repo.listTestRuns(p).find((r) => r.id === runId);
       if (!run) throw httpErr(404, `TestRun not found: ${runId}`);
-      const results = repo.getTestRunResults(run.id);
+      const results = repo.getTestRunResults(p, run.id);
       const passed = results.filter((r) => r.status === "passed").length;
       const failed = results.filter((r) => r.status === "failed").length;
       return { run, total: results.length, passed, failed, results };
@@ -761,6 +926,70 @@ export async function dispatchStudioTool(repo, actor, name, args = {}) {
         ),
       };
     }
+    case "studio_list_boards": {
+      const p = pid();
+      const e = eid(p);
+      return withResolvedProject(repo, p, { epicId: e, canvasBoards: repo.listCanvasBoards(p, e) });
+    }
+    case "studio_upsert_board": {
+      const p = pid();
+      const e = eid(p);
+      const board = repo.upsertCanvasBoard(actor, p, e, {
+        id: args.id,
+        nodeType: args.node_type ?? args.nodeType,
+        parentId: args.parent_id ?? args.parentId,
+        name: args.name,
+        icon: args.icon,
+        description: args.description,
+        sortOrder: args.sort_order ?? args.sortOrder,
+      });
+      return withResolvedProject(repo, p, { epicId: e, board });
+    }
+    case "studio_delete_board": {
+      const p = pid();
+      const e = eid(p);
+      const id = String(args.id || args.board_id || "").trim();
+      if (!id) throw httpErr(400, "id is required");
+      repo.deleteCanvasBoard(actor, p, e, id);
+      return withResolvedProject(repo, p, { epicId: e, ok: true, id, deleted: true });
+    }
+    case "studio_list_canvas_blocks": {
+      const p = pid();
+      const e = eid(p);
+      let list = repo.listCanvasBlocks(p, e, args.board_id || args.boardId || null);
+      const bt = args.block_type || args.blockType;
+      if (bt) list = list.filter((b) => b.blockType === bt);
+      return withResolvedProject(repo, p, { epicId: e, canvasBlocks: list });
+    }
+    case "studio_upsert_canvas_block": {
+      const p = pid();
+      const e = eid(p);
+      const block = repo.upsertCanvasBlock(actor, p, e, {
+        id: args.id,
+        boardId: args.board_id ?? args.boardId,
+        blockType: args.block_type || args.blockType || args.type,
+        title: args.title,
+        content: args.content,
+        color: args.color,
+        x: args.x,
+        y: args.y,
+        width: args.width,
+        height: args.height,
+        zIndex: args.zIndex ?? args.z_index,
+        linkedBlockId: args.linkedBlockId ?? args.linked_block_id,
+        imageDataUrl: args.imageDataUrl ?? args.image_data_url,
+        data: args.data,
+      });
+      return withResolvedProject(repo, p, { epicId: e, block });
+    }
+    case "studio_delete_canvas_block": {
+      const p = pid();
+      const e = eid(p);
+      const id = String(args.id || args.block_id || "").trim();
+      if (!id) throw httpErr(400, "id is required");
+      repo.deleteCanvasBlock(actor, p, e, id);
+      return withResolvedProject(repo, p, { epicId: e, ok: true, id, deleted: true });
+    }
     case "studio_trigger_workflow_event": {
       const p = pid();
       const ws = repo.getWorkspace(p);
@@ -781,38 +1010,4 @@ export async function dispatchStudioTool(repo, actor, name, args = {}) {
     default:
       throw Object.assign(new Error(`未知的 CLI 协同方法: ${name}`), { status: 400 });
   }
-}
-
-const READ_ONLY_STUDIO_METHODS = new Set([
-  "rpc.methods",
-  "health",
-  "ping",
-  "studio_list_projects",
-  "studio_list_test_runs",
-  "studio_get_test_run",
-  "studio_get_project",
-  "studio_list_epics",
-  "studio_list_prd_blocks",
-  "studio_audit_prd",
-  "studio_list_screens",
-  "studio_list_stale_items",
-  "studio_export_handoff_markdown",
-  "studio_list_test_cases",
-  "studio_list_bugs",
-  "studio_list_work_items",
-  "studio_list_intake",
-  "studio_list_cycles",
-  "studio_list_modules",
-  "studio_list_test_suites",
-  "studio_search",
-  "studio_generate_changelog",
-  "studio_get_engineering_metrics",
-  "studio_get_traceability_matrix",
-]);
-
-export function isReadOnlyStudioMethod(methodName) {
-  const norm = String(methodName || "").trim();
-  if (READ_ONLY_STUDIO_METHODS.has(norm)) return true;
-  if (READ_ONLY_STUDIO_METHODS.has(`studio_${norm}`)) return true;
-  return false;
 }

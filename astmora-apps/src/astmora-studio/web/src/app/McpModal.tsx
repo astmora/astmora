@@ -5,7 +5,7 @@ import { useWorkbenchStore } from "@/stores/workbenchStore";
 
 const CLI_METHOD_GROUPS = [
   {
-    name: "1. 项目 / 迭代 / PRD / 交互原型画布 (30 个)",
+    name: "1. 项目 / 迭代 / PRD / 多画布文件与交互原型 (36 个)",
     methods: [
       "studio_list_projects",
       "studio_create_project",
@@ -23,6 +23,12 @@ const CLI_METHOD_GROUPS = [
       "studio_upsert_screen",
       "studio_rollback_screen",
       "studio_upsert_edge",
+      "studio_list_boards",
+      "studio_upsert_board",
+      "studio_delete_board",
+      "studio_list_canvas_blocks",
+      "studio_upsert_canvas_block",
+      "studio_delete_canvas_block",
       "studio_update_tokens",
       "studio_add_pin",
       "studio_resolve_pin",

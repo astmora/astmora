@@ -307,21 +307,148 @@
   font-weight: 600;
 }
 
-/* ── Main Split Workspace ────────────────────────────────────────────────── */
+/* ── Main Split Workspace (Reqable-style 3-pane) ─────────────────────────── */
 .a-net-studio-main {
   display: grid;
-  grid-template-columns: minmax(380px, 49%) minmax(380px, 51%);
+  grid-template-columns: 218px minmax(350px, 1fr) minmax(420px, 1.18fr);
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
   background: var(--ns-bg);
 }
 
-@media (max-width: 960px) {
+.a-net-studio-main-nosidebar {
+  grid-template-columns: minmax(360px, 46%) minmax(420px, 54%);
+}
+
+@media (max-width: 1120px) {
   .a-net-studio-main {
+    grid-template-columns: 186px minmax(300px, 1fr) minmax(360px, 1.1fr);
+  }
+}
+
+@media (max-width: 920px) {
+  .a-net-studio-main,
+  .a-net-studio-main-nosidebar {
     grid-template-columns: 1fr;
     grid-template-rows: 46% 54%;
   }
+  .a-net-studio-sidebar {
+    display: none !important;
+  }
+}
+
+/* ── Left Domain Tree & Sources Sidebar ──────────────────────────────────── */
+.a-net-studio-sidebar {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--ns-border);
+  background: var(--ns-panel);
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 8px 14px;
+  gap: 10px;
+}
+
+.a-net-studio-side-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.a-net-studio-side-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ns-muted-fg);
+  padding: 4px 8px 3px;
+}
+
+.a-net-studio-side-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--ns-fg);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+  min-width: 0;
+}
+
+.a-net-studio-side-item:hover {
+  background: var(--ns-hover);
+}
+
+.a-net-studio-side-item-active {
+  background: color-mix(in srgb, var(--ns-primary) 14%, var(--ns-bg));
+  color: var(--ns-info);
+  font-weight: 600;
+}
+
+.a-net-studio-side-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.a-net-studio-side-mono {
+  font-family: var(--ns-mono);
+  font-size: 11.5px;
+}
+
+.a-net-studio-side-count {
+  font-family: var(--ns-mono);
+  font-size: 10.5px;
+  color: var(--ns-muted-fg);
+  flex-shrink: 0;
+}
+
+.a-net-studio-side-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.a-net-studio-side-item:hover .a-net-studio-side-actions {
+  display: inline-flex;
+}
+
+.a-net-studio-side-iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ns-muted-fg);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0;
+}
+
+.a-net-studio-side-iconbtn:hover {
+  background: var(--ns-border-strong);
+  color: var(--ns-fg);
+}
+
+.a-net-studio-side-iconbtn-pinned {
+  color: var(--ns-warn);
+  display: inline-flex !important;
 }
 
 /* ── Flow List Pane ──────────────────────────────────────────────────────── */
@@ -836,4 +963,442 @@
   border-radius: 10px;
   border: 1px solid var(--ns-border);
   background: var(--ns-bg);
+}
+
+/* ── Content-Type & Query Badges ─────────────────────────────────────────── */
+.a-net-studio-ctype {
+  font-family: var(--ns-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--ns-muted-bg);
+  color: var(--ns-muted-fg);
+  flex-shrink: 0;
+}
+.a-net-studio-ctype-json {
+  background: color-mix(in srgb, var(--ns-ok) 13%, transparent);
+  color: var(--ns-ok);
+}
+.a-net-studio-ctype-img {
+  background: color-mix(in srgb, var(--ns-warn) 15%, transparent);
+  color: var(--ns-warn);
+}
+.a-net-studio-ctype-ws {
+  background: color-mix(in srgb, var(--ns-violet) 15%, transparent);
+  color: var(--ns-violet);
+}
+
+/* ── Detail Compact Summary Strip ────────────────────────────────────────── */
+.a-net-studio-summary-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ns-muted-fg);
+  font-family: var(--ns-mono);
+}
+
+.a-net-studio-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ns-muted-bg);
+  border: 1px solid var(--ns-border);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* ── Reqable-style Split Request / Response Inspector ────────────────────── */
+.a-net-studio-split {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.a-net-studio-split-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 120px;
+  overflow: hidden;
+}
+
+.a-net-studio-split-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--ns-panel);
+  border-bottom: 1px solid var(--ns-border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.a-net-studio-split-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ns-fg);
+}
+
+.a-net-studio-split-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px 14px 12px;
+  min-height: 0;
+}
+
+.a-net-studio-split-handle {
+  height: 6px;
+  background: var(--ns-panel);
+  border-top: 1px solid var(--ns-border);
+  border-bottom: 1px solid var(--ns-border);
+  cursor: row-resize;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s;
+}
+
+.a-net-studio-split-handle:hover {
+  background: color-mix(in srgb, var(--ns-primary) 18%, var(--ns-panel));
+}
+
+.a-net-studio-split-handle::after {
+  content: '';
+  width: 34px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ns-border-strong);
+}
+
+/* ── Structured Query / Form KV Table ────────────────────────────────────── */
+.a-net-studio-param-table {
+  width: 100%;
+  border: 1px solid var(--ns-border);
+  border-radius: 8px;
+  overflow: hidden;
+  margin-bottom: 10px;
+  font-family: var(--ns-mono);
+  font-size: 11.5px;
+}
+
+.a-net-studio-param-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 34%) 1fr auto;
+  gap: 8px;
+  align-items: start;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--ns-border);
+  background: var(--ns-bg);
+}
+
+.a-net-studio-param-row:last-child {
+  border-bottom: none;
+}
+
+.a-net-studio-param-row:nth-child(even) {
+  background: var(--ns-card);
+}
+
+.a-net-studio-param-k {
+  color: var(--ns-info);
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.a-net-studio-param-v {
+  color: var(--ns-fg);
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+.a-net-studio-param-copy {
+  border: none;
+  background: transparent;
+  color: var(--ns-muted-fg);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 11px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.a-net-studio-param-row:hover .a-net-studio-param-copy {
+  opacity: 1;
+}
+
+/* ── Zero-Dependency Interactive JSON Tree ───────────────────────────────── */
+.a-net-studio-json-tree {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--ns-code-bg);
+  border: 1px solid var(--ns-border);
+  font-family: var(--ns-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+.a-net-studio-j-node {
+  display: flex;
+  flex-direction: column;
+}
+
+.a-net-studio-j-line {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  word-break: break-word;
+}
+
+.a-net-studio-j-line:hover {
+  background: color-mix(in srgb, var(--ns-primary) 8%, transparent);
+}
+
+.a-net-studio-j-match {
+  background: color-mix(in srgb, var(--ns-warn) 24%, transparent) !important;
+}
+
+.a-net-studio-j-children {
+  padding-left: 16px;
+  border-left: 1px dashed var(--ns-border-strong);
+  margin-left: 6px;
+}
+
+.a-net-studio-j-toggle {
+  border: none;
+  background: transparent;
+  color: var(--ns-muted-fg);
+  cursor: pointer;
+  width: 14px;
+  padding: 0;
+  font-size: 10px;
+  flex-shrink: 0;
+  text-align: center;
+}
+
+.a-net-studio-j-key {
+  color: var(--ns-info);
+  font-weight: 600;
+}
+
+.a-net-studio-j-str {
+  color: var(--ns-ok);
+  white-space: pre-wrap;
+}
+
+.a-net-studio-j-num {
+  color: var(--ns-warn);
+}
+
+.a-net-studio-j-bool {
+  color: var(--ns-violet);
+  font-weight: 600;
+}
+
+.a-net-studio-j-null {
+  color: var(--ns-muted-fg);
+  font-style: italic;
+}
+
+.a-net-studio-j-brace {
+  color: var(--ns-muted-fg);
+}
+
+.a-net-studio-j-copy {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--ns-muted-fg);
+  cursor: pointer;
+  font-size: 10.5px;
+  padding: 0 4px;
+  opacity: 0;
+  flex-shrink: 0;
+}
+
+.a-net-studio-j-line:hover .a-net-studio-j-copy {
+  opacity: 1;
+}
+
+.a-net-studio-j-copy:hover {
+  color: var(--ns-primary);
+}
+
+/* ── Row Context Menu ────────────────────────────────────────────────────── */
+.a-net-studio-ctxmenu {
+  position: fixed;
+  z-index: 10050;
+  min-width: 185px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--ns-bg);
+  border: 1px solid var(--ns-border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.a-net-studio-ctxitem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ns-fg);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.a-net-studio-ctxitem:hover {
+  background: var(--ns-hover);
+}
+
+.a-net-studio-ctxitem-danger {
+  color: var(--ns-danger);
+}
+
+.a-net-studio-ctxsep {
+  height: 1px;
+  background: var(--ns-border);
+  margin: 3px 6px;
+}
+
+/* ── Active Capture Banner inside Mobile Modal ───────────────────────────── */
+.a-net-studio-active-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--ns-ok) 45%, var(--ns-border));
+  background: color-mix(in srgb, var(--ns-ok) 8%, var(--ns-bg));
+}
+
+.a-net-studio-mini-input {
+  height: 24px !important;
+  font-size: 11.5px !important;
+  padding: 0 8px !important;
+  border-radius: 6px !important;
+}
+
+.a-net-studio-mini-btn {
+  height: 24px !important;
+  font-size: 11px !important;
+  padding: 0 8px !important;
+  border-radius: 6px !important;
+}
+
+/* ── Skeleton Loading Shimmer & Syncing Indicator ────────────────────────── */
+@keyframes a-net-studio-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.a-net-studio-skel {
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--ns-muted-bg) 25%,
+    color-mix(in srgb, var(--ns-border-strong) 45%, var(--ns-muted-bg)) 50%,
+    var(--ns-muted-bg) 75%
+  );
+  background-size: 200% 100%;
+  animation: a-net-studio-shimmer 1.25s ease-in-out infinite;
+}
+
+.a-net-studio-skel-row {
+  display: grid;
+  grid-template-columns: 24px 44px 54px 48px 1fr 64px 58px;
+  gap: 8px;
+  align-items: center;
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--ns-border);
+}
+
+.a-net-studio-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--ns-muted-fg);
+  padding: 0 6px;
+}
+
+@keyframes a-net-studio-spin {
+  to { transform: rotate(360deg); }
+}
+
+.a-net-studio-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  border: 2px solid var(--ns-border-strong);
+  border-top-color: var(--ns-primary);
+  animation: a-net-studio-spin 0.7s linear infinite;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+/* ── Smart Inline Decode Badges (JWT / Timestamp / Base64) ───────────────── */
+.a-net-studio-decode-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 999px;
+  font-family: var(--ns-mono);
+  font-size: 10px;
+  font-weight: 600;
+  vertical-align: middle;
+  border: 1px solid var(--ns-border);
+  background: var(--ns-muted-bg);
+  color: var(--ns-muted-fg);
+}
+
+.a-net-studio-decode-btn {
+  cursor: pointer;
+  border-color: color-mix(in srgb, var(--ns-violet) 45%, var(--ns-border));
+  background: color-mix(in srgb, var(--ns-violet) 12%, var(--ns-bg));
+  color: var(--ns-violet);
+}
+
+.a-net-studio-decode-btn:hover {
+  background: color-mix(in srgb, var(--ns-violet) 22%, var(--ns-bg));
+}
+
+.a-net-studio-decode-exp {
+  border-color: color-mix(in srgb, var(--ns-danger) 45%, var(--ns-border));
+  background: color-mix(in srgb, var(--ns-danger) 10%, var(--ns-bg));
+  color: var(--ns-danger);
+}
+
+.a-net-studio-decode-b64 {
+  cursor: pointer;
+  border-color: color-mix(in srgb, var(--ns-info) 45%, var(--ns-border));
+  background: color-mix(in srgb, var(--ns-info) 11%, var(--ns-bg));
+  color: var(--ns-info);
+}
+
+.a-net-studio-decode-b64:hover {
+  background: color-mix(in srgb, var(--ns-info) 20%, var(--ns-bg));
 }

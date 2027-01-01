@@ -86,6 +86,7 @@ export const LiveScreenRenderer = React.memo(function LiveScreenRenderer({
         onRedlineHover={onSandboxRedlineHover}
         onRedlineLock={onSandboxRedlineLock}
         onNavigate={onNavigate}
+        onResetState={onResetPreviewState}
       />
     );
   }

@@ -3,8 +3,8 @@
   "store_name": "Astmora 官方应用商店",
   "repo_name": "astmora-apps",
   "repo_url": "https://github.com/astmora/astmora-apps",
-  "generated_at": "2026-12-31T16:22:40Z",
-  "git_commit": "b5d315a03973827f303c499d4d1298dcc73ac291",
+  "generated_at": "2027-01-01T09:12:56Z",
+  "git_commit": "0a3aa64b5b2b0f52e31916bac07fb6af6ac52d20",
   "apps": {
     "astmora-pm": {
       "name": "Astmora 项目管理",
@@ -55,7 +55,7 @@
         "qa",
         "apifox"
       ],
-      "description": "全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成项目总览、需求收件箱、结构化 PRD 审批/立项目标/Mermaid 流程图与需求追溯矩阵 RTM、高保真 4 态交互原型画布（一键 PRD 转原型 / 可视化积木拼装 / 实时 Design Token 换肤 / 可点击热点跳转与沉浸演示）、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽与复盘、API 调试与 Mock 网关、4 层 QA 发布门禁、Git/CI/运维闭环以及 57 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
+      "description": "全流程多人协作产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，支持 Astmora 账号免登 SSO 与多人实时协作，也可纯本地运行）：集成多文件 All-in-Canvas 无限画布即文档（内置文件夹/画布目录树，兼容 JSON Canvas 1.0 `.canvas` 导入导出，支持 Markdown/可视化表格/代码块/图片/Mermaid图/便签/Frame分区与 4 态交互原型同屏共创，一键切换文档阅读流并导出 .md）、需求追溯矩阵 RTM、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽与复盘、API 调试与 Mock 网关、4 层 QA 发布门禁、Git/CI/运维闭环以及 63 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
       "license": "Apache-2.0",
       "has_native_ui": false,
       "has_agent_bridge": true,
@@ -119,7 +119,7 @@
         "5.0.1": {
           "git_tag": "apps/astmora-studio/v5.0.1",
           "path": "apps/astmora-studio",
-          "tree_sha256": "sha256:dc91a13164b014baacd66365bbe202bc1ad888e2b85857b875f19f539b674b40",
+          "tree_sha256": "sha256:bf32a92ac8910cd33df8907d4bbc8734e52e0aca6c9821233ecd5bd3c988dea0",
           "min_core_version": "0.1.0"
         }
       },
@@ -251,7 +251,7 @@
         "1.0.0": {
           "git_tag": "apps/net-studio/v1.0.0",
           "path": "apps/net-studio",
-          "tree_sha256": "sha256:ea87f1b7ce6b539739439c54c4ea4796b80e997624e12538595e30945b3342c1",
+          "tree_sha256": "sha256:81498f07c2091995399f08af7d92c16c2a5f4195e077be3317b05adf82dff262",
           "min_core_version": "0.1.0"
         }
       },
@@ -441,6 +441,39 @@
       },
       "icon": "wrench",
       "icon_file": "ui/icon.svg"
+    },
+    "train-studio": {
+      "name": "智能体训练道场 (Commit-Replay · 进化 · PK)",
+      "latest": "1.3.0",
+      "app_type": "native",
+      "category": "engineering",
+      "tags": [
+        "training",
+        "benchmark",
+        "evolution",
+        "commit-replay",
+        "pk",
+        "agent-dojo",
+        "sandbox",
+        "autonomy",
+        "multi-language"
+      ],
+      "description": "Astmora 官方智能体隔离实战训练与能力评测道场（零外部依赖 Node.js + 内置 SQLite WAL + 原生零 iframe 工作台 UI）：基于真实项目历史 Commit 自动构建无历史隔离沙箱（主仓库零改动、硬拦截 SSH/数据库/线上请求），支持 Maven/Cargo/Go/Node/Python 多语言自适应离线编译与单测校验、基线可编译预检、自动盲测出题、对照真实 Ground Truth 深度判卷、原生 Autonomy v3 进化基因沉淀与一键回滚，以及与 Grok / Codex / 多模型的同题 PK 对战和长期成长曲线追踪。",
+      "license": "Apache-2.0",
+      "has_native_ui": true,
+      "has_agent_bridge": true,
+      "has_config_schema": false,
+      "runtime_kind": "http_service",
+      "versions": {
+        "1.3.0": {
+          "git_tag": "apps/train-studio/v1.3.0",
+          "path": "apps/train-studio",
+          "tree_sha256": "sha256:a3e4ffdec5da4046bc5d10a11eaba3102850301ab834e0c919549fc0fdeec419",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "zap",
+      "accent_color": "#16774e"
     }
   }
 }

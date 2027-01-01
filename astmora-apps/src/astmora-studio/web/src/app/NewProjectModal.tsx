@@ -43,7 +43,7 @@ export function NewProjectModal() {
       });
       await qc.invalidateQueries({ queryKey: ["projects"] });
       setSelectedProjectId(res.workspace.project.id);
-      setActiveSection("prd");
+      setActiveSection("canvas");
       setName("");
       setTagline("");
       setRepoPath("");

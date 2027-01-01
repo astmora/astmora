@@ -3,28 +3,76 @@ import type { DesignTokens } from "@/types";
 
 const TOKEN_PRESETS: { name: string; patch: Partial<DesignTokens> }[] = [
   {
-    name: "森林绿",
-    patch: { brandColor: "#1f7a4c", brandSecondary: "#2fa36b", surfaceBg: "#f6f8f7", cardBg: "#ffffff" },
+    name: "苹果极简",
+    patch: {
+      brandColor: "#111827",
+      brandSecondary: "#374151",
+      surfaceBg: "#f8fafc",
+      cardBg: "#ffffff",
+      textPrimary: "#0f172a",
+      textMuted: "#64748b",
+      radiusPx: 14,
+    },
   },
   {
-    name: "科技蓝",
-    patch: { brandColor: "#2563eb", brandSecondary: "#3b82f6", surfaceBg: "#f4f7fb", cardBg: "#ffffff" },
+    name: "森林专业",
+    patch: {
+      brandColor: "#18794e",
+      brandSecondary: "#229a64",
+      surfaceBg: "#f6f8f7",
+      cardBg: "#ffffff",
+      textPrimary: "#111827",
+      textMuted: "#64748b",
+      radiusPx: 12,
+    },
   },
   {
-    name: "活力橙",
-    patch: { brandColor: "#ea580c", brandSecondary: "#f97316", surfaceBg: "#faf6f2", cardBg: "#ffffff" },
+    name: "线性靛蓝",
+    patch: {
+      brandColor: "#4f46e5",
+      brandSecondary: "#6366f1",
+      surfaceBg: "#f6f7fb",
+      cardBg: "#ffffff",
+      textPrimary: "#0f172a",
+      textMuted: "#64748b",
+      radiusPx: 12,
+    },
   },
   {
-    name: "极光紫",
-    patch: { brandColor: "#7c3aed", brandSecondary: "#a855f7", surfaceBg: "#f7f5fc", cardBg: "#ffffff" },
+    name: "暗夜极客",
+    patch: {
+      brandColor: "#2db473",
+      brandSecondary: "#34c77b",
+      surfaceBg: "#0b0e14",
+      cardBg: "#151a23",
+      textPrimary: "#f1f5f9",
+      textMuted: "#94a3b8",
+      radiusPx: 12,
+    },
   },
   {
-    name: "极简黑",
-    patch: { brandColor: "#18181b", brandSecondary: "#3f3f46", surfaceBg: "#f5f5f6", cardBg: "#ffffff" },
+    name: "琥珀暖橙",
+    patch: {
+      brandColor: "#d97706",
+      brandSecondary: "#f59e0b",
+      surfaceBg: "#faf8f5",
+      cardBg: "#ffffff",
+      textPrimary: "#1c1917",
+      textMuted: "#78716c",
+      radiusPx: 12,
+    },
   },
   {
-    name: "玫瑰红",
-    patch: { brandColor: "#e11d48", brandSecondary: "#f43f5e", surfaceBg: "#fdf5f7", cardBg: "#ffffff" },
+    name: "玫瑰樱红",
+    patch: {
+      brandColor: "#e11d48",
+      brandSecondary: "#f43f5e",
+      surfaceBg: "#fdf7f8",
+      cardBg: "#ffffff",
+      textPrimary: "#18181b",
+      textMuted: "#71717a",
+      radiusPx: 14,
+    },
   },
 ];
 

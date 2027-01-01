@@ -9,6 +9,8 @@ import type {
   ApiRequestHistoryItem,
   AuthMeResponse,
   AutomationRun,
+  CanvasBlock,
+  CanvasBoard,
   CiReport,
   Cycle,
   CycleBurndownPoint,
@@ -403,6 +405,16 @@ export const apiClient = {
       body: JSON.stringify({ screen, revisionNote }),
     }),
 
+  updateScreenPositions: (
+    pid: string,
+    eid: string,
+    positions: { id: string; x: number; y: number }[]
+  ) =>
+    request<{ updated: number }>(`/api/v2/projects/${pid}/epics/${eid}/screens/positions`, {
+      method: "POST",
+      body: JSON.stringify({ positions }),
+    }),
+
   deleteScreen: (pid: string, eid: string, sid: string) =>
     request<{ ok: boolean }>(`/api/v2/projects/${pid}/epics/${eid}/screens/${sid}`, {
       method: "DELETE",
@@ -419,6 +431,58 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify(edge),
     }),
+
+  deleteEdge: (pid: string, eid: string, edgeId: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/api/v2/projects/${pid}/epics/${eid}/edges/${encodeURIComponent(edgeId)}`,
+      { method: "DELETE" }
+    ),
+
+  listCanvasBoards: (pid: string, eid: string) =>
+    request<{ canvasBoards: CanvasBoard[] }>(
+      `/api/v2/projects/${pid}/epics/${eid}/boards`
+    ),
+
+  upsertCanvasBoard: (pid: string, eid: string, board: Partial<CanvasBoard>) =>
+    request<{ board: CanvasBoard }>(`/api/v2/projects/${pid}/epics/${eid}/boards`, {
+      method: "POST",
+      body: JSON.stringify({ board }),
+    }),
+
+  deleteCanvasBoard: (pid: string, eid: string, boardId: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/api/v2/projects/${pid}/epics/${eid}/boards/${encodeURIComponent(boardId)}`,
+      { method: "DELETE" }
+    ),
+
+  listCanvasBlocks: (pid: string, eid: string, boardId?: string) => {
+    const qs = boardId ? `?boardId=${encodeURIComponent(boardId)}` : "";
+    return request<{ canvasBlocks: CanvasBlock[] }>(
+      `/api/v2/projects/${pid}/epics/${eid}/canvas-blocks${qs}`
+    );
+  },
+
+  upsertCanvasBlock: (pid: string, eid: string, block: Partial<CanvasBlock> & { imageDataUrl?: string }) =>
+    request<{ block: CanvasBlock }>(`/api/v2/projects/${pid}/epics/${eid}/canvas-blocks`, {
+      method: "POST",
+      body: JSON.stringify({ block }),
+    }),
+
+  updateCanvasBlockLayout: (
+    pid: string,
+    eid: string,
+    items: { id: string; x?: number; y?: number; width?: number; height?: number; zIndex?: number }[]
+  ) =>
+    request<{ updated: number }>(
+      `/api/v2/projects/${pid}/epics/${eid}/canvas-blocks/layout`,
+      { method: "POST", body: JSON.stringify({ items }) }
+    ),
+
+  deleteCanvasBlock: (pid: string, eid: string, blockId: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/api/v2/projects/${pid}/epics/${eid}/canvas-blocks/${encodeURIComponent(blockId)}`,
+      { method: "DELETE" }
+    ),
 
   upsertPin: (pid: string, eid: string, pin: AnnotationPin) =>
     request<{ pin: AnnotationPin }>(`/api/v2/projects/${pid}/epics/${eid}/pins`, {
