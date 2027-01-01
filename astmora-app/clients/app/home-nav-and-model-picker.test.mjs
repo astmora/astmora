@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { migrateStoredTabLocation } from './src/lib/settings-tabs.ts'
+import { parseSystemHandoverCard } from './src/lib/chat-chrome.ts'
+import { extractQuickDirectives } from './src/lib/quick-directives.ts'
 
 import {
   acpActiveModelSummary,
@@ -202,4 +204,92 @@ test('Command Center and Messages are unified onto / with a single conversation 
     pathname: '/',
     search: { agent: 'coder' },
   })
+})
+
+test('P0/P1 cockpit craft: handover cards strip internal IDs, sidebar groups active/interrupted runs, and workbench/statusbar avoid duplication', () => {
+  const handover = parseSystemHandoverCard({
+    badge: '后台任务汇报',
+    preview:
+      '[proj-astmora:brain-ops · done] [Astmora 项目负责人 · 后脑直派] 反馈修复 [fb_8b34741b7ab5]: 重算雷达信号合并',
+  })
+  assert.deepEqual(handover, {
+    badge: '后台任务汇报',
+    status: 'done',
+    statusLabel: '已完成',
+    actor: 'Astmora 项目负责人',
+    title: '反馈修复：重算雷达信号合并',
+  })
+
+  const failedHandover = parseSystemHandoverCard({
+    badge: '后台任务汇报',
+    preview: '[后台 · failed] 系统异常自动自愈巡检',
+  })
+  assert.equal(failedHandover.status, 'failed')
+  assert.equal(failedHandover.statusLabel, '执行异常')
+  assert.equal(failedHandover.actor, '后台执行')
+  assert.equal(failedHandover.title, '系统异常自动自愈巡检')
+
+  const messages = read('./src/screens/messages.tsx')
+  const workbench = read('./src/components/right-workbench.tsx')
+  const statusbar = read('./src/components/layout/desktop-statusbar.tsx')
+
+  assert.match(messages, /parseSystemHandoverCard/)
+  assert.match(messages, /一键续跑/)
+  assert.match(messages, /进行中 · \{activeExpertEntries\.length\}/)
+  assert.match(messages, /hasTopStamp=\{Boolean\(stamp\)\}/)
+  assert.match(messages, /tone=\{securityMode === 'danger_full_access' \? 'warning' : 'plain'\}/)
+  assert.match(messages, /max-w-\[840px\]/)
+  assert.match(workbench, /SECONDARY_TAB_ITEMS/)
+  assert.match(workbench, /max-w-\[min\(46vw,calc\(100vw-340px\)\)\]/)
+  assert.match(statusbar, /快捷视图/)
+  assert.match(statusbar, /pageCtx\.pathname !== '\/'/)
+})
+
+test('P2 executive cockpit: extractQuickDirectives, LiveSwarmPill, and HubMissionControl are wired cleanly', () => {
+  // Real screenshot message 1: schedule / dispatch invitation
+  const dispatchChips = extractQuickDirectives(
+    '两件小事：那条提案还没排期；你要是想处理这两件，跟我说一声，我就安排下去；正在改的代码我不会碰。',
+  )
+  assert.equal(dispatchChips.length, 3)
+  assert.equal(dispatchChips[0].id, 'dispatch-now')
+  assert.equal(dispatchChips[0].tone, 'primary')
+
+  // Real screenshot message 2: hotfix applied, main untouched
+  const patchChips = extractQuickDirectives(
+    '老板~ 资讯台那笔坑已经修好了。补丁已在运行实例生效（重启过插件），主线和远端都没动。',
+  )
+  assert.equal(patchChips.length, 3)
+  assert.equal(patchChips[0].kind, 'open-changes')
+
+  // Real screenshot message 3: pending confirmation items
+  const pendingChips = extractQuickDirectives(
+    '剩下要跑的测试和后台巡检我盯着，有拿不准的我先留着待确认，不擅自碰你在改的代码。',
+  )
+  assert.equal(pendingChips.length, 2)
+  assert.equal(pendingChips[0].id, 'list-pending')
+
+  // Plain informational message produces zero noise chips
+  assert.deepEqual(
+    extractQuickDirectives('今天深圳多云，最高温度 21 度，出门记得带件薄外套。'),
+    [],
+  )
+
+  // Messages with explicit action-card fences do not duplicate chips
+  assert.deepEqual(
+    extractQuickDirectives('跟我说一声我就安排下去\n```action-card\n{"title":"x"}\n```'),
+    [],
+  )
+
+  const messages = read('./src/screens/messages.tsx')
+  const swarmPill = read('./src/components/chat/live-swarm-pill.tsx')
+  const missionControl = read('./src/components/chat/hub-mission-control.tsx')
+
+  assert.match(messages, /<LiveSwarmPill\b/)
+  assert.match(messages, /<HubMissionControl\b/)
+  assert.match(messages, /<QuickDirectiveBar\b/)
+  assert.match(swarmPill, /多智能体实时态势/)
+  assert.match(swarmPill, /data-native-overlay="menu"/)
+  assert.match(missionControl, /指挥态势/)
+  assert.match(missionControl, /一键续跑/)
+  assert.match(missionControl, /openDecisionModal/)
 })

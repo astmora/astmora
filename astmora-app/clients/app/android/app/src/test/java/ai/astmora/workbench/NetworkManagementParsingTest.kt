@@ -237,4 +237,23 @@ class NetworkManagementParsingTest {
         assertEquals("4.0 KB", formatNetworkBytes(tun.txBytes))
         assertFalse(formatNetworkBytes(0).isEmpty())
     }
+
+    @Test
+    fun normalizeVpnAllowedPackagesFiltersSelfInvalidAndDuplicates() {
+        val cleaned = normalizeVpnAllowedPackages(
+            raw = listOf(
+                "  com.datalink.miyi  ",
+                "ai.astmora",
+                "ai.astmora.pinselftest",
+                "com.datalink.miyi",
+                "",
+                "bad_no_dot",
+                "123.invalid.pkg",
+                "com.foo.bar;rm",
+            ),
+            selfPackage = "ai.astmora",
+        )
+        assertEquals(listOf("com.datalink.miyi", "ai.astmora.pinselftest"), cleaned)
+        assertTrue(normalizeVpnAllowedPackages(listOf("ai.astmora.dev"), "ai.astmora.dev").isEmpty())
+    }
 }

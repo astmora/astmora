@@ -1513,8 +1513,24 @@ fn extract_query_device_token(query: Option<&str>) -> Option<String> {
     None
 }
 
-async fn bridge_plugin_app_ws(client_ws: WebSocket, upstream_ws_url: String) {
-    let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(&upstream_ws_url).await else {
+async fn bridge_plugin_app_ws(
+    client_ws: WebSocket,
+    upstream_ws_url: String,
+    sso_headers: Vec<(&'static str, String)>,
+) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let Ok(mut ws_req) = upstream_ws_url.into_client_request() else {
+        return;
+    };
+    for (k, v) in sso_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            header::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            ws_req.headers_mut().insert(hn, hv);
+        }
+    }
+    let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(ws_req).await else {
         return;
     };
     let (mut client_tx, mut client_rx) = futures::StreamExt::split(client_ws);
@@ -1602,7 +1618,19 @@ async fn proxy_plugin_app_inner(
 
     let orig_path = parts.uri.path().to_owned();
     let orig_query = parts.uri.query().map(ToOwned::to_owned);
-    let prefix = format!("/api/plugins/{id}/app");
+    let full_orig_path = parts
+        .extensions
+        .get::<axum::extract::OriginalUri>()
+        .map(|u| u.0.path().to_owned())
+        .unwrap_or_else(|| orig_path.clone());
+    let workbench_prefix = format!("/api/apps/workbench/{id}/app");
+    let prefix = if full_orig_path.starts_with(&workbench_prefix)
+        || orig_path.starts_with(&format!("/workbench/{id}/app"))
+    {
+        workbench_prefix
+    } else {
+        format!("/api/plugins/{id}/app")
+    };
 
     // Ensure bare `/api/plugins/{id}/app` redirects to trailing slash so relative SPA assets work.
     if rest.is_none()
@@ -1645,7 +1673,7 @@ async fn proxy_plugin_app_inner(
             return Err(ApiError::new(StatusCode::BAD_GATEWAY, "无效的上游 WebSocket 地址"));
         };
         return Ok(ws_upgrade
-            .on_upgrade(move |socket| bridge_plugin_app_ws(socket, upstream_ws_url))
+            .on_upgrade(move |socket| bridge_plugin_app_ws(socket, upstream_ws_url, sso_headers))
             .into_response());
     }
 

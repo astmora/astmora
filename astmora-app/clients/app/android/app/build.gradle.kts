@@ -136,13 +136,31 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            val allowDebugReleaseSigning =
+                providers.gradleProperty("astmoraAllowDebugReleaseSigning")
+                    .orElse(providers.environmentVariable("ASTMORA_ALLOW_DEBUG_RELEASE_SIGNING"))
+                    .map { it.equals("true", ignoreCase = true) || it == "1" }
+                    .getOrElse(false)
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
-            } else {
+            } else if (allowDebugReleaseSigning) {
                 logger.warn(
-                    "ASTMORA_RELEASE_STORE_FILE / keystore.properties not set; falling back to debug signing for local dev release APK only.",
+                    "ASTMORA_RELEASE_STORE_FILE / keystore.properties not set; using debug signing because astmoraAllowDebugReleaseSigning=true.",
                 )
                 signingConfig = signingConfigs.getByName("debug")
+            } else {
+                // Fail-fast only when a release assemble/bundle task is actually requested
+                // (so JVM unit tests & debug builds work cleanly without a release keystore).
+                val isReleasePackageTask = gradle.startParameter.taskNames.any { name ->
+                    val low = name.lowercase()
+                    low.contains("release") && (low.contains("assemble") || low.contains("bundle"))
+                }
+                if (isReleasePackageTask) {
+                    throw org.gradle.api.GradleException(
+                        "Release signing keystore not configured! Set ASTMORA_RELEASE_STORE_FILE / keystore.properties " +
+                            "(or pass -PastmoraAllowDebugReleaseSigning=true for local dev only).",
+                    )
+                }
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

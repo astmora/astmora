@@ -955,7 +955,9 @@ export function DesktopStatusBar() {
           ) : null}
         </div>
 
-        {runtimeSummary.defaultModel ? (
+        {runtimeSummary.defaultModel &&
+        pageCtx.pathname !== '/' &&
+        pageCtx.pathname !== '' ? (
           <>
             <span className="hidden h-3 w-px shrink-0 bg-border/80 lg:inline-block" aria-hidden />
             <button
@@ -1176,7 +1178,7 @@ export function DesktopStatusBar() {
           <button
             type="button"
             aria-expanded={uiLauncherOpen}
-            title={`快速唤起 UI 面板与内嵌应用（当前：${pageCtx.title}）`}
+            title={`快捷视图与已固定应用（当前：${pageCtx.title}）`}
             onClick={() => toggleUiLauncher()}
             className={`inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors ${
               uiLauncherOpen
@@ -1185,7 +1187,7 @@ export function DesktopStatusBar() {
             }`}
           >
             <LayoutGrid size={11} strokeWidth={1.7} className="shrink-0" />
-            <span>UI 面板</span>
+            <span>快捷视图</span>
             {quickNavItems.length > 0 ? (
               <span className="rounded bg-muted/80 px-1 py-0.5 font-mono text-[9.5px] tabular-nums text-foreground">
                 {quickNavItems.length}
@@ -1363,7 +1365,8 @@ export function DesktopStatusBar() {
           ) : null}
         </div>
 
-        {/* Global AI Copilot Drawer Trigger with live current-page awareness */}
+        {/* Global AI Copilot Drawer Trigger: shown on non-chat workbench screens (or when already open) */}
+        {(copilotOpen || (pageCtx.pathname !== '/' && pageCtx.pathname !== '')) && (
         <button
           type="button"
           aria-pressed={copilotOpen}
@@ -1385,6 +1388,7 @@ export function DesktopStatusBar() {
             {isMac ? '⌘J' : '^J'}
           </span>
         </button>
+        )}
 
         <button
           type="button"

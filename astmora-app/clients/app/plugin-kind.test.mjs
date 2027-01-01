@@ -109,7 +109,7 @@ test('AppsScreen and PluginsScreen keep App Store and Capabilities Market strict
   assert.match(appsScreenSource, /fetchWorkbenchApps/)
   assert.match(appsScreenSource, /fetchAppStore/)
   assert.match(appsScreenSource, /应用商店/)
-  assert.match(appStorePaneSource, /发布本地应用/)
+  assert.match(appStorePaneSource, /发布(?:本地)?应用/)
   assert.match(appStorePaneSource, /PublishAppModal/)
   assert.match(workbenchApiSource, /\/api\/apps\/workbench/)
   assert.match(workbenchApiSource, /\/api\/apps\/store\/publish/)

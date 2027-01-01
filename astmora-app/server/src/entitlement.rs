@@ -235,6 +235,8 @@ struct PersistedEntitlementCache {
     #[serde(default)]
     hub_url: String,
     #[serde(default)]
+    hub_signing_key: Option<String>,
+    #[serde(default)]
     edition: HubEdition,
     #[serde(default)]
     billing: BillingPublicInfo,
@@ -313,6 +315,30 @@ impl EntitlementManager {
     pub fn invalidate_cache(&self) {
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.fetched_at = None;
+    }
+
+    /// Spawns background entitlement & official AI gateway sync:
+    /// 1. Warms state on startup (and retries briefly once Mesh finishes boot reconnect).
+    /// 2. Reacts immediately whenever Hub pushes `HubBellEvent::EntitlementChanged`.
+    pub fn spawn_background_sync(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let initial = this.status(true).await;
+            if initial.gateway.is_none() || !initial.hub_reachable {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let _ = this.status(true).await;
+            }
+            let notify = this.mesh.entitlement_notify();
+            let mut last_seen_gen = this.mesh.entitlement_generation();
+            loop {
+                notify.notified().await;
+                let current_gen = this.mesh.entitlement_generation();
+                if current_gen != last_seen_gen {
+                    last_seen_gen = current_gen;
+                    let _ = this.status(true).await;
+                }
+            }
+        });
     }
 
     /// Returns the verified billing/entitlement state, refreshing from Hub when TTL expires,
@@ -479,6 +505,7 @@ impl EntitlementManager {
         let now_unix = Utc::now().timestamp();
         let next_persisted = PersistedEntitlementCache {
             hub_url,
+            hub_signing_key: info.hub_signing_key.clone(),
             edition: info.edition,
             billing: info.billing,
             plans,
@@ -509,8 +536,20 @@ impl EntitlementManager {
         error: Option<String>,
     ) -> BillingStatusView {
         let now_unix = Utc::now().timestamp();
+        // Always re-verify the Ed25519 signature cryptographically against the persisted Hub
+        // public key instead of blindly trusting a mutable `signature_verified: true` flag on disk.
+        let crypto_ok = persisted
+            .token
+            .as_ref()
+            .zip(persisted.hub_signing_key.as_deref())
+            .and_then(|(tok, raw_pk)| {
+                EndpointId::from_str(raw_pk)
+                    .ok()
+                    .map(|vk| verify_entitlement_token(&vk, tok).is_ok())
+            })
+            .unwrap_or(false);
         let (entitlement, verified, offline_grace_active) = match persisted.token.as_ref() {
-            Some(tok) if persisted.signature_verified => {
+            Some(tok) if persisted.signature_verified && crypto_ok => {
                 let not_expired = tok.entitlement.expires_at >= now_unix;
                 let within_grace =
                     !hub_reachable && (now_unix - persisted.cached_at_unix) <= OFFLINE_GRACE_SECS;
@@ -747,6 +786,7 @@ mod tests {
         let tok = sign_entitlement_snapshot(&sk, snap);
         let cache = PersistedEntitlementCache {
             hub_url: "https://hub.astmora.ai".into(),
+            hub_signing_key: Some(sk.public().to_string()),
             edition: HubEdition::PersonalSaas,
             billing: BillingPublicInfo::default(),
             plans: vec![],
@@ -924,5 +964,52 @@ mod tests {
             .iter()
             .filter(|m| m.provider_id == OFFICIAL_GATEWAY_PROVIDER_ID)
             .all(|m| !m.enabled));
+    }
+
+    #[test]
+    fn offline_cache_re_verifies_ed25519_signature_and_rejects_tampering() {
+        let sk = DeviceKeypair::generate("entitlement-test").secret_key;
+        let now = Utc::now().timestamp();
+        let snap = EntitlementSnapshot {
+            account_id: "acc_test".into(),
+            edition: HubEdition::PersonalSaas,
+            billing_mode: BillingMode::Subscription,
+            billing_enforced: true,
+            assigned_plan_id: "free".into(),
+            effective_plan_id: "free".into(),
+            effective_plan_name: "Free".into(),
+            subscription: AccountSubscriptionDto::default(),
+            limits: PlanLimitsDto::default(),
+            usage: AccountUsageSummaryDto::default(),
+            features: vec![],
+            notice: None,
+            issued_at: now - 5,
+            expires_at: now + 3600,
+        };
+        let mut tok = sign_entitlement_snapshot(&sk, snap);
+        let valid_cache = PersistedEntitlementCache {
+            hub_url: "https://hub.example".into(),
+            hub_signing_key: Some(sk.public().to_string()),
+            edition: HubEdition::PersonalSaas,
+            billing: BillingPublicInfo::default(),
+            plans: vec![],
+            token: Some(tok.clone()),
+            gateway: None,
+            signature_verified: true,
+            cached_at_unix: now,
+        };
+        let ok_view = EntitlementManager::project_view(&valid_cache, false, None);
+        assert!(ok_view.signature_verified);
+        assert!(ok_view.entitlement.is_some());
+
+        // Tamper payload on disk while keeping `signature_verified: true` -> MUST be rejected!
+        tok.entitlement.effective_plan_id = "max".into();
+        let tampered_cache = PersistedEntitlementCache {
+            token: Some(tok),
+            ..valid_cache
+        };
+        let bad_view = EntitlementManager::project_view(&tampered_cache, false, None);
+        assert!(!bad_view.signature_verified);
+        assert!(bad_view.entitlement.is_none());
     }
 }

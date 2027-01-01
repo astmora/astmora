@@ -212,7 +212,42 @@ impl TaskCenterService {
             .collect()
     }
 
+    fn sync_legacy_proposal_from_task(&self, task_id: &str, event: &str) {
+        let Some(autonomy) = self.0.autonomy.read().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+        let Ok(Some(task)) = self.0.store.get_task(task_id) else {
+            return;
+        };
+        let Some(prop_id) = task
+            .legacy_ref
+            .as_deref()
+            .and_then(|r| r.strip_prefix("prop:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let note = if !task.summary.trim().is_empty() {
+            task.summary.clone()
+        } else {
+            format!("synced from work_task {} ({})", task.id, event)
+        };
+        if let Err(err) = autonomy.proposals().sync_from_work_task(
+            prop_id,
+            &task.id,
+            &task.status,
+            &task.approval_state,
+            &note,
+        ) {
+            tracing::warn!(task_id = %task.id, proposal_id = %prop_id, %err, "failed to reverse-sync work_task state to evolution_proposals");
+        }
+    }
+
     pub fn emit_updated(&self, event: &str, task_id: Option<&str>) {
+        if let Some(tid) = task_id {
+            self.sync_legacy_proposal_from_task(tid, event);
+        }
         let counts = self.0.store.counts().unwrap_or_default();
         self.0.bus.emit_work_tasks_updated(json!({
             "event": event,

@@ -564,11 +564,9 @@ fn build_router_with_evolution_mode(
         .register_tool_provider(mesh_agents.tool_provider());
     let entitlement = crate::entitlement::EntitlementManager::new(mesh.clone(), state.config.clone())
         .with_llm(state.llm.api().clone());
-    // Warm entitlement & official AI gateway auto-injection asynchronously on startup.
-    let entitlement_boot = entitlement.clone();
-    tokio::spawn(async move {
-        let _ = entitlement_boot.status(true).await;
-    });
+    // Warm entitlement & official AI gateway auto-injection asynchronously on startup
+    // and react immediately whenever Hub pushes `HubBellEvent::EntitlementChanged`.
+    entitlement.spawn_background_sync();
     let app_gateway = crate::plugins::AppGatewayManager::new(
         state.config.clone(),
         plugin_registry.clone(),
@@ -4465,69 +4463,142 @@ async fn agent_chat_sse(
             let fwd_to = caller_sid.clone();
             let forward_handle = tokio::spawn(async move {
                 let mut held_done: Option<RuntimeEvent> = None;
+                let mut saw_error = false;
+                let mut tool_steps = 0usize;
                 while let Some(ev) = brain_rx.recv().await {
                     let rewritten = ev.with_rewritten_session_id(&fwd_from, &fwd_to);
-                    if matches!(rewritten, RuntimeEvent::Done { .. }) {
-                        held_done = Some(rewritten);
-                    } else {
-                        let _ = sse_tx.send(rewritten);
+                    match &rewritten {
+                        RuntimeEvent::Done { .. } => {
+                            held_done = Some(rewritten);
+                        }
+                        RuntimeEvent::Error { .. } => {
+                            saw_error = true;
+                            let _ = sse_tx.send(rewritten);
+                        }
+                        RuntimeEvent::ToolResult { .. } => {
+                            tool_steps += 1;
+                            let _ = sse_tx.send(rewritten);
+                        }
+                        _ => {
+                            let _ = sse_tx.send(rewritten);
+                        }
                     }
                 }
-                held_done
+                (held_done, saw_error, tool_steps)
             });
 
             let turn_res = runtime.run_turn(req, Some(brain_tx)).await;
-            let held_done = forward_handle.await.ok().flatten();
-            if let Ok(outcome) = turn_res {
-                let (_mirrored_user_seq, mirrored_assistant_seq) =
-                    mirror_single_brain_exchange_to_tab(
-                        &runtime,
-                        &target_agent_id,
-                        &caller_sid,
-                        &user_msg,
-                        &outcome.content,
-                        started_at,
-                    )
-                    .await;
-                if let Some(mut done_ev) = held_done {
-                    if let (
-                        RuntimeEvent::Done {
-                            ref mut assistant_seq,
-                            ..
-                        },
-                        Some(tab_seq),
-                    ) = (&mut done_ev, mirrored_assistant_seq)
-                    {
-                        *assistant_seq = Some(tab_seq);
+            let (held_done, saw_error, tool_steps) = forward_handle
+                .await
+                .unwrap_or((None, false, 0));
+            match turn_res {
+                Ok(outcome) => {
+                    let (_mirrored_user_seq, mirrored_assistant_seq) =
+                        mirror_single_brain_exchange_to_tab(
+                            &runtime,
+                            &target_agent_id,
+                            &caller_sid,
+                            &user_msg,
+                            &outcome.content,
+                            started_at,
+                        )
+                        .await;
+                    if let Some(mut done_ev) = held_done {
+                        if let (
+                            RuntimeEvent::Done {
+                                ref mut assistant_seq,
+                                ..
+                            },
+                            Some(tab_seq),
+                        ) = (&mut done_ev, mirrored_assistant_seq)
+                        {
+                            *assistant_seq = Some(tab_seq);
+                        }
+                        let _ = tx.send(done_ev);
                     }
-                    let _ = tx.send(done_ev);
+                    if is_auto_fork {
+                        let _ = runtime.close_session(&target_agent_id, &exec_sid).await;
+                        let _ = runtime
+                            .sessions()
+                            .close_and_remove(&target_agent_id, &exec_sid)
+                            .await;
+                        spawn_live_branch_squash_merge(
+                            runtime.clone(),
+                            target_agent_id,
+                            caller_sid,
+                            exec_sid,
+                            user_msg,
+                            outcome.content,
+                            started_at,
+                        );
+                    }
                 }
-                if is_auto_fork {
-                    let _ = runtime.close_session(&target_agent_id, &exec_sid).await;
-                    let _ = runtime
-                        .sessions()
-                        .close_and_remove(&target_agent_id, &exec_sid)
+                Err(err) => {
+                    let err_text = err.to_string();
+                    let lower = err_text.to_ascii_lowercase();
+                    let is_cancelled = lower.contains("cancel")
+                        || lower.contains("stopped")
+                        || lower.contains("abort")
+                        || err_text.contains("已停止")
+                        || err_text.contains("中断");
+                    let notice = if is_cancelled {
+                        if tool_steps > 0 {
+                            format!(
+                                "⚠️ 本轮执行已中断（{err_text}；已保留此前完成的 {tool_steps} 次工具调用结果）。直接发送「继续」即可接着往下处理，无需重查。"
+                            )
+                        } else {
+                            format!(
+                                "⚠️ 本轮执行已中断（{err_text}）。直接发送「继续」即可重试。"
+                            )
+                        }
+                    } else if tool_steps > 0 {
+                        format!(
+                            "⚠️ 本轮执行失败：{err_text}（已保留此前完成的 {tool_steps} 次工具调用结果）。直接发送「继续」可接着重试。"
+                        )
+                    } else {
+                        format!("⚠️ 本轮执行失败：{err_text}。直接发送「继续」可重试。")
+                    };
+                    if !is_auto_fork {
+                        let _ = runtime
+                            .close_unclosed_turn_with_notice(&target_agent_id, &exec_sid, &notice)
+                            .await;
+                    }
+                    let (_mirrored_user_seq, mirrored_assistant_seq) =
+                        mirror_single_brain_exchange_to_tab(
+                            &runtime,
+                            &target_agent_id,
+                            &caller_sid,
+                            &user_msg,
+                            &notice,
+                            started_at,
+                        )
                         .await;
-                    spawn_live_branch_squash_merge(
-                        runtime.clone(),
-                        target_agent_id,
-                        caller_sid,
-                        exec_sid,
-                        user_msg,
-                        outcome.content,
-                        started_at,
-                    );
-                }
-            } else {
-                if let Some(done_ev) = held_done {
-                    let _ = tx.send(done_ev);
-                }
-                if is_auto_fork {
-                    let _ = runtime.close_session(&target_agent_id, &exec_sid).await;
-                    let _ = runtime
-                        .sessions()
-                        .close_and_remove(&target_agent_id, &exec_sid)
-                        .await;
+                    if !saw_error {
+                        let _ = tx.send(RuntimeEvent::Error {
+                            session_id: caller_sid.clone(),
+                            message: notice.clone(),
+                        });
+                    }
+                    if let Some(mut done_ev) = held_done {
+                        if let (
+                            RuntimeEvent::Done {
+                                ref mut assistant_seq,
+                                ..
+                            },
+                            Some(tab_seq),
+                        ) = (&mut done_ev, mirrored_assistant_seq)
+                        {
+                            *assistant_seq = Some(tab_seq);
+                        }
+                        let _ = tx.send(done_ev);
+                    }
+                    if is_auto_fork {
+                        let _ = runtime.close_session(&target_agent_id, &exec_sid).await;
+                        let _ = runtime
+                            .sessions()
+                            .close_and_remove(&target_agent_id, &exec_sid)
+                            .await;
+                    }
                 }
             }
         });

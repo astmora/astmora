@@ -47,6 +47,7 @@ import {
   RefreshCw,
   Scan,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Split,
@@ -91,7 +92,11 @@ import {
 } from '@/components/workspace-file-tab-pane'
 import { ChatMarkdownBody, type ChatFileLinkHandler } from '@/components/chat-markdown-body'
 import { HubBrainsFloatingPill } from '@/components/home/hub-brains-pill'
+import { HubMissionControl } from '@/components/chat/hub-mission-control'
+import { LiveSwarmPill, type LiveSwarmAgentItem } from '@/components/chat/live-swarm-pill'
 import { SessionTasksStrip } from '@/components/chat/session-tasks-strip'
+import { openDecisionModal } from '@/components/decision-modal'
+import { extractQuickDirectives, type QuickDirective } from '@/lib/quick-directives'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
 import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
 import { copyTextToClipboard, SubtleFileIcon } from '@/components/markdown-code'
@@ -173,6 +178,7 @@ import {
   isGroupChatWindow,
   isHubMindWindow,
   isSystemCreatedWindow,
+  parseSystemHandoverCard,
 } from '@/lib/chat-chrome'
 import { classifyChatError, resolveLlmReadiness } from '@/lib/llm-readiness'
 import { LlmSetupBanner } from '@/components/llm-setup-banner'
@@ -567,6 +573,11 @@ const EMPTY_STEPS: Step[] = []
 const EMPTY_STRINGS: readonly string[] = []
 const EMPTY_LINES: readonly Line[] = []
 const LAUNCHER_AGENT_ID = '__launcher__'
+const RESTART_INTERRUPTED_PREVIEW_RE = /本轮执行因服务重启中断/
+
+function isRestartInterruptedPreview(text?: string | null): boolean {
+  return Boolean(text && RESTART_INTERRUPTED_PREVIEW_RE.test(text))
+}
 
 function normRosterSessionKey(agentId: string, sessionId?: string | null): string {
   const clean = (sessionId || '').trim()
@@ -622,6 +633,8 @@ export function Messages() {
   const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({})
   const [closingRosterWindowKey, setClosingRosterWindowKey] = useState('')
   const [creatingWindowForAgent, setCreatingWindowForAgent] = useState('')
+  const [dismissedInterruptBanner, setDismissedInterruptBanner] = useState(false)
+  const [resumingInterrupted, setResumingInterrupted] = useState(false)
   const rosterFilterRef = useRef<HTMLDivElement | null>(null)
   const prevGroupChatIdRef = useRef(groupChatId)
   const prevChatTargetRef = useRef(chatAgentId || (isMeshRemoteChat ? agentId : ''))
@@ -2914,6 +2927,13 @@ export function Messages() {
   }, [queryClient])
 
   const noticeUnread = serviceNotices.data?.unreadCount ?? 0
+  const urgentNoticeUnread = useMemo(
+    () =>
+      (serviceNotices.data?.items ?? []).filter(
+        (item) => !item.read && item.level === 'error',
+      ).length,
+    [serviceNotices.data?.items],
+  )
 
   const pendingSessionKeys = useMemo(() => {
     const set = new Set<string>()
@@ -2959,6 +2979,120 @@ export function Messages() {
       }),
     [agentsForDirectory, pendingSessionKeys, query, rosterIncludeSystem, rosterRunningOnly],
   )
+
+  const activeExpertEntries = useMemo(
+    () => directory.expertEntries.filter((entry) => entry.running || entry.pendingDecision),
+    [directory.expertEntries],
+  )
+  const idleExpertEntries = useMemo(
+    () => directory.expertEntries.filter((entry) => !entry.running && !entry.pendingDecision),
+    [directory.expertEntries],
+  )
+  const liveSwarmItems = useMemo<LiveSwarmAgentItem[]>(() => {
+    const all = [
+      ...(directory.hubEntry ? [directory.hubEntry] : []),
+      ...directory.expertEntries,
+    ]
+    return all
+      .filter((entry) => entry.running || entry.pendingDecision)
+      .map((entry) => {
+        const runningWin = entry.windows.find((w) => w.running)
+        const pendingWin = entry.windows.find((w) => w.pendingDecision)
+        const targetWin = runningWin ?? pendingWin
+        const agentMeta =
+          (targetWin?.windowId
+            ? liveBgMeta[`${entry.agentId}:${targetWin.windowId}`]
+            : undefined) ??
+          liveBgMeta[`${entry.agentId}:main`] ??
+          liveBgMeta[`${entry.agentId}:user:${entry.agentId}`] ??
+          Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${entry.agentId}:`))?.[1]
+        return {
+          agentId: entry.agentId,
+          label: entry.label,
+          running: entry.running,
+          pendingDecision: entry.pendingDecision,
+          actionText: entry.running ? agentMeta?.action || undefined : undefined,
+          sessionId: targetWin?.windowId || '',
+        }
+      })
+  }, [directory.expertEntries, directory.hubEntry, liveBgMeta])
+
+  const headerSwarmItems = useMemo(
+    () => liveSwarmItems.filter((item) => item.agentId !== chatAgentId),
+    [chatAgentId, liveSwarmItems],
+  )
+  const totalPendingDecisionCount =
+    (allPendingApprovalsQuery.data?.items?.length ?? 0) +
+    (allPendingChoicesQuery.data?.items?.length ?? 0)
+  const stoppingSwarmAgentId = stopAgentMutation.isPending
+    ? (stopAgentMutation.variables?.agentId ?? '')
+    : ''
+
+  const interruptedEntries = useMemo(() => {
+    const previewsMap = previews.data ?? {}
+    const all = [
+      ...(directory.hubEntry ? [directory.hubEntry] : []),
+      ...directory.expertEntries,
+    ]
+    return all.filter(
+      (entry) => !entry.running && isRestartInterruptedPreview(previewsMap[entry.agentId]?.text),
+    )
+  }, [directory.expertEntries, directory.hubEntry, previews.data])
+
+  const handleResumeAllInterrupted = useCallback(async () => {
+    if (resumingInterrupted || interruptedEntries.length === 0) return
+    setResumingInterrupted(true)
+    const targets = interruptedEntries.map((entry) => {
+      const agentObj = agentsById.get(entry.agentId)
+      return {
+        agentId: entry.agentId,
+        sessionId: agentObj ? latestPreviewSessionOf(agentObj) : 'main',
+      }
+    })
+    try {
+      const settled = await Promise.all(
+        targets.map(
+          ({ agentId: targetId, sessionId: targetSid }) =>
+            new Promise<boolean>((resolve) => {
+              let done = false
+              const finish = (ok: boolean) => {
+                if (done) return
+                done = true
+                resolve(ok)
+              }
+              const timer = window.setTimeout(() => finish(true), 1200)
+              void sendChat(targetId, '继续', targetSid, () => {
+                window.clearTimeout(timer)
+                finish(true)
+              })
+                .then(() => {
+                  window.clearTimeout(timer)
+                  finish(true)
+                })
+                .catch(() => {
+                  window.clearTimeout(timer)
+                  finish(false)
+                })
+                .finally(() => {
+                  void queryClient.invalidateQueries({ queryKey: ['agents'] })
+                  void queryClient.invalidateQueries({ queryKey: ['previews'] })
+                })
+            }),
+        ),
+      )
+      const resumedCount = settled.filter(Boolean).length
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      void queryClient.invalidateQueries({ queryKey: ['previews'] })
+      if (resumedCount > 0) {
+        setDismissedInterruptBanner(true)
+        flashRosterNotice(`已续跑 ${resumedCount} 个暂停任务`)
+      } else {
+        flashRosterNotice('续跑请求未成功，请点击单个会话重试')
+      }
+    } finally {
+      setResumingInterrupted(false)
+    }
+  }, [agentsById, flashRosterNotice, interruptedEntries, queryClient, resumingInterrupted])
 
   const groupUnreadSummary = computeGroupUnreadSummary(groupsQuery.data)
   const totalGroupUnread = groupUnreadSummary.loudUnread
@@ -3827,9 +3961,10 @@ export function Messages() {
       liveBgMeta[`${entry.agentId}:user:${entry.agentId}`] ??
       Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${entry.agentId}:`))?.[1]
     const liveActionText = entry.running && agentMeta?.action ? agentMeta.action : ''
+    const isRestartInterrupted = !liveActionText && isRestartInterruptedPreview(preview?.text)
     const latestMessageText =
       liveActionText ||
-      preview?.text ||
+      (isRestartInterrupted ? '因重启暂停 · 点击续接' : preview?.text) ||
       (agentObj ? subtitle(agentObj) : '') ||
       entry.roleName ||
       '暂无消息'
@@ -3862,7 +3997,7 @@ export function Messages() {
               y: event.clientY,
             })
           }}
-          className={`group/agent relative flex min-h-[50px] w-full items-center rounded-[10px] transition-colors ${
+          className={`group/agent relative flex min-h-[48px] w-full items-center rounded-[10px] transition-colors ${
             isMenuTarget
               ? 'bg-sidebar-hover ring-1 ring-brand/50'
               : isAgentSelected
@@ -3872,7 +4007,7 @@ export function Messages() {
         >
           <button
             type="button"
-            title={tooltipTitle}
+            title={isRestartInterrupted && preview?.text ? `${tooltipTitle}\n${preview.text}` : tooltipTitle}
             aria-current={isAgentSelected ? 'page' : undefined}
             onClick={() =>
               openAgent(
@@ -3889,7 +4024,8 @@ export function Messages() {
                 motion="lazy"
                 status={agentObj?.status}
                 activity={avatarActivity}
-                className="size-[30px] text-[11px]"
+                muted={!entry.isHub && !isAgentSelected && !entry.running && !entry.pendingDecision}
+                className="size-[28px] text-[10.5px]"
               />
               {entry.running ? (
                 <span className="absolute -right-0.5 -bottom-0.5 size-[8px] rounded-full bg-status-running ring-[1.5px] ring-sidebar" />
@@ -3900,7 +4036,7 @@ export function Messages() {
             <span className="flex min-w-0 flex-1 flex-col gap-0.5">
               <span className="flex min-w-0 items-center gap-1">
                 <span
-                  className={`min-w-0 flex-1 truncate text-[13px] leading-[18px] tracking-[-0.008em] ${
+                  className={`min-w-0 flex-1 truncate text-[12.5px] leading-[17px] tracking-[-0.008em] ${
                     isAgentSelected ? 'font-medium text-foreground' : 'font-normal'
                   }`}
                 >
@@ -3925,10 +4061,12 @@ export function Messages() {
                 )}
               </span>
               <span
-                className={`block truncate text-[11.5px] leading-[15px] font-normal ${
+                className={`block truncate text-[11px] leading-[15px] font-normal ${
                   liveActionText
-                    ? 'text-status-running/85'
-                    : 'text-muted-foreground/75'
+                    ? 'text-status-running/90'
+                    : isRestartInterrupted
+                      ? 'text-amber-600/80 dark:text-amber-400/75'
+                      : 'text-muted-foreground/70'
                 }`}
               >
                 {latestMessageText}
@@ -4257,6 +4395,35 @@ export function Messages() {
               </div>
             </div>
 
+            {interruptedEntries.length > 0 && !dismissedInterruptBanner && (
+              <div className="mx-2 mb-2 flex items-center justify-between gap-1.5 rounded-[9px] border border-amber-500/25 bg-amber-500/[0.07] px-2.5 py-1.5 text-[11px]">
+                <span className="flex min-w-0 items-center gap-1.5 text-amber-700 dark:text-amber-300/90">
+                  <Zap size={11.5} className="shrink-0" />
+                  <span className="truncate">
+                    {interruptedEntries.length} 个任务因重启暂停
+                  </span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={resumingInterrupted}
+                    onClick={() => void handleResumeAllInterrupted()}
+                    className="rounded-md bg-amber-500/18 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/28 disabled:opacity-50 dark:text-amber-200"
+                  >
+                    {resumingInterrupted ? '续跑中…' : '一键续跑'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="收起重启暂停提示"
+                    onClick={() => setDismissedInterruptBanner(true)}
+                    className="inline-flex size-4 items-center justify-center rounded text-amber-700/65 hover:bg-amber-500/15 hover:text-amber-800 dark:text-amber-300/65 dark:hover:text-amber-200"
+                  >
+                    <X size={10.5} />
+                  </button>
+                </span>
+              </div>
+            )}
+
             <div
               aria-label="智能体列表"
               onContextMenu={(event) => {
@@ -4274,14 +4441,26 @@ export function Messages() {
                 </section>
               )}
 
+              {activeExpertEntries.length > 0 && (
+                <section>
+                  <div className="mb-1 flex items-center gap-1.5 px-2 text-[11px] font-medium text-muted-foreground/75">
+                    <span className="size-1.5 animate-pulse rounded-full bg-status-running" aria-hidden />
+                    <span>进行中 · {activeExpertEntries.length}</span>
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    {activeExpertEntries.map(renderRosterAgentItem)}
+                  </div>
+                </section>
+              )}
+
               <section>
                 <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/65">
-                  <span>专家与项目 · {directory.expertEntries.length}</span>
+                  <span>专家与项目 · {idleExpertEntries.length}</span>
                 </div>
                 <div className="flex flex-col gap-0.5">
-                  {directory.expertEntries.length > 0 ? (
-                    directory.expertEntries.map(renderRosterAgentItem)
-                  ) : !agents.isLoading && !agents.isError ? (
+                  {idleExpertEntries.length > 0 ? (
+                    idleExpertEntries.map(renderRosterAgentItem)
+                  ) : activeExpertEntries.length === 0 && !agents.isLoading && !agents.isError ? (
                     <p className="px-2.5 py-3 text-center text-[11.5px] text-muted-foreground/60">
                       {rosterRunningOnly
                         ? '当前没有运行中的智能体'
@@ -4607,10 +4786,7 @@ export function Messages() {
 
         {/* Unified Footer: Service Notices + Contacts */}
         <div className="mt-auto shrink-0 space-y-0.5 border-t border-sidebar-border/60 px-2 pt-2 pb-[calc(env(safe-area-inset-bottom)+4.5rem)] md:pb-2">
-          <button
-            type="button"
-            aria-current={isServiceNotices ? 'page' : undefined}
-            onClick={() => openAgent(SERVICE_NOTICES_ID)}
+          <div
             onContextMenu={(event) => {
               event.preventDefault()
               event.stopPropagation()
@@ -4621,7 +4797,7 @@ export function Messages() {
                 y: event.clientY,
               })
             }}
-            className={`flex h-8 w-full items-center justify-between rounded-[8.5px] px-2.5 text-[12px] transition-colors ${
+            className={`group/notice flex h-8 w-full items-center rounded-[8.5px] transition-colors ${
               rosterMenu?.kind === 'notices'
                 ? 'bg-sidebar-hover text-foreground ring-1 ring-brand/50'
                 : isServiceNotices
@@ -4629,17 +4805,50 @@ export function Messages() {
                   : 'text-muted-foreground/85 hover:bg-sidebar-accent/65 hover:text-foreground'
             }`}
           >
-            <span className="inline-flex items-center gap-1.5">
-              <Bell size={12.5} strokeWidth={1.7} />
-              <span>服务通知</span>
-              {noticeUnread > 0 && (
-                <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-destructive/90 px-1 text-[10px] font-semibold text-white tabular-nums">
+            <button
+              type="button"
+              aria-current={isServiceNotices ? 'page' : undefined}
+              onClick={() => openAgent(SERVICE_NOTICES_ID)}
+              className="flex h-full min-w-0 flex-1 items-center gap-1.5 pl-2.5 pr-1 text-left text-[12px]"
+            >
+              <Bell size={12.5} strokeWidth={1.7} className="shrink-0" />
+              <span className="truncate">服务通知</span>
+              {urgentNoticeUnread > 0 ? (
+                <span
+                  title={`${urgentNoticeUnread} 条紧急错误通知（共 ${noticeUnread} 条未读）`}
+                  className="inline-flex h-[15px] min-w-[15px] shrink-0 items-center justify-center rounded-full bg-destructive/85 px-1 text-[10px] font-semibold text-white tabular-nums"
+                >
+                  {urgentNoticeUnread > 99 ? '99+' : urgentNoticeUnread}
+                </span>
+              ) : noticeUnread > 0 ? (
+                <span
+                  title={`${noticeUnread} 条未读动态通知`}
+                  className="inline-flex h-[15px] min-w-[15px] shrink-0 items-center justify-center rounded-full bg-muted px-1 text-[10px] font-medium text-muted-foreground tabular-nums"
+                >
                   {noticeUnread > 99 ? '99+' : noticeUnread}
                 </span>
-              )}
-            </span>
-            <ChevronRight size={13} strokeWidth={1.8} className="opacity-65" />
-          </button>
+              ) : null}
+            </button>
+            {noticeUnread > 0 && (
+              <button
+                type="button"
+                aria-label="全部标为已读"
+                title="全部标为已读"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  void markAllNoticesReadFromMenu()
+                }}
+                className="mr-1 hidden size-5.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground group-hover/notice:inline-flex"
+              >
+                <CheckCheck size={12} strokeWidth={1.8} />
+              </button>
+            )}
+            <ChevronRight
+              size={13}
+              strokeWidth={1.8}
+              className={`mr-2 shrink-0 opacity-55 ${noticeUnread > 0 ? 'group-hover/notice:hidden' : ''}`}
+            />
+          </div>
           <button
             type="button"
             onClick={() => void navigate({ to: '/contacts', search: { agent: '' } })}
@@ -4823,11 +5032,17 @@ export function Messages() {
             })()}
             {(() => {
               const regularWindows = openWindows.filter((item) => !isLegacyTriadSessionId(item.id))
-              const { tabs, archivedList, activeArchivedWindow } = buildFlatWindowTabs(
+              const { tabs: rawTabs, archivedList, activeArchivedWindow } = buildFlatWindowTabs(
                 regularWindows,
                 archivedWindows,
                 sessionId,
                 agentId,
+              )
+              const tabs = rawTabs.filter(
+                (t) =>
+                  !isGroupChatWindow(t.window, agentId) ||
+                  t.window.id === sessionId ||
+                  t.activeChild !== null,
               )
 
               const mainSessionLabel = selectedBaseName || name || '主会话'
@@ -5280,22 +5495,17 @@ export function Messages() {
                           aria-label="归档窗口"
                           aria-expanded={desktopTabsMenu?.kind === 'archived'}
                           aria-haspopup="menu"
-                          title={`归档窗口 (${archivedList.length})`}
+                          title={`历史归档窗口 (${archivedList.length})`}
                           onClick={(event) => openAnchoredMenu('archived', event.currentTarget)}
-                          className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                          className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-normal text-muted-foreground/70 transition-colors hover:bg-muted/60 hover:text-foreground"
                         >
                           <Archive
-                            size={12}
+                            size={12.5}
                             strokeWidth={1.6}
-                            className="shrink-0 text-amber-600/80 dark:text-amber-400/80"
+                            className="shrink-0 opacity-75"
                           />
-                          <span className="whitespace-nowrap text-amber-700/85 dark:text-amber-300/85">
-                            归档
-                          </span>
-                          <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
-                            {archivedList.length}
-                          </span>
-                          <ChevronDown size={11.5} className="shrink-0 opacity-75" />
+                          <span className="tabular-nums">{archivedList.length}</span>
+                          <ChevronDown size={11} className="shrink-0 opacity-60" />
                         </button>
                       )}
                     </div>
@@ -5611,6 +5821,16 @@ export function Messages() {
                 </div>
               )
             })()}
+            <LiveSwarmPill
+              items={headerSwarmItems}
+              stoppingAgentId={stoppingSwarmAgentId}
+              onInspectAgent={(aid, sid) => openAgent(aid, sid ?? '')}
+              onStopAgent={(aid, sid) =>
+                stopAgentMutation.mutate({ agentId: aid, session: sid || 'main' })
+              }
+              onOpenDecisions={() => openDecisionModal()}
+              onOpenTasks={() => void navigate({ to: '/tasks', search: {} })}
+            />
             <div className={`flex shrink-0 items-center gap-0.5 ${processOpen ? 'xl:hidden' : ''}`}>
               {selected && <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />}
               {showAssistantTab && (
@@ -5815,7 +6035,7 @@ export function Messages() {
           >
             <div
               ref={threadContentRef}
-              className="mx-auto flex w-full max-w-[1440px] flex-col gap-4 pb-10"
+              className="mx-auto flex w-full max-w-[840px] flex-col gap-4 pb-10"
             >
             {llmReadiness === 'missing' && !isServiceNotices && <LlmSetupBanner compact />}
             {journal.isLoading && bubbles.length === 0 && (
@@ -5881,15 +6101,34 @@ export function Messages() {
                 {loadingEarlier ? '正在读取更早的消息…' : '更早的消息'}
               </button>
             )}
-            {bubbles.map((line, index) => (
-              <ThreadLine
-                key={line.id}
-                line={line}
-                previous={bubbles[index - 1]}
-                steps={completedRunById.get(line.id)?.steps ?? EMPTY_STEPS}
-                onFork={forkMessage}
-              />
-            ))}
+            {(() => {
+              let lastAssistantLineId = ''
+              if (!replying && !showPending) {
+                for (let idx = bubbles.length - 1; idx >= 0; idx -= 1) {
+                  if (bubbles[idx]?.side === 'theirs') {
+                    lastAssistantLineId = bubbles[idx]!.id
+                    break
+                  }
+                }
+              }
+              return bubbles.map((line, index) => (
+                <ThreadLine
+                  key={line.id}
+                  line={line}
+                  previous={bubbles[index - 1]}
+                  steps={completedRunById.get(line.id)?.steps ?? EMPTY_STEPS}
+                  isLastAssistant={Boolean(lastAssistantLineId && line.id === lastAssistantLineId)}
+                  onQuickDirective={(directive) => {
+                    if (directive.kind === 'open-changes') {
+                      openWorkbenchTab('changes')
+                    } else if (directive.reply) {
+                      sendActionReply(directive.reply)
+                    }
+                  }}
+                  onFork={forkMessage}
+                />
+              ))
+            })()}
             {showPending && (
               <Bubble side="mine" text={pending} />
             )}
@@ -5940,6 +6179,10 @@ export function Messages() {
             )}
             </div>
           </div>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-gradient-to-t from-background via-background/70 to-transparent"
+          />
           {awayFromBottom && (
             <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
               <button
@@ -5976,7 +6219,7 @@ export function Messages() {
             <div className="px-4">
               <div
                 role="status"
-                className={`mx-auto mb-2 flex w-full max-w-[1440px] items-start gap-2 rounded-xl border px-3 py-2 text-xs ${
+                className={`mx-auto mb-2 flex w-full max-w-[840px] items-start gap-2 rounded-xl border px-3 py-2 text-xs ${
                   activeLoopWarning.circuitBroken
                     ? 'border-destructive/35 bg-destructive/10 text-destructive'
                     : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
@@ -6209,18 +6452,53 @@ export function Messages() {
               liveRun={runs.some((run) => run.live)}
               processBadge={processBadge}
               processBody={
-                <ProcessBoardSplit
-                  agentId={chatAgentId}
-                  sessionId={sessionId}
-                  isMainSession={isMainSession}
-                  live={runs.some((run) => run.live)}
-                  runsCount={runs.length}
-                  liveUsageText={formatUsageSummary(activeUsage)}
-                  board={chatBoard.data}
-                  onInspectWindow={(targetAgentId, targetSessionId) =>
-                    inspectBoardWindow(targetAgentId, targetSessionId, false)
-                  }
-                />
+                chatAgentId === 'intelligence-hub' ? (
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    <HubMissionControl
+                      hubName={selectedBaseName || name || '中枢主脑'}
+                      liveItems={liveSwarmItems}
+                      interruptedCount={interruptedEntries.length}
+                      resumingInterrupted={resumingInterrupted}
+                      pendingDecisionCount={totalPendingDecisionCount}
+                      activeWorktreeCount={activeWorktreeCount}
+                      stoppingAgentId={stoppingSwarmAgentId}
+                      onInspectAgent={(aid, sid) => openAgent(aid, sid ?? '')}
+                      onStopAgent={(aid, sid) =>
+                        stopAgentMutation.mutate({ agentId: aid, session: sid || 'main' })
+                      }
+                      onResumeAllInterrupted={() => void handleResumeAllInterrupted()}
+                      onOpenChanges={() => selectWorkbenchTab('changes')}
+                      onOpenTasks={() => void navigate({ to: '/tasks', search: {} })}
+                    />
+                    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                      <ProcessBoardSplit
+                        agentId={chatAgentId}
+                        sessionId={sessionId}
+                        isMainSession={isMainSession}
+                        live={runs.some((run) => run.live)}
+                        runsCount={runs.length}
+                        liveUsageText={formatUsageSummary(activeUsage)}
+                        board={chatBoard.data}
+                        onInspectWindow={(targetAgentId, targetSessionId) =>
+                          inspectBoardWindow(targetAgentId, targetSessionId, false)
+                        }
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <ProcessBoardSplit
+                    agentId={chatAgentId}
+                    sessionId={sessionId}
+                    isMainSession={isMainSession}
+                    live={runs.some((run) => run.live)}
+                    runsCount={runs.length}
+                    liveUsageText={formatUsageSummary(activeUsage)}
+                    board={chatBoard.data}
+                    onInspectWindow={(targetAgentId, targetSessionId) =>
+                      inspectBoardWindow(targetAgentId, targetSessionId, false)
+                    }
+                  />
+                )
               }
               changesCount={activeWorktreeCount}
               changesSection={changesSection}
@@ -6272,18 +6550,59 @@ export function Messages() {
                   liveRun={runs.some((run) => run.live)}
                   processBadge={processBadge}
                   processBody={
-                    <ProcessBoardSplit
-                      agentId={chatAgentId}
-                      sessionId={sessionId}
-                      isMainSession={isMainSession}
-                      live={runs.some((run) => run.live)}
-                      runsCount={runs.length}
-                      liveUsageText={formatUsageSummary(activeUsage)}
-                      board={chatBoard.data}
-                      onInspectWindow={(targetAgentId, targetSessionId) =>
-                        inspectBoardWindow(targetAgentId, targetSessionId, true)
-                      }
-                    />
+                    chatAgentId === 'intelligence-hub' ? (
+                      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                        <HubMissionControl
+                          hubName={selectedBaseName || name || '中枢主脑'}
+                          liveItems={liveSwarmItems}
+                          interruptedCount={interruptedEntries.length}
+                          resumingInterrupted={resumingInterrupted}
+                          pendingDecisionCount={totalPendingDecisionCount}
+                          activeWorktreeCount={activeWorktreeCount}
+                          stoppingAgentId={stoppingSwarmAgentId}
+                          onInspectAgent={(aid, sid) => {
+                            setProcessSheet(false)
+                            openAgent(aid, sid ?? '')
+                          }}
+                          onStopAgent={(aid, sid) =>
+                            stopAgentMutation.mutate({ agentId: aid, session: sid || 'main' })
+                          }
+                          onResumeAllInterrupted={() => void handleResumeAllInterrupted()}
+                          onOpenChanges={() => selectWorkbenchTab('changes')}
+                          onOpenTasks={() => {
+                            setProcessSheet(false)
+                            void navigate({ to: '/tasks', search: {} })
+                          }}
+                        />
+                        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                          <ProcessBoardSplit
+                            agentId={chatAgentId}
+                            sessionId={sessionId}
+                            isMainSession={isMainSession}
+                            live={runs.some((run) => run.live)}
+                            runsCount={runs.length}
+                            liveUsageText={formatUsageSummary(activeUsage)}
+                            board={chatBoard.data}
+                            onInspectWindow={(targetAgentId, targetSessionId) =>
+                              inspectBoardWindow(targetAgentId, targetSessionId, true)
+                            }
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <ProcessBoardSplit
+                        agentId={chatAgentId}
+                        sessionId={sessionId}
+                        isMainSession={isMainSession}
+                        live={runs.some((run) => run.live)}
+                        runsCount={runs.length}
+                        liveUsageText={formatUsageSummary(activeUsage)}
+                        board={chatBoard.data}
+                        onInspectWindow={(targetAgentId, targetSessionId) =>
+                          inspectBoardWindow(targetAgentId, targetSessionId, true)
+                        }
+                      />
+                    )
                   }
                   changesCount={activeWorktreeCount}
                   changesSection={changesSection}
@@ -8012,11 +8331,9 @@ function useIsDesktopXl() {
 
 function readProcessOpen() {
   try {
-    if (localStorage.getItem(PROCESS_KEY) === 'closed') return false
-    if (window.matchMedia('(max-width: 767px)').matches) return false
-    return true
+    return localStorage.getItem(PROCESS_KEY) === 'open'
   } catch {
-    return true
+    return false
   }
 }
 
@@ -8662,7 +8979,7 @@ const Composer = forwardRef<
         send()
       }}
     >
-      <div className="mx-auto w-full max-w-[1440px]">
+      <div className="mx-auto w-full max-w-[840px]">
         {pendingSteers.length > 0 && (
           <ul className="mb-2 flex flex-col gap-1.5">
             {pendingSteers.map((steerText, index) => (
@@ -9013,8 +9330,14 @@ const Composer = forwardRef<
               />
               <MenuSelect
                 label="权限模式"
-                icon={<ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />}
-                tone={securityMode === 'danger_full_access' ? 'brand' : 'plain'}
+                icon={
+                  securityMode === 'danger_full_access' ? (
+                    <ShieldAlert size={14} strokeWidth={1.65} className="shrink-0" />
+                  ) : (
+                    <ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />
+                  )
+                }
+                tone={securityMode === 'danger_full_access' ? 'warning' : 'plain'}
                 emphasized={securityMode === 'danger_full_access'}
                 value={securityMode}
                 display={securityModeLabel(securityMode)}
@@ -9032,12 +9355,20 @@ const Composer = forwardRef<
             const effectiveAcpMode = acpMode || acpDefaultModeValue(acpAgent, acpAgents)
             const activeLabel =
               acpModes.find(([id]) => id === effectiveAcpMode)?.[1] ?? effectiveAcpMode
+            const isHighRiskAcp =
+              effectiveAcpMode === 'full-access' || effectiveAcpMode === 'bypassPermissions'
             return (
               <MenuSelect
                 label="权限模式"
-                icon={<ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />}
-                tone="brand"
-                emphasized={effectiveAcpMode === 'full-access' || effectiveAcpMode === 'bypassPermissions'}
+                icon={
+                  isHighRiskAcp ? (
+                    <ShieldAlert size={14} strokeWidth={1.65} className="shrink-0" />
+                  ) : (
+                    <ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />
+                  )
+                }
+                tone={isHighRiskAcp ? 'warning' : 'brand'}
+                emphasized={isHighRiskAcp}
                 value={effectiveAcpMode}
                 display={activeLabel}
                 disabled={!ready || busy}
@@ -9735,7 +10066,7 @@ function MenuSelect({
   onChange: (value: string) => void
   caret?: boolean
   mark?: boolean
-  tone?: 'plain' | 'brand'
+  tone?: 'plain' | 'brand' | 'warning'
   emphasized?: boolean
 }) {
   const pairs = options.map((item) => (Array.isArray(item) ? item : [item, item]))
@@ -9818,11 +10149,13 @@ function MenuSelect({
         aria-expanded={open}
         disabled={disabled}
         className={`inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-2 text-[13px] font-normal transition-colors disabled:opacity-40 ${
-          tone === 'brand' && emphasized
-            ? `bg-muted text-foreground ring-1 ring-inset ring-border-accent`
-            : open
-              ? 'bg-muted text-foreground'
-              : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+          tone === 'warning' && emphasized
+            ? 'bg-amber-500/10 text-amber-700 ring-1 ring-inset ring-amber-500/30 hover:bg-amber-500/15 dark:text-amber-400'
+            : tone === 'brand' && emphasized
+              ? `bg-muted text-foreground ring-1 ring-inset ring-border-accent`
+              : open
+                ? 'bg-muted text-foreground'
+                : 'text-muted-foreground hover:bg-muted hover:text-foreground'
         }`}
         onClick={() => setOpen((next) => !next)}
       >
@@ -10184,19 +10517,84 @@ function InternalWakeDivider({ label, text }: { label: string; text: string }) {
   )
 }
 
+function QuickDirectiveBar({
+  directives,
+  onTrigger,
+}: {
+  directives: readonly QuickDirective[]
+  onTrigger?: (directive: QuickDirective) => void
+}) {
+  const [chosenId, setChosenId] = useState('')
+  const sig = directives.map((d) => d.id).join('|')
+
+  useEffect(() => {
+    setChosenId('')
+  }, [sig])
+
+  if (directives.length === 0 || !onTrigger) return null
+
+  return (
+    <div
+      role="group"
+      aria-label="快捷批示"
+      className="mt-2 flex flex-wrap items-center gap-1.5"
+    >
+      {directives.map((item) => {
+        const picked = chosenId === item.id
+        const disabled = Boolean(chosenId) && item.kind === 'reply'
+        return (
+          <button
+            key={item.id}
+            type="button"
+            disabled={disabled}
+            onClick={() => {
+              if (item.kind === 'reply') setChosenId(item.id)
+              onTrigger(item)
+            }}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-all disabled:opacity-45 ${
+              picked
+                ? 'border-brand/40 bg-brand/15 text-brand dark:text-brand-bright'
+                : item.tone === 'primary'
+                  ? 'border-brand/30 bg-brand/[0.09] text-brand hover:bg-brand/16 dark:border-brand-bright/25 dark:bg-brand/14 dark:text-brand-bright'
+                  : 'border-border/80 bg-card/75 text-foreground/85 hover:border-border-accent hover:bg-accent hover:text-foreground'
+            }`}
+          >
+            {picked ? (
+              <Check size={12} strokeWidth={2} className="shrink-0" />
+            ) : item.kind === 'open-changes' ? (
+              <GitBranch size={12} strokeWidth={1.75} className="shrink-0" />
+            ) : item.tone === 'primary' ? (
+              <Sparkles size={11.5} strokeWidth={1.8} className="shrink-0" />
+            ) : null}
+            <span>{picked ? `已批示：${item.label}` : item.label}</span>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
 const ThreadLine = memo(function ThreadLine({
   line,
   previous,
   steps = EMPTY_STEPS,
+  isLastAssistant = false,
+  onQuickDirective,
   onFork,
 }: {
   line: Line
   previous?: Line
   steps?: Step[]
+  isLastAssistant?: boolean
+  onQuickDirective?: (directive: QuickDirective) => void
   onFork?: (id: string) => void
 }) {
   const stamp = stampBetween(previous, line)
   const hideFooterDuration = steps.length > 0 && Boolean(durationLabel(line.startedAt, line.at))
+  const quickDirectives = useMemo(
+    () => (isLastAssistant && line.side === 'theirs' ? extractQuickDirectives(line.text) : []),
+    [isLastAssistant, line.side, line.text],
+  )
   return (
     <div className="chat-thread-item flex flex-col gap-3">
       {stamp && <div className="text-center text-[11px] text-muted-foreground">{stamp}</div>}
@@ -10229,11 +10627,18 @@ const ThreadLine = memo(function ThreadLine({
             line.side === 'theirs' ? (
               <>
                 {steps.length > 0 ? <TurnChangedFilesCard steps={steps} /> : null}
+                {quickDirectives.length > 0 ? (
+                  <QuickDirectiveBar
+                    directives={quickDirectives}
+                    onTrigger={onQuickDirective}
+                  />
+                ) : null}
                 <TurnFooter
                   text={line.text}
                   at={line.at}
                   startedAt={line.startedAt}
                   hideDuration={hideFooterDuration}
+                  hasTopStamp={Boolean(stamp)}
                   onFork={onFork ? () => onFork(line.id) : undefined}
                 />
               </>
@@ -10292,9 +10697,9 @@ function Bubble({
     return <MineBubble text={text} source={source} />
   }
   return (
-    <div className="flex min-w-0 w-full flex-col items-start">
+    <div className="group/turn flex min-w-0 w-full flex-col items-start">
       {header}
-      <div className="w-full max-w-full py-1 text-[15px] leading-[1.6] text-foreground">
+      <div className="w-full max-w-full py-1 text-[15px] leading-[1.68] text-foreground">
         <MessageBody text={text} mine={false} streaming={streaming} />
       </div>
       {footer}
@@ -10343,15 +10748,38 @@ function MineBubble({ text, source }: { text: string; source?: string }) {
   }
 
   if (systemMeta) {
+    const card = parseSystemHandoverCard(systemMeta)
+    const statusDotClass =
+      card.status === 'done'
+        ? 'bg-emerald-500'
+        : card.status === 'failed'
+          ? 'bg-destructive'
+          : card.status === 'running'
+            ? 'bg-status-running animate-pulse'
+            : 'bg-muted-foreground/60'
+    const statusToneClass =
+      card.status === 'done'
+        ? 'text-emerald-600 dark:text-emerald-400'
+        : card.status === 'failed'
+          ? 'text-destructive'
+          : card.status === 'running'
+            ? 'text-status-running'
+            : 'text-muted-foreground'
     return (
       <div className="flex min-w-0 w-full justify-start">
-        <div className="w-full max-w-[min(100%,46rem)] rounded-xl border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+        <div className="w-full max-w-[min(100%,46rem)] rounded-xl border border-border/65 bg-card/55 px-3 py-2 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
           <div className="flex items-center gap-2">
-            <span className="shrink-0 rounded-md border border-border/70 bg-background/70 px-1.5 py-0.5 text-[11px] font-medium text-foreground/80">
-              {systemMeta.badge}
+            <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass}`} aria-hidden />
+            {card.actor ? (
+              <span className="shrink-0 font-medium text-foreground/90">{card.actor}</span>
+            ) : null}
+            <span
+              className={`shrink-0 rounded-md bg-muted/75 px-1.5 py-0.5 text-[10.5px] font-medium ${statusToneClass}`}
+            >
+              {card.statusLabel}
             </span>
-            <span className="min-w-0 flex-1 truncate text-muted-foreground">
-              {systemMeta.preview}
+            <span className="min-w-0 flex-1 truncate text-muted-foreground" title={card.title}>
+              {card.title}
             </span>
             <button
               type="button"
@@ -10432,12 +10860,14 @@ function TurnFooter({
   at,
   startedAt,
   hideDuration = false,
+  hasTopStamp = false,
   onFork,
 }: {
   text: string
   at: string
   startedAt: string
   hideDuration?: boolean
+  hasTopStamp?: boolean
   onFork?: () => void
 }) {
   const [copied, setCopied] = useState(false)
@@ -10452,7 +10882,7 @@ function TurnFooter({
       : ''
     : showTime && ended
       ? ended
-      : duration || ended
+      : duration || (hasTopStamp ? '' : ended)
 
   useEffect(() => {
     if (!copied) return
@@ -10487,7 +10917,10 @@ function TurnFooter({
   }
 
   return (
-    <div ref={rootRef} className="mt-1 flex items-center gap-0.5 text-muted-foreground">
+    <div
+      ref={rootRef}
+      className="mt-1 flex items-center gap-0.5 text-muted-foreground opacity-55 transition-opacity duration-150 group-hover/turn:opacity-100 focus-within:opacity-100"
+    >
       <button
         type="button"
         aria-label={copied ? '已复制' : '复制消息'}

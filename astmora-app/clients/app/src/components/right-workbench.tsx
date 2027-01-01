@@ -137,13 +137,16 @@ function writeWorkbenchWidth(value: number) {
   }
 }
 
-const BASE_TAB_ITEMS: Array<{ id: RightWorkbenchTab; label: string }> = [
+const PRIMARY_TAB_ITEMS: Array<{ id: RightWorkbenchTab; label: string }> = [
   { id: 'process', label: '面板' },
   { id: 'changes', label: '变更' },
   { id: 'terminal', label: '终端' },
+  { id: 'files', label: '文件' },
+]
+
+const SECONDARY_TAB_ITEMS: Array<{ id: RightWorkbenchTab; label: string }> = [
   { id: 'browser', label: '浏览器' },
   { id: 'screen', label: '隔离屏' },
-  { id: 'files', label: '文件' },
 ]
 
 export function RightWorkbench({
@@ -225,12 +228,17 @@ export function RightWorkbench({
     return tab
   })()
   const baseTabs = showAssistantTab
-    ? [{ id: 'assistant' as RightWorkbenchTab, label: '助理' }, ...BASE_TAB_ITEMS]
-    : BASE_TAB_ITEMS
+    ? [{ id: 'assistant' as RightWorkbenchTab, label: '助理' }, ...PRIMARY_TAB_ITEMS]
+    : PRIMARY_TAB_ITEMS
+  const activeSecondaryTab = useMemo(
+    () => SECONDARY_TAB_ITEMS.find((item) => item.id === effectiveTab) ?? null,
+    [effectiveTab],
+  )
   const activePluginPanel = useMemo(
     () => pluginPanels.find((p) => p.tabId === effectiveTab) ?? null,
     [effectiveTab, pluginPanels],
   )
+  const moreMenuActive = Boolean(activeSecondaryTab || activePluginPanel)
   const [pluginMenuOpen, setPluginMenuOpen] = useState(false)
   const pluginMenuRef = useRef<HTMLDivElement | null>(null)
 
@@ -350,8 +358,8 @@ export function RightWorkbench({
       style={mobileSheet ? undefined : { width }}
       className={
         mobileSheet
-          ? 'flex h-full w-full flex-col bg-background'
-          : 'relative flex h-full shrink-0 flex-col border-s border-border bg-background'
+          ? 'flex h-full w-full min-w-0 flex-col overflow-hidden bg-background'
+          : 'relative flex h-full min-w-[280px] max-w-[min(46vw,calc(100vw-340px))] shrink-0 flex-col overflow-hidden border-s border-border bg-background'
       }
     >
       {!mobileSheet && (
@@ -443,76 +451,125 @@ export function RightWorkbench({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {pluginPanels.length > 0 && (
-            <div ref={pluginMenuRef} className="relative mr-0.5">
-              <button
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={pluginMenuOpen}
-                data-workbench-tab={activePluginPanel ? activePluginPanel.tabId : 'plugins-menu'}
-                title="切换扩展插件面板"
-                onClick={() => {
-                  if (pluginPanels.length === 1 && !activePluginPanel) {
-                    onTabChange(pluginPanels[0].tabId)
-                    return
-                  }
-                  setPluginMenuOpen((v) => !v)
-                }}
-                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12.5px] transition-colors ${
-                  activePluginPanel
-                    ? 'bg-card font-medium text-foreground shadow-2xs ring-1 ring-border/75'
-                    : 'font-normal text-muted-foreground hover:bg-muted/50 hover:text-foreground'
-                }`}
-              >
-                <Puzzle size={13} strokeWidth={1.6} className="text-brand dark:text-brand-bright" />
-                <span className="max-w-[92px] truncate">
-                  {activePluginPanel ? activePluginPanel.title : '扩展'}
-                </span>
-                {!activePluginPanel && (
-                  <span className="rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
-                    {pluginPanels.length}
-                  </span>
-                )}
-                <ChevronDown size={11.5} className="opacity-65" />
-              </button>
-
-              {pluginMenuOpen && (
-                <div
-                  role="menu"
-                  className="absolute right-0 top-full z-40 mt-1.5 w-52 rounded-lg border border-border bg-popover p-1 shadow-lg"
-                >
-                  <div className="px-2 py-1 text-[10.5px] font-medium text-muted-foreground">
-                    扩展工作台面板
-                  </div>
-                  {pluginPanels.map((panel) => {
-                    const isSelected = effectiveTab === panel.tabId
-                    return (
-                      <button
-                        key={panel.tabId}
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setPluginMenuOpen(false)
-                          onTabChange(panel.tabId)
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors ${
-                          isSelected
-                            ? 'bg-accent font-medium text-foreground'
-                            : 'text-foreground/85 hover:bg-muted/70'
-                        }`}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <Puzzle size={13} className="shrink-0 text-brand dark:text-brand-bright" />
-                          <span className="truncate">{panel.title}</span>
-                        </span>
-                        {isSelected && <Check size={13} className="shrink-0 text-brand dark:text-brand-bright" />}
-                      </button>
-                    )
-                  })}
-                </div>
+          <div ref={pluginMenuRef} className="relative mr-0.5">
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={pluginMenuOpen}
+              data-workbench-tab={
+                activePluginPanel
+                  ? activePluginPanel.tabId
+                  : activeSecondaryTab
+                    ? activeSecondaryTab.id
+                    : 'more-menu'
+              }
+              title="浏览器、隔离屏与扩展工作台面板"
+              onClick={() => setPluginMenuOpen((v) => !v)}
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12.5px] transition-colors ${
+                moreMenuActive
+                  ? 'bg-card font-medium text-foreground shadow-2xs ring-1 ring-border/75'
+                  : 'font-normal text-muted-foreground hover:bg-muted/50 hover:text-foreground'
+              }`}
+            >
+              {activeSecondaryTab?.id === 'browser' ? (
+                <Globe size={13} strokeWidth={1.6} />
+              ) : activeSecondaryTab?.id === 'screen' ? (
+                <MonitorSmartphone size={13} strokeWidth={1.6} />
+              ) : (
+                <Puzzle
+                  size={13}
+                  strokeWidth={1.6}
+                  className={activePluginPanel ? 'text-brand dark:text-brand-bright' : 'opacity-80'}
+                />
               )}
-            </div>
-          )}
+              <span className="max-w-[84px] truncate">
+                {activePluginPanel
+                  ? activePluginPanel.title
+                  : activeSecondaryTab
+                    ? activeSecondaryTab.label
+                    : '更多'}
+              </span>
+              {!moreMenuActive && pluginPanels.length > 0 && (
+                <span className="rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                  {SECONDARY_TAB_ITEMS.length + pluginPanels.length}
+                </span>
+              )}
+              <ChevronDown size={11.5} className="opacity-65" />
+            </button>
+
+            {pluginMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full z-40 mt-1.5 w-52 rounded-xl border border-border-accent/90 bg-popover p-1 shadow-[var(--shadow-popover)]"
+              >
+                <div className="px-2 py-1 text-[10.5px] font-medium text-muted-foreground">
+                  工作台工具
+                </div>
+                {SECONDARY_TAB_ITEMS.map((item) => {
+                  const isSelected = effectiveTab === item.id
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setPluginMenuOpen(false)
+                        onTabChange(item.id)
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] transition-colors ${
+                        isSelected
+                          ? 'bg-accent font-medium text-foreground'
+                          : 'text-foreground/85 hover:bg-muted/70'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {item.id === 'browser' ? (
+                          <Globe size={13} className="shrink-0 text-muted-foreground" />
+                        ) : (
+                          <MonitorSmartphone size={13} className="shrink-0 text-muted-foreground" />
+                        )}
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {isSelected && <Check size={13} className="shrink-0 text-brand dark:text-brand-bright" />}
+                    </button>
+                  )
+                })}
+                {pluginPanels.length > 0 && (
+                  <>
+                    <div className="my-1 h-px bg-border/75" />
+                    <div className="px-2 py-1 text-[10.5px] font-medium text-muted-foreground">
+                      扩展工作台面板
+                    </div>
+                    {pluginPanels.map((panel) => {
+                      const isSelected = effectiveTab === panel.tabId
+                      return (
+                        <button
+                          key={panel.tabId}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setPluginMenuOpen(false)
+                            onTabChange(panel.tabId)
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] transition-colors ${
+                            isSelected
+                              ? 'bg-accent font-medium text-foreground'
+                              : 'text-foreground/85 hover:bg-muted/70'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Puzzle size={13} className="shrink-0 text-brand dark:text-brand-bright" />
+                            <span className="truncate">{panel.title}</span>
+                          </span>
+                          {isSelected && <Check size={13} className="shrink-0 text-brand dark:text-brand-bright" />}
+                        </button>
+                      )
+                    })}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
           {!mobileSheet && (
             <button
               type="button"

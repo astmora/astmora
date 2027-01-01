@@ -271,6 +271,92 @@ function extractSystemMessagePreview(trimmed: string, matchedPrefix: string): st
   return candidate.length > 90 ? `${candidate.slice(0, 89)}…` : candidate
 }
 
+export type SystemHandoverCard = {
+  badge: string
+  status: 'done' | 'failed' | 'running' | 'info'
+  statusLabel: string
+  actor: string
+  title: string
+}
+
+const INTERNAL_HANDOVER_ID_RE =
+  /\s*(?:\[(?:fb|dir|sched|task|job|run|req)_[a-zA-Z0-9_-]+\]|\(`?(?:fb|dir|sched|task|job|run|req)_[a-zA-Z0-9_-]+`?\))/gi
+
+/**
+ * Turns raw runtime-injected callback metadata (e.g.
+ * `[proj-astmora:brain-ops · done] [Astmora 项目负责人 · 后脑直派] 反馈修复 [fb_8b34741b7ab5]: ...`)
+ * into a clean, human-readable handover card model free of internal IDs and bracket noise.
+ */
+export function parseSystemHandoverCard(meta: SystemInjectedMessageMeta): SystemHandoverCard {
+  let rest = meta.preview.trim()
+  const tokens: string[] = []
+  while (rest.startsWith('[')) {
+    const close = rest.indexOf(']')
+    if (close === -1) break
+    const content = rest.slice(1, close).trim()
+    if (content) tokens.push(content)
+    rest = rest.slice(close + 1).trim()
+  }
+
+  let status: SystemHandoverCard['status'] = 'info'
+  let statusLabel = meta.badge
+  let actor = ''
+
+  for (const token of tokens) {
+    const parts = token
+      .split(/\s*[·•|]\s*/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+    for (const part of parts) {
+      const lower = part.toLowerCase()
+      if (lower === 'done' || lower === 'completed' || lower === 'ok' || lower === 'success' || part === '已完成') {
+        status = 'done'
+        statusLabel = '已完成'
+        continue
+      }
+      if (lower === 'failed' || lower === 'error' || lower === 'timeout' || part === '失败' || part === '执行失败') {
+        status = 'failed'
+        statusLabel = '执行异常'
+        continue
+      }
+      if (lower === 'running' || lower === 'in_progress' || part === '运行中') {
+        status = 'running'
+        statusLabel = '执行中'
+        continue
+      }
+      if (part === '后脑直派' || part === '后台直派' || part === '直派') {
+        continue
+      }
+      if (part === '后台') {
+        if (!actor) actor = '后台执行'
+        continue
+      }
+      const hasCjk = /[\u4e00-\u9fff]/.test(part)
+      const looksLikeInternalId = /^[a-z0-9_-]+(?::[a-z0-9_-]+)+$/i.test(part)
+      if (hasCjk) {
+        actor = part
+      } else if (!actor && !looksLikeInternalId) {
+        actor = part
+      }
+    }
+  }
+
+  const cleanedTitle = rest
+    .replace(INTERNAL_HANDOVER_ID_RE, '')
+    .replace(/^\s*[:：\-·]\s*/, '')
+    .replace(/\s*[:：]\s*/g, '：')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+
+  return {
+    badge: meta.badge,
+    status,
+    statusLabel,
+    actor,
+    title: cleanedTitle || meta.preview,
+  }
+}
+
 /**
  * Recognizes runtime-injected callbacks/wakes stored with `role: "user"` in session
  * history (e.g. legacy `[Delegation Completed]` entries) so the chat view renders

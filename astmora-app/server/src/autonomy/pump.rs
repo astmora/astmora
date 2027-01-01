@@ -581,6 +581,7 @@ impl AutonomyKernel {
             "slow_or_bloated_turns_count": opportunities.slow_or_bloated_turns.len(),
             "high_value_sessions_count": opportunities.high_value_completed_sessions.len(),
             "stale_active_genes_count": opportunities.stale_active_genes.len(),
+            "degraded_skills_count": opportunities.degraded_skills.len(),
             "pending_proposals_count": opportunities.pending_proposals.len(),
             "recently_executed_proposals_count": opportunities.recently_executed_proposals.len(),
             "max_harvested_span_id": opportunities.base_digest.max_harvested_span_id,
@@ -602,7 +603,7 @@ impl AutonomyKernel {
 1. **精准查证（拒盲猜、拒用 `bash grep`）**：先调 `hub_evolve(action="scan_opportunities")` 获取明细；只挑最值得深挖的 1~2 个会话/痛点，用 `hub_evolve(action="inspect_session", ...)` 或原生 `read`/`grep` 查证（不要用 `bash` 跑 `grep` 触发策略拒绝）；若痛点已被既有活跃基因覆盖或无高杠杆机会，直接 `directive_report(status="done")` 收口。
 2. **落地验收闭环与旧补丁清理（优先）**：若 `recently_executed_proposals` 非空，对照其 `outcome_summary`、`expected_benefit` 与上线后最新 `trace_spans` / `chat_tool_frictions` 核验原痛点是否真的消失，调用 `hub_evolve(action="verify_proposal", proposal_id=..., verified=true|false, note=...)` 闭环记录；若旧痛点已由代码/工具彻底修复，对已过时的临时 `guide_clause` / `memory_rule` 调 `hub_evolve(action="rollback_gene", gene_id=...)` 做减法。
 3. **经验总结与基因代谢**：对 `high_value_completed_sessions` / `golden_samples`（含中枢 `intelligence-hub/main` 真实对话），先 `experience_recall` / `memory_recall` 查重，优先合并改写而非堆砌，提炼不含临时文件名/单次日期的通用 SOP；对 `stale_active_genes`（超 7 天在任务和对话里均零命中，或负命中 > 正命中）查证确已失效或有害后，主动调 `hub_evolve(action="rollback_gene", gene_id=...)` 淘汰。
-4. **即时软进化（L1 基因）**：单智能体（含 `intelligence-hub`）反复踩坑或主人明确纠偏（且目标不在 `guide_cooldown_agents` 冷却名单），调用 `hub_evolve(action="apply_gene", action_kind="guide_clause"|"memory_rule"|"sop_card", ...)` 精准修订（退化时内核会自动外科手术式回滚）。
+4. **即时软进化（L1 基因）与技能/插件实时自愈（`plugin_evolve` / DGM 免编译盲测进化）**：单智能体（含 `intelligence-hub`）反复踩坑或主人明确纠偏（且目标不在 `guide_cooldown_agents` 冷却名单），调用 `hub_evolve(action="apply_gene", action_kind="guide_clause"|"memory_rule"|"sop_card", ...)` 精准修订（退化时内核会自动外科手术式回滚）；若 `degraded_skills` 非空（近 7 天失败率 ≥ 25%、均耗 ≥ 90s 或纯钩子插件均耗 ≥ 3.5s 的劣化技能/插件），查证根因后优先调用 `hub_evolve(action="apply_gene", action_kind="plugin_evolve", ...)` 派发隔离沙箱修复；若条目含 `recommended_escalation="dojo_start_kernel_goal"`（纯钩子增益插件或持续劣化插件），可通过 `train-studio` 触发 `dojo_check_plugin_canaries`（先看门狗回滚劣化灰度）与 `dojo_start_kernel_goal(plugin_target=..., auto_promote_plugin=true)` 走免编译盲测进化闭环。
 5. **主动建设建议（L2/L3 升级阶梯；禁止巡检内调 `report_feedback` 给自己回派）**：从提示词向确定性能力升级——发现跨 ≥ 2 个智能体的同类工具/平台缺陷、反复高耗时（≥ 45s）/高轮次（≥ 6 轮）的低效链路、或主人高频重复 ≥ 3 次值得封装成一键 Skill/脚本/插件的操作时，核查 `pending_proposals` 与 `recently_dismissed_proposals`（避开 14 天内已驳回方向）并翻源码查明事实后，直接调用 `hub_evolve(action="submit_proposal", ...)` 提交结构化建议（若取代某临时 L1 基因请填 `supersedes_gene_id`；新建议静默入箱，绝不打断主人）。
 6. **快速收尾**：完成决策后立即调用 `directive_report(status="done", summary=...)` 输出简洁事实结论（内核会在 `done` 时自动确定性推进本轮快照水位线）。"#,
                 serde_json::to_string_pretty(&summary_json).unwrap_or_else(|_| "{}".to_owned())
@@ -2532,10 +2533,10 @@ impl AutonomyKernel {
                         qa_id.clone().unwrap(),
                         format!("立项用例拆解：{slug}"),
                         format!(
-                            "项目管理 Studio（`{studio_pid}`）已冻结 PRD 基线快照，请立即执行测试左移：\n\
-                             1. 调用 `studio_list_prd_blocks` / `studio_get_project` 精读需求；\n\
+                            "项目管理 Studio（`{studio_pid}`）已冻结 PRD 基线快照，请立即执行测试左移（所有 Studio 操作统一通过 `astmora app call astmora-studio <method> --params '{{...}}'` 执行）：\n\
+                             1. 调用 `astmora app call astmora-studio studio_list_prd_blocks` 与 `studio_get_project` 精读需求；\n\
                              2. 列出模糊点或边界疑问与需求方/产品对齐；\n\
-                             3. 使用 `studio_generate_test_cases_from_prd` 与 `studio_upsert_test_case` 完善覆盖正常流/异常流/边界条件的测试用例，提交需求方评审。"
+                             3. 使用 `astmora app call astmora-studio studio_generate_test_cases_from_prd` 与 `studio_upsert_test_case` 完善覆盖正常流/异常流/边界条件的测试用例，提交需求方评审。"
                         ),
                     )
                 } else {
@@ -2545,7 +2546,7 @@ impl AutonomyKernel {
                         format!(
                             "项目管理 Studio（`{studio_pid}`）已冻结立项 PRD，但尚未发现对应活跃项目组。\n\
                              请调用 `agent_foundry(action=\"provision_project_team\", project_slug=..., project_name=..., studio_project_id=\"{studio_pid}\", has_ui=..., {pm_arg})` 创建专属项目组与项目协同群；\n\
-                             建组后并行派发：① QA 按 AC 拆解完整测试用例；② 有 UI 时先调用 `studio_list_stale_items` 并将**全部**标脏画布（`staleScreens` 全量清单，不可遗漏）一并交由项目 UI 刷新消脏。"
+                             建组后并行派发：① QA 按 AC 拆解完整测试用例；② 有 UI 时先调用 `astmora app call astmora-studio studio_list_stale_items` 并将**全部**标脏画布（`staleScreens` 全量清单，不可遗漏）一并交由项目 UI 刷新消脏。"
                         ),
                     )
                 }
@@ -2561,7 +2562,7 @@ impl AutonomyKernel {
                     format!("需求变更同步更新用例：{slug}"),
                     format!(
                         "Studio 项目 `{studio_pid}` 上游 PRD 发生变更并已将下游标为 `stale`。\n\
-                         1. 调用 `studio_list_stale_items` 与 `studio_list_prd_blocks` 核对变更点；\n\
+                         1. 调用 `astmora app call astmora-studio studio_list_stale_items` 与 `studio_list_prd_blocks` 核对变更点；\n\
                          2. 增量更新受影响的测试用例（如有 UI 屏幕标脏，同时提醒 `{}` 刷新活原型），并提交需求方确认变更用例。",
                         ui_id.as_deref().unwrap_or("项目 UI")
                     ),
@@ -2578,9 +2579,9 @@ impl AutonomyKernel {
                     format!("评审通过开始研发：{slug}"),
                     format!(
                         "Studio 项目 `{studio_pid}` 的测试用例与原型已通过需求方评审！\n\
-                         1. 调用 `studio_export_handoff_markdown` 与 `studio_list_test_cases` 拉取完整研发契约；\n\
+                         1. 调用 `astmora app call astmora-studio studio_export_handoff_markdown` 与 `studio_list_test_cases` 拉取完整研发契约；\n\
                          2. 按需拆分子窗口（`fork_session` + `git worktree`）并行编码并跑通全部自测；\n\
-                         3. 自测全绿后更新 Studio WorkItem 状态，并触发 `dev.ready_for_qa` 交由 `{}` 独立黑盒验证。",
+                         3. 自测全绿后更新 Studio WorkItem 状态，并调用 `astmora app call astmora-studio studio_trigger_workflow_event` 触发 `dev.ready_for_qa` 交由 `{}` 独立黑盒验证。",
                         qa_id.as_deref().unwrap_or("项目 QA")
                     ),
                 )
@@ -2598,8 +2599,8 @@ impl AutonomyKernel {
                         "项目负责人已自测通过并提测（Studio 项目 `{studio_pid}`）。\n\
                          1. 严守 `read_only` 红线（禁止改业务源码），**禁止用 `bash`/`pty` 试跑测试命令**（会被只读策略拒）；\n\
                          2. 第一步直接调用 `sandbox_verify(command=\"...\", repo_dir=...)` 在零污染一次性隔离副本中独立运行全量测试、自定义边界探针或浏览器 E2E，拿到可复查退出码、`repo_head`、`source_repo_untouched=true` 与实跑输出（无需委派开发代跑）；\n\
-                         3. 调用 `studio_create_test_run` 创建独立验收轮次，对照 `studio_list_test_cases` 写入带实跑证据的 `studio_record_test_result`；\n\
-                         4. 发现缺陷调用 `studio_upsert_bug` 建 Bug 单打回 `{}`；全部通过则触发 `qa.passed` 请需求方终验。",
+                         3. 调用 `astmora app call astmora-studio studio_create_test_run` 创建独立验收轮次，对照 `studio_list_test_cases` 写入带实跑证据的 `studio_record_test_result`；\n\
+                         4. 发现缺陷调用 `astmora app call astmora-studio studio_upsert_bug` 建 Bug 单打回 `{}`；全部通过则调用 `studio_trigger_workflow_event` 触发 `qa.passed` 请需求方终验。",
                         lead_id.as_deref().unwrap_or("项目负责人")
                     ),
                 )
@@ -2623,7 +2624,7 @@ impl AutonomyKernel {
                         target,
                         format!("修复缺陷单：{slug}"),
                         format!(
-                            "Studio 项目 `{studio_pid}` 收到新/重开缺陷单，请立即调用 `studio_list_bugs` 读取复现步骤，在隔离分支修复并补充回归单测，自测通过后更新 Bug 状态为 `resolved` 并触发 `dev.ready_for_qa` 请 `{}` 复测。",
+                            "Studio 项目 `{studio_pid}` 收到新/重开缺陷单，请立即调用 `astmora app call astmora-studio studio_list_bugs` 读取复现步骤，在隔离分支修复并补充回归单测，自测通过后更新 Bug 状态为 `resolved` 并触发 `dev.ready_for_qa` 请 `{}` 复测。",
                             qa_id.as_deref().unwrap_or("项目 QA")
                         ),
                     )
@@ -2633,7 +2634,7 @@ impl AutonomyKernel {
                 HUB_AGENT_ID.to_owned(),
                 format!("QA 验证通过，请需求方终验：{slug}"),
                 format!(
-                    "Studio 项目 `{studio_pid}` 已通过专职 QA 独立实测验收！请调用 `studio_get_project` 与 `studio_list_test_cases` 汇总通过率、实测证据与预览入口，向主人发出正式业务验收请求。"
+                    "Studio 项目 `{studio_pid}` 已通过专职 QA 独立实测验收！请调用 `astmora app call astmora-studio studio_get_project` 与 `studio_list_test_cases` 汇总通过率、实测证据与预览入口，向主人发出正式业务验收请求。"
                 ),
             ),
             _ => (

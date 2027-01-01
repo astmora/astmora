@@ -270,7 +270,8 @@ pub fn run_verifier<'a>(
                         };
                     }
                 };
-                child.current_dir(&dir);
+                crate::autonomy::qa_sandbox::scrub_sensitive_host_env(&mut child);
+                child.current_dir(&dir).kill_on_drop(true);
                 // Ensure cargo/node user bins are on PATH for Rust/TS verification
                 let home_opt = std::env::var("HOME")
                     .ok()
@@ -454,7 +455,10 @@ pub fn run_verifier<'a>(
                 reviewer_agent_id,
                 criteria,
             } => {
-                let sid = format!("verify-{job_id}");
+                let sid = format!(
+                    "verify-{job_id}-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
                 let mut sess = HotSession::new_main(reviewer_agent_id);
                 sess.id = sid.clone();
                 sess.kind = astmora_core::domain::SessionKind::Background;
@@ -475,12 +479,16 @@ pub fn run_verifier<'a>(
                 );
                 let req = TurnRequest {
                     agent_id: reviewer_agent_id.clone(),
-                    session_id: sid,
+                    session_id: sid.clone(),
                     message: review_prompt,
                     images: Vec::new(),
                     model_override: None,
                 };
-                match tokio::time::timeout(Duration::from_secs(180), runtime.run_turn(req, None)).await
+                let outcome = match tokio::time::timeout(
+                    Duration::from_secs(180),
+                    runtime.run_turn(req, None),
+                )
+                .await
                 {
                     Ok(Ok(outcome)) => {
                         let txt = outcome.content.trim().to_owned();
@@ -514,7 +522,9 @@ pub fn run_verifier<'a>(
                             output: msg,
                         }
                     }
-                }
+                };
+                let _ = runtime.sessions().close_and_remove(reviewer_agent_id, &sid).await;
+                outcome
             }
             VerifySpec::All { checks } => {
                 let mut logs = Vec::new();

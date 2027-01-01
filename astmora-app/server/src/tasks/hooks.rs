@@ -34,14 +34,18 @@ impl RuntimeHook for TaskRuntimeHook {
 
     fn extra_system_prompt_for_session(
         &self,
-        _agent: &AgentConfig,
+        agent: &AgentConfig,
         kind: SessionKind,
         session_id: &str,
     ) -> Option<String> {
         if matches!(kind, SessionKind::Compact | SessionKind::Review) {
             return None;
         }
-        if let Ok(Some(step)) = self.service.store().find_step_by_session(session_id) {
+        if let Ok(Some(step)) = self
+            .service
+            .store()
+            .find_step_by_agent_and_session(&agent.id, session_id)
+        {
             if let Ok(Some(task)) = self.service.store().get_task(&step.task_id) {
                 if !matches!(task.status.as_str(), "done" | "cancelled") {
                     return Some(format!(
@@ -80,7 +84,11 @@ impl RuntimeHook for TaskRuntimeHook {
         output: ToolExecutionOutput,
     ) -> ToolExecutionOutput {
         if name == "branch_merge" && output.ok {
-            if let Ok(Some(step)) = self.service.store().find_step_by_session(&ctx.session_id) {
+            if let Ok(Some(step)) = self
+                .service
+                .store()
+                .find_step_by_agent_and_session(&ctx.agent.id, &ctx.session_id)
+            {
                 let parsed = serde_json::from_str::<Value>(&output.content).ok();
                 let summary = parsed
                     .as_ref()
@@ -141,7 +149,7 @@ impl RuntimeHook for TaskRuntimeHook {
         let step = self
             .service
             .store()
-            .find_step_by_session(&outcome.session_id)
+            .find_step_by_agent_and_session(&agent.id, &outcome.session_id)
             .ok()
             .flatten()
             .or_else(|| {

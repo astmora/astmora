@@ -101,8 +101,13 @@ impl ToolProvider for AutonomyToolProvider {
     }
 
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
-        if name == "hub_fitness" || name == "sandbox_verify" {
+        if name == "hub_fitness" {
             return ToolSafetyClass::ReadOnlySpeculative;
+        }
+        // `sandbox_verify` spawns an arbitrary shell command; never allow mid-stream speculative
+        // execution before the assistant turn completes and security gates evaluate it.
+        if name == "sandbox_verify" {
+            return ToolSafetyClass::ExclusiveSerial;
         }
         if name == "hub_evolve" {
             let act = arguments.get("action").and_then(Value::as_str).unwrap_or("");

@@ -23,21 +23,21 @@ type AvatarPoke = 'spin' | 'bounce' | 'nod'
 const POKE_SEQUENCE: readonly AvatarPoke[] = ['spin', 'bounce', 'nod']
 const POKE_DURATION_MS = 760
 
-const HUB_COLOR = '#00C972'
+const HUB_COLOR = '#1CB673'
 const DARK_EYE_INK = '#121316'
 
-/** Pure matte vector identity palette: high saturation, zero gradients. */
+/** Refined low-chroma matte identity palette: calm on dark surfaces so live status signals stand out. */
 const AGENT_COLORS: readonly string[] = [
-  '#A97EFE', // Executive Violet
-  '#2A92FE', // Cobalt Blue
-  '#FF781C', // Forge Orange
-  '#1CC3B0', // Cyber Cyan
-  '#FF5EB1', // Neon Pink
-  '#FFAF38', // Amber Gold
-  '#00C972', // Emerald
-  '#FF4D5E', // Coral Red
-  '#6366F1', // Indigo
-  '#38BDF8', // Sky
+  '#8C7CC4', // Slate Violet
+  '#5B8CC4', // Steel Cobalt
+  '#C48258', // Warm Terracotta
+  '#4EA398', // Mineral Teal
+  '#B87495', // Dusty Rose
+  '#C29A58', // Brushed Amber
+  '#589E7E', // Jade Sage
+  '#BD6F76', // Muted Coral
+  '#747DC4', // Soft Indigo
+  '#5B98BD', // Mist Sky
 ] as const
 
 type Point = readonly [number, number]
@@ -321,6 +321,7 @@ export const Face = memo(function Face({
   mine = false,
   avatarUrl,
   square = false,
+  muted = false,
   className = 'size-5 text-[11px]',
   sizePx,
   activity,
@@ -333,6 +334,7 @@ export const Face = memo(function Face({
   mine?: boolean
   avatarUrl?: string
   square?: boolean
+  muted?: boolean
   className?: string
   sizePx?: number
   activity?: AgentAvatarActivity
@@ -454,8 +456,9 @@ export const Face = memo(function Face({
         data-custom-avatar="true"
         data-poke={activePoke ?? undefined}
         className={cn(
-          'astmora-face relative inline-flex shrink-0 select-none items-center justify-center overflow-hidden bg-muted',
+          'astmora-face relative inline-flex shrink-0 select-none items-center justify-center overflow-hidden bg-muted transition-[opacity,filter] duration-150',
           square ? 'rounded-[16%]' : 'rounded-[24%]',
+          muted && 'opacity-80 saturate-[0.72] group-hover/agent:opacity-100 group-hover/agent:saturate-100',
           interactive &&
             'cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           className,
@@ -490,7 +493,8 @@ export const Face = memo(function Face({
       data-paused={!visible ? 'true' : 'false'}
       data-poke={activePoke ?? undefined}
       className={cn(
-        'astmora-face relative inline-flex shrink-0 select-none items-center justify-center',
+        'astmora-face relative inline-flex shrink-0 select-none items-center justify-center transition-[opacity,filter] duration-150',
+        muted && 'opacity-78 saturate-[0.68] group-hover/agent:opacity-100 group-hover/agent:saturate-100',
         interactive &&
           'cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         className,

@@ -476,10 +476,14 @@ export function buildAgentDirectoryEntries(
     return a.label.localeCompare(b.label, 'zh')
   })
 
+  const visibleTotalAgents = agents.filter(
+    (agent) => agent.id === hubId || includeArchived || !agent.archived,
+  ).length
+
   return {
     hubEntry,
     expertEntries,
-    totalAgents: agents.length,
+    totalAgents: visibleTotalAgents,
   }
 }
 

@@ -769,6 +769,81 @@ impl ProposalStore {
         }
     }
 
+    /// Reverse-synchronizes a mirrored `work_tasks` lifecycle transition back into
+    /// `evolution_proposals`, preventing split-brain (`pending` forever) and duplicate execution
+    /// via legacy `/api/autonomy/proposals/:id/approve`.
+    pub fn sync_from_work_task(
+        &self,
+        proposal_id: &str,
+        task_id: &str,
+        task_status: &str,
+        approval_state: &str,
+        summary: &str,
+    ) -> Result<Option<EvolutionProposalRecord>, String> {
+        let Some(existing) = self.get(proposal_id)? else {
+            return Ok(None);
+        };
+        if matches!(
+            existing.status.as_str(),
+            "verified" | "verification_failed"
+        ) {
+            return Ok(Some(existing));
+        }
+        let target_status = if task_status == "done" {
+            "executed"
+        } else if task_status == "cancelled" || approval_state == "rejected" {
+            "dismissed"
+        } else if task_status == "failed" {
+            "failed"
+        } else if approval_state == "approved"
+            || matches!(task_status, "running" | "in_progress" | "review")
+        {
+            // Never regress an already executed proposal back to approved.
+            if existing.status == "executed" {
+                return Ok(Some(existing));
+            }
+            "approved"
+        } else {
+            return Ok(Some(existing));
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let clean_summary = truncate_chars(summary.trim(), 1200);
+        let linked = task_id.trim();
+        let is_terminal = matches!(target_status, "executed" | "failed");
+        {
+            let conn = self
+                .db
+                .lock()
+                .map_err(|_| "autonomy sqlite mutex poisoned")?;
+            if is_terminal {
+                conn.execute(
+                    "UPDATE evolution_proposals
+                     SET status = ?2,
+                         linked_job_id = CASE WHEN ?3 != '' THEN ?3 ELSE linked_job_id END,
+                         outcome_summary = CASE WHEN ?4 != '' THEN ?4 ELSE outcome_summary END,
+                         completed_at = COALESCE(completed_at, ?5),
+                         updated_at = ?5
+                     WHERE id = ?1",
+                    params![existing.id, target_status, linked, clean_summary, now],
+                )
+                .map_err(|e| format!("sync proposal terminal state from work_task: {e}"))?;
+            } else {
+                conn.execute(
+                    "UPDATE evolution_proposals
+                     SET status = ?2,
+                         linked_job_id = CASE WHEN ?3 != '' THEN ?3 ELSE linked_job_id END,
+                         decision_note = CASE WHEN ?4 != '' THEN ?4 ELSE decision_note END,
+                         updated_at = ?5
+                     WHERE id = ?1",
+                    params![existing.id, target_status, linked, clean_summary, now],
+                )
+                .map_err(|e| format!("sync proposal state from work_task: {e}"))?;
+            }
+        }
+        self.get(&existing.id)
+    }
+
     /// Post-delivery verification step called on a subsequent patrol after inspecting live metrics.
     pub fn verify(
         &self,

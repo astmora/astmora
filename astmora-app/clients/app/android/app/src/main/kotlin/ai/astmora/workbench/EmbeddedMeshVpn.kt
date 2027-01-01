@@ -244,10 +244,41 @@ internal object EmbeddedMeshEngine {
     }
 }
 
+private val VPN_PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
+
+/**
+ * Sanitizes per-app VPN capture target packages:
+ * - trims whitespace and deduplicates while preserving insertion order;
+ * - keeps only syntactically valid Android application package names;
+ * - ALWAYS removes `selfPackage` (Astmora itself) so embedded iroh/Mesh sockets can never loop
+ *   back into `tun0`.
+ */
+internal fun normalizeVpnAllowedPackages(
+    raw: Collection<String>,
+    selfPackage: String = "",
+): List<String> {
+    val cleanSelf = selfPackage.trim()
+    val out = LinkedHashSet<String>()
+    for (entry in raw) {
+        val pkg = entry.trim()
+        if (pkg.isEmpty() || pkg == cleanSelf) continue
+        if (!VPN_PACKAGE_NAME_REGEX.matches(pkg)) continue
+        out.add(pkg)
+    }
+    return out.toList()
+}
+
 internal data class AstmoraVpnState(
     val running: Boolean = false,
     val meshIp: String = "",
     val lastError: String = "",
+    val allowedPackages: List<String> = emptyList(),
+)
+
+private data class PersistedTunnelParams(
+    val meshIp: String,
+    val mtu: Int,
+    val allowedPackages: List<String>,
 )
 
 class AstmoraVpnService : VpnService() {
@@ -257,6 +288,7 @@ class AstmoraVpnService : VpnService() {
         private const val ACTION_STOP = "ai.astmora.workbench.vpn.STOP"
         private const val EXTRA_MESH_IP = "mesh_ip"
         private const val EXTRA_MTU = "mtu"
+        private const val EXTRA_ALLOWED_PACKAGES = "allowed_packages"
         private const val EXTRA_REQUEST_ID = "request_id"
         private const val CHANNEL_ID = "astmora_mesh_vpn"
         private const val NOTIF_ID = 10880
@@ -269,6 +301,8 @@ class AstmoraVpnService : VpnService() {
         private const val PREFS_NAME = "astmora_mesh_vpn"
         private const val PREF_MESH_IP = "mesh_ip"
         private const val PREF_MTU = "mtu"
+        private const val PREF_ALLOWED_PACKAGES = "allowed_packages"
+        private const val PREF_SAVED_CAPTURE_PACKAGES = "saved_capture_packages"
 
         private val _stateFlow = MutableStateFlow(AstmoraVpnState())
         internal val stateFlow: StateFlow<AstmoraVpnState> = _stateFlow.asStateFlow()
@@ -281,14 +315,42 @@ class AstmoraVpnService : VpnService() {
         internal fun isTransitioning(): Boolean =
             pendingStarts.isNotEmpty() || pendingStops.isNotEmpty()
 
+        internal fun readSavedCapturePackages(context: Context): List<String> {
+            val raw = runCatching {
+                context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getString(PREF_SAVED_CAPTURE_PACKAGES, "")
+                    .orEmpty()
+            }.getOrDefault("")
+            if (raw.isBlank()) return emptyList()
+            return normalizeVpnAllowedPackages(raw.split('\n', ','), context.packageName)
+        }
+
+        internal fun saveCapturePackages(context: Context, packages: Collection<String>): List<String> {
+            val cleaned = normalizeVpnAllowedPackages(packages, context.packageName)
+            runCatching {
+                context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_SAVED_CAPTURE_PACKAGES, cleaned.joinToString("\n"))
+                    .apply()
+            }
+            return cleaned
+        }
+
         internal suspend fun startAndAwait(
             context: Context,
             meshIp: String,
             mtu: Int = 1380,
+            allowedPackages: List<String> = readSavedCapturePackages(context),
         ): Result<MeshTunStatusData> {
             val cleanIp = meshIp.trim()
             if (cleanIp.isEmpty()) {
                 return Result.failure(IllegalStateException("尚未分配组网虚拟 IP（10.123.45.x），请先接入组网"))
+            }
+            val normalizedAllowed = normalizeVpnAllowedPackages(allowedPackages, context.packageName)
+            if (allowedPackages.any { it.isNotBlank() } && normalizedAllowed.isEmpty()) {
+                return Result.failure(
+                    IllegalStateException("抓包白名单无有效目标包名（不可包含 Astmora 自身或非法包名）"),
+                )
             }
             val requestId = nextRequestId.incrementAndGet()
             val deferred = CompletableDeferred<Result<MeshTunStatusData>>()
@@ -298,6 +360,7 @@ class AstmoraVpnService : VpnService() {
                 action = ACTION_START
                 putExtra(EXTRA_MESH_IP, cleanIp)
                 putExtra(EXTRA_MTU, mtu)
+                putStringArrayListExtra(EXTRA_ALLOWED_PACKAGES, ArrayList(normalizedAllowed))
                 putExtra(EXTRA_REQUEST_ID, requestId)
             }
             runCatching {
@@ -476,10 +539,14 @@ class AstmoraVpnService : VpnService() {
             ACTION_START -> {
                 val meshIp = intent.getStringExtra(EXTRA_MESH_IP).orEmpty().trim()
                 val mtu = intent.getIntExtra(EXTRA_MTU, 1380).coerceIn(576, 1500)
+                val allowedPackages = intent.getStringArrayListExtra(EXTRA_ALLOWED_PACKAGES)
+                    ?.let { normalizeVpnAllowedPackages(it, packageName) }
+                    ?: emptyList()
                 val requestId = intent.getLongExtra(EXTRA_REQUEST_ID, 0L)
                 val promoted = launchTunnelStart(
                     meshIp = meshIp,
                     mtu = mtu,
+                    allowedPackages = allowedPackages,
                     requestId = requestId,
                     waitForMeshReady = false,
                 )
@@ -500,11 +567,14 @@ class AstmoraVpnService : VpnService() {
                     }
                     return START_NOT_STICKY
                 }
-                val (meshIp, mtu) = persisted
-                Log.i(TAG, "sticky/always-on restart; waiting for embedded Mesh before rebuilding tunnel ($meshIp)")
+                Log.i(
+                    TAG,
+                    "sticky/always-on restart; waiting for embedded Mesh before rebuilding tunnel (${persisted.meshIp}, apps=${persisted.allowedPackages.size})",
+                )
                 val promoted = launchTunnelStart(
-                    meshIp = meshIp,
-                    mtu = mtu,
+                    meshIp = persisted.meshIp,
+                    mtu = persisted.mtu,
+                    allowedPackages = persisted.allowedPackages,
                     requestId = 0L,
                     waitForMeshReady = true,
                 )
@@ -553,12 +623,14 @@ class AstmoraVpnService : VpnService() {
     private fun launchTunnelStart(
         meshIp: String,
         mtu: Int,
+        allowedPackages: List<String>,
         requestId: Long,
         waitForMeshReady: Boolean,
     ): Boolean {
         val gen = lifecycleGeneration.incrementAndGet()
         activeStartJob?.cancel()
-        val fgErr = promoteToForeground(meshIp)
+        val effectiveAllowed = normalizeVpnAllowedPackages(allowedPackages, packageName)
+        val fgErr = promoteToForeground(meshIp, effectiveAllowed)
         if (fgErr != null) {
             val msg = "无法进入前台保活服务（请检查通知权限或电池优化）：$fgErr"
             Log.e(TAG, "promoteToForeground failed; aborting VPN start: $msg")
@@ -576,7 +648,7 @@ class AstmoraVpnService : VpnService() {
                 if (lifecycleGeneration.get() != gen) {
                     return@withLock Result.failure(IllegalStateException("VPN 启动已被取消"))
                 }
-                val started = startVpnTunnel(meshIp, mtu, gen, waitForMeshReady)
+                val started = startVpnTunnel(meshIp, mtu, effectiveAllowed, gen, waitForMeshReady)
                 if (lifecycleGeneration.get() != gen) {
                     // A stop/revoke or newer start arrived while we were establishing the tunnel.
                     if (started.isSuccess) {
@@ -600,8 +672,9 @@ class AstmoraVpnService : VpnService() {
                         running = snap.running,
                         meshIp = effectiveIp,
                         lastError = "",
+                        allowedPackages = effectiveAllowed,
                     )
-                    persistTunnelParams(effectiveIp, mtu)
+                    persistTunnelParams(effectiveIp, mtu, effectiveAllowed)
                     if (requestId > 0L) {
                         pendingStarts.remove(requestId)?.complete(Result.success(snap))
                     }
@@ -632,29 +705,45 @@ class AstmoraVpnService : VpnService() {
      * Stores the parameters needed to rebuild the tunnel after the process is killed, so a
      * sticky restart can restore it.
      */
-    private fun persistTunnelParams(meshIp: String, mtu: Int) {
+    private fun persistTunnelParams(meshIp: String, mtu: Int, allowedPackages: List<String>) {
         runCatching {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .putString(PREF_MESH_IP, meshIp)
                 .putInt(PREF_MTU, mtu)
+                .putString(PREF_ALLOWED_PACKAGES, allowedPackages.joinToString("\n"))
                 .apply()
         }.onFailure { err ->
             Log.w(TAG, "failed to persist tunnel parameters: ${err.message}")
         }
     }
 
-    private fun readPersistedTunnelParams(): Pair<String, Int>? {
+    private fun readPersistedTunnelParams(): PersistedTunnelParams? {
         val prefs = runCatching { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }.getOrNull()
             ?: return null
         val ip = prefs.getString(PREF_MESH_IP, null)?.trim().orEmpty()
         if (ip.isEmpty()) return null
-        return ip to prefs.getInt(PREF_MTU, 1380).coerceIn(576, 1500)
+        val allowedRaw = prefs.getString(PREF_ALLOWED_PACKAGES, "").orEmpty()
+        val allowed = if (allowedRaw.isBlank()) {
+            emptyList()
+        } else {
+            normalizeVpnAllowedPackages(allowedRaw.split('\n', ','), packageName)
+        }
+        return PersistedTunnelParams(
+            meshIp = ip,
+            mtu = prefs.getInt(PREF_MTU, 1380).coerceIn(576, 1500),
+            allowedPackages = allowed,
+        )
     }
 
     private fun clearPersistedTunnelParams() {
         runCatching {
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().apply()
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .remove(PREF_MESH_IP)
+                .remove(PREF_MTU)
+                .remove(PREF_ALLOWED_PACKAGES)
+                .apply()
         }.onFailure { err ->
             Log.w(TAG, "failed to clear persisted tunnel parameters: ${err.message}")
         }
@@ -695,6 +784,7 @@ class AstmoraVpnService : VpnService() {
     private suspend fun startVpnTunnel(
         meshIp: String,
         mtu: Int,
+        allowedPackages: List<String>,
         gen: Long,
         waitForMeshReady: Boolean,
     ): Result<MeshTunStatusData> {
@@ -727,8 +817,14 @@ class AstmoraVpnService : VpnService() {
         // Detach any prior TUN handle cleanly before building the new VpnService interface.
         EmbeddedMeshEngine.detachTun()
 
+        val effectiveAllowed = normalizeVpnAllowedPackages(allowedPackages, packageName)
+        val sessionLabel = if (effectiveAllowed.isNotEmpty()) {
+            "Astmora Capture (${effectiveAllowed.take(2).joinToString(",")})"
+        } else {
+            "Astmora Mesh ($effectiveIp)"
+        }
         val builder = Builder()
-            .setSession("Astmora Mesh ($effectiveIp)")
+            .setSession(sessionLabel)
             .addAddress(effectiveIp, 24)
             .addRoute("0.0.0.0", 0)
             // Capture IPv6 too: the exit carries IPv4 only, so without this an app's IPv6 traffic
@@ -739,15 +835,37 @@ class AstmoraVpnService : VpnService() {
             .addRoute("::", 0)
             .addDnsServer(VIRTUAL_VPN_DNS_IP)
             .setMtu(mtu)
-        // Exclude Astmora itself so iroh QUIC/Hub traffic and direct China/LAN bypass sockets
-        // inside libastmora_mesh_android.so never loop back into tun0. Fail closed if exclusion fails
-        // to avoid establishing a guaranteed 100% routing loop.
-        runCatching { builder.addDisallowedApplication(packageName) }.onFailure { err ->
-            return Result.failure(
-                IllegalStateException(
-                    "无法排除 Astmora 自身流量（防止 VPN 路由环路），已中止开启：${err.message ?: err.javaClass.simpleName}",
-                ),
-            )
+
+        if (effectiveAllowed.isNotEmpty()) {
+            // Per-app capture whitelist mode: ONLY route listed packages into tun0.
+            // `packageName` (Astmora itself) was already stripped by `normalizeVpnAllowedPackages`,
+            // so Astmora's own Mesh QUIC/Hub sockets stay off tun0 (zero routing loop) without
+            // mixing `addAllowedApplication` and `addDisallowedApplication` (forbidden by Android).
+            val missing = mutableListOf<String>()
+            for (pkg in effectiveAllowed) {
+                runCatching { builder.addAllowedApplication(pkg) }.onFailure {
+                    missing.add(pkg)
+                }
+            }
+            if (missing.size == effectiveAllowed.size) {
+                return Result.failure(
+                    IllegalStateException("抓包白名单中的应用均未安装：${missing.joinToString(", ")}"),
+                )
+            }
+            if (missing.isNotEmpty()) {
+                Log.w(TAG, "Skipped uninstalled capture target packages: ${missing.joinToString(", ")}")
+            }
+        } else {
+            // Full-device Mesh mode: exclude Astmora itself so iroh QUIC/Hub traffic and direct
+            // China/LAN bypass sockets inside libastmora_mesh_android.so never loop back into tun0.
+            // Fail closed if exclusion fails to avoid establishing a guaranteed 100% routing loop.
+            runCatching { builder.addDisallowedApplication(packageName) }.onFailure { err ->
+                return Result.failure(
+                    IllegalStateException(
+                        "无法排除 Astmora 自身流量（防止 VPN 路由环路），已中止开启：${err.message ?: err.javaClass.simpleName}",
+                    ),
+                )
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
@@ -783,7 +901,7 @@ class AstmoraVpnService : VpnService() {
     }
 
     /** Returns `null` on success, or the error reason string if `startForeground` failed. */
-    private fun promoteToForeground(meshIp: String): String? {
+    private fun promoteToForeground(meshIp: String, allowedPackages: List<String> = emptyList()): String? {
         val channelId = CHANNEL_ID
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -818,8 +936,24 @@ class AstmoraVpnService : VpnService() {
             Notification.Builder(this)
         }
         val notif = builder
-            .setContentTitle("Astmora 组网与出口 VPN 运行中")
-            .setContentText(if (meshIp.isNotBlank()) "本机虚拟 IP：$meshIp/24 · 智能分流出口已接管" else "10.123.45.0/24 组网与智能分流出口")
+            .setContentTitle(
+                if (allowedPackages.isNotEmpty()) {
+                    "Astmora 单应用抓包 VPN 运行中"
+                } else {
+                    "Astmora 组网与出口 VPN 运行中"
+                },
+            )
+            .setContentText(
+                if (allowedPackages.isNotEmpty()) {
+                    val preview = allowedPackages.take(2).joinToString(", ")
+                    val suffix = if (allowedPackages.size > 2) " 等 ${allowedPackages.size} 个" else ""
+                    "仅接管：$preview$suffix · 不影响其他应用"
+                } else if (meshIp.isNotBlank()) {
+                    "本机虚拟 IP：$meshIp/24 · 智能分流出口已接管"
+                } else {
+                    "10.123.45.0/24 组网与智能分流出口"
+                },
+            )
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setContentIntent(pi)

@@ -82,7 +82,10 @@ pub fn apps_router(engine: AppsEngine) -> Router {
 
     Router::new()
         .route("/state", get(get_state))
-        .route("/prefs", put(update_prefs).post(update_prefs))
+        .route(
+            "/prefs",
+            put(update_prefs).post(update_prefs).patch(update_prefs),
+        )
         .route("/groups", post(create_group))
         .route("/groups/reorder", post(reorder_groups))
         .route("/groups/{id}", put(update_group).delete(delete_group))

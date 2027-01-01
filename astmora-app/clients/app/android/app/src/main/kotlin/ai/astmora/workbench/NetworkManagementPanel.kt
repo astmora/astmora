@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.VpnService
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,12 +21,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -705,6 +709,13 @@ internal fun NetworkManagementPanel(
     var pendingVpnStartMtu by remember { mutableStateOf(1380) }
     val vpnState by AstmoraVpnService.stateFlow.collectAsState()
 
+    // Per-app capture whitelist for System VPN mode (empty = full-device Mesh VPN).
+    var capturePackages by remember { mutableStateOf(AstmoraVpnService.readSavedCapturePackages(context)) }
+    var capturePkgDraft by remember { mutableStateOf("") }
+    var capturePickerOpen by remember { mutableStateOf(false) }
+    var capturePickerQuery by remember { mutableStateOf("") }
+    var installedLaunchableApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+
     var meshStatus by remember { mutableStateOf<MeshStatusData?>(null) }
     var networkStatus by remember { mutableStateOf<MeshNetworkStatusData?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -902,7 +913,12 @@ internal fun NetworkManagementPanel(
         }
     }
 
-    fun startEmbeddedVpnNow(ip: String, mtu: Int) {
+    fun startEmbeddedVpnNow(
+        ip: String,
+        mtu: Int,
+        allowedPackagesOverride: List<String>? = null,
+    ) {
+        val targetPkgs = allowedPackagesOverride ?: capturePackages
         scope.launch {
             busyAction = "tun"
             errorMsg = ""
@@ -913,11 +929,15 @@ internal fun NetworkManagementPanel(
                     buildJsonObject { put("tun_exit_enabled", false) },
                 )
             }
-            AstmoraVpnService.startAndAwait(context, ip, mtu).fold(
+            AstmoraVpnService.startAndAwait(context, ip, mtu, targetPkgs).fold(
                 onSuccess = { snap ->
                     meshStatus = meshStatus?.copy(tun = snap)
                     noticeMsg = if (snap.running) {
-                        "已开启系统 VPN 虚拟网卡 ${snap.interfaceName.ifBlank { "tun0" }}（${snap.meshIp.ifBlank { ip }}/24）"
+                        if (targetPkgs.isNotEmpty()) {
+                            "已开启单应用抓包 VPN（仅接管 ${targetPkgs.size} 个应用：${targetPkgs.take(2).joinToString(", ")}）"
+                        } else {
+                            "已开启系统 VPN 虚拟网卡 ${snap.interfaceName.ifBlank { "tun0" }}（${snap.meshIp.ifBlank { ip }}/24）"
+                        }
                     } else {
                         "已关闭虚拟网卡 (TUN)"
                     }
@@ -928,6 +948,37 @@ internal fun NetworkManagementPanel(
                 },
             )
             busyAction = ""
+        }
+    }
+
+    fun updateCapturePackages(next: List<String>) {
+        val saved = AstmoraVpnService.saveCapturePackages(context, next)
+        capturePackages = saved
+    }
+
+    fun loadInstalledLaunchableApps() {
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val pm = context.packageManager
+                    val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    val resolved = pm.queryIntentActivities(queryIntent, 0)
+                    val selfPkg = context.packageName
+                    val seen = LinkedHashMap<String, String>()
+                    for (ri in resolved) {
+                        val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                        if (pkg.isEmpty() || pkg == selfPkg || seen.containsKey(pkg)) continue
+                        val label = runCatching { ri.loadLabel(pm).toString().trim() }
+                            .getOrDefault("")
+                            .ifBlank { pkg }
+                        seen[pkg] = label
+                    }
+                    seen.entries
+                        .map { it.key to it.value }
+                        .sortedBy { it.second.lowercase(Locale.ROOT) }
+                }.getOrDefault(emptyList())
+            }
+            installedLaunchableApps = loaded
         }
     }
 
@@ -1345,13 +1396,161 @@ internal fun NetworkManagementPanel(
                             fontSize = 11.5.sp,
                         )
                     }
-                } else if (targetIsEmbeddedVpn && !meshReady) {
-                    Text(
-                        text = "系统 VPN 模式使用独立内置组网引擎（避免与 Root 进程形成路由环路）。若尚未接入组网，请先在「设备与远程操控」加入同组后再开启开关。",
-                        color = colors.statusWarning,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                    )
+                } else if (targetIsEmbeddedVpn) {
+                    NetworkThinDivider(colors)
+                    val activeAllowed = vpnState.allowedPackages
+                    val hasPendingApply = tunRunning && activeAllowed != capturePackages
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "按应用精准抓包（免 Root · 仅接管指定包）",
+                                color = colors.foreground,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            NetworkStatusPill(
+                                text = if (capturePackages.isEmpty()) "整机模式" else "仅抓 ${capturePackages.size} 个应用",
+                                active = capturePackages.isNotEmpty(),
+                            )
+                        }
+                        Text(
+                            text = if (capturePackages.isEmpty()) {
+                                "留空为整机 Mesh VPN；添加目标包名后，系统 VPN 仅接管这些应用的流量直连 net-studio 出口（不挂 http_proxy，不干扰手机上其他应用）。"
+                            } else {
+                                "仅将下方应用流量送入 Mesh 出口（Astmora 自身与其余应用直连）。若目标接口在国内，记得同时关闭「绕过国内 IP」。"
+                            },
+                            color = colors.mutedForeground,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
+                        if (capturePackages.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                capturePackages.forEach { pkg ->
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(colors.brand.copy(alpha = 0.14f))
+                                            .border(1.dp, colors.brand.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                                            .clickable(enabled = busyAction.isEmpty()) {
+                                                updateCapturePackages(capturePackages.filterNot { it == pkg })
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = pkg,
+                                            color = colors.brandBright,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                        Text(
+                                            text = "×",
+                                            color = colors.brandBright,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            NetworkCompactInput(
+                                value = capturePkgDraft,
+                                onValueChange = { capturePkgDraft = it },
+                                placeholder = "输入包名（如 com.datalink.miyi）",
+                                modifier = Modifier.weight(1f),
+                            )
+                            NetworkChipButton(
+                                text = "添加",
+                                enabled = busyAction.isEmpty() && capturePkgDraft.trim().isNotEmpty(),
+                                onClick = {
+                                    val candidate = capturePkgDraft.trim()
+                                    if (candidate == context.packageName) {
+                                        errorMsg = "不能将 Astmora 自身加入抓包白名单（防止 VPN 路由环路）"
+                                        return@NetworkChipButton
+                                    }
+                                    val normalized = normalizeVpnAllowedPackages(listOf(candidate), context.packageName)
+                                    if (normalized.isEmpty()) {
+                                        errorMsg = "包名格式无效：$candidate"
+                                        return@NetworkChipButton
+                                    }
+                                    errorMsg = ""
+                                    updateCapturePackages(capturePackages + normalized)
+                                    capturePkgDraft = ""
+                                },
+                            )
+                            NetworkChipButton(
+                                text = "选应用",
+                                enabled = busyAction.isEmpty(),
+                                onClick = {
+                                    capturePickerQuery = ""
+                                    capturePickerOpen = true
+                                    loadInstalledLaunchableApps()
+                                },
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (capturePackages.isNotEmpty()) {
+                                NetworkChipButton(
+                                    text = "清空（恢复整机）",
+                                    enabled = busyAction.isEmpty(),
+                                    onClick = { updateCapturePackages(emptyList()) },
+                                )
+                            }
+                            if (capturePackages.isNotEmpty() && cfg?.bypassChinaIps == true) {
+                                NetworkChipButton(
+                                    text = "关闭国内绕过（抓国内接口）",
+                                    enabled = busyAction.isEmpty(),
+                                    onClick = {
+                                        applyExitPatch(
+                                            patch = buildJsonObject { put("bypass_china_ips", false) },
+                                            successMsg = "已关闭国内 IP 绕过（国内测试接口也会进入 Mesh 抓包）",
+                                        )
+                                    },
+                                )
+                            }
+                            if (hasPendingApply && meshReady && meshIp.isNotBlank()) {
+                                NetworkChipButton(
+                                    text = if (busyAction == "tun") "重建中…" else "立即应用白名单",
+                                    primary = true,
+                                    enabled = busyAction.isEmpty(),
+                                    onClick = {
+                                        val mtu = (tun?.mtu ?: 1380).coerceIn(576, 1500)
+                                        startEmbeddedVpnNow(meshIp, mtu, capturePackages)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    if (!meshReady) {
+                        Text(
+                            text = "系统 VPN 模式使用独立内置组网引擎（避免与 Root 进程形成路由环路）。若尚未接入组网，请先在「设备与远程操控」加入同组后再开启开关。",
+                            color = colors.statusWarning,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
                 }
 
                 if (!targetIsEmbeddedVpn && !localKernelRunning && localKernelInstalled) {
@@ -2426,6 +2625,105 @@ internal fun NetworkManagementPanel(
                 }
             }
         }
+    }
+
+    if (capturePickerOpen) {
+        val q = capturePickerQuery.trim().lowercase(Locale.ROOT)
+        val filteredApps = if (q.isEmpty()) {
+            installedLaunchableApps
+        } else {
+            installedLaunchableApps.filter { (pkg, label) ->
+                pkg.lowercase(Locale.ROOT).contains(q) || label.lowercase(Locale.ROOT).contains(q)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { capturePickerOpen = false },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    text = "选择要抓包的应用（仅选中的走 VPN）",
+                    color = colors.foreground,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    NetworkCompactInput(
+                        value = capturePickerQuery,
+                        onValueChange = { capturePickerQuery = it },
+                        placeholder = "搜索应用名或包名…",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        if (filteredApps.isEmpty()) {
+                            Text(
+                                text = if (installedLaunchableApps.isEmpty()) "正在加载已安装应用…" else "未找到匹配的应用",
+                                color = colors.mutedForeground,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(vertical = 12.dp),
+                            )
+                        } else {
+                            filteredApps.forEach { (pkg, label) ->
+                                val selected = capturePackages.contains(pkg)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (selected) colors.brand.copy(alpha = 0.14f) else colors.muted.copy(alpha = 0.45f))
+                                        .clickable {
+                                            val next = if (selected) {
+                                                capturePackages.filterNot { it == pkg }
+                                            } else {
+                                                capturePackages + pkg
+                                            }
+                                            updateCapturePackages(next)
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = label,
+                                            color = colors.foreground,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = pkg,
+                                            color = colors.mutedForeground,
+                                            fontSize = 10.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    NetworkStatusPill(
+                                        text = if (selected) "已选" else "添加",
+                                        active = selected,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                SmallButton(label = "完成", enabled = true) { capturePickerOpen = false }
+            },
+        )
     }
 
     if (renameDialogOpen) {

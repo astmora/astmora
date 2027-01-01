@@ -164,6 +164,13 @@ const SELECT_STEP_COLS: &str = "
     verification_summary, error_message, started_at, finished_at, created_at, updated_at
 ";
 
+const SELECT_STEP_COLS_QUALIFIED: &str = "
+    s.id, s.task_id, s.seq, s.title, s.detail, s.executor_kind, s.target_agent_id, s.executor_role,
+    s.use_worktree, s.depends_on_json, s.status, s.bound_session_id, s.bound_directive_id,
+    s.bound_job_id, s.bound_worktree_id, s.child_task_id, s.output_summary,
+    s.verification_summary, s.error_message, s.started_at, s.finished_at, s.created_at, s.updated_at
+";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkTaskRecord {
     pub id: String,
@@ -2046,6 +2053,40 @@ impl WorkTaskStore {
             .map_err(|e| format!("find step by session: {e}"))
     }
 
+    /// Agent-scoped lookup for a step bound to `(agent_id, session_id)`.
+    /// Essential because every agent shares well-known session IDs like `brain-ops` and `main`;
+    /// matching by `bound_session_id` alone leaks one agent's active task card (e.g. `proj-astmora`)
+    /// into every other agent's `brain-ops` prompt and hooks.
+    pub fn find_step_by_agent_and_session(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<Option<WorkTaskStepRecord>, String> {
+        let aid = agent_id.trim();
+        let sid = session_id.trim();
+        if aid.is_empty() || sid.is_empty() {
+            return Ok(None);
+        }
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "work_tasks sqlite mutex poisoned")?;
+        let sql = format!(
+            "SELECT {SELECT_STEP_COLS_QUALIFIED}
+             FROM work_task_steps s
+             INNER JOIN work_tasks t ON t.id = s.task_id
+             WHERE s.bound_session_id = ?1
+               AND (
+                 (COALESCE(s.target_agent_id, '') != '' AND s.target_agent_id = ?2)
+                 OR (COALESCE(s.target_agent_id, '') = '' AND (t.owner_agent_id = ?2 OR t.origin_agent_id = ?2))
+               )
+             ORDER BY s.updated_at DESC LIMIT 1"
+        );
+        conn.query_row(&sql, params![sid, aid], row_to_step)
+            .optional()
+            .map_err(|e| format!("find step by agent and session: {e}"))
+    }
+
     pub fn find_step_by_directive(
         &self,
         directive_id: &str,
@@ -2160,12 +2201,19 @@ impl WorkTaskStore {
             .lock()
             .map_err(|_| "work_tasks sqlite mutex poisoned")?;
         let step_sql = format!(
-            "SELECT {SELECT_STEP_COLS} FROM work_task_steps
-             WHERE bound_session_id = ?1 AND status IN ('running', 'pending', 'blocked')
-             ORDER BY updated_at DESC LIMIT 1"
+            "SELECT {SELECT_STEP_COLS_QUALIFIED}
+             FROM work_task_steps s
+             INNER JOIN work_tasks t ON t.id = s.task_id
+             WHERE s.bound_session_id = ?1
+               AND s.status IN ('running', 'pending', 'blocked')
+               AND (
+                 (COALESCE(s.target_agent_id, '') != '' AND s.target_agent_id = ?2)
+                 OR (COALESCE(s.target_agent_id, '') = '' AND (t.owner_agent_id = ?2 OR t.origin_agent_id = ?2))
+               )
+             ORDER BY s.updated_at DESC LIMIT 1"
         );
         if let Some(step) = conn
-            .query_row(&step_sql, params![session_id], row_to_step)
+            .query_row(&step_sql, params![session_id, agent_id], row_to_step)
             .optional()
             .map_err(|e| format!("find active step for session: {e}"))?
         {
@@ -3435,5 +3483,66 @@ mod tests {
         let d_triage = store.get_task_detail(&t_triage.task.id).unwrap().unwrap();
         assert_eq!(d_triage.task.status, "done");
         assert!(d_triage.steps.iter().all(|s| s.status == "done"));
+    }
+
+    #[test]
+    fn find_step_by_agent_and_session_isolates_shared_brain_ops_across_agents() {
+        let db = open_shared_in_memory().unwrap();
+        let store = WorkTaskStore::open(db).unwrap();
+        let created = store
+            .create_task(CreateWorkTaskInput {
+                title: "修复 plugin_restart".into(),
+                origin_agent_id: Some(HUB_AGENT_ID.into()),
+                owner_agent_id: Some("proj-astmora".into()),
+                steps: vec![CreateWorkTaskStepInput {
+                    title: "专家修复".into(),
+                    executor_kind: Some("delegate_agent".into()),
+                    target_agent_id: Some("proj-astmora".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let step_id = created.steps[0].id.clone();
+        store
+            .update_step(
+                &step_id,
+                UpdateWorkTaskStepInput {
+                    status: Some("running".into()),
+                    bound_session_id: Some("brain-ops".into()),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                "system",
+                HUB_AGENT_ID,
+                "中枢",
+                None,
+            )
+            .unwrap();
+
+        // Bound agent (`proj-astmora`) sees its active step on `brain-ops`.
+        let matched = store
+            .find_step_by_agent_and_session("proj-astmora", "brain-ops")
+            .unwrap();
+        assert_eq!(matched.as_ref().map(|s| s.id.as_str()), Some(step_id.as_str()));
+
+        // Unrelated agent (`miyi-aio-lead`) with the same `brain-ops` session ID must NOT see it!
+        assert!(store
+            .find_step_by_agent_and_session("miyi-aio-lead", "brain-ops")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .find_active_task_for_session("miyi-aio-lead", "brain-ops")
+            .unwrap()
+            .is_none());
+
+        // `proj-astmora` still resolves via `find_active_task_for_session`.
+        let active_for_owner = store
+            .find_active_task_for_session("proj-astmora", "brain-ops")
+            .unwrap();
+        assert_eq!(
+            active_for_owner.as_ref().map(|(t, _)| t.id.as_str()),
+            Some(created.task.id.as_str())
+        );
     }
 }

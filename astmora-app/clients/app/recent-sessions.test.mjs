@@ -305,4 +305,12 @@ test('buildAgentDirectoryEntries centers agents as primary subjects with multi-w
   const withSys = buildAgentDirectoryEntries(agents, { includeSystem: true })
   assert.equal(withSys.hubEntry?.openWindowCount, 3)
   assert.ok(withSys.hubEntry?.windows.some((w) => w.windowId === 'brain-ops' && w.isSystem))
+
+  // Archived specialist agents are excluded from totalAgents when includeArchived is false
+  const withArchived = buildAgentDirectoryEntries([
+    ...agents,
+    { id: 'old-agent', nickname: '历史归档', archived: true, windows: [] },
+  ])
+  assert.equal(withArchived.totalAgents, 4)
+  assert.equal(withArchived.expertEntries.length, 3)
 })

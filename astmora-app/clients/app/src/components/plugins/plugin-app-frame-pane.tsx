@@ -2,6 +2,7 @@ import { ExternalLink, RotateCw, Settings2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import { openExternalUrl } from '@/components/apps/api'
+import { dispatchPluginChatCompose, dispatchPluginToast } from '@/lib/plugin-contributions'
 import { readWorkbenchThemeSnapshot } from '@/lib/plugin-html-bridge'
 import { registerPageContextOverride } from '@/lib/page-context'
 import {
@@ -55,6 +56,14 @@ export function PluginAppFramePane({
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const [reloadSeq, setReloadSeq] = useState(0)
   const [activeHostBase, setActiveHostBase] = useState(() => activePluginRuntimeBaseUrl())
+  const [liveContext, setLiveContext] = useState<{
+    subtitle?: string
+    details?: Record<string, string>
+  } | null>(null)
+
+  useEffect(() => {
+    setLiveContext(null)
+  }, [pluginId])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -72,9 +81,38 @@ export function PluginAppFramePane({
     [url, activeHostBase],
   )
 
+  const frameOrigin = useMemo(() => {
+    if (!frameSrc || typeof window === 'undefined') return ''
+    try {
+      return new URL(frameSrc, window.location.href).origin
+    } catch {
+      return ''
+    }
+  }, [frameSrc])
+
+  // Only allow privileged `astmora:agent:dispatch` from trusted workbench-proxied plugin paths
+  // (never from arbitrary external third-party URLs embedded in an iframe).
+  const isProxiedPluginFrame = useMemo(() => {
+    if (!frameSrc || typeof window === 'undefined') return false
+    try {
+      const parsed = new URL(frameSrc, window.location.href)
+      const expectedHostOrigin = new URL(
+        activeHostBase || window.location.origin,
+        window.location.href,
+      ).origin
+      return (
+        (parsed.origin === window.location.origin || parsed.origin === expectedHostOrigin) &&
+        (parsed.pathname.startsWith(`/api/plugins/${pluginId}/`) ||
+          parsed.pathname.startsWith(`/api/apps/workbench/${pluginId}/`))
+      )
+    } catch {
+      return false
+    }
+  }, [frameSrc, activeHostBase, pluginId])
+
   const sendThemeToFrame = useCallback(() => {
     const win = iframeRef.current?.contentWindow
-    if (!win) return
+    if (!win || !frameOrigin) return
     const snap = readWorkbenchThemeSnapshot()
     try {
       win.postMessage(
@@ -84,12 +122,12 @@ export function PluginAppFramePane({
           theme: snap.theme,
           vars: snap.vars,
         },
-        '*',
+        frameOrigin,
       )
     } catch {
       // ignore cross-origin transient failures
     }
-  }, [])
+  }, [frameOrigin])
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof window === 'undefined') return
@@ -102,9 +140,57 @@ export function PluginAppFramePane({
     })
     const onMsg = (ev: MessageEvent) => {
       if (!ev.source || ev.source !== iframeRef.current?.contentWindow) return
-      const data = ev.data as { type?: unknown } | null
-      if (data && data.type === 'astmora:theme:request') {
+      if (!frameOrigin || ev.origin !== frameOrigin) return
+      const data = ev.data as Record<string, unknown> | null
+      if (!data || typeof data !== 'object') return
+      if (data.type === 'astmora:theme:request') {
         sendThemeToFrame()
+      } else if (data.type === 'astmora:studio:context') {
+        const subtitle = typeof data.subtitle === 'string' && data.subtitle.trim()
+          ? data.subtitle.trim().slice(0, 120)
+          : undefined
+        const rawDetails = data.details && typeof data.details === 'object'
+          ? (data.details as Record<string, unknown>)
+          : null
+        const details: Record<string, string> = { 插件: pluginId }
+        if (rawDetails) {
+          for (const [k, v] of Object.entries(rawDetails)) {
+            const val = typeof v === 'string' ? v.trim() : ''
+            if (k && val) details[k.slice(0, 32)] = val.slice(0, 160)
+          }
+        }
+        setLiveContext({ subtitle, details })
+      } else if (data.type === 'astmora:agent:dispatch') {
+        const requestId = typeof data.requestId === 'string' ? data.requestId : ''
+        if (!isProxiedPluginFrame) {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { type: 'astmora:agent:dispatched', ok: false, error: 'untrusted_frame_origin', requestId },
+              frameOrigin,
+            )
+          } catch {
+            // ignore
+          }
+          return
+        }
+        const prompt = typeof data.prompt === 'string' ? data.prompt.trim().slice(0, 8000) : ''
+        if (!prompt) return
+        const mode = data.mode === 'send' ? 'send' : 'insert'
+        const label = typeof data.label === 'string' && data.label.trim()
+          ? data.label.trim().slice(0, 120)
+          : mode === 'send'
+            ? '已派发任务给 Astmora 智能体'
+            : '已填入输入框，待确认发送'
+        dispatchPluginChatCompose(mode, prompt)
+        dispatchPluginToast(label, 'success')
+        try {
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: 'astmora:agent:dispatched', ok: true, requestId, mode },
+            frameOrigin,
+          )
+        } catch {
+          // ignore transient postMessage failure
+        }
       }
     }
     window.addEventListener('message', onMsg)
@@ -112,16 +198,16 @@ export function PluginAppFramePane({
       observer.disconnect()
       window.removeEventListener('message', onMsg)
     }
-  }, [sendThemeToFrame])
+  }, [sendThemeToFrame, pluginId, frameOrigin, isProxiedPluginFrame])
 
   useEffect(() => {
-    if (hidden || compact) return
+    if (hidden) return
     return registerPageContextOverride(`plugin-app-frame:${pluginId}`, {
       title,
-      subtitle: '本地托管插件应用',
-      details: { 插件: pluginId },
+      subtitle: liveContext?.subtitle || '本地托管插件应用',
+      details: liveContext?.details ?? { 插件: pluginId },
     })
-  }, [compact, hidden, pluginId, title])
+  }, [hidden, pluginId, title, liveContext])
 
   const iframeEl = (
     <iframe

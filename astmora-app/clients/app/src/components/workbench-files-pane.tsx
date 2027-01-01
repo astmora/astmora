@@ -994,7 +994,7 @@ export function WorkbenchFilesPane({
     })
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col bg-background">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
       <input
         ref={uploadInputRef}
         type="file"
@@ -1070,10 +1070,9 @@ export function WorkbenchFilesPane({
           aria-label="打开文件管理"
           title="在文件管理中打开"
           onClick={() => onOpenInFilesApp(rootPath)}
-          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         >
           <FolderOpen size={12.5} strokeWidth={1.5} />
-          <span>文件管理</span>
         </button>
       </div>
 

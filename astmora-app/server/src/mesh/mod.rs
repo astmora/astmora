@@ -604,6 +604,8 @@ pub struct MeshManager {
     netlink_reapply_count: Arc<AtomicU64>,
     /// Monotonic counter bumped whenever Hub pushes `HubBellEvent::EntitlementChanged`.
     entitlement_generation: Arc<AtomicU64>,
+    /// Async wakeup notified whenever Hub pushes `HubBellEvent::EntitlementChanged`.
+    entitlement_notify: Arc<tokio::sync::Notify>,
     store: ConfigStore,
     home: PathBuf,
     router_slot: Arc<RwLock<Option<Router>>>,
@@ -744,6 +746,7 @@ impl MeshManager {
             last_network_change_at: Arc::new(StdMutex::new(None)),
             netlink_reapply_count: Arc::new(AtomicU64::new(0)),
             entitlement_generation: Arc::new(AtomicU64::new(0)),
+            entitlement_notify: Arc::new(tokio::sync::Notify::new()),
             store,
             home,
             router_slot: Arc::new(RwLock::new(None)),
@@ -803,6 +806,11 @@ impl MeshManager {
 
     pub fn bump_entitlement_generation(&self) {
         self.entitlement_generation.fetch_add(1, Ordering::Relaxed);
+        self.entitlement_notify.notify_waiters();
+    }
+
+    pub fn entitlement_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.entitlement_notify)
     }
 
     pub async fn node_id(&self) -> String {

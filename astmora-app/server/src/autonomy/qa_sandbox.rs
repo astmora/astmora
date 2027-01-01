@@ -50,6 +50,47 @@ const BLOCKED_CMD_PATTERNS: &[&str] = &[
     "/etc/sudoers",
 ];
 
+fn is_sensitive_host_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "ASTMORA_TOKEN"
+            | "ASTMORA_ADMIN_TOKEN"
+            | "ASTMORA_HUB_ADMIN_KEY"
+            | "ASTMORA_HUB_ADMIN_PASSWORD"
+            | "ASTMORA_HUB_METRICS_TOKEN"
+            | "ASTMORA_HUB_ROUTER_ADMIN_TOKEN"
+            | "ASTMORA_HUB_ROUTER_INTERNAL_TOKEN"
+            | "ASTMORA_HUB_S3_SECRET_KEY"
+            | "OPENAI_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "GEMINI_API_KEY"
+            | "GOOGLE_API_KEY"
+            | "DEEPSEEK_API_KEY"
+            | "OPENROUTER_API_KEY"
+            | "GITHUB_TOKEN"
+            | "GH_TOKEN"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+    ) || upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_ACCESS_TOKEN")
+        || upper.ends_with("_REFRESH_TOKEN")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_AUTH_TOKEN")
+}
+
+pub(crate) fn scrub_sensitive_host_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        if is_sensitive_host_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 struct TempSandboxGuard(PathBuf);
 
 impl Drop for TempSandboxGuard {
@@ -182,8 +223,15 @@ fn copy_repo_to_sandbox(src: &Path, dst: &Path) -> Result<(), String> {
         let ft = meta.file_type();
         if ft.is_symlink() {
             #[cfg(unix)]
-            if let Ok(target) = fs::read_link(&src_path) {
-                let _ = std::os::unix::fs::symlink(target, &dst_path);
+            if let (Ok(target), Ok(repo_canon), Ok(resolved)) = (
+                fs::read_link(&src_path),
+                fs::canonicalize(src),
+                fs::canonicalize(&src_path),
+            ) {
+                // Only replicate symlinks whose resolved target stays strictly inside the repo root.
+                if resolved.starts_with(&repo_canon) {
+                    let _ = std::os::unix::fs::symlink(target, &dst_path);
+                }
             }
             continue;
         }
@@ -288,7 +336,16 @@ pub async fn run_sandbox_verify(
     };
 
     let started = Instant::now();
+    let sandbox_cfg = astmora_core::runtime::SandboxConfig {
+        level: astmora_core::runtime::SandboxLevel::WorkspaceWrite,
+        writable_dirs: vec![sandbox_dir.clone()],
+        disable_network: false,
+    };
+    #[cfg(unix)]
+    let prepared_sandbox = astmora_core::runtime::sandbox::prepare_sandbox(&sandbox_cfg);
+
     let mut proc = Command::new("bash");
+    scrub_sensitive_host_env(&mut proc);
     proc.args(["-lc", &effective_cmd])
         .current_dir(&sandbox_dir)
         .env("TMPDIR", &sandbox_tmp)
@@ -299,6 +356,16 @@ pub async fn run_sandbox_verify(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        if let Some(sb) = prepared_sandbox {
+            // SAFETY: `PreparedSandbox::apply_in_child` only invokes async-signal-safe OS
+            // syscalls (Landlock/Seatbelt/prctl) with zero heap allocations.
+            unsafe {
+                proc.pre_exec(move || sb.apply_in_child());
+            }
+        }
+    }
 
     let timed = tokio::time::timeout(timeout, proc.output()).await;
     let duration_ms = started.elapsed().as_millis() as u64;

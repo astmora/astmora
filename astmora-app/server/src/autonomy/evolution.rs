@@ -40,6 +40,12 @@ use super::{
 };
 
 const GUIDE_COOLDOWN_SECS: i64 = 6 * 3600;
+/// Maximum character length for a single direct `guide_clause` body (enough for complete CLI/build
+/// commands without silent mid-command truncation).
+const GUIDE_CLAUSE_MAX_CHARS: usize = 360;
+/// Maximum character length for compact mirror bullets added to `GUIDE.md` when committing a
+/// `memory_rule` or `sop_card` (full body is stored in MemoryStore / ExperienceService).
+const GUIDE_MIRROR_MAX_CHARS: usize = 220;
 const WM_LAST_SPAN_ID: &str = "evolution_last_span_id";
 const WM_LAST_CHAT_SEQ: &str = "evolution_last_chat_seq";
 const WM_SPECIALIST_REFLECT_SPAN_ID: &str = "specialist_reflect_last_span_id";
@@ -1283,18 +1289,13 @@ pub async fn commit_approved_proposal(
 
             check_agent_guide_cooldown(db, &target_agent, bypass_cooldown)?;
 
-            let clause_text = format!(
-                "**{}**：{}",
-                proposal.title.trim(),
-                truncate_str(
-                    if proposal.content_markdown.trim().is_empty() {
-                        &proposal.summary
-                    } else {
-                        &proposal.content_markdown
-                    },
-                    200,
-                )
-            );
+            let raw_body = if proposal.content_markdown.trim().is_empty() {
+                &proposal.summary
+            } else {
+                &proposal.content_markdown
+            };
+            let formatted_body = format_guide_clause_body(raw_body, GUIDE_CLAUSE_MAX_CHARS, true)?;
+            let clause_text = format!("**{}**：{}", proposal.title.trim(), formatted_body);
             let op_name = proposal.guide_op.trim().to_lowercase();
             let op = match op_name.as_str() {
                 "replace" => GuideClauseOp::Replace {
@@ -1432,18 +1433,15 @@ pub async fn commit_approved_proposal(
                 let guide_path =
                     astmora_core::runtime::agent_guide_path(runtime.workspace_root(), target_agent);
                 if guide_path.is_file() {
-                    let clause = format!(
-                        "**{}**：{}",
-                        proposal.title.trim(),
-                        truncate_str(
-                            if proposal.summary.trim().is_empty() {
-                                &proposal.content_markdown
-                            } else {
-                                &proposal.summary
-                            },
-                            160
-                        )
-                    );
+                    let mirror_raw = if proposal.summary.trim().is_empty() {
+                        &proposal.content_markdown
+                    } else {
+                        &proposal.summary
+                    };
+                    let mirror_body =
+                        format_guide_clause_body(mirror_raw, GUIDE_MIRROR_MAX_CHARS, false)
+                            .unwrap_or_else(|_| truncate_str(mirror_raw, GUIDE_MIRROR_MAX_CHARS));
+                    let clause = format!("**{}**：{}", proposal.title.trim(), mirror_body);
                     if let Ok(out) = apply_guide_evolution_op(
                         runtime.workspace_root(),
                         target_agent,
@@ -1517,18 +1515,19 @@ pub async fn commit_approved_proposal(
                 let guide_path =
                     astmora_core::runtime::agent_guide_path(runtime.workspace_root(), target_agent);
                 if guide_path.is_file() {
+                    let mirror_raw = if proposal.summary.trim().is_empty() {
+                        &proposal.content_markdown
+                    } else {
+                        &proposal.summary
+                    };
+                    let mirror_body =
+                        format_guide_clause_body(mirror_raw, GUIDE_MIRROR_MAX_CHARS, false)
+                            .unwrap_or_else(|_| truncate_str(mirror_raw, GUIDE_MIRROR_MAX_CHARS));
                     let clause = format!(
                         "**{}**（SOP `{}`）：{}",
                         proposal.title.trim(),
                         card.id,
-                        truncate_str(
-                            if proposal.summary.trim().is_empty() {
-                                &proposal.content_markdown
-                            } else {
-                                &proposal.summary
-                            },
-                            160
-                        )
+                        mirror_body
                     );
                     if let Ok(out) = apply_guide_evolution_op(
                         runtime.workspace_root(),
@@ -1682,6 +1681,8 @@ pub struct ProactiveOpportunitiesDigest {
     pub slow_or_bloated_turns: Vec<Value>,
     pub high_value_completed_sessions: Vec<Value>,
     pub stale_active_genes: Vec<Value>,
+    #[serde(default)]
+    pub degraded_skills: Vec<Value>,
     pub pending_proposals: Vec<Value>,
     pub recently_executed_proposals: Vec<Value>,
     pub recently_dismissed_proposals: Vec<Value>,
@@ -1868,10 +1869,64 @@ pub fn scan_proactive_opportunities(
         })
         .collect();
 
+    let degraded_skills: Vec<Value> = {
+        let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+        let since_7d = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT pack_id, skill_id,
+                    COUNT(*) AS total_runs,
+                    SUM(CASE WHEN lower(outcome) NOT IN ('ok', 'success', 'passed') THEN 1 ELSE 0 END) AS failed_runs,
+                    CAST(ROUND(AVG(latency_ms)) AS INTEGER) AS avg_latency_ms,
+                    MAX(created_at) AS last_seen,
+                    MAX(variant_kind) AS variant_kind
+             FROM skill_telemetry
+             WHERE created_at >= ?1
+             GROUP BY pack_id, skill_id
+             HAVING (COUNT(*) >= 3 AND (CAST(failed_runs AS REAL) / COUNT(*)) >= 0.25)
+                 OR (COUNT(*) >= 4 AND AVG(latency_ms) >= 90000)
+                 OR (MAX(variant_kind) = 'hook' AND COUNT(*) >= 4 AND AVG(latency_ms) >= 3500)
+             ORDER BY (CAST(failed_runs AS REAL) / COUNT(*)) DESC, avg_latency_ms DESC
+             LIMIT 6",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![since_7d], |r| {
+                let total = r.get::<_, i64>(2).unwrap_or(0);
+                let failed = r.get::<_, i64>(3).unwrap_or(0);
+                let fail_rate = if total > 0 {
+                    (failed as f64) / (total as f64)
+                } else {
+                    0.0
+                };
+                let variant_kind = r.get::<_, String>(6).unwrap_or_default();
+                let escalation = if variant_kind == "hook" || (total >= 5 && fail_rate >= 0.35) {
+                    "dojo_start_kernel_goal"
+                } else {
+                    "plugin_evolve"
+                };
+                Ok(json!({
+                    "pack_id": r.get::<_, String>(0)?,
+                    "skill_id": r.get::<_, String>(1)?,
+                    "variant_kind": variant_kind,
+                    "total_runs": total,
+                    "failed_runs": failed,
+                    "failure_rate": (fail_rate * 1000.0).round() / 1000.0,
+                    "avg_latency_ms": r.get::<_, i64>(4).unwrap_or(0),
+                    "last_seen": r.get::<_, String>(5)?,
+                    "recommended_action": "plugin_evolve",
+                    "recommended_escalation": escalation,
+                }))
+            }) {
+                out.extend(rows.filter_map(|r| r.ok()));
+            }
+        }
+        out
+    };
+
     let has_any_opportunity = base_digest.has_signals
         || !slow_or_bloated_turns.is_empty()
         || !high_value_completed_sessions.is_empty()
         || !stale_active_genes.is_empty()
+        || !degraded_skills.is_empty()
         || !recently_executed_proposals.is_empty();
 
     Ok(ProactiveOpportunitiesDigest {
@@ -1880,6 +1935,7 @@ pub fn scan_proactive_opportunities(
         slow_or_bloated_turns,
         high_value_completed_sessions,
         stale_active_genes,
+        degraded_skills,
         pending_proposals,
         recently_executed_proposals,
         recently_dismissed_proposals,
@@ -2642,6 +2698,120 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     format!("{head}...")
 }
 
+/// Safely format a `GUIDE.md` evolution clause body without ever slicing inside an inline code
+/// span (`` `...` ``) or silently corrupting CLI/build commands.
+///
+/// - Collapses multi-line text into a single clean line.
+/// - Fits verbatim when `char_count <= max_chars`.
+/// - When `char_count > max_chars`:
+///   - If `reject_broken_code` is `true` and truncation would split or omit any inline code span
+///     (`` `...` ``), returns `Err(...)` so callers shorten the clause or store the full command in
+///     `memory_rule` / `sop_card` instead of persisting a broken command.
+///   - Otherwise trims cleanly at the last sentence/clause boundary (or word boundary) strictly
+///     outside inline code spans, preserving balanced backticks.
+fn format_guide_clause_body(
+    raw: &str,
+    max_chars: usize,
+    reject_broken_code: bool,
+) -> Result<String, String> {
+    let single_line = raw
+        .trim()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if single_line.chars().count() <= max_chars {
+        return Ok(single_line);
+    }
+
+    let chars: Vec<(usize, char)> = single_line.char_indices().collect();
+    let total_chars = chars.len();
+    let mut in_code = false;
+    let mut has_code_after_limit = false;
+    let mut code_crosses_limit = false;
+
+    // Best safe cut positions (byte index in `single_line`, strictly outside inline code spans).
+    let mut last_sentence_cut: Option<usize> = None;
+    let mut last_soft_cut: Option<usize> = None;
+    let mut last_outside_cut: Option<usize> = None;
+
+    // Reserve 1 char for trailing `…` if we end up truncating.
+    let budget = max_chars.saturating_sub(1);
+
+    for (ci, &(bi, ch)) in chars.iter().enumerate() {
+        let next_bi = if ci + 1 < total_chars {
+            chars[ci + 1].0
+        } else {
+            single_line.len()
+        };
+
+        if ch == '`' {
+            let was_in_code = in_code;
+            in_code = !in_code;
+            if ci >= budget {
+                has_code_after_limit = true;
+            }
+            if !was_in_code && ci < budget {
+                // Record cut point right BEFORE opening backtick in case this span crosses budget.
+                last_outside_cut = Some(bi);
+            } else if was_in_code && ci < budget {
+                // Closing backtick finished cleanly within budget.
+                last_outside_cut = Some(next_bi);
+                last_soft_cut = Some(next_bi);
+            }
+            continue;
+        }
+
+        if ci == budget && in_code {
+            code_crosses_limit = true;
+        }
+        if ci >= budget {
+            if in_code {
+                has_code_after_limit = true;
+            }
+            continue;
+        }
+
+        if !in_code {
+            last_outside_cut = Some(next_bi);
+            if matches!(ch, '。' | '；' | '！' | ';') {
+                last_sentence_cut = Some(next_bi);
+            } else if ch == '.' && chars.get(ci + 1).is_some_and(|(_, nc)| nc.is_whitespace()) {
+                last_sentence_cut = Some(next_bi);
+            } else if matches!(ch, '，' | '、' | ',' | '）' | ')') || ch.is_whitespace() {
+                last_soft_cut = Some(next_bi);
+            }
+        }
+    }
+
+    if reject_broken_code && (code_crosses_limit || has_code_after_limit) {
+        return Err(format!(
+            "guide_clause body ({total_chars} chars) exceeds {max_chars} chars and contains inline command/code spans that cannot be safely truncated; shorten the clause or commit the full command as memory_rule/sop_card"
+        ));
+    }
+
+    let cut_byte = last_sentence_cut
+        .filter(|&b| single_line[..b].chars().count() >= budget / 2)
+        .or_else(|| last_soft_cut.filter(|&b| single_line[..b].chars().count() >= budget / 3))
+        .or(last_outside_cut)
+        .unwrap_or_else(|| chars.get(budget).map(|(b, _)| *b).unwrap_or(single_line.len()));
+
+    let prefix = single_line[..cut_byte].trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '，' | ',' | '、' | ':' | '：' | '-')
+    });
+    if prefix.is_empty() {
+        return Err(format!(
+            "guide_clause body exceeds {max_chars} chars and starts with an oversized inline code span"
+        ));
+    }
+    if prefix.ends_with('。') || prefix.ends_with('；') || prefix.ends_with('！') {
+        Ok(prefix.to_owned())
+    } else {
+        Ok(format!("{prefix}…"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -3081,5 +3251,91 @@ mod tests {
         assert!(has_pending_chat_signals(&db));
         let d2 = harvest_evolution_digest(&db, &jobs, &fitness).unwrap();
         assert_eq!(d2.cross_agent_systemic_frictions.len(), 1);
+    }
+
+    #[test]
+    fn format_guide_clause_body_preserves_complete_commands_and_rejects_mid_command_truncation() {
+        // 1. Real-world Maven offline command (~225 chars) fits cleanly under GUIDE_CLAUSE_MAX_CHARS (360)
+        let mvn_clause = "cd folkcam-rablive-base && `\"/c/Program Files/JetBrains/IntelliJ IDEA 2026.1.2/plugins/maven/lib/maven3/bin/mvn\" -o -Daether.enhancedLocalRepository.trackingFilename=_none_ -pl ../modA,../modB test-compile -DskipTests`（去掉 -am 约 31s，禁 install）。";
+        let ok = format_guide_clause_body(mvn_clause, GUIDE_CLAUSE_MAX_CHARS, true)
+            .expect("maven clause fits within 360 chars");
+        assert_eq!(ok, mvn_clause);
+        assert_eq!(ok.matches('`').count() % 2, 0);
+
+        // 2. Direct guide_clause (>360 chars) whose inline code span crosses limit is rejected instead of silently sliced
+        let oversized_cmd = format!(
+            "离线构建铁律：{} `mvn -o -Daether.enhancedLocalRepository.trackingFilename=_none_ -pl ../modA,../modB test-compile -DskipTests`",
+            "说明文字".repeat(80)
+        );
+        let err = format_guide_clause_body(&oversized_cmd, GUIDE_CLAUSE_MAX_CHARS, true)
+            .expect_err("must reject mid-command truncation for direct guide_clause");
+        assert!(err.contains("inline command/code spans"));
+
+        // 3. Mirror bullet (reject_broken_code=false) cuts cleanly before crossing backtick span with balanced backticks
+        let mirror = format_guide_clause_body(&oversized_cmd, 100, false)
+            .expect("mirror bullet trims cleanly");
+        assert_eq!(mirror.matches('`').count() % 2, 0, "backticks must stay balanced: {mirror}");
+        assert!(mirror.chars().count() <= 100);
+
+        // 4. Plain prose (>360 chars, no code spans) cuts cleanly at Chinese sentence boundary
+        let prose = format!("{}。{}", "这是第一条核心架构规范请务必遵守".repeat(18), "这是第二条补充说明".repeat(20));
+        let trimmed = format_guide_clause_body(&prose, GUIDE_CLAUSE_MAX_CHARS, true)
+            .expect("plain prose trims at sentence boundary");
+        assert!(trimmed.ends_with('。'), "expected clean sentence end: {trimmed}");
+        assert!(trimmed.chars().count() <= GUIDE_CLAUSE_MAX_CHARS);
+    }
+
+    #[test]
+    fn scan_proactive_opportunities_surfaces_degraded_skills_from_telemetry() {
+        let db = setup_test_db();
+        let jobs = JobStore::from_shared(db.clone()).unwrap();
+        let fitness = GeneStore::open(db.clone()).unwrap();
+        let proposals = ProposalStore::open(db.clone()).unwrap();
+        let now_ts = Utc::now().to_rfc3339();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS skill_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    pack_id TEXT NOT NULL,
+                    pack_version TEXT NOT NULL DEFAULT '',
+                    skill_id TEXT NOT NULL,
+                    variant_kind TEXT NOT NULL,
+                    variant_key TEXT NOT NULL,
+                    variant_sha256 TEXT NOT NULL,
+                    canonical_model TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    tokens_used INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            // 1. Failing skill: 2/4 failed (50% >= 25%) -> MUST be surfaced
+            for (i, outcome) in ["error", "ok", "failed", "ok"].into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO skill_telemetry (agent_id, session_id, pack_id, skill_id, variant_kind, variant_key, variant_sha256, canonical_model, outcome, latency_ms, created_at)
+                     VALUES ('dev', ?1, 'ops-pack', 'broken-deploy', 'base', 'base', 'sha', 'm', ?2, 12000, ?3)",
+                    params![format!("s{i}"), outcome, now_ts],
+                )
+                .unwrap();
+            }
+            // 2. Healthy fast skill: 4/4 ok -> MUST NOT be surfaced
+            for i in 0..4 {
+                conn.execute(
+                    "INSERT INTO skill_telemetry (agent_id, session_id, pack_id, skill_id, variant_kind, variant_key, variant_sha256, canonical_model, outcome, latency_ms, created_at)
+                     VALUES ('dev', ?1, 'ops-pack', 'healthy-lint', 'base', 'base', 'sha', 'm', 'ok', 4000, ?2)",
+                    params![format!("h{i}"), now_ts],
+                )
+                .unwrap();
+            }
+        }
+        let digest = scan_proactive_opportunities(&db, &jobs, &fitness, &proposals).unwrap();
+        assert!(digest.has_any_opportunity);
+        assert_eq!(digest.degraded_skills.len(), 1);
+        assert_eq!(digest.degraded_skills[0]["skill_id"], "broken-deploy");
+        assert_eq!(digest.degraded_skills[0]["recommended_action"], "plugin_evolve");
     }
 }

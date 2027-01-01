@@ -398,7 +398,7 @@ internal object WorkbenchAppsApi {
     suspend fun updateNetworkMode(mode: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val body = buildJsonObject { put("network_mode", mode) }
-            val (status, raw) = WorkbenchApi.request("/api/apps/prefs", "PATCH", body)
+            val (status, raw) = WorkbenchApi.request("/api/apps/prefs", "PUT", body)
             if (status !in 200..299) error(aErr(raw, "切换网络模式失败"))
         }
     }

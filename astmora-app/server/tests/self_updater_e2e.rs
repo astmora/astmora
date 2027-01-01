@@ -300,6 +300,7 @@ async fn app_self_updater_verifies_sha256_backups_db_and_swaps_rollback_slots() 
         releases_url,
         app_slug: "astmora-workbench".to_owned(),
         channel: "stable".to_owned(),
+        current_channel: "stable".to_owned(),
         platform: "linux-x64".to_owned(),
         current_version_code: 1,
         current_version_name: "0.1.0".to_owned(),
