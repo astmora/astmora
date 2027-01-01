@@ -333,6 +333,55 @@ fn is_explicit_user_correction(text: &str) -> bool {
     EN_CUES.iter().any(|c| lower.contains(c))
 }
 
+/// Upstream business-app failures returned through `app_call` (MySQL/SQL and HTTP 4xx
+/// application payloads). These share `error_code=tool_error` with real platform tool
+/// defects, so they must collapse to one fingerprint that is NOT an L4 platform signal.
+///
+/// Must run AFTER the six existing classifiers: `path_not_found` owns any "not found"
+/// substring (including platform `path_not_found` / `Project not found in workspace`).
+fn is_app_call_upstream_app_error(tool_name: &str, error_code: &str, lower: &str) -> bool {
+    if !tool_name.eq_ignore_ascii_case("app_call") {
+        return false;
+    }
+    // Platform path misses stay on the existing path_not_found branch (already matched).
+    if error_code.eq_ignore_ascii_case("path_not_found") || lower.contains("path_not_found") {
+        return false;
+    }
+    const SQL_MARKERS: &[&str] = &[
+        "unknown column",
+        "unknown table",
+        "syntax error",
+        "duplicate entry",
+        "foreign key",
+        "data too long",
+        "you have an error in your sql syntax",
+    ];
+    if SQL_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // Mesh/router transport failures are platform defects, not business-app errors.
+    if lower.contains("router_error") || lower.contains("all upstreams failed") {
+        return false;
+    }
+    const BIZ_STATUS: &[&str] = &["400", "404", "409", "422"];
+    let mentions_biz_status = BIZ_STATUS.iter().any(|code| {
+        lower.contains(&format!("http {code}"))
+            || lower.contains(&format!("http/{code}"))
+            || lower.contains(&format!("status {code}"))
+            || lower.contains(&format!("status={code}"))
+            || lower.contains(&format!("status\":{code}"))
+            || lower.contains(&format!("status\": {code}"))
+            || lower.contains(&format!("({code})"))
+    });
+    mentions_biz_status && lower.contains("error")
+}
+
+/// Fingerprints excluded from L4 cross-agent platform escalation. Upstream app_call
+/// business errors recur across agents without being a kernel/tool defect.
+fn is_non_platform_error_sig(sig: &str) -> bool {
+    sig.eq_ignore_ascii_case("app_call:upstream_app_error")
+}
+
 fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str) -> String {
     let lower = format!("{error_code} {out_summary}").to_lowercase();
     if lower.contains("[attention gate]")
@@ -355,6 +404,8 @@ fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str
         format!("{tool_name}:timeout")
     } else if lower.contains("mismatch") || lower.contains("not unique") || lower.contains("target not found") {
         format!("{tool_name}:edit_mismatch")
+    } else if is_app_call_upstream_app_error(tool_name, error_code, &lower) {
+        "app_call:upstream_app_error".to_owned()
     } else if !error_code.trim().is_empty() {
         format!("{tool_name}:{}", error_code.trim().to_lowercase())
     } else {
@@ -459,6 +510,10 @@ pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
             sess_set.insert(session_id);
             if sess_set.len() >= 2 {
                 return true;
+            }
+            // Upstream business-app errors are not a platform/kernel defect.
+            if is_non_platform_error_sig(&sig) {
+                continue;
             }
             let ag_set = agents_by_sig.entry(sig).or_default();
             ag_set.insert(agent_id);
@@ -749,10 +804,13 @@ pub fn harvest_evolution_digest(
             .collect();
         chat_tool_frictions.truncate(4);
 
-        // L4 Escalation signal: identical tool friction hitting >=2 distinct agents
+        // L4 Escalation signal: identical tool friction hitting >=2 distinct agents.
+        // `app_call:upstream_app_error` is an upstream business payload, not a platform flaw.
         let mut cross_agent_systemic_frictions: Vec<Value> = cross_agents
             .into_iter()
-            .filter(|(_, (_, agents, count, _))| agents.len() >= 2 && *count >= 2)
+            .filter(|(sig, (_, agents, count, _))| {
+                !is_non_platform_error_sig(sig) && agents.len() >= 2 && *count >= 2
+            })
             .map(|(sig, (tool_name, agents, count, sample_error))| {
                 let mut list: Vec<String> = agents.into_iter().collect();
                 list.sort();
@@ -3103,6 +3161,123 @@ mod tests {
             "stale demoted_genes alone must NOT trigger LLM evolution runs"
         );
         assert_eq!(digest.guide_cooldown_agents, vec!["proj-astmora".to_owned()]);
+    }
+
+    #[test]
+    fn app_call_upstream_sql_and_http_4xx_split_from_platform_tool_error() {
+        assert_eq!(
+            normalize_tool_error_sig(
+                "app_call",
+                "tool_error",
+                "Unknown column 'action_id' in 'where clause' (HTTP 400)",
+            ),
+            "app_call:upstream_app_error"
+        );
+        assert_eq!(
+            normalize_tool_error_sig(
+                "APP_CALL",
+                "tool_error",
+                "You have an error in your SQL syntax; check the manual",
+            ),
+            "app_call:upstream_app_error"
+        );
+        assert_eq!(
+            normalize_tool_error_sig(
+                "app_call",
+                "tool_error",
+                "Duplicate entry '1' for key 'PRIMARY' (HTTP 409)",
+            ),
+            "app_call:upstream_app_error"
+        );
+        assert_eq!(
+            normalize_tool_error_sig(
+                "app_call",
+                "tool_error",
+                "{\"error\":\"conflict\",\"status\": 422}",
+            ),
+            "app_call:upstream_app_error"
+        );
+        // Mesh/router transport failures stay platform tool_error, not upstream business.
+        assert_eq!(
+            normalize_tool_error_sig("app_call", "tool_error", "router_error: all upstreams failed"),
+            "app_call:tool_error"
+        );
+        // Existing six branches keep their order and output (path_not_found owns "not found").
+        assert_eq!(
+            normalize_tool_error_sig("bash", "exec_nonzero", "[Attention Gate] 窗口当前焦点"),
+            "bash:attention_gate"
+        );
+        assert_eq!(
+            normalize_tool_error_sig("bash", "exec_nonzero", "security policy denied `bash`"),
+            "bash:policy_denied"
+        );
+        assert_eq!(
+            normalize_tool_error_sig(
+                "app_call",
+                "path_not_found",
+                "Project not found in workspace: proj-abc (HTTP 404)",
+            ),
+            "app_call:path_not_found"
+        );
+        assert_eq!(
+            normalize_tool_error_sig("read", "enoent", "No such file or directory"),
+            "read:path_not_found"
+        );
+        assert_eq!(
+            normalize_tool_error_sig("bash", "perm", "permission denied"),
+            "bash:permission_denied"
+        );
+        assert_eq!(
+            normalize_tool_error_sig("bash", "exec_nonzero", "command timed out"),
+            "bash:timeout"
+        );
+        assert_eq!(
+            normalize_tool_error_sig("edit", "tool_error", "old_text mismatch"),
+            "edit:edit_mismatch"
+        );
+        // SQL text on a non-app_call tool is not reclassified.
+        assert_eq!(
+            normalize_tool_error_sig("bash", "tool_error", "Unknown column 'action_id'"),
+            "bash:tool_error"
+        );
+    }
+
+    #[test]
+    fn upstream_app_error_does_not_escalate_as_cross_agent_platform_flaw() {
+        let db = setup_test_db();
+        let jobs = JobStore::from_shared(db.clone()).expect("jobs");
+        let fitness = GeneStore::open(db.clone()).expect("fitness");
+        {
+            let conn = db.lock().unwrap();
+            for (span, agent, session) in [
+                ("sp_u1", "proj-a", "chat-a"),
+                ("sp_u2", "proj-b", "chat-b"),
+            ] {
+                conn.execute(
+                    "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                     VALUES (?1, 't', ?2, ?3, 'tool_exec', 'app_call', 'error', 'tool_error', ?4)",
+                    params![
+                        span,
+                        agent,
+                        session,
+                        "Unknown column 'action_id' in 'where clause' (HTTP 400)"
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        // Two agents, same upstream SQL error: per-agent chat friction may record it,
+        // but it must NOT wake L4 and must NOT land in cross_agent_systemic_frictions.
+        assert!(
+            !has_pending_chat_signals(&db),
+            "upstream app_call errors across agents must not count as a platform signal"
+        );
+        let digest = harvest_evolution_digest(&db, &jobs, &fitness).expect("harvest");
+        assert!(
+            digest.cross_agent_systemic_frictions.is_empty(),
+            "app_call:upstream_app_error must be excluded from L4: {:?}",
+            digest.cross_agent_systemic_frictions
+        );
     }
 
     #[test]
