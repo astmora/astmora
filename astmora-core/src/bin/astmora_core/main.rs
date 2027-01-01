@@ -21,8 +21,8 @@ use astmora_core::{
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     runtime::{
-        ApprovalDecision, CompactPolicy, PermissionMode, Runtime, RuntimeEvent, SchedulerConfig,
-        SecurityPolicy, TurnRequest,
+        run_turn_with_tournament, ApprovalDecision, CompactPolicy, PermissionMode, Runtime,
+        RuntimeEvent, SchedulerConfig, SecurityPolicy, TournamentMode, TurnRequest,
     },
 };
 
@@ -32,7 +32,7 @@ fn usage() {
          USAGE:\n\
            astmora-core [tui] [--agent <id>] [--model <m>] [--permission-mode <mode>] [--yolo]\n\
                                                                   Launch interactive TUI (default on TTY)\n\
-           astmora-core run [--agent <id>] [--session <sid>] [--model <m>] [--permission-mode <mode>] [--yolo] [--wait|-w] [--wait-timeout <sec>] <message>\n\
+           astmora-core run [--agent <id>] [--session <sid>] [--model <m>] [--plugins <csv>] [--tournament adaptive|always] [--permission-mode <mode>] [--yolo] [--wait|-w] [--wait-timeout <sec>] <message>\n\
                                                                   Run a streaming turn (optionally wait for background delegations/forks)\n\
            astmora-core attach [--url <origin>] [--agent <id>] [--session <sid>] [--token <tok>] [--once <prompt>]\n\
                                                                   Attach interactively to a running astmora daemon over HTTP+SSE\n\
@@ -774,6 +774,8 @@ async fn main() {
             let mut perm_override: Option<PermissionMode> = None;
             let mut wait_background = false;
             let mut wait_timeout_secs: Option<u64> = None;
+            let mut tournament_arg: Option<String> = None;
+            let mut plugins_arg: Vec<String> = Vec::new();
             let mut msg_parts = Vec::new();
             let mut i = 1usize;
             while i < args.len() {
@@ -830,6 +832,22 @@ async fn main() {
                             continue;
                         }
                     }
+                    "--tournament" => {
+                        if let Some(v) = args.get(i + 1) {
+                            tournament_arg = Some(v.clone());
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--plugins" => {
+                        if let Some(v) = args.get(i + 1) {
+                            for p in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                plugins_arg.push(p.to_owned());
+                            }
+                            i += 2;
+                            continue;
+                        }
+                    }
                     other => msg_parts.push(other.to_owned()),
                 }
                 i += 1;
@@ -841,6 +859,15 @@ async fn main() {
             }
 
             let boot = boot_runtime(false).await;
+            if !plugins_arg.is_empty() {
+                let mut merged = boot.runtime.extra_hook_plugins();
+                for p in plugins_arg {
+                    if !merged.contains(&p) {
+                        merged.push(p);
+                    }
+                }
+                boot.runtime.set_extra_hook_plugins(merged);
+            }
             if let Some(mode) = perm_override {
                 let mut policy = boot.runtime.security_policy();
                 policy.mode = mode;
@@ -941,19 +968,21 @@ async fn main() {
                 printed_delta
             });
 
-            let result = boot
-                .runtime
-                .run_turn(
-                    TurnRequest {
-                        agent_id: agent_id.clone(),
-                        session_id,
-                        message,
-                        images: Vec::new(),
-                        model_override,
-                    },
-                    Some(tx),
-                )
-                .await;
+            let tournament_mode = TournamentMode::from_env_or_arg(tournament_arg.as_deref());
+            let result = run_turn_with_tournament(
+                &boot.runtime,
+                TurnRequest {
+                    agent_id: agent_id.clone(),
+                    session_id,
+                    message,
+                    images: Vec::new(),
+                    model_override,
+                },
+                tournament_mode,
+                Some(tx),
+            )
+            .await
+            .map(|(outcome, _summary)| outcome);
             let printed_delta = printer.await.unwrap_or(false);
             let mut exit_code = 0i32;
             match result {

@@ -395,6 +395,26 @@ impl Runtime {
                 {
                     return Ok(ToolExecutionOutput::err(reason));
                 }
+                if matches!(canonical, "read" | "grep")
+                    && self.is_center_host_tool_output_path(args)
+                {
+                    return Ok(self
+                        .execute_local_workspace_tool(
+                            agent,
+                            &session,
+                            None,
+                            canonical,
+                            args,
+                            &self.workspace_root,
+                            None,
+                            &None,
+                            &mut cancel_rx,
+                        )
+                        .await
+                        .unwrap_or_else(|| {
+                            ToolExecutionOutput::err(format!("unsupported local tool `{tool_name}`"))
+                        }));
+                }
                 let tool_ctx = ToolContext {
                     agent: agent.clone(),
                     session_id: session.id.clone(),

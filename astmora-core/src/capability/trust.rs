@@ -226,6 +226,10 @@ struct MinimalDeclarativeHook {
     #[serde(default)]
     action: String,
     #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    builtin: Option<String>,
+    #[serde(default)]
     message: Option<String>,
     #[serde(default)]
     script: Option<String>,
@@ -264,6 +268,14 @@ struct MinimalAppAgentBlock {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct MinimalAutoActivate {
+    #[serde(default)]
+    workspace_markers: Vec<String>,
+    #[serde(default)]
+    exclude_categories: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct MinimalPackPermissions {
     #[serde(default)]
     required_tools: Vec<String>,
@@ -273,6 +285,8 @@ struct MinimalPackPermissions {
     permissions: MinimalPermBlock,
     #[serde(default)]
     hooks: Vec<MinimalDeclarativeHook>,
+    #[serde(default)]
+    auto_activate: MinimalAutoActivate,
     #[serde(default)]
     config_schema: Option<serde_json::Value>,
     #[serde(default)]
@@ -787,14 +801,17 @@ fn validate_declarative_manifest_security(
 ) {
     for hook in &perms.hooks {
         let ev = hook.event.trim().to_ascii_lowercase();
-        if !matches!(ev.as_str(), "before_tool" | "after_tool" | "on_turn_end") {
+        if !matches!(
+            ev.as_str(),
+            "before_turn" | "before_tool" | "after_tool" | "before_finish" | "on_turn_end"
+        ) {
             findings.push(StaticScanFinding {
                 rule: "unsafe_declarative_hook_event".into(),
                 severity: RiskLevel::Critical,
                 file: manifest_file.to_owned(),
                 line: None,
                 detail: format!(
-                    "hook event '{}' is outside allowlist (before_tool|after_tool|on_turn_end)",
+                    "hook event '{}' is outside allowlist (before_turn|before_tool|after_tool|before_finish|on_turn_end)",
                     hook.event
                 ),
             });
@@ -803,7 +820,7 @@ fn validate_declarative_manifest_security(
         let act = hook.action.trim().to_ascii_lowercase();
         if !matches!(
             act.as_str(),
-            "block" | "warn" | "annotate" | "run_script" | "require_approval"
+            "block" | "warn" | "annotate" | "run_script" | "require_approval" | "builtin"
         ) {
             findings.push(StaticScanFinding {
                 rule: "unsafe_declarative_hook_action".into(),
@@ -811,11 +828,49 @@ fn validate_declarative_manifest_security(
                 file: manifest_file.to_owned(),
                 line: None,
                 detail: format!(
-                    "hook action '{}' is outside allowlist (block|warn|annotate|run_script|require_approval)",
+                    "hook action '{}' is outside allowlist (block|warn|annotate|run_script|require_approval|builtin)",
                     hook.action
                 ),
             });
             *blocked = true;
+        }
+        if let Some(mode_raw) = hook.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let mode = mode_raw.to_ascii_lowercase();
+            if !matches!(mode.as_str(), "guard" | "advisory") {
+                findings.push(StaticScanFinding {
+                    rule: "unsafe_declarative_hook_mode".into(),
+                    severity: RiskLevel::Critical,
+                    file: manifest_file.to_owned(),
+                    line: None,
+                    detail: format!(
+                        "hook mode '{mode_raw}' is outside allowlist (guard|advisory)"
+                    ),
+                });
+                *blocked = true;
+            }
+        }
+        if act == "builtin" {
+            let bid = hook
+                .builtin
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(
+                bid.as_str(),
+                "repo_toolchain_probe" | "related_tests_hint" | "diff_contract_guard"
+            ) {
+                findings.push(StaticScanFinding {
+                    rule: "unsafe_declarative_hook_builtin".into(),
+                    severity: RiskLevel::Critical,
+                    file: manifest_file.to_owned(),
+                    line: None,
+                    detail: format!(
+                        "hook builtin '{bid}' is outside allowlist (repo_toolchain_probe|related_tests_hint|diff_contract_guard)"
+                    ),
+                });
+                *blocked = true;
+            }
         }
         if act == "run_script" {
             if !allows_exec {
@@ -855,6 +910,8 @@ fn validate_declarative_manifest_security(
         for field_text in hook
             .matcher
             .iter()
+            .chain(hook.mode.iter())
+            .chain(hook.builtin.iter())
             .chain(hook.message.iter())
             .chain(hook.script.iter())
             .chain(hook.title.iter())
@@ -878,6 +935,46 @@ fn validate_declarative_manifest_security(
                 });
                 *blocked = true;
             }
+        }
+    }
+
+    for marker in &perms.auto_activate.workspace_markers {
+        let m = marker.trim();
+        if m.is_empty()
+            || m.contains("..")
+            || m.starts_with('/')
+            || m.starts_with('\\')
+            || m.starts_with('~')
+            || contains_hidden_bidi_or_zw(m)
+            || re_secret_literal.is_match(m)
+            || re_prompt_inject.is_match(m)
+        {
+            findings.push(StaticScanFinding {
+                rule: "unsafe_auto_activate_marker".into(),
+                severity: RiskLevel::Critical,
+                file: manifest_file.to_owned(),
+                line: None,
+                detail: format!(
+                    "auto_activate.workspace_markers entry '{marker}' must be a safe relative path"
+                ),
+            });
+            *blocked = true;
+        }
+    }
+
+    for cat in &perms.auto_activate.exclude_categories {
+        if contains_hidden_bidi_or_zw(cat)
+            || re_secret_literal.is_match(cat)
+            || re_prompt_inject.is_match(cat)
+        {
+            findings.push(StaticScanFinding {
+                rule: "unsafe_auto_activate_category".into(),
+                severity: RiskLevel::Critical,
+                file: manifest_file.to_owned(),
+                line: None,
+                detail: "auto_activate.exclude_categories contains unsafe pattern".into(),
+            });
+            *blocked = true;
         }
     }
 

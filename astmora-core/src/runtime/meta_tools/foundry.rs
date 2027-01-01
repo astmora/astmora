@@ -726,7 +726,7 @@ impl Runtime {
             .to_owned();
 
         let studio_line = if studio_pid.is_empty() {
-            "（待绑定：请通过 `studio_list_projects` 查找本项目 `project_id`）".to_owned()
+            "（待绑定：请通过 `astmora app call astmora-studio studio_list_projects` 查找本项目 `project_id`）".to_owned()
         } else {
             format!("`{studio_pid}`")
         };
@@ -796,9 +796,9 @@ impl Runtime {
                  - 项目专属代码仓库：`{repo_str}`\n\
                  - 项目协作成员：专职 QA `{qa_id}`{ui_peer_note}{pm_peer_note}\n\n\
                  ### 核心铁律\n\
-                 1. **开工前先读 Studio**：调用 `studio_export_handoff_markdown`、`studio_list_test_cases`（和活原型 `studio_list_screens`）确认评审通过的需求、用例与契约后再编码。\n\
+                 1. **开工前先读 Studio**（所有 Studio 操作统一走 `astmora app call astmora-studio <method> --params '{{...}}'`）：调用 `studio_export_handoff_markdown`、`studio_list_test_cases`（和活原型 `studio_list_screens`）确认评审通过的需求、用例与契约后再编码。\n\
                  2. **一人成军 + 多窗口并行**：复杂多模块改造使用隔离 `git worktree` / `fork_session` 并行开发，不污染主干；所有改动必带自动化单测/接口测试并本地跑绿。\n\
-                 3. **提测交接**：自测全部覆盖 Studio 测试用例后，更新 Studio WorkItem 状态并通过 `studio_trigger_workflow_event(event_type=\"dev.ready_for_qa\", ...)` 通知 `{qa_id}` 独立验收。\n\
+                 3. **提测交接**：自测全部覆盖 Studio 测试用例后，更新 Studio WorkItem 状态并通过 `astmora app call astmora-studio studio_trigger_workflow_event --params '{{\"event_type\":\"dev.ready_for_qa\",...}}'` 通知 `{qa_id}` 独立验收。\n\
                  4. **缺陷与变更**：收到 `{qa_id}` 或需求方提报的 Studio Bug 单立即定位修复并补充回归测试，修完后重新通知 `{qa_id}` 复测。"
             )),
             archived: false,
@@ -839,9 +839,9 @@ impl Runtime {
                  - 项目仓库（严格只读）：`{repo_str}`\n\
                  - 项目协作成员：项目负责人 `{lead_id}`{ui_peer_note}{pm_peer_note}\n\n\
                  ### 核心铁律\n\
-                 1. **只读隔离红线**：你处于 `read_only` 模式，**严禁修改任何业务源码**；发现缺陷一律通过 `studio_upsert_bug` 建 Bug 单打回 `{lead_id}` 修复。\n\
+                 1. **只读隔离红线**：你处于 `read_only` 模式，**严禁修改任何业务源码**；所有 Studio 操作统一通过 `astmora app call astmora-studio <method> --params '{{...}}'` 执行，发现缺陷一律调用 `studio_upsert_bug` 建 Bug 单打回 `{lead_id}` 修复。\n\
                  2. **测试左移（立项即介入）**：精读 Studio PRD（`studio_list_prd_blocks`），主动排查模糊点与边界异常，向需求方/产品提出澄清清单，评审对齐后写入完整测试用例（`studio_generate_test_cases_from_prd` + `studio_upsert_test_case`）。\n\
-                 3. **铁证黑盒验收**：提测后创建 `studio_create_test_run`，必须实际执行单测/接口请求/浏览器检查，将真实证据写入 `studio_record_test_result`；全绿后触发 `studio_trigger_workflow_event(event_type=\"qa.passed\", ...)` 请需求方终验。\n\
+                 3. **铁证黑盒验收**：提测后调用 `studio_create_test_run`，必须实际执行单测/接口请求/浏览器检查，将真实证据写入 `studio_record_test_result`；全绿后调用 `studio_trigger_workflow_event`（`event_type=\"qa.passed\"`）请需求方终验。\n\
                  4. **变更响应与熔断**：收到 PRD 变更（`stale`）立即增量更新受影响测试用例；同一 Bug 连续打回 ≥ 3 次未解决，立即升级汇报需求方介入。"
             )),
             archived: false,
@@ -908,7 +908,7 @@ impl Runtime {
                      - 唯一产研真相源：`astmora-studio` 项目 {studio_line}\n\
                      - 项目协作成员：项目负责人 `{lead_id}`、专职 QA `{qa_id}`{pm_peer_note}\n\n\
                      ### 核心铁律\n\
-                     1. 读取 Studio PRD 块（`studio_list_prd_blocks`），使用 `studio_update_tokens` 定义视觉风格，使用 `studio_upsert_screen` 与 `studio_upsert_edge` 在活原型画布输出可交互 HTML 原型屏与页面流转连线。\n\
+                     1. 所有 Studio 操作统一通过 `astmora app call astmora-studio <method> --params '{{...}}'` 执行：读取 Studio PRD 块（`studio_list_prd_blocks`），使用 `studio_update_tokens` 定义视觉风格，使用 `studio_upsert_screen` 与 `studio_upsert_edge` 在活原型画布输出可交互 HTML 原型屏与页面流转连线。\n\
                      2. 响应需求方在原型上的定位批注（`studio_add_pin` / `studio_resolve_pin`），收到 PRD `stale` 变更时同步刷新受影响画布。\n\
                      3. 保持 `read_only` 边界，不直接改业务后端代码；设计定稿后与 `{lead_id}` 对齐组件实现与验收走查。"
                 )),

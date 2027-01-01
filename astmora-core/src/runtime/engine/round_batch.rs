@@ -22,6 +22,7 @@ pub(super) struct RoundLoopState<'a> {
     pub(super) empty_thinking_retries: &'a mut u8,
     pub(super) premature_stop_nudges: &'a mut u8,
     pub(super) verify_before_done_nudged: &'a mut bool,
+    pub(super) plugin_finish_nudges: &'a mut HashMap<String, u8>,
     pub(super) unverified_code_edits: &'a mut Vec<String>,
     pub(super) unresolved_diag_files: &'a mut Vec<String>,
     pub(super) round_budget_warned: &'a mut bool,
@@ -448,7 +449,11 @@ impl Runtime {
             && !*state.verify_before_done_nudged
             && (!state.agent.is_hub || state.session.kind == SessionKind::Fork)
             && !state.has_remote_device
-            && matches!(state.session.kind, SessionKind::Main | SessionKind::Fork)
+            && !crate::runtime::steering::is_non_coding_walkthrough_category(&state.agent.category)
+            && matches!(
+                state.session.kind,
+                SessionKind::Main | SessionKind::Fork | SessionKind::Background
+            )
             && state.round + 2 < state.max_tool_rounds
         {
             let nudge_opt = if !state.unresolved_diag_files.is_empty()
@@ -494,6 +499,65 @@ impl Runtime {
                             seq: nudge_seq,
                             role: MessageRole::User,
                             content: nudge_msg,
+                            thinking: None,
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_path: None,
+                            tool_paths: Vec::new(),
+                            responses_output: Vec::new(),
+                            created_at: nudge_time,
+                        }],
+                    )
+                    .await?;
+                return Ok(RoundBatchAction::Continue);
+            }
+        }
+        if !matches!(
+            state.session.kind,
+            SessionKind::Compact | SessionKind::Review
+        ) && state.round + 2 < state.max_tool_rounds
+        {
+            if let Some(plugin_nudge) = self
+                .evaluate_plugin_before_finish_hooks(
+                    &crate::runtime::plugin_hooks::PluginBeforeFinishContext {
+                        agent: state.agent,
+                        session_id: &state.session.id,
+                        base_cwd: state.base_cwd,
+                        round: state.round,
+                        max_tool_rounds: state.max_tool_rounds,
+                        unverified_code_edits: state.unverified_code_edits,
+                        unresolved_diag_files: state.unresolved_diag_files,
+                        assistant_content: &resp.content,
+                    },
+                    state.plugin_finish_nudges,
+                )
+                .await
+            {
+                let nudge_time = Utc::now();
+                let nudge_seq = self.archive.append(&NewHistoryEntry {
+                    agent_id: &state.agent.id,
+                    session_id: &state.session.id,
+                    session_kind: state.session.kind,
+                    role: MessageRole::User,
+                    content: &plugin_nudge,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: nudge_time,
+                })?;
+                *state.session = self
+                    .sessions
+                    .append_entries(
+                        &state.agent.id,
+                        &state.session.id,
+                        vec![SessionEntry {
+                            seq: nudge_seq,
+                            role: MessageRole::User,
+                            content: plugin_nudge,
                             thinking: None,
                             images: Vec::new(),
                             tool_calls: Vec::new(),
@@ -1059,6 +1123,49 @@ impl Runtime {
                 .await?;
         }
 
+        if state.allowed_tools.contains("read") || state.allowed_tools.contains("grep") {
+            if let Some(serial_nudge) = state
+                .friction
+                .evaluate_serial_bash_nudge(&state.agent.effective_category())
+            {
+                let nudge_time = Utc::now();
+                let nudge_seq = self.archive.append(&NewHistoryEntry {
+                    agent_id: &state.agent.id,
+                    session_id: &state.session.id,
+                    session_kind: state.session.kind,
+                    role: MessageRole::User,
+                    content: serial_nudge,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: nudge_time,
+                })?;
+                *state.session = self
+                    .sessions
+                    .append_entries(
+                        &state.agent.id,
+                        &state.session.id,
+                        vec![SessionEntry {
+                            seq: nudge_seq,
+                            role: MessageRole::User,
+                            content: serial_nudge.to_owned(),
+                            thinking: None,
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_path: None,
+                            tool_paths: Vec::new(),
+                            responses_output: Vec::new(),
+                            created_at: nudge_time,
+                        }],
+                    )
+                    .await?;
+            }
+        }
+
         if let Some(remaining_secs) = should_inject_wall_budget_warning(
             state.turn_started_at.elapsed().as_secs(),
             state.wall_budget_secs,
@@ -1205,7 +1312,36 @@ fn workspace_has_build_or_test_manifest(dir: &Path) -> bool {
         "Makefile",
         "CMakeLists.txt",
     ];
-    MANIFESTS.iter().any(|m| dir.join(m).is_file())
+    fn check_depth(cur: &Path, depth: usize) -> bool {
+        if MANIFESTS.iter().any(|m| cur.join(m).is_file()) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(cur) else {
+            return false;
+        };
+        for entry in entries.flatten().take(40) {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if matches!(
+                s.as_ref(),
+                ".git" | "node_modules" | "target" | "dist" | "build" | ".venv" | "_ai"
+            ) {
+                continue;
+            }
+            if check_depth(&p, depth - 1) {
+                return true;
+            }
+        }
+        false
+    }
+    check_depth(dir, 2)
 }
 
 fn is_source_code_path(raw: &str) -> bool {
@@ -1224,6 +1360,9 @@ fn is_source_code_path(raw: &str) -> bool {
             | "jsx"
             | "mjs"
             | "cjs"
+            | "vue"
+            | "svelte"
+            | "sql"
             | "py"
             | "go"
             | "java"
@@ -1289,6 +1428,10 @@ fn track_verify_before_done_state(
                 }
             }
         }
+        "sandbox_verify" => {
+            unverified_code_edits.clear();
+            unresolved_diag_files.clear();
+        }
         "bash" => {
             let is_readonly = arguments
                 .get("command")
@@ -1338,10 +1481,24 @@ fn track_verify_before_done_state(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_premature_transition_fragment, should_inject_general_wrap_up_nudge,
-        should_inject_round_budget_warning, WrapUpLevel,
+        is_premature_transition_fragment, is_source_code_path,
+        should_inject_general_wrap_up_nudge, should_inject_round_budget_warning,
+        workspace_has_build_or_test_manifest, WrapUpLevel,
     };
     use crate::domain::SessionKind;
+
+    #[test]
+    fn monorepo_manifest_and_vue_sql_source_detection_work() {
+        assert!(is_source_code_path("src/views/spu/index.vue"));
+        assert!(is_source_code_path("db/migration/V370__dept.sql"));
+        assert!(!is_source_code_path("README.md"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("myo-frontend/myo-admin-vue");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("package.json"), "{}").unwrap();
+        assert!(workspace_has_build_or_test_manifest(dir.path()));
+    }
 
     #[test]
     fn round_budget_warning_threshold_and_single_fire_guard() {

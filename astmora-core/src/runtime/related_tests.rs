@@ -6,17 +6,19 @@ use std::{
 
 const MAX_TEST_METHODS: usize = 6;
 const MAX_TEST_FILE_BYTES: u64 = 256 * 1024;
-const BUDGET_MS: u64 = 35;
+const BUDGET_MS: u64 = 45;
+const MAX_REVERSE_SCAN_FILES: usize = 80;
 
 /// Deterministic 0-Token contract guardrail attached when `read` opens a source file:
-/// locates corresponding sibling/mirror unit test file(s) and lists key test method names
-/// with line numbers so the agent sees existing contracts BEFORE proposing or applying edits.
+/// locates corresponding sibling/mirror unit test file(s) — including Vue/JS/TS `?raw`
+/// source-contract tests and cross-module Java integration tests — and lists key test
+/// method names with line numbers so the agent sees existing contracts BEFORE editing.
 pub fn find_related_tests_hint(file_path: &Path, cwd: &Path) -> Option<String> {
     let start = Instant::now();
     let ext = file_path.extension()?.to_str()?.to_ascii_lowercase();
     if !matches!(
         ext.as_str(),
-        "java" | "kt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go"
+        "java" | "kt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" | "py" | "go"
     ) {
         return None;
     }
@@ -28,31 +30,30 @@ pub fn find_related_tests_hint(file_path: &Path, cwd: &Path) -> Option<String> {
     }
 
     let candidates = candidate_test_paths(file_path, &ext);
-    if candidates.is_empty() {
-        return None;
-    }
+    let mut found: Vec<(PathBuf, Vec<(usize, String)>, bool)> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
-    let mut found: Vec<(PathBuf, Vec<(usize, String)>)> = Vec::new();
     for cand in candidates {
         if start.elapsed() > Duration::from_millis(BUDGET_MS) {
             break;
         }
-        let Ok(meta) = fs::metadata(&cand) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TEST_FILE_BYTES {
+        if !seen.insert(cand.clone()) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&cand) else {
-            continue;
-        };
-        let methods = extract_test_methods(&raw, &ext, MAX_TEST_METHODS);
-        if !methods.is_empty() {
-            found.push((cand, methods));
+        if let Some(hit) = inspect_test_candidate(&cand) {
+            found.push(hit);
             if found.len() >= 2 {
                 break;
             }
         }
+    }
+
+    // Bounded reverse-reference scan when direct mirror tests don't fill 2 slots:
+    // discovers Vue/TS/JS `?raw` or `readFileSync` contract tests (e.g. `tests/*.test.mjs`,
+    // `src/api/*.test.ts`) AND cross-module Java integration tests (e.g. `*-server/src/test/java/`).
+    if found.len() < 2 && start.elapsed() < Duration::from_millis(BUDGET_MS) {
+        let extra = discover_reverse_referenced_tests(file_path, &ext, &start, &mut seen, 2 - found.len());
+        found.extend(extra);
     }
 
     if found.is_empty() {
@@ -60,21 +61,216 @@ pub fn find_related_tests_hint(file_path: &Path, cwd: &Path) -> Option<String> {
     }
 
     let mut out = String::from(
-        "\n\n<related-tests>\nExisting contract tests (verify intent before changing behavior):\n",
+        "\n\n<related-tests>\nExisting contract tests (verify intent and re-run after editing):\n",
     );
-    for (test_path, methods) in found {
+    for (test_path, methods, is_source_contract) in found {
         let display_path = test_path
             .strip_prefix(cwd)
             .unwrap_or(&test_path)
             .to_string_lossy()
             .replace('\\', "/");
-        out.push_str(&format!("- {display_path}:\n"));
+        if is_source_contract {
+            out.push_str(&format!(
+                "- {display_path} [source-contract: reads raw source — preserve existing literal identifiers/guards unless updating this test]:\n"
+            ));
+        } else {
+            out.push_str(&format!("- {display_path}:\n"));
+        }
         for (line_no, name) in methods {
             out.push_str(&format!("  - {name} (L{line_no})\n"));
         }
     }
     out.push_str("</related-tests>");
     Some(out)
+}
+
+fn inspect_test_candidate(cand: &Path) -> Option<(PathBuf, Vec<(usize, String)>, bool)> {
+    let meta = fs::metadata(cand).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TEST_FILE_BYTES {
+        return None;
+    }
+    let raw = fs::read_to_string(cand).ok()?;
+    let test_ext = cand
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let methods = extract_test_methods(&raw, &test_ext, MAX_TEST_METHODS);
+    if methods.is_empty() {
+        return None;
+    }
+    let is_source_contract = detects_raw_source_contract(&raw);
+    Some((cand.to_path_buf(), methods, is_source_contract))
+}
+
+fn detects_raw_source_contract(raw: &str) -> bool {
+    raw.contains("?raw")
+        || (raw.contains("readFileSync") && (raw.contains("toContain(") || raw.contains("assert.match") || raw.contains("includes(")))
+}
+
+fn find_nearest_manifest_dir(file_path: &Path, manifest: &str) -> Option<PathBuf> {
+    let mut cur = file_path.parent()?;
+    for _ in 0..10 {
+        if cur.join(manifest).is_file() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn collect_test_files_bounded(
+    root: &Path,
+    max_depth: usize,
+    start: &Instant,
+    out: &mut Vec<PathBuf>,
+) {
+    if out.len() >= MAX_REVERSE_SCAN_FILES || start.elapsed() > Duration::from_millis(BUDGET_MS) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_REVERSE_SCAN_FILES || start.elapsed() > Duration::from_millis(BUDGET_MS) {
+            break;
+        }
+        let p = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            "node_modules" | ".git" | "target" | "dist" | "build" | ".venv" | "out"
+        ) {
+            continue;
+        }
+        if p.is_dir() {
+            if max_depth > 0 {
+                collect_test_files_bounded(&p, max_depth - 1, start, out);
+            }
+        } else if p.is_file() {
+            let ps = p.to_string_lossy().replace('\\', "/");
+            if is_test_path(&ps) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn discover_reverse_referenced_tests(
+    file_path: &Path,
+    ext: &str,
+    start: &Instant,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    need: usize,
+) -> Vec<(PathBuf, Vec<(usize, String)>, bool)> {
+    let mut out = Vec::new();
+    if need == 0 {
+        return out;
+    }
+    let stem = match file_path.file_stem().and_then(|s| s.to_str()) {
+        Some(s) if !s.is_empty() => s,
+        _ => return out,
+    };
+
+    // Build high-signal needles identifying this source file (avoid matching generic `index` alone!)
+    let mut needles: Vec<String> = Vec::new();
+    let norm = file_path.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        needles.push(format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]));
+    }
+    if parts.len() >= 3 && matches!(stem, "index" | "mod" | "main" | "detail" | "list") {
+        needles.push(format!(
+            "{}/{}/{}",
+            parts[parts.len() - 3],
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        ));
+    }
+    if !matches!(stem, "index" | "mod" | "main" | "app" | "utils" | "types" | "detail" | "list")
+        && stem.len() >= 4
+    {
+        needles.push(stem.to_owned());
+    }
+    if needles.is_empty() {
+        return out;
+    }
+
+    let mut search_roots: Vec<(PathBuf, usize)> = Vec::new();
+    match ext {
+        "vue" | "svelte" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            if let Some(pkg_root) = find_nearest_manifest_dir(file_path, "package.json") {
+                if pkg_root.join("tests").is_dir() {
+                    search_roots.push((pkg_root.join("tests"), 3));
+                }
+                if pkg_root.join("__tests__").is_dir() {
+                    search_roots.push((pkg_root.join("__tests__"), 3));
+                }
+                if pkg_root.join("src").is_dir() {
+                    search_roots.push((pkg_root.join("src"), 4));
+                }
+            }
+        }
+        "java" | "kt" => {
+            // Look for sibling multi-module Maven test roots (e.g. `myo-service` -> `myo-server/src/test/java`)
+            if let Some(mod_root) = find_nearest_manifest_dir(file_path, "pom.xml") {
+                if let Some(parent_root) = mod_root.parent() {
+                    if let Ok(entries) = fs::read_dir(parent_root) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p == mod_root || !p.is_dir() {
+                                continue;
+                            }
+                            let test_java = p.join("src/test/java");
+                            if test_java.is_dir() {
+                                search_roots.push((test_java, 7));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut test_files = Vec::new();
+    for (root, depth) in search_roots {
+        collect_test_files_bounded(&root, depth, start, &mut test_files);
+    }
+
+    for tf in test_files {
+        if out.len() >= need || start.elapsed() > Duration::from_millis(BUDGET_MS) {
+            break;
+        }
+        if !seen.insert(tf.clone()) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&tf) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TEST_FILE_BYTES {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&tf) else {
+            continue;
+        };
+        if !needles.iter().any(|n| raw.contains(n.as_str())) {
+            continue;
+        }
+        let test_ext = tf
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let methods = extract_test_methods(&raw, &test_ext, MAX_TEST_METHODS);
+        if !methods.is_empty() {
+            let is_source_contract = detects_raw_source_contract(&raw);
+            out.push((tf, methods, is_source_contract));
+        }
+    }
+
+    out
 }
 
 fn is_test_path(path: &str) -> bool {
@@ -121,13 +317,16 @@ fn candidate_test_paths(file_path: &Path, ext: &str) -> Vec<PathBuf> {
             }
             out.push(parent.join(format!("{stem}Test.{ext}")));
         }
-        "ts" | "tsx" | "js" | "jsx" => {
-            out.push(parent.join(format!("{stem}.test.{ext}")));
-            out.push(parent.join(format!("{stem}.spec.{ext}")));
-            out.push(parent.join("__tests__").join(format!("{stem}.test.{ext}")));
-            out.push(parent.join("__tests__").join(format!("{stem}.spec.{ext}")));
-            if ext == "tsx" {
-                out.push(parent.join(format!("{stem}.test.ts")));
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => {
+            out.push(parent.join(format!("{stem}.test.ts")));
+            out.push(parent.join(format!("{stem}.test.mjs")));
+            out.push(parent.join(format!("{stem}.test.js")));
+            out.push(parent.join(format!("{stem}.spec.ts")));
+            out.push(parent.join("__tests__").join(format!("{stem}.test.ts")));
+            out.push(parent.join("__tests__").join(format!("{stem}.test.mjs")));
+            if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") {
+                out.push(parent.join(format!("{stem}.test.{ext}")));
+                out.push(parent.join(format!("{stem}.spec.{ext}")));
             }
         }
         "py" => {
@@ -254,7 +453,7 @@ fn extract_test_methods(source: &str, ext: &str, limit: usize) -> Vec<(usize, St
                 }
             }
         }
-        "ts" | "tsx" | "js" | "jsx" => {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
             for (idx, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
                 for prefix in ["it(", "test(", "it.only(", "test.only("] {
@@ -370,5 +569,57 @@ mod tests {
             .expect("should locate Python src-layout mirror test");
         assert!(hint.contains("tests/test_formatting.py"));
         assert!(hint.contains("test_basic_functionality (L1)"));
+    }
+
+    #[test]
+    fn finds_vue_raw_source_contract_test_via_reverse_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("myo-frontend/myo-admin-vue");
+        let vue_file = pkg.join("src/views/mall/product/spu/index.vue");
+        let test_file = pkg.join("src/api/similar-bugs-sweep.test.ts");
+        fs::create_dir_all(vue_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        fs::write(pkg.join("package.json"), r#"{"name":"myo-admin-vue"}"#).unwrap();
+        fs::write(&vue_file, "<template><div/></template>\n").unwrap();
+        fs::write(
+            &test_file,
+            "import spuRaw from '../views/mall/product/spu/index.vue?raw'\n\
+             it('preserves active category type tab on resetQuery', () => {\n\
+               expect(spuRaw).toContain('activeCategoryType')\n\
+             })\n",
+        )
+        .unwrap();
+
+        let hint = find_related_tests_hint(&vue_file, dir.path())
+            .expect("should reverse-discover Vue ?raw contract test");
+        assert!(hint.contains("similar-bugs-sweep.test.ts"));
+        assert!(hint.contains("[source-contract:"));
+        assert!(hint.contains("preserves active category type tab on resetQuery (L2)"));
+    }
+
+    #[test]
+    fn finds_cross_module_java_integration_test_in_sibling_server_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = dir.path().join("myo-backend");
+        let svc_file = backend.join("myo-service/src/main/java/tech/acme/AuthService.java");
+        let srv_test = backend.join("myo-server/src/test/java/tech/acme/LoginAuditAndSmsGuardTest.java");
+        fs::create_dir_all(svc_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(srv_test.parent().unwrap()).unwrap();
+        fs::write(backend.join("pom.xml"), "<project><modules><module>myo-service</module><module>myo-server</module></modules></project>").unwrap();
+        fs::write(backend.join("myo-service/pom.xml"), "<project/>").unwrap();
+        fs::write(&svc_file, "public class AuthService {}\n").unwrap();
+        fs::write(
+            &srv_test,
+            "class LoginAuditAndSmsGuardTest {\n\
+             @Test\n\
+             void mockSmsReturnsDevCodeAndTip() { new AuthService(); }\n\
+             }\n",
+        )
+        .unwrap();
+
+        let hint = find_related_tests_hint(&svc_file, dir.path())
+            .expect("should locate sibling module Java integration test");
+        assert!(hint.contains("LoginAuditAndSmsGuardTest.java"));
+        assert!(hint.contains("mockSmsReturnsDevCodeAndTip (L3)"));
     }
 }

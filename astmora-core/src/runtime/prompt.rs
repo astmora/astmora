@@ -685,7 +685,8 @@ pub fn compile_system_prompt_with_constitution(
                      - `## Workspace Files` above shows the reference-ranked architecture layout, manifest dependencies, and key source symbols; orient without redundant `glob` scans and {orient_tools} instead of serial one-by-one reads.\n\
                      - Prefer `apply_patch` for multi-file edits, `edit(edits=[...])` for atomic multi-hunk single-file edits, and `write` for new files (instant AST syntax + delta LSP diagnostics return immediately on edits—fix reported errors right away).\n\
                      - Keep code and tests lean and high-signal: write direct, idiomatic implementations without verbose docstrings, speculative abstractions, or unnecessary helper layers; write a compact, targeted test suite covering every requirement and edge case instead of dozens of repetitive tests.\n\
-                     - Verify with the focused/requested tests via `bash` (e.g. `cargo test <target>` or `pytest -q <test_file>`), never run `git commit`/`git push`/`git stash` or edit unrelated changelogs/docs (`CHANGES.md`, `CHANGELOG*`) unless explicitly asked, and stop immediately once all requested tests pass (no full-repo test runs, extra linters, or ad-hoc scratch scripts). Optional tool groups (`web`, `browser`, `credential`, `pty`, `memory`, `orchestration`) are deferred; call `activate_tools(groups=[...])` only when needed."
+                     - Bounded contract verification: (1) before editing, identify the behavioral contract and search for sibling implementations or direct consumers that share it; (2) after editing, reproduce the requested behavior and check a meaningful boundary case; (3) before finishing, inspect the final diff and run the relevant affected test file or module when feasible.\n\
+                     - Treat filtered checks as useful for iteration rather than sufficient evidence of complete coverage; investigate relevant failures and newly introduced warnings instead of hiding them through output filtering. Finish once the requested behavior and relevant adjacent contracts are checked, or clearly report concrete verification limitations. Never run `git commit`/`git push`/`git stash` or edit unrelated changelogs/docs (`CHANGES.md`, `CHANGELOG*`) unless explicitly asked, and avoid unnecessary full-repo test runs, unrelated cleanup, redundant checks, extra linters, or ad-hoc scratch scripts. Optional tool groups (`web`, `browser`, `credential`, `pty`, `memory`, `orchestration`) are deferred; call `activate_tools(groups=[...])` only when needed."
                 )
             } else {
                 let read_batch_tools = if is_remote {
@@ -847,11 +848,21 @@ pub fn compile_system_prompt_with_constitution(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        render_hub_brain_role_section, BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE,
+        compile_system_prompt, render_hub_brain_role_section, BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE,
         HUB_DECISION_MAIN_DISCIPLINE,
     };
-    use crate::domain::{AgentConfig, HubBrainRole};
+    use crate::domain::{AgentConfig, HotSession, HubBrainRole, SessionKind};
+
+    fn test_specialist_agent() -> AgentConfig {
+        let mut agent = AgentConfig::default_hub();
+        agent.id = "specialist-dev".into();
+        agent.name = "Specialist Dev".into();
+        agent.is_hub = false;
+        agent
+    }
 
     #[test]
     fn hub_decision_main_discipline_declares_ultra_thin_front_desk_and_single_brain() {
@@ -890,4 +901,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lean_task_prompt_uses_bounded_contract_verification_and_is_deterministic() {
+        let agent = test_specialist_agent();
+        let mut session = HotSession::new_main(&agent.id);
+        session.id = "task-1".into();
+        session.kind = SessionKind::Main;
+        let workspace = Path::new("/tmp/astmora-prompt-test-workspace");
+
+        let first = compile_system_prompt(&agent, &session, "", workspace, &[], None);
+        let second = compile_system_prompt(&agent, &session, "", workspace, &[], None);
+
+        assert_eq!(first.static_prefix, second.static_prefix);
+        assert_eq!(first.full_text, second.full_text);
+
+        let prompt = &first.static_prefix;
+        assert!(prompt.contains("## Task Execution Discipline"));
+        assert!(prompt.contains(
+            "before editing, identify the behavioral contract and search for sibling implementations or direct consumers"
+        ));
+        assert!(prompt.contains(
+            "after editing, reproduce the requested behavior and check a meaningful boundary case"
+        ));
+        assert!(prompt.contains(
+            "before finishing, inspect the final diff and run the relevant affected test file or module"
+        ));
+        assert!(prompt.contains("filtered checks as useful for iteration"));
+        assert!(prompt.contains("investigate relevant failures and newly introduced warnings"));
+        assert!(prompt.contains(
+            "Finish once the requested behavior and relevant adjacent contracts are checked"
+        ));
+        assert!(prompt.contains("clearly report concrete verification limitations"));
+        assert!(prompt.contains("unnecessary full-repo test runs"));
+        assert!(prompt.contains("unrelated cleanup"));
+        assert!(prompt.contains("redundant checks"));
+        assert!(prompt.contains("activate_tools(groups=[...])"));
+        assert!(!prompt.contains("stop immediately once all requested tests pass"));
+    }
+
+    #[test]
+    fn non_lean_specialist_main_prompt_retains_single_brain_discipline() {
+        let agent = test_specialist_agent();
+        let session = HotSession::new_main(&agent.id);
+        let workspace = Path::new("/tmp/astmora-prompt-test-workspace");
+
+        let compiled = compile_system_prompt(&agent, &session, "", workspace, &[], None);
+        let prompt = &compiled.static_prefix;
+
+        assert!(prompt.contains("## Specialist Single-Brain Discipline"));
+        assert!(prompt.contains("## Task Center & Tool Assembly Discipline"));
+        assert!(!prompt.contains("## Task Execution Discipline"));
+        assert!(!prompt.contains("Bounded contract verification"));
+    }
 }

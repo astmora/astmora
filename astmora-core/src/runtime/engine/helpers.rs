@@ -355,6 +355,65 @@ pub(super) fn resolve_max_turn_tokens(kind: SessionKind) -> Option<u64> {
     resolve_max_turn_tokens_from(fork_env.as_deref(), global_env.as_deref(), kind)
 }
 
+/// Resolve the soft wall-clock wrap-up budget (seconds) for a turn.
+///
+/// Specialist Single-True-Brain sessions (`!is_hub && session_id == BRAIN_OPS_SESSION_ID`) are
+/// interactive coding brains that routinely handle multi-file refactors + builds, so they get a
+/// generous 720s ceiling (warning at ~561s) instead of the 360s hub patrol timer that previously
+/// aborted heavy coding turns at ~280s mid-edit. Specialist forks get 540s; Hub `brain-ops` and
+/// other background patrols keep the snappy 360s default.
+pub(in crate::runtime) fn resolve_wall_budget_secs_from(
+    kind: SessionKind,
+    session_id: &str,
+    is_hub: bool,
+    capability: Option<&str>,
+    specialist_env: Option<&str>,
+    bg_env: Option<&str>,
+    fork_env: Option<&str>,
+) -> Option<u64> {
+    let parse = |raw: Option<&str>| {
+        raw.and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 60)
+    };
+    match kind {
+        SessionKind::Background => {
+            if !is_hub && session_id == crate::domain::BRAIN_OPS_SESSION_ID {
+                Some(parse(specialist_env).or_else(|| parse(bg_env)).unwrap_or(720))
+            } else {
+                Some(parse(bg_env).unwrap_or(360))
+            }
+        }
+        SessionKind::Fork => Some(if is_hub {
+            crate::domain::HubForkRole::from_capability(capability)
+                .unwrap_or(crate::domain::HubForkRole::General)
+                .default_timeout_secs()
+        } else {
+            parse(fork_env).unwrap_or(540)
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn resolve_wall_budget_secs(
+    kind: SessionKind,
+    session_id: &str,
+    is_hub: bool,
+    capability: Option<&str>,
+) -> Option<u64> {
+    let specialist_env = std::env::var("ASTMORA_SPECIALIST_WALL_BUDGET_SECS").ok();
+    let bg_env = std::env::var("ASTMORA_BG_WALL_BUDGET_SECS").ok();
+    let fork_env = std::env::var("ASTMORA_FORK_WALL_BUDGET_SECS").ok();
+    resolve_wall_budget_secs_from(
+        kind,
+        session_id,
+        is_hub,
+        capability,
+        specialist_env.as_deref(),
+        bg_env.as_deref(),
+        fork_env.as_deref(),
+    )
+}
+
 /// Resolve the execution engine and optional model name for a turn.
 ///
 /// Rules:
@@ -634,6 +693,62 @@ mod tests {
                 },
                 Some("o3-pro")
             )
+        );
+    }
+
+    #[test]
+    fn resolve_wall_budget_gives_specialist_brain_ops_and_forks_headroom() {
+        // Specialist Single True Brain (`brain-ops`) gets 720s (not premature 360s/280s abort)
+        assert_eq!(
+            resolve_wall_budget_secs_from(
+                SessionKind::Background,
+                crate::domain::BRAIN_OPS_SESSION_ID,
+                false,
+                Some("hub_mind"),
+                None,
+                None,
+                None,
+            ),
+            Some(720)
+        );
+        // Hub `brain-ops` keeps snappy 360s default
+        assert_eq!(
+            resolve_wall_budget_secs_from(
+                SessionKind::Background,
+                crate::domain::BRAIN_OPS_SESSION_ID,
+                true,
+                Some("hub_mind"),
+                None,
+                None,
+                None,
+            ),
+            Some(360)
+        );
+        // Specialist fork gets 540s
+        assert_eq!(
+            resolve_wall_budget_secs_from(
+                SessionKind::Fork,
+                "fork-1",
+                false,
+                None,
+                None,
+                None,
+                None,
+            ),
+            Some(540)
+        );
+        // Explicit specialist env override wins
+        assert_eq!(
+            resolve_wall_budget_secs_from(
+                SessionKind::Background,
+                crate::domain::BRAIN_OPS_SESSION_ID,
+                false,
+                None,
+                Some("900"),
+                Some("300"),
+                None,
+            ),
+            Some(900)
         );
     }
 }

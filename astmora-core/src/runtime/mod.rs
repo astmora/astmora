@@ -45,6 +45,7 @@ pub mod symbols;
 mod tool_defs;
 pub mod tool_pipeline;
 pub mod tools;
+pub mod tournament;
 pub mod trace;
 pub mod wave_scheduler;
 pub mod web;
@@ -158,6 +159,10 @@ pub use tool_pipeline::{
     recovery_hint_for_error, ToolErrorCode,
 };
 pub use tools::{ToolExecutionOutput, ToolSafetyClass};
+pub use tournament::{
+    run_turn_with_tournament, CandidateEvidence, TournamentMode, TournamentSummary,
+    TOURNAMENT_MODE_ENV,
+};
 pub use trace::{
     classify_raw_tool_error_code, summarize_tool_args_json, summarize_tool_output_json,
     TraceCollector,

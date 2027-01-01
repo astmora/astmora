@@ -315,6 +315,103 @@ pub fn is_readonly_bash_command(command: &str) -> bool {
     !MUTATING.iter().any(|m| low.contains(m))
 }
 
+/// Detects single-purpose read-only file-search or file-read shell commands (`grep`/`rg`/`sed -n`/
+/// `cat`/`head`/`tail`/`find`/`ls`) that should instead use batched native `grep`/`glob`/`read`
+/// tools (which Astmora executes concurrently in milliseconds without burning serial LLM rounds).
+/// Explicitly excludes build/test/vcs/runtime commands (`mvn`, `cargo`, `git`, `pytest`, `npm`,
+/// `python`, `node`, `java`, `curl`, `docker`, etc.).
+pub fn is_file_inspect_bash_command(command: &str) -> bool {
+    let low = command.trim().to_ascii_lowercase();
+    if low.is_empty() || !is_readonly_bash_command(&low) {
+        return false;
+    }
+    const NON_INSPECT_BINS: &[&str] = &[
+        "mvn",
+        "mvn.cmd",
+        "mvnw",
+        "gradle",
+        "gradlew",
+        "cargo",
+        "rustc",
+        "git",
+        "pytest",
+        "npm",
+        "pnpm",
+        "yarn",
+        "python",
+        "python3",
+        "node",
+        "java",
+        "javac",
+        "docker",
+        "kubectl",
+        "systemctl",
+        "curl",
+        "wget",
+        "ssh",
+        "mysql",
+        "psql",
+        "redis-cli",
+        "astmora",
+        "openssl",
+    ];
+    const INSPECT_BINS: &[&str] = &[
+        "grep", "rg", "egrep", "fgrep", "sed", "cat", "head", "tail", "find", "wc", "awk", "nl",
+    ];
+
+    let mut saw_inspect = false;
+    // Split on shell command/pipeline separators (`&&`, `||`, `;`, `|`, `\n`) and inspect each
+    // command's executable token so flags like `--include=*.java .` never false-match `java`.
+    for raw_seg in low.split(|c| matches!(c, ';' | '|' | '&' | '\n')) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // Skip leading env assignments (`FOO=bar ...`) and shell keywords (`for`, `do`, `then`),
+        // respecting quoted executable paths with spaces (e.g. `"/c/Program Files/.../mvn"`).
+        let mut rest = seg;
+        let mut first_bin: Option<&str> = None;
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            let (tok, after) = if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let tail = &rest[q.len_utf8()..];
+                if let Some(end) = tail.find(q) {
+                    (&tail[..end], &tail[end + q.len_utf8()..])
+                } else {
+                    (tail, "")
+                }
+            } else {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                (&rest[..end], &rest[end..])
+            };
+            rest = after;
+            if tok.contains('=') && !tok.starts_with('-') && !tok.contains('/') && !tok.contains('\\') {
+                continue;
+            }
+            if matches!(tok, "do" | "then" | "else" | "if" | "for" | "in" | "time" | "env") {
+                continue;
+            }
+            let cleaned = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+            let basename = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+            first_bin = Some(basename);
+            break;
+        }
+        let Some(bin) = first_bin else {
+            continue;
+        };
+        if NON_INSPECT_BINS.contains(&bin) {
+            return false;
+        }
+        if INSPECT_BINS.contains(&bin) {
+            saw_inspect = true;
+        }
+    }
+    saw_inspect
+}
+
 /// Per-turn 0-Token friction tracker accumulating concrete inefficiency & harness defect signals.
 #[derive(Clone, Debug, Default)]
 pub struct TurnFrictionTracker {
@@ -324,6 +421,13 @@ pub struct TurnFrictionTracker {
     pub consecutive_slow_ro_bash: usize,
     pub max_consecutive_slow_ro_bash: usize,
     pub total_slow_ro_bash_ms: u64,
+    pub consecutive_serial_inspect_bash: usize,
+    pub max_consecutive_serial_inspect_bash: usize,
+    /// Cumulative count of single-tool `bash` file-inspect calls this turn.
+    /// Never reset by interleaved native `read`/`grep` calls (closes the streak-reset blind spot).
+    pub total_serial_inspect_bash: usize,
+    pub cumulative_inspect_bash_nudge_fired: bool,
+    pub serial_bash_nudges_fired: u8,
     pub steering_nudges_fired: usize,
     pub had_file_edits: bool,
     pub had_delegation: bool,
@@ -363,6 +467,16 @@ impl TurnFrictionTracker {
                     self.discovery_samples.push(snippet);
                 }
             }
+            if batch_len == 1 && is_file_inspect_bash_command(cmd) {
+                self.consecutive_serial_inspect_bash += 1;
+                self.total_serial_inspect_bash += 1;
+                if self.consecutive_serial_inspect_bash > self.max_consecutive_serial_inspect_bash
+                {
+                    self.max_consecutive_serial_inspect_bash = self.consecutive_serial_inspect_bash;
+                }
+            } else {
+                self.consecutive_serial_inspect_bash = 0;
+            }
             if batch_len == 1 && duration_ms >= 2_000 && is_readonly_bash_command(cmd) {
                 self.consecutive_slow_ro_bash += 1;
                 self.total_slow_ro_bash_ms = self.total_slow_ro_bash_ms.saturating_add(duration_ms);
@@ -374,7 +488,43 @@ impl TurnFrictionTracker {
             }
         } else {
             self.consecutive_slow_ro_bash = 0;
+            self.consecutive_serial_inspect_bash = 0;
         }
+    }
+
+    /// Runtime anti-serial-bash steering nudge: fires at most twice per turn (at consecutive streak
+    /// 4 and streak 10) when a coding agent repeatedly burns serial LLM rounds on single-tool
+    /// `bash(grep/sed/cat/find)` calls instead of batching parallel native `read`/`grep`/`glob`.
+    pub fn evaluate_serial_bash_nudge(&mut self, agent_category: &str) -> Option<&'static str> {
+        if is_non_coding_walkthrough_category(agent_category) {
+            return None;
+        }
+        if self.serial_bash_nudges_fired == 0 && self.consecutive_serial_inspect_bash >= 4 {
+            self.serial_bash_nudges_fired = 1;
+            return Some(
+                "[System efficiency] You ran 4 consecutive single-tool `bash` file-search/read calls (grep/sed/cat/find). Each serial round costs ~4-5s of LLM latency and consumes round budget. Switch to native `grep`, `glob`, and `read(path, start_line, end_line)` and BATCH 3-8 independent calls in ONE round (executed concurrently in milliseconds). Reserve `bash` for builds, tests, and `git`.",
+            );
+        }
+        if self.serial_bash_nudges_fired == 1 && self.consecutive_serial_inspect_bash >= 10 {
+            self.serial_bash_nudges_fired = 2;
+            return Some(
+                "[System efficiency] Still running serial single-tool `bash` read/search calls (10 in a row). STOP using `bash` for `sed`/`grep`/`cat`: emit parallel native `read`/`grep` batches or start applying edits with `apply_patch`/`edit` now so you stay well within time budget.",
+            );
+        }
+        // Cumulative (interleaved) blind spot: alternating bash(grep/sed/cat) with native
+        // `read`/`grep` keeps resetting the consecutive streak, so the 4/10 streak nudges never
+        // fire even though the agent is still paying serial round latency. Nudge once when the
+        // cumulative inspect-bash count reaches 8 and no streak nudge has already fired.
+        if !self.cumulative_inspect_bash_nudge_fired
+            && self.serial_bash_nudges_fired == 0
+            && self.total_serial_inspect_bash >= 8
+        {
+            self.cumulative_inspect_bash_nudge_fired = true;
+            return Some(
+                "[System efficiency] 8 single-tool `bash` file-search/read calls this turn (grep/sed/cat/find), mostly interleaved with other tools. Interleaving does not remove the cost: each serial round burns ~4-5s of latency. Batch independent `read(path, start_line, end_line)` / `grep` / `glob` calls 3-8 at a time in ONE round, and reserve `bash` for builds, tests, and `git`.",
+            );
+        }
+        None
     }
 
     pub fn observe_steering_nudge(&mut self) {
@@ -433,6 +583,21 @@ impl TurnFrictionTracker {
                 detail: json!({
                     "max_consecutive_slow_ro_bash": self.max_consecutive_slow_ro_bash,
                     "total_slow_ro_bash_ms": self.total_slow_ro_bash_ms,
+                }),
+            });
+        }
+
+        if self.max_consecutive_serial_inspect_bash >= 6 {
+            out.push(NewFrictionEvent {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+                turn_span_id: turn_span_id.to_owned(),
+                kind: "serial_bash_inspect".to_owned(),
+                severity: "medium".to_owned(),
+                count: self.max_consecutive_serial_inspect_bash as i64,
+                detail: json!({
+                    "max_consecutive_serial_inspect_bash": self.max_consecutive_serial_inspect_bash,
+                    "serial_bash_nudges_fired": self.serial_bash_nudges_fired,
                 }),
             });
         }
@@ -581,5 +746,126 @@ mod tests {
         assert!(kinds.contains(&"cold_discovery_tax"), "{kinds:?}");
         assert!(kinds.contains(&"serial_slow_chain"), "{kinds:?}");
         assert!(!kinds.contains(&"false_positive_nudge"));
+    }
+
+    #[test]
+    fn serial_inspect_bash_detector_and_nudge_fire_at_4_and_10_and_reset_on_native_read() {
+        assert!(is_file_inspect_bash_command(
+            "cd /d/repo && sed -n '10,80p' Foo.java"
+        ));
+        assert!(is_file_inspect_bash_command(
+            "cd /d/repo && grep -rn \"goldNickName\" --include=*.java ."
+        ));
+        assert!(is_file_inspect_bash_command(
+            "cd /d/repo && f=ActionListV2ServiceImpl.java && sed -n '10,80p' $f"
+        ));
+        assert!(!is_file_inspect_bash_command("mvn -o test-compile -DskipTests"));
+        assert!(!is_file_inspect_bash_command(
+            "cd /d/repo/base && \"/c/Program Files/JetBrains/maven/bin/mvn\" -o test-compile 2>&1 | grep ERROR"
+        ));
+        assert!(!is_file_inspect_bash_command("git diff --stat | head -20"));
+        assert!(!is_file_inspect_bash_command("cargo test -p astmora-core"));
+
+        let mut tracker = TurnFrictionTracker::new(TurnIntent::ImplementOrFix);
+        for i in 1..=3 {
+            tracker.observe_tool_call(
+                "bash",
+                &json!({ "command": format!("sed -n '{i},50p' Service.java") }),
+                90,
+                1,
+            );
+            assert!(tracker.evaluate_serial_bash_nudge("engineering").is_none());
+        }
+        // 4th serial inspect bash triggers the first efficiency nudge
+        tracker.observe_tool_call(
+            "bash",
+            &json!({ "command": "grep -rn Foo src/" }),
+            120,
+            1,
+        );
+        assert!(tracker.evaluate_serial_bash_nudge("product").is_none());
+        let first = tracker.evaluate_serial_bash_nudge("engineering");
+        assert!(first.is_some() && first.unwrap().contains("BATCH 3-8"));
+        // Doesn't repeat immediately at streak 5
+        tracker.observe_tool_call("bash", &json!({ "command": "cat Bar.java" }), 80, 1);
+        assert!(tracker.evaluate_serial_bash_nudge("engineering").is_none());
+        // Native `read` resets the streak
+        tracker.observe_tool_call("read", &json!({ "path": "Bar.java" }), 2, 3);
+        assert_eq!(tracker.consecutive_serial_inspect_bash, 0);
+        // If agent falls back into 10 straight serial inspect bash calls, second nudge fires once
+        for _ in 0..10 {
+            tracker.observe_tool_call("bash", &json!({ "command": "sed -n '1,40p' X.java" }), 70, 1);
+        }
+        let second = tracker.evaluate_serial_bash_nudge("engineering");
+        assert!(second.is_some() && second.unwrap().contains("10 in a row"));
+        assert!(tracker.evaluate_serial_bash_nudge("engineering").is_none());
+    }
+
+    #[test]
+    fn cumulative_interleaved_inspect_bash_nudges_once_at_8_without_streak() {
+        let mut tracker = TurnFrictionTracker::new(TurnIntent::ImplementOrFix);
+
+        // 7 interleaved bash/read pairs: the native `read` resets the consecutive streak every
+        // time, so neither the streak-4 nor the streak-10 nudge can fire.
+        for i in 1..=7usize {
+            tracker.observe_tool_call(
+                "bash",
+                &json!({ "command": format!("sed -n '{i},60p' File{i}.java") }),
+                85,
+                1,
+            );
+            assert!(
+                tracker.evaluate_serial_bash_nudge("engineering").is_none(),
+                "no nudge before the cumulative threshold at bash #{i}"
+            );
+            tracker.observe_tool_call("read", &json!({ "path": format!("File{i}.java") }), 2, 3);
+            assert_eq!(tracker.consecutive_serial_inspect_bash, 0);
+            assert_eq!(tracker.total_serial_inspect_bash, i);
+        }
+        assert_eq!(tracker.max_consecutive_serial_inspect_bash, 1);
+        assert_eq!(tracker.serial_bash_nudges_fired, 0);
+        assert!(!tracker.cumulative_inspect_bash_nudge_fired);
+
+        // Non-inspect bash (builds/tests) must NOT inflate the cumulative inspect counter.
+        tracker.observe_tool_call("bash", &json!({ "command": "cargo test --lib" }), 900, 1);
+        assert_eq!(tracker.total_serial_inspect_bash, 7);
+        assert!(tracker.evaluate_serial_bash_nudge("engineering").is_none());
+
+        // 8th interleaved inspect bash hits the cumulative threshold -> gentle nudge fires once.
+        tracker.observe_tool_call(
+            "bash",
+            &json!({ "command": "grep -rn 'goldNickName' --include=*.java ." }),
+            120,
+            1,
+        );
+        assert_eq!(tracker.total_serial_inspect_bash, 8);
+        // Non-coding walkthrough categories stay exempt from the cumulative nudge too.
+        assert!(tracker.evaluate_serial_bash_nudge("product").is_none());
+        assert!(!tracker.cumulative_inspect_bash_nudge_fired);
+        let nudge = tracker.evaluate_serial_bash_nudge("engineering");
+        assert!(
+            nudge.is_some(),
+            "cumulative inspect-bash nudge must fire at 8 interleaved calls"
+        );
+        assert!(nudge.unwrap().contains("8 single-tool"));
+        assert!(tracker.cumulative_inspect_bash_nudge_fired);
+        assert_eq!(tracker.serial_bash_nudges_fired, 0);
+
+        // Fires at most once: further interleaved pairs never re-nudge.
+        for i in 8..=14usize {
+            tracker.observe_tool_call(
+                "bash",
+                &json!({ "command": format!("cat File{i}.java") }),
+                60,
+                1,
+            );
+            assert!(
+                tracker.evaluate_serial_bash_nudge("engineering").is_none(),
+                "cumulative nudge must not repeat at bash #{i}"
+            );
+            tracker.observe_tool_call("read", &json!({ "path": format!("File{i}.java") }), 2, 3);
+        }
+        assert_eq!(tracker.total_serial_inspect_bash, 15);
+        assert!(tracker.evaluate_serial_bash_nudge("engineering").is_none());
     }
 }

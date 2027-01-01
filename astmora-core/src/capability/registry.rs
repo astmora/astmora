@@ -30,6 +30,14 @@ pub struct DeclarativeHookSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
     pub action: String,
+    /// Execution policy: `"guard"` (default, fail-closed security gate) or `"advisory"`
+    /// (fail-open harness optimization hook that never blocks or withholds tool outputs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Curated zero-overhead native enhancer ID when `action == "builtin"`
+    /// (e.g. `repo_toolchain_probe`, `related_tests_hint`, `diff_contract_guard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +56,15 @@ pub struct DeclarativeHookSpec {
     pub stages: Vec<crate::runtime::ReviewStageSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Fine-grained millisecond timeout preferred for low-latency `advisory` hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Maximum nudges/invocations per turn (used by `before_finish`, default 1, clamped 1..=3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_turn: Option<u8>,
+    /// Deterministic ordering within the same mode (lower runs first; `guard` always precedes `advisory`).
+    #[serde(default)]
+    pub priority: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downgrade_label: Option<String>,
 }
@@ -65,6 +82,27 @@ fn default_manifest_schema() -> u32 {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// Declarative zero-overhead auto-activation rules in `PLUGIN.yaml`.
+/// Lets harness booster plugins auto-mount when working inside matching code/ops repos
+/// while staying 100% dormant on unrelated chat or excluded agent categories.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginAutoActivate {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Relative marker files/directories checked inside `base_cwd` (e.g. `pyproject.toml`, `Cargo.toml`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_markers: Vec<String>,
+    /// Agent categories that must never auto-mount this plugin (e.g. `life`, `creative`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_categories: Vec<String>,
+}
+
+impl PluginAutoActivate {
+    pub fn is_empty(&self) -> bool {
+        !self.enabled && self.workspace_markers.is_empty() && self.exclude_categories.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -107,6 +145,8 @@ pub struct PluginManifest {
     pub evals: Option<PluginEvalConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<DeclarativeHookSpec>,
+    #[serde(default, skip_serializing_if = "PluginAutoActivate::is_empty")]
+    pub auto_activate: PluginAutoActivate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -668,6 +708,8 @@ impl CapabilityRegistry {
             #[serde(default)]
             hooks: Vec<DeclarativeHookSpec>,
             #[serde(default)]
+            auto_activate: PluginAutoActivate,
+            #[serde(default)]
             config_schema: Option<serde_json::Value>,
             #[serde(default)]
             mcp_servers: Vec<DeclarativeMcpServerSpec>,
@@ -777,6 +819,7 @@ impl CapabilityRegistry {
             compatibility: parsed_yaml.compatibility,
             evals: parsed_yaml.evals,
             hooks: parsed_yaml.hooks,
+            auto_activate: parsed_yaml.auto_activate,
             config_schema: parsed_yaml.config_schema,
             mcp_servers: parsed_yaml.mcp_servers,
             contributes: parsed_yaml.contributes,
@@ -1201,21 +1244,121 @@ impl CapabilityRegistry {
         agent: &AgentConfig,
         disabled_plugins: &HashSet<String>,
     ) -> Vec<ResolvedPluginHook> {
+        self.collect_agent_hooks_with_extras(agent, &[], disabled_plugins)
+    }
+
+    /// Collect active declarative hooks from `agent.plugins`, `agent.extra_skills`, and
+    /// runtime-injected `extra_plugins` (e.g. CLI `--plugins` / `ASTMORA_EXTRA_PLUGINS`),
+    /// skipping globally `disabled_plugins`. Security `guard` hooks are deterministically
+    /// ordered before `advisory` booster hooks, then by `spec.priority`.
+    pub fn collect_agent_hooks_with_extras(
+        &self,
+        agent: &AgentConfig,
+        extra_plugins: &[String],
+        disabled_plugins: &HashSet<String>,
+    ) -> Vec<ResolvedPluginHook> {
+        self.collect_agent_hooks_with_context(agent, extra_plugins, disabled_plugins, None, false)
+    }
+
+    /// Collect active declarative hooks from:
+    /// 1. Explicitly mounted `agent.plugins`, `agent.extra_skills`, and runtime `extra_plugins`, plus
+    /// 2. Optionally auto-activated plugins whose `PLUGIN.yaml` declares `auto_activate.enabled: true`
+    ///    and matches `base_cwd`'s `workspace_markers` (skipping `disabled_plugins` and `exclude_categories`).
+    /// Security `guard` hooks are deterministically ordered before `advisory` booster hooks, then by `spec.priority`.
+    pub fn collect_agent_hooks_with_context(
+        &self,
+        agent: &AgentConfig,
+        extra_plugins: &[String],
+        disabled_plugins: &HashSet<String>,
+        base_cwd: Option<&Path>,
+        allow_auto_activate: bool,
+    ) -> Vec<ResolvedPluginHook> {
         let is_disabled = |id: &str| -> bool {
             let trimmed = id.trim();
             disabled_plugins.contains(trimmed)
                 || disabled_plugins.contains(&trimmed.to_ascii_lowercase())
         };
 
-        let mut out = Vec::new();
-        let mut seen: HashSet<(String, String, String, String, String)> = HashSet::new();
+        let mut candidate_ids: Vec<String> = agent
+            .plugins
+            .iter()
+            .chain(agent.extra_skills.iter())
+            .chain(extra_plugins.iter())
+            .map(|raw| parse_capability_id(raw).unwrap_or(raw.as_str()).trim().to_owned())
+            .filter(|id| !id.is_empty() && !is_disabled(id))
+            .collect();
 
-        for raw in agent.plugins.iter().chain(agent.extra_skills.iter()) {
-            let trimmed = parse_capability_id(raw).unwrap_or(raw.as_str()).trim();
-            if trimmed.is_empty() || is_disabled(trimmed) {
+        if allow_auto_activate {
+            if let Some(cwd) = base_cwd {
+                let agent_cat = agent.category.trim().to_ascii_lowercase();
+                let mut scanned: HashSet<String> = HashSet::new();
+                for root in self.all_roots() {
+                    let plugins_dir = root.join("plugins");
+                    let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let pdir = entry.path();
+                        if !pdir.is_dir() {
+                            continue;
+                        }
+                        let Some(id) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                            continue;
+                        };
+                        if !scanned.insert(id.clone())
+                            || is_disabled(&id)
+                            || candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(&id))
+                        {
+                            continue;
+                        }
+                        let yaml_path = pdir.join("PLUGIN.yaml");
+                        let Ok(raw_yaml) = std::fs::read_to_string(&yaml_path) else {
+                            continue;
+                        };
+                        // Fast zero-parse pre-filter: skip plugins that do not declare `auto_activate`.
+                        if !raw_yaml.contains("auto_activate") {
+                            continue;
+                        }
+                        let Ok(Some(plugin)) = self.load_plugin_for_model(&id, None) else {
+                            continue;
+                        };
+                        let aa = &plugin.manifest.auto_activate;
+                        if !aa.enabled {
+                            continue;
+                        }
+                        if !agent_cat.is_empty()
+                            && aa
+                                .exclude_categories
+                                .iter()
+                                .any(|c| c.trim().eq_ignore_ascii_case(&agent_cat))
+                        {
+                            continue;
+                        }
+                        let marker_ok = aa.workspace_markers.is_empty()
+                            || aa.workspace_markers.iter().any(|m| {
+                                let t = m.trim();
+                                !t.is_empty()
+                                    && !t.contains("..")
+                                    && !t.starts_with('/')
+                                    && !t.starts_with('\\')
+                                    && cwd.join(t).exists()
+                            });
+                        if marker_ok {
+                            candidate_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String, String, String, String, String)> = HashSet::new();
+
+        for trimmed in candidate_ids {
+            if trimmed.is_empty() || is_disabled(&trimmed) {
                 continue;
             }
-            let Ok(Some(plugin)) = self.load_plugin_for_model(trimmed, None) else {
+            let Ok(Some(plugin)) = self.load_plugin_for_model(&trimmed, None) else {
                 continue;
             };
             let id = plugin.manifest.id.trim();
@@ -1230,6 +1373,7 @@ impl CapabilityRegistry {
                     spec.matcher.as_deref().unwrap_or("").trim().to_owned(),
                     spec.action.trim().to_ascii_lowercase(),
                     spec.script.as_deref().unwrap_or("").trim().to_owned(),
+                    spec.builtin.as_deref().unwrap_or("").trim().to_owned(),
                 );
                 if seen.insert(key) {
                     out.push(ResolvedPluginHook {
@@ -1240,6 +1384,15 @@ impl CapabilityRegistry {
                 }
             }
         }
+
+        out.sort_by_key(|h| {
+            let is_advisory = h
+                .spec
+                .mode
+                .as_deref()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("advisory"));
+            (if is_advisory { 1u8 } else { 0u8 }, h.spec.priority)
+        });
 
         out
     }

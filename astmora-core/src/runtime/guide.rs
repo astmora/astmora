@@ -29,7 +29,7 @@ pub const EVOLUTION_SECTION_HEADING: &str = "## 已内化进化条款";
 pub const MAX_EVOLUTION_CLAUSES: usize = 8;
 
 /// Hard character budget for the entire `## 已内化进化条款` section.
-pub const MAX_EVOLUTION_ZONE_CHARS: usize = 1_200;
+pub const MAX_EVOLUTION_ZONE_CHARS: usize = 2_000;
 
 /// Relative directory under `workspace_root` storing per-agent work guides.
 pub const GUIDES_REL_DIR: &str = "_ai/guides";

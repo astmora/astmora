@@ -608,7 +608,7 @@ impl Runtime {
             engine: parent.engine,
             model: parent.model,
             target_device: parent.target_device,
-            acp_device: None,
+            acp_device: parent.acp_device,
             acp_host_device: None,
             acp_session_id: None,
             acp_pending_sync_seqs: Vec::new(),

@@ -256,6 +256,30 @@ impl Runtime {
                     "`pty` is only available on the local host; use `bash` to run commands on the bound remote device instead.",
                 );
             }
+            // Oversized tool outputs from center-host tools (e.g. `app_call` -> `ops-studio`)
+            // are spilled into `<data_dir>/tool-outputs/` on the center host, never on the
+            // remote Hands device. Serve read/grep on those spill files locally so split
+            // Brain/Hands sessions don't fail with `os error 3` on Windows/remote peers.
+            if matches!(tool_name, "read" | "grep") && self.is_center_host_tool_output_path(args) {
+                if let Some(local_out) = self
+                    .execute_local_workspace_tool_with_lsp(
+                        agent,
+                        session,
+                        Some(call_id),
+                        tool_name,
+                        args,
+                        &self.workspace_root,
+                        None,
+                        &events,
+                        cancel_rx,
+                        defer_lsp,
+                        extra_lsp_paths,
+                    )
+                    .await
+                {
+                    return local_out;
+                }
+            }
             if matches!(
                 tool_name,
                 "read" | "glob" | "grep" | "write" | "edit" | "apply_patch" | "bash"
@@ -1058,6 +1082,38 @@ impl Runtime {
         .await;
         outcome.output
     }
+
+    pub(super) fn is_center_host_tool_output_path(&self, args: &Value) -> bool {
+        let Some(raw) = args.get("path").and_then(Value::as_str) else {
+            return false;
+        };
+        let spill_root = self.agents.paths().data_dir().join("tool-outputs");
+        path_is_within_tool_outputs(&spill_root, raw)
+    }
+}
+
+fn path_is_within_tool_outputs(spill_root: &Path, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return false;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if candidate.starts_with(spill_root) {
+        return true;
+    }
+    if let (Ok(canon_root), Ok(canon_cand)) = (spill_root.canonicalize(), candidate.canonicalize()) {
+        return canon_cand.starts_with(&canon_root);
+    }
+    false
 }
 
 /// Pagination + attention filtering for `hub_session_list`: sort by `updated_at`
@@ -1137,5 +1193,29 @@ mod hub_session_list_tests {
         assert_eq!(total, 3);
         let ids: Vec<&str> = page.iter().map(|r| r.session_id.as_str()).collect();
         assert_eq!(ids, vec!["needs-compact", "hot-ratio"]);
+    }
+
+    #[test]
+    fn center_host_tool_output_path_guard_matches_only_spill_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill_root = tmp.path().join("tool-outputs");
+        let sess_dir = spill_root.join("brain-ops");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let file = sess_dir.join("call_1.txt");
+        std::fs::write(&file, "payload").unwrap();
+
+        assert!(path_is_within_tool_outputs(
+            &spill_root,
+            &file.to_string_lossy()
+        ));
+        assert!(!path_is_within_tool_outputs(
+            &spill_root,
+            "D:/work/projects/miyi-all-in-one/CONTEXT.md"
+        ));
+        assert!(!path_is_within_tool_outputs(
+            &spill_root,
+            &format!("{}/../secret.txt", sess_dir.display())
+        ));
+        assert!(!path_is_within_tool_outputs(&spill_root, "relative.txt"));
     }
 }

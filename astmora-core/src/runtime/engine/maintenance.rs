@@ -340,72 +340,238 @@ impl Runtime {
                 .await?;
 
             for summary in self.sessions.list(&agent.id)? {
-                if summary.kind != SessionKind::Main {
+                let is_primary_brain = crate::domain::is_hub_mind_session_id(&summary.id);
+                if summary.kind != SessionKind::Main && !is_primary_brain {
                     continue;
                 }
-                let Ok(sess) = self.sessions.get(&agent.id, &summary.id).await else {
+                let Ok(mut sess) = self.sessions.get(&agent.id, &summary.id).await else {
                     continue;
                 };
                 let dangling = sess.dangling_tail_tool_calls();
-                if dangling.is_empty() {
-                    continue;
+                if !dangling.is_empty() {
+                    let now = Utc::now();
+                    let mut batch = Vec::with_capacity(dangling.len());
+                    let repair_msg = "[System] Interrupted by server restart before tool completed; inspect state before retrying.";
+                    for call in &dangling {
+                        batch.push(NewHistoryEntry {
+                            agent_id: &agent.id,
+                            session_id: &sess.id,
+                            session_kind: sess.kind,
+                            role: MessageRole::Tool,
+                            content: repair_msg,
+                            thinking: None,
+                            tool_calls: &[],
+                            tool_call_id: Some(&call.id),
+                            tool_name: Some(&call.name),
+                            tool_path: None,
+                            created_at: now,
+                        });
+                    }
+                    let seqs = self.archive.append_batch(&batch)?;
+                    let mut entries = Vec::with_capacity(dangling.len());
+                    for (call, seq) in dangling.iter().zip(seqs) {
+                        entries.push(SessionEntry {
+                            seq,
+                            role: MessageRole::Tool,
+                            content: repair_msg.to_owned(),
+                            thinking: None,
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(call.id.clone()),
+                            tool_name: Some(call.name.clone()),
+                            tool_path: None,
+                            tool_paths: Vec::new(),
+                            responses_output: Vec::new(),
+                            created_at: now,
+                        });
+                    }
+                    let _ = self
+                        .sessions
+                        .append_entries(&agent.id, &sess.id, entries)
+                        .await?;
+                    let _ = self.archive.record_event(
+                        &agent.id,
+                        &sess.id,
+                        "dangling_tool_calls_recovered",
+                        &json!({ "count": dangling.len() }),
+                    );
+                    tracing::warn!(
+                        agent_id = %agent.id,
+                        session_id = %sess.id,
+                        count = dangling.len(),
+                        "repaired dangling tail tool_calls on startup"
+                    );
+                    if let Ok(reloaded) = self.sessions.get(&agent.id, &summary.id).await {
+                        sess = reloaded;
+                    }
                 }
-                let now = Utc::now();
-                let mut batch = Vec::with_capacity(dangling.len());
-                let repair_msg = "[System] Interrupted by server restart before tool completed; inspect state before retrying.";
-                for call in &dangling {
-                    batch.push(NewHistoryEntry {
-                        agent_id: &agent.id,
-                        session_id: &sess.id,
-                        session_kind: sess.kind,
-                        role: MessageRole::Tool,
-                        content: repair_msg,
-                        thinking: None,
-                        tool_calls: &[],
-                        tool_call_id: Some(&call.id),
-                        tool_name: Some(&call.name),
-                        tool_path: None,
-                        created_at: now,
-                    });
+
+                // If the session was interrupted mid-turn by a restart/crash (trailing entries
+                // after the last `user` message contain no final closing `assistant` reply),
+                // append a clean closing interruption notice so:
+                // 1. Subsequent LLM turns (`继续`) never see an unclosed tool/user tail;
+                // 2. For `brain-ops`, the interrupted user question + failure notice are mirrored
+                //    into `main` so the user visibly sees what happened instead of a vanished turn.
+                if let Some((last_user_msg, last_user_at, tool_steps)) =
+                    detect_unclosed_tail_turn(&sess.entries)
+                {
+                    let notice = format_restart_interrupted_notice(tool_steps);
+                    if self
+                        .close_unclosed_turn_with_notice(&agent.id, &sess.id, &notice)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        cleaned_sessions += 1;
+                        let _ = self.archive.record_event(
+                            &agent.id,
+                            &sess.id,
+                            "interrupted_turn_recovered_on_startup",
+                            &json!({
+                                "tool_steps": tool_steps,
+                                "mirrored_to_main": is_primary_brain && !is_internal_non_user_prompt(&last_user_msg),
+                            }),
+                        );
+                        tracing::warn!(
+                            agent_id = %agent.id,
+                            session_id = %sess.id,
+                            tool_steps,
+                            "closed interrupted mid-turn session on startup"
+                        );
+                        if is_primary_brain && !is_internal_non_user_prompt(&last_user_msg) {
+                            let should_mirror = match self.sessions.get(&agent.id, MAIN_SESSION_ID).await {
+                                Ok(main_sess) => !main_already_has_tail_user(&main_sess.entries, &last_user_msg),
+                                Err(_) => true,
+                            };
+                            if should_mirror {
+                                let _ = self
+                                    .append_exchange_serialized_with_seqs(
+                                        &agent.id,
+                                        MAIN_SESSION_ID,
+                                        &last_user_msg,
+                                        &notice,
+                                        "single_brain_restart_recovery",
+                                        last_user_at,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
                 }
-                let seqs = self.archive.append_batch(&batch)?;
-                let mut entries = Vec::with_capacity(dangling.len());
-                for (call, seq) in dangling.iter().zip(seqs) {
-                    entries.push(SessionEntry {
-                        seq,
-                        role: MessageRole::Tool,
-                        content: repair_msg.to_owned(),
-                        thinking: None,
-                        images: Vec::new(),
-                        tool_calls: Vec::new(),
-                        tool_call_id: Some(call.id.clone()),
-                        tool_name: Some(call.name.clone()),
-                        tool_path: None,
-                        tool_paths: Vec::new(),
-                        responses_output: Vec::new(),
-                        created_at: now,
-                    });
-                }
-                let _ = self
-                    .sessions
-                    .append_entries(&agent.id, &sess.id, entries)
-                    .await?;
-                let _ = self.archive.record_event(
-                    &agent.id,
-                    &sess.id,
-                    "dangling_tool_calls_recovered",
-                    &json!({ "count": dangling.len() }),
-                );
-                tracing::warn!(
-                    agent_id = %agent.id,
-                    session_id = %sess.id,
-                    count = dangling.len(),
-                    "repaired dangling tail tool_calls on startup"
-                );
             }
         }
 
         Ok((recovered_tasks.len(), cleaned_sessions))
+    }
+
+    /// If `session_id` currently ends in an unclosed turn (last `user` message has no subsequent
+    /// final `assistant` reply without pending `tool_calls`), repairs any dangling `tool_calls`
+    /// and appends `notice` as a closing `assistant` message so follow-up turns (`继续`) stay
+    /// valid across all LLM providers. Returns `Ok(true)` if an entry was appended.
+    pub async fn close_unclosed_turn_with_notice(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        notice: &str,
+    ) -> Result<bool, DomainError> {
+        let notice = notice.trim();
+        if notice.is_empty() {
+            return Ok(false);
+        }
+        let turn_lock = self.session_turn_lock(agent_id, session_id);
+        let _turn_guard = turn_lock.lock().await;
+
+        let Ok(mut sess) = self.sessions.get(agent_id, session_id).await else {
+            return Ok(false);
+        };
+        let dangling = sess.dangling_tail_tool_calls();
+        let now = Utc::now();
+        if !dangling.is_empty() {
+            let repair_msg = "[System] Tool call interrupted before completion.";
+            let mut batch = Vec::with_capacity(dangling.len());
+            for call in &dangling {
+                batch.push(NewHistoryEntry {
+                    agent_id,
+                    session_id: &sess.id,
+                    session_kind: sess.kind,
+                    role: MessageRole::Tool,
+                    content: repair_msg,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: Some(&call.id),
+                    tool_name: Some(&call.name),
+                    tool_path: None,
+                    created_at: now,
+                });
+            }
+            let seqs = self.archive.append_batch(&batch)?;
+            let mut entries = Vec::with_capacity(dangling.len());
+            for (call, seq) in dangling.iter().zip(seqs) {
+                entries.push(SessionEntry {
+                    seq,
+                    role: MessageRole::Tool,
+                    content: repair_msg.to_owned(),
+                    thinking: None,
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(call.id.clone()),
+                    tool_name: Some(call.name.clone()),
+                    tool_path: None,
+                    tool_paths: Vec::new(),
+                    responses_output: Vec::new(),
+                    created_at: now,
+                });
+            }
+            let _ = self
+                .sessions
+                .append_entries(agent_id, &sess.id, entries)
+                .await?;
+            if let Ok(reloaded) = self.sessions.get(agent_id, session_id).await {
+                sess = reloaded;
+            }
+        }
+
+        if detect_unclosed_tail_turn(&sess.entries).is_none() {
+            return Ok(false);
+        }
+
+        let seqs = self.archive.append_batch(&[NewHistoryEntry {
+            agent_id,
+            session_id: &sess.id,
+            session_kind: sess.kind,
+            role: MessageRole::Assistant,
+            content: notice,
+            thinking: None,
+            tool_calls: &[],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            created_at: now,
+        }])?;
+        if let Some(seq) = seqs.into_iter().next() {
+            let _ = self
+                .sessions
+                .append_entries(
+                    agent_id,
+                    &sess.id,
+                    vec![SessionEntry {
+                        seq,
+                        role: MessageRole::Assistant,
+                        content: notice.to_owned(),
+                        thinking: None,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_path: None,
+                        tool_paths: Vec::new(),
+                        responses_output: Vec::new(),
+                        created_at: now,
+                    }],
+                )
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Assemble and inspect the live LLM context & itemized token budget for any session.
@@ -634,5 +800,135 @@ impl Runtime {
     ) -> String {
         self.context
             .capability_snapshot_model_key(agent, session, Some(canonical_model))
+    }
+}
+
+fn detect_unclosed_tail_turn(
+    entries: &[SessionEntry],
+) -> Option<(String, chrono::DateTime<Utc>, usize)> {
+    let last_user_idx = entries
+        .iter()
+        .rposition(|e| e.role == MessageRole::User && !e.content.trim().is_empty())?;
+    let tail = &entries[last_user_idx + 1..];
+    let has_closing_assistant = tail.iter().any(|e| {
+        e.role == MessageRole::Assistant
+            && e.tool_calls.is_empty()
+            && !e.content.trim().is_empty()
+    });
+    if has_closing_assistant {
+        return None;
+    }
+    let tool_steps = tail
+        .iter()
+        .filter(|e| e.role == MessageRole::Tool)
+        .count();
+    let user_entry = &entries[last_user_idx];
+    Some((
+        user_entry.content.trim().to_owned(),
+        user_entry.created_at,
+        tool_steps,
+    ))
+}
+
+fn format_restart_interrupted_notice(tool_steps: usize) -> String {
+    if tool_steps > 0 {
+        format!(
+            "⚠️ 本轮执行因服务重启中断（已保留此前完成的 {tool_steps} 次工具调用结果）。直接发送「继续」即可接着往下处理，无需重查。"
+        )
+    } else {
+        "⚠️ 本轮执行因服务重启中断。直接发送「继续」即可重试。".to_owned()
+    }
+}
+
+fn is_internal_non_user_prompt(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "[系统",
+        "[System",
+        "[system",
+        "[异步",
+        "[触发器",
+        "[定时",
+        "[主脑",
+        "[后台",
+        "[Delegate",
+        "[delegate",
+        "[Schedule",
+        "[schedule",
+        "[Wake",
+        "[wake",
+        "[Autonomy",
+        "[Evolution",
+        "<system",
+        "<directive",
+        "<soul-takeover",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn main_already_has_tail_user(entries: &[SessionEntry], user_msg: &str) -> bool {
+    let needle = user_msg.trim();
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.role == MessageRole::User && !e.content.trim().is_empty())
+        .is_some_and(|e| e.content.trim() == needle)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn mk_entry(role: MessageRole, content: &str, with_tool_call: bool) -> SessionEntry {
+        SessionEntry {
+            seq: 1,
+            role,
+            content: content.to_owned(),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: if with_tool_call {
+                vec![crate::llm::ToolCall {
+                    id: "tc_1".to_owned(),
+                    name: "bash".to_owned(),
+                    arguments: json!({}),
+                }]
+            } else {
+                Vec::new()
+            },
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn detects_unclosed_tail_turn_and_ignores_closed_turns() {
+        let closed = vec![
+            mk_entry(MessageRole::User, "hi", false),
+            mk_entry(MessageRole::Assistant, "hello", false),
+        ];
+        assert!(detect_unclosed_tail_turn(&closed).is_none());
+
+        let interrupted_after_tools = vec![
+            mk_entry(MessageRole::User, "hi", false),
+            mk_entry(MessageRole::Assistant, "hello", false),
+            mk_entry(MessageRole::User, "查动态列表为何为空", false),
+            mk_entry(MessageRole::Assistant, "", true),
+            mk_entry(MessageRole::Tool, "result 1", false),
+            mk_entry(MessageRole::Assistant, "", true),
+            mk_entry(MessageRole::Tool, "result 2", false),
+        ];
+        let (msg, _, steps) = detect_unclosed_tail_turn(&interrupted_after_tools).unwrap();
+        assert_eq!(msg, "查动态列表为何为空");
+        assert_eq!(steps, 2);
+        assert!(format_restart_interrupted_notice(steps).contains("2 次工具调用结果"));
+        assert!(!is_internal_non_user_prompt(&msg));
+        assert!(is_internal_non_user_prompt("[系统唤醒] 检查后台任务"));
     }
 }

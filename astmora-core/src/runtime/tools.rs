@@ -270,6 +270,76 @@ pub(crate) fn normalize_windows_msys_path(raw: &str) -> Option<String> {
     None
 }
 
+/// Optional Docker container execution backend configured via env vars:
+/// - `ASTMORA_DOCKER_CONTAINER`: running container ID or name
+/// - `ASTMORA_DOCKER_WORKDIR`: container mount root (default `/testbed`)
+/// - `ASTMORA_DOCKER_HOST_WORKDIR`: host bind-mount root (defaults to `base_cwd`)
+fn docker_exec_config() -> Option<(String, String, Option<PathBuf>)> {
+    let container = std::env::var("ASTMORA_DOCKER_CONTAINER")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let container_workdir = std::env::var("ASTMORA_DOCKER_WORKDIR")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/testbed".to_owned());
+    let host_workdir = std::env::var("ASTMORA_DOCKER_HOST_WORKDIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    Some((container, container_workdir, host_workdir))
+}
+
+fn map_docker_container_path_to_host_with(
+    p: &Path,
+    base_cwd: &Path,
+    container_workdir: &str,
+    host_workdir: Option<&Path>,
+) -> Option<PathBuf> {
+    let cw = Path::new(container_workdir);
+    let rel = p.strip_prefix(cw).ok()?;
+    let host_root = host_workdir.unwrap_or(base_cwd);
+    if rel.as_os_str().is_empty() {
+        Some(host_root.to_path_buf())
+    } else {
+        Some(host_root.join(rel))
+    }
+}
+
+fn map_host_cwd_to_docker(
+    cwd: &Path,
+    base_cwd: &Path,
+    container_workdir: &str,
+    host_workdir: Option<&Path>,
+) -> String {
+    let host_root = host_workdir.unwrap_or(base_cwd);
+    if let Ok(r) = cwd.strip_prefix(host_root) {
+        if r.as_os_str().is_empty() {
+            return container_workdir.to_owned();
+        }
+        return format!(
+            "{}/{}",
+            container_workdir.trim_end_matches('/'),
+            r.to_string_lossy().replace('\\', "/")
+        );
+    }
+    if let (Ok(canon_cwd), Ok(canon_root)) = (cwd.canonicalize(), host_root.canonicalize()) {
+        if let Ok(r) = canon_cwd.strip_prefix(&canon_root) {
+            if r.as_os_str().is_empty() {
+                return container_workdir.to_owned();
+            }
+            return format!(
+                "{}/{}",
+                container_workdir.trim_end_matches('/'),
+                r.to_string_lossy().replace('\\', "/")
+            );
+        }
+    }
+    container_workdir.to_owned()
+}
+
 pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
     let trimmed = raw.trim();
     #[cfg(windows)]
@@ -281,6 +351,16 @@ pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
     let trimmed = normalized_cow.as_ref();
     let p = Path::new(trimmed);
     if p.is_absolute() {
+        if let Some((_, ref container_workdir, ref host_workdir)) = docker_exec_config() {
+            if let Some(mapped) = map_docker_container_path_to_host_with(
+                p,
+                base_cwd,
+                container_workdir,
+                host_workdir.as_deref(),
+            ) {
+                return mapped;
+            }
+        }
         return p.to_path_buf();
     }
     let primary = base_cwd.join(p);
@@ -1109,6 +1189,8 @@ pub fn execute_edit(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     if let Err(err) = atomic_write_bytes(&path, summary.updated_content.as_bytes()) {
         return ToolExecutionOutput::err(format!("write failed: {err}"));
     }
+    let symbol_impact =
+        super::symbols::compute_edit_symbol_impact(&path, &existing, &summary.updated_content, base_cwd);
     let canonical = path.canonicalize().unwrap_or(path).display().to_string();
     let mut payload = json!({
         "ok": true,
@@ -1121,6 +1203,9 @@ pub fn execute_edit(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         payload["match_mode"] = json!(summary.match_modes[0]);
     } else if summary.match_modes.iter().any(|&m| m != "exact") {
         payload["match_modes"] = json!(summary.match_modes);
+    }
+    if let Some(impact) = symbol_impact {
+        payload["symbol_impact"] = impact;
     }
     ToolExecutionOutput {
         ok: true,
@@ -1781,33 +1866,71 @@ pub async fn execute_bash_streaming(
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
         .clamp(1, MAX_EXEC_TIMEOUT_SECS);
-    let prepared_sandbox = sandbox.and_then(prepare_sandbox);
-    let command_wrapper = sandbox.and_then(|cfg| prepare_command_wrapper(cfg, false));
-
-    let (mut cmd, resolved_shell) = if let Some(wrapper) = command_wrapper {
-        let mut c = tokio::process::Command::new(wrapper.program);
-        c.args(wrapper.prefix_args)
-            .arg("bash")
-            .arg("-lc")
-            .arg(command);
-        (c, None)
+    let docker_cfg = docker_exec_config();
+    let prepared_sandbox = if docker_cfg.is_some() {
+        None
     } else {
-        let shell = match resolve_host_shell() {
-            Ok(s) => s,
-            Err(err) => return ToolExecutionOutput::err(format!("bash failed: {err}")),
-        };
-        let mut c = tokio::process::Command::new(&shell.program);
-        c.args(&shell.pre_args)
-            .arg(prepare_shell_command_arg(&shell, command));
-        (c, Some(shell))
+        sandbox.and_then(prepare_sandbox)
     };
+    let command_wrapper = if docker_cfg.is_some() {
+        None
+    } else {
+        sandbox.and_then(|cfg| prepare_command_wrapper(cfg, false))
+    };
+
+    let (mut cmd, resolved_shell, is_docker_exec) =
+        if let Some((container_id, container_workdir, host_workdir)) = docker_cfg {
+            let mapped_cwd = map_host_cwd_to_docker(
+                &cwd,
+                base_cwd,
+                &container_workdir,
+                host_workdir.as_deref(),
+            );
+            let mut c = tokio::process::Command::new("docker");
+            c.arg("exec").arg("-w").arg(&mapped_cwd);
+            let has_git_cfg = extra_env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
+            if !has_git_cfg {
+                // Bind-mounted host workspaces inside root containers trigger Git's
+                // dubious-ownership guard (exit 128) on `git diff`/`git status`;
+                // pass safe.directory=* via env without mutating container dotfiles.
+                c.arg("-e")
+                    .arg("GIT_CONFIG_COUNT=1")
+                    .arg("-e")
+                    .arg("GIT_CONFIG_KEY_0=safe.directory")
+                    .arg("-e")
+                    .arg("GIT_CONFIG_VALUE_0=*");
+            }
+            for (k, v) in extra_env {
+                c.arg("-e").arg(format!("{k}={v}"));
+            }
+            c.arg(&container_id).arg("bash").arg("-lc").arg(command);
+            (c, None, true)
+        } else if let Some(wrapper) = command_wrapper {
+            let mut c = tokio::process::Command::new(wrapper.program);
+            c.args(wrapper.prefix_args)
+                .arg("bash")
+                .arg("-lc")
+                .arg(command);
+            (c, None, false)
+        } else {
+            let shell = match resolve_host_shell() {
+                Ok(s) => s,
+                Err(err) => return ToolExecutionOutput::err(format!("bash failed: {err}")),
+            };
+            let mut c = tokio::process::Command::new(&shell.program);
+            c.args(&shell.pre_args)
+                .arg(prepare_shell_command_arg(&shell, command));
+            (c, Some(shell), false)
+        };
     scrub_sensitive_host_env_tokio(&mut cmd);
     cmd.current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if !extra_env.is_empty() {
+    if !is_docker_exec && !extra_env.is_empty() {
         cmd.envs(extra_env);
     }
     if let Some(ref shell) = resolved_shell {
@@ -2659,6 +2782,10 @@ pub fn execute_grep(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         "!.data/**",
         "--glob",
         "!.astmora/**",
+        "--glob",
+        "!**/target/**",
+        "--glob",
+        "!**/node_modules/**",
     ]);
     if case_insensitive {
         cmd.arg("-i");
@@ -5004,5 +5131,50 @@ mod tests {
         .unwrap();
         assert!(was_trunc, "capped fallback_grep must report truncated=true");
         assert_eq!(capped.len(), 2);
+    }
+
+    #[test]
+    fn docker_exec_path_mapping_translates_container_and_host_paths() {
+        let host_root = Path::new("/tmp/arena/task-1/repo");
+        let mapped_file = map_docker_container_path_to_host_with(
+            Path::new("/testbed/django/forms/fields.py"),
+            host_root,
+            "/testbed",
+            None,
+        );
+        assert_eq!(
+            mapped_file,
+            Some(PathBuf::from("/tmp/arena/task-1/repo/django/forms/fields.py"))
+        );
+        let mapped_root = map_docker_container_path_to_host_with(
+            Path::new("/testbed"),
+            host_root,
+            "/testbed",
+            None,
+        );
+        assert_eq!(mapped_root, Some(host_root.to_path_buf()));
+        assert_eq!(
+            map_docker_container_path_to_host_with(
+                Path::new("/etc/hosts"),
+                host_root,
+                "/testbed",
+                None
+            ),
+            None
+        );
+
+        assert_eq!(
+            map_host_cwd_to_docker(host_root, host_root, "/testbed", None),
+            "/testbed"
+        );
+        assert_eq!(
+            map_host_cwd_to_docker(
+                Path::new("/tmp/arena/task-1/repo/tests/unit"),
+                host_root,
+                "/testbed",
+                None
+            ),
+            "/testbed/tests/unit"
+        );
     }
 }

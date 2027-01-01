@@ -2314,13 +2314,11 @@ fn collect_source_files(root: &Path) -> Vec<(PathBuf, SourceLang)> {
         let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         // LIFO stack pops last-pushed item first: push lower-priority & lexicographically later dirs first
         // so primary source trees (`src/`, `lib/`, ...) are scanned before `testing/` and `docs/`.
-        children.sort_by(|a, b| {
-            let a_dir = a.is_dir();
-            let b_dir = b.is_dir();
-            match (a_dir, b_dir) {
-                (true, true) => dir_priority(b).cmp(&dir_priority(a)).then_with(|| b.cmp(a)),
-                _ => a.cmp(b),
-            }
+        children.sort_by(|a, b| match (a.is_dir(), b.is_dir()) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (true, true) => dir_priority(b).cmp(&dir_priority(a)).then_with(|| b.cmp(a)),
+            (false, false) => a.cmp(b),
         });
         for path in children {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -2393,6 +2391,330 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+const IMPACT_BUDGET_MS: u64 = 55;
+const IMPACT_MAX_FILES_SCANNED: usize = 350;
+const IMPACT_MAX_SYMBOLS: usize = 3;
+const IMPACT_MAX_CONSUMERS: usize = 4;
+const IMPACT_MAX_TEST_REFS: usize = 3;
+const IMPACT_MAX_SIBLINGS: usize = 3;
+
+fn is_impact_test_path(rel_norm: &str) -> bool {
+    let low = rel_norm.to_ascii_lowercase();
+    let fname = low.rsplit('/').next().unwrap_or(&low);
+    low.contains("/tests/")
+        || low.contains("/test/")
+        || low.contains("/testing/")
+        || low.starts_with("tests/")
+        || low.starts_with("test/")
+        || fname.starts_with("test_")
+        || fname.ends_with("_test.rs")
+        || fname.ends_with("_test.go")
+        || fname.ends_with("_test.py")
+        || fname.ends_with(".test.ts")
+        || fname.ends_with(".test.js")
+        || fname.ends_with(".spec.ts")
+        || fname.ends_with(".spec.js")
+        || fname == "tests.rs"
+}
+
+fn is_generic_symbol_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.len() < 4 {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "main"
+            | "init"
+            | "__init__"
+            | "__new__"
+            | "__str__"
+            | "__repr__"
+            | "__eq__"
+            | "__hash__"
+            | "__len__"
+            | "__iter__"
+            | "__call__"
+            | "__getitem__"
+            | "__setitem__"
+            | "default"
+            | "from"
+            | "into"
+            | "clone"
+            | "drop"
+            | "next"
+            | "build"
+            | "parse"
+            | "format"
+            | "render"
+            | "update"
+            | "apply"
+            | "handle"
+            | "process"
+            | "execute"
+            | "check"
+            | "validate"
+            | "helper"
+            | "setup"
+            | "teardown"
+    ) || low.starts_with("test_")
+}
+
+fn line_has_word_ident(line: &str, ident: &str) -> bool {
+    if ident.is_empty() || line.len() < ident.len() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let needle = ident.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find(ident) {
+        let idx = pos + rel;
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let right_idx = idx + needle.len();
+        let right_ok = right_idx >= bytes.len() || !is_ident_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = idx + 1;
+        while pos < line.len() && !line.is_char_boundary(pos) {
+            pos += 1;
+        }
+    }
+    false
+}
+
+fn is_comment_only_line(trimmed: &str, lang: SourceLang) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    match lang {
+        SourceLang::Python | SourceLang::Shell => trimmed.starts_with('#'),
+        _ => trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*'),
+    }
+}
+
+fn changed_line_numbers(before: &str, after: &str) -> Vec<usize> {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    if old_lines == new_lines {
+        return Vec::new();
+    }
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let new_end = new_lines.len().saturating_sub(suffix);
+    let mut changed = Vec::new();
+    if new_end > prefix {
+        for idx in prefix..new_end {
+            changed.push(idx + 1);
+        }
+    } else if !new_lines.is_empty() {
+        let anchor = (prefix + 1).min(new_lines.len());
+        changed.push(anchor);
+    }
+    changed
+}
+
+/// Deterministic, zero-LSP, bounded (<55ms) cross-file AST symbol impact analyzer attached to
+/// successful `edit` / `apply_patch` calls on non-test source files.
+///
+/// Uses compiled Tree-sitter AST (`extract_symbols`) to identify edited functions/classes/methods
+/// and scans up to 350 same-language files in `workspace_root` (works identically on host
+/// workspaces and Docker bind-mounted containers) to surface:
+/// - `consumers`: cross-file non-test callers/consumers (`path:line`)
+/// - `test_refs`: cross-file test references (`path:line`) — catches downstream caller tests
+/// - `siblings`: cross-file sibling definitions sharing the symbol/method name (`path:line`)
+pub fn compute_edit_symbol_impact(
+    file_path: &Path,
+    before_content: &str,
+    after_content: &str,
+    workspace_root: &Path,
+) -> Option<Value> {
+    let start = std::time::Instant::now();
+    let lang = SourceLang::from_path(file_path)?;
+    if matches!(lang, SourceLang::Markdown | SourceLang::Shell) {
+        return None;
+    }
+    let rel_edited = display_rel_path(file_path, workspace_root).replace('\\', "/");
+    if is_impact_test_path(&rel_edited) {
+        return None;
+    }
+
+    let changed = changed_line_numbers(before_content, after_content);
+    if changed.is_empty() {
+        return None;
+    }
+
+    let syms = extract_symbols(after_content, lang);
+    if syms.is_empty() {
+        return None;
+    }
+
+    let mut target_names: Vec<String> = Vec::new();
+    for &ln in &changed {
+        let mut enclosing: Vec<&SymbolEntry> = syms
+            .iter()
+            .filter(|s| ln >= s.line && ln <= s.end_line.max(s.line))
+            .collect();
+        enclosing.sort_by_key(|s| s.end_line.saturating_sub(s.line));
+        for sym in enclosing {
+            for cand in std::iter::once(sym.name.as_str()).chain(sym.parent.as_deref()) {
+                if !is_generic_symbol_name(cand)
+                    && !target_names.iter().any(|existing| existing == cand)
+                    && target_names.len() < IMPACT_MAX_SYMBOLS
+                {
+                    target_names.push(cand.to_owned());
+                }
+            }
+            if target_names.len() >= IMPACT_MAX_SYMBOLS {
+                break;
+            }
+        }
+        if target_names.len() >= IMPACT_MAX_SYMBOLS {
+            break;
+        }
+    }
+    if target_names.is_empty() {
+        return None;
+    }
+
+    let edited_canon = file_path
+        .canonicalize()
+        .unwrap_or_else(|_| file_path.to_path_buf());
+    let all_files = collect_source_files(workspace_root);
+
+    struct ImpactAcc {
+        symbol: String,
+        consumers: Vec<String>,
+        test_refs: Vec<String>,
+        siblings: Vec<String>,
+    }
+    let mut accs: Vec<ImpactAcc> = target_names
+        .into_iter()
+        .map(|symbol| ImpactAcc {
+            symbol,
+            consumers: Vec::new(),
+            test_refs: Vec::new(),
+            siblings: Vec::new(),
+        })
+        .collect();
+
+    let mut scanned = 0usize;
+    for (cand_path, cand_lang) in all_files {
+        if cand_lang != lang {
+            continue;
+        }
+        if scanned >= IMPACT_MAX_FILES_SCANNED
+            || start.elapsed() > Duration::from_millis(IMPACT_BUDGET_MS)
+        {
+            break;
+        }
+        let cand_canon = cand_path
+            .canonicalize()
+            .unwrap_or_else(|_| cand_path.clone());
+        if cand_canon == edited_canon {
+            continue;
+        }
+        let Ok(raw) = read_utf8_source(&cand_path) else {
+            continue;
+        };
+        scanned += 1;
+
+        let matching_indices: Vec<usize> = accs
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| raw.contains(&a.symbol))
+            .map(|(i, _)| i)
+            .collect();
+        if matching_indices.is_empty() {
+            continue;
+        }
+
+        let rel = display_rel_path(&cand_path, workspace_root).replace('\\', "/");
+        let is_test = is_impact_test_path(&rel);
+        let mut parsed_syms: Option<Vec<SymbolEntry>> = None;
+
+        for idx in matching_indices {
+            let acc = &mut accs[idx];
+            let need_more = if is_test {
+                acc.test_refs.len() < IMPACT_MAX_TEST_REFS
+            } else {
+                acc.consumers.len() < IMPACT_MAX_CONSUMERS
+                    || acc.siblings.len() < IMPACT_MAX_SIBLINGS
+            };
+            if !need_more {
+                continue;
+            }
+
+            if !is_test && acc.siblings.len() < IMPACT_MAX_SIBLINGS {
+                let syms_ref = parsed_syms.get_or_insert_with(|| extract_symbols(&raw, cand_lang));
+                if let Some(sib) = syms_ref.iter().find(|s| s.name == acc.symbol) {
+                    let loc = format!("{rel}:{}", sib.line);
+                    if !acc.siblings.contains(&loc) {
+                        acc.siblings.push(loc);
+                    }
+                    continue;
+                }
+            }
+
+            for (line_idx, line) in raw.lines().enumerate() {
+                let trimmed = line.trim();
+                if is_comment_only_line(trimmed, cand_lang) {
+                    continue;
+                }
+                if line_has_word_ident(line, &acc.symbol) {
+                    let loc = format!("{rel}:{}", line_idx + 1);
+                    if is_test {
+                        if acc.test_refs.len() < IMPACT_MAX_TEST_REFS && !acc.test_refs.contains(&loc)
+                        {
+                            acc.test_refs.push(loc);
+                        }
+                    } else if acc.consumers.len() < IMPACT_MAX_CONSUMERS
+                        && !acc.consumers.contains(&loc)
+                    {
+                        acc.consumers.push(loc);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let entries: Vec<Value> = accs
+        .into_iter()
+        .filter(|a| !a.consumers.is_empty() || !a.test_refs.is_empty() || !a.siblings.is_empty())
+        .map(|a| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("symbol".into(), json!(a.symbol));
+            if !a.consumers.is_empty() {
+                obj.insert("consumers".into(), json!(a.consumers));
+            }
+            if !a.siblings.is_empty() {
+                obj.insert("siblings".into(), json!(a.siblings));
+            }
+            if !a.test_refs.is_empty() {
+                obj.insert("test_refs".into(), json!(a.test_refs));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    if entries.is_empty() {
+        None
+    } else {
+        Some(Value::Array(entries))
+    }
 }
 
 #[cfg(test)]
@@ -2602,5 +2924,81 @@ pub enum Status {
         assert!(ref_out.ok, "{}", ref_out.content);
         let ref_val: Value = serde_json::from_str(&ref_out.content).unwrap();
         assert_eq!(ref_val["references"][0]["path"], "src/pkg/router.py");
+    }
+
+    #[test]
+    fn compute_edit_symbol_impact_surfaces_cross_file_consumers_siblings_and_tests() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("pkg/core")).unwrap();
+        std::fs::create_dir_all(ws.join("pkg/solvers/tests")).unwrap();
+
+        let target = ws.join("pkg/core/math_ops.py");
+        let before = "def nthroot_mod(a, n, p):\n    return a % p\n";
+        let after = "def nthroot_mod(a, n, p):\n    if a % p == 0:\n        return [0]\n    return a % p\n";
+        std::fs::write(&target, after).unwrap();
+        std::fs::write(
+            ws.join("pkg/solvers/solver.py"),
+            "from pkg.core.math_ops import nthroot_mod\n\ndef solve_mod(a, n, p):\n    return nthroot_mod(a, n, p)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("pkg/core/alt_ops.py"),
+            "def nthroot_mod(a, n, p):\n    return []\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("pkg/solvers/tests/test_solver.py"),
+            "def test_modular():\n    assert nthroot_mod(0, 2, 5) == [0]\n",
+        )
+        .unwrap();
+
+        let impact = compute_edit_symbol_impact(&target, before, after, ws)
+            .expect("expected cross-file impact");
+        let arr = impact.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["symbol"], "nthroot_mod");
+        let consumers: Vec<&str> = arr[0]["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(consumers.iter().any(|c| c.starts_with("pkg/solvers/solver.py:")));
+        let siblings: Vec<&str> = arr[0]["siblings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(siblings.iter().any(|s| s.starts_with("pkg/core/alt_ops.py:")));
+        let test_refs: Vec<&str> = arr[0]["test_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(test_refs.iter().any(|t| t.starts_with("pkg/solvers/tests/test_solver.py:")));
+
+        // Test files themselves must not emit noisy symbol_impact payloads.
+        let test_path = ws.join("pkg/solvers/tests/test_solver.py");
+        assert!(compute_edit_symbol_impact(&test_path, "x = 1\n", "x = 2\n", ws).is_none());
+    }
+
+    #[test]
+    fn collect_source_files_total_order_never_panics_on_mixed_files_and_dirs() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path();
+        // Mix of dirs and files with interleaved names (a_dir < b.py < c_dir < d.py < src < testing)
+        // previously violated strict weak ordering and panicked in Rust 1.81+ `slice::sort_by`.
+        for d in ["a_dir", "c_dir", "m_dir", "src", "testing", "docs", "z_dir"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+            std::fs::write(ws.join(d).join("mod.py"), "def f():\n    return 1\n").unwrap();
+        }
+        for f in ["0_init.py", "b_file.py", "d_file.py", "n_file.py", "y_file.py"] {
+            std::fs::write(ws.join(f), "def g():\n    return 2\n").unwrap();
+        }
+        let files = collect_source_files(ws);
+        assert!(files.len() >= 12);
     }
 }

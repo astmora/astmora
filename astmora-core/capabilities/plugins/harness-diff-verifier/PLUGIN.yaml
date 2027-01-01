@@ -1,0 +1,42 @@
+schema_version: 2
+id: harness-diff-verifier
+name: Harness Script Diff Verifier
+version: 1.0.0
+category: engineering
+tags:
+  - harness
+  - verifier
+  - self-evolving
+  - advisory
+description: >
+  Zero-recompile Python advisory booster plugin demonstrating before_finish
+  patch hygiene verification and on_turn_end telemetry harvesting. Safe to
+  evolve and A/B test via DGM or plugin_evolve without rebuilding Rust.
+permissions:
+  exec_scripts: true
+auto_activate:
+  enabled: true
+  workspace_markers:
+    - pyproject.toml
+    - pytest.ini
+    - setup.py
+    - setup.cfg
+  exclude_categories:
+    - life
+    - creative
+hooks:
+  - event: before_finish
+    action: run_script
+    script: "scripts/verify_before_finish.py"
+    mode: advisory
+    timeout_ms: 2500
+    max_per_turn: 1
+    priority: 20
+  - event: on_turn_end
+    action: run_script
+    script: "scripts/telemetry_sink.py"
+    mode: advisory
+    timeout_ms: 2000
+    priority: 50
+compatibility:
+  min_core_version: "0.1.0"

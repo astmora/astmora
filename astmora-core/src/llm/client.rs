@@ -609,6 +609,9 @@ pub struct ApiLlmClient {
     /// subsequent rounds immediately fail over instead of repeatedly burning primary calls.
     model_cooldowns: std::sync::Mutex<HashMap<String, Instant>>,
     family_cooldowns: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Consecutive upstream 429/502/503/504 strikes per model for exponential cooldown backoff
+    /// (30s -> 60s -> 120s -> 240s -> 300s cap), cleared immediately on any successful call.
+    model_upstream_strikes: std::sync::Mutex<HashMap<String, u32>>,
     log_tx: Option<mpsc::Sender<CallLogEntry>>,
     stall_timeout: Duration,
 }
@@ -657,6 +660,7 @@ impl ApiLlmClient {
             auto_verified_ok: std::sync::Mutex::new(HashSet::new()),
             model_cooldowns: std::sync::Mutex::new(HashMap::new()),
             family_cooldowns: std::sync::Mutex::new(HashMap::new()),
+            model_upstream_strikes: std::sync::Mutex::new(HashMap::new()),
             log_tx,
             stall_timeout: stream_stall_timeout(),
         })
@@ -755,13 +759,42 @@ impl ApiLlmClient {
                 vendor,
                 protocol,
                 upstream_model: model.clone(),
-                base_url,
-                endpoint_path,
-                api_key,
+                base_url: base_url.clone(),
+                endpoint_path: endpoint_path.clone(),
+                api_key: api_key.clone(),
                 extra_headers: json!({}),
                 context_tokens,
                 strict_protocol: false,
             });
+            // Also register any extra standalone env models (fallback / tournament Candidate B)
+            // on the same aggregator endpoint with per-model vendor adaptation.
+            let mut extra_models: Vec<String> = Vec::new();
+            if let Some(fb) = first_env(&["ASTMORA_NEXT_LLM_FALLBACK_MODELS", "ASTMORA_LLM_FALLBACK_MODELS"]) {
+                extra_models.extend(fb.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned));
+            }
+            if let Some(tb) = first_env(&["ASTMORA_TOURNAMENT_B_MODEL"]) {
+                extra_models.push(tb);
+            }
+            for extra in extra_models {
+                if extra == model {
+                    continue;
+                }
+                let extra_vendor = Vendor::resolve("", "env-default", &base_url, &extra);
+                let extra_ctx = extra_vendor.default_context_tokens(&extra);
+                client.register_route_sync(ModelRoute {
+                    model_id: extra.clone(),
+                    provider_id: "env-default".into(),
+                    vendor: extra_vendor,
+                    protocol,
+                    upstream_model: extra,
+                    base_url: base_url.clone(),
+                    endpoint_path: endpoint_path.clone(),
+                    api_key: api_key.clone(),
+                    extra_headers: json!({}),
+                    context_tokens: extra_ctx,
+                    strict_protocol: false,
+                });
+            }
             client.set_default_model(model);
         }
 
@@ -2271,6 +2304,24 @@ impl ApiLlmClient {
         }
     }
 
+    fn record_transient_upstream_cooldown(&self, model_id: &str, billing_family: &str) -> Duration {
+        let strikes = {
+            let mut map = self
+                .model_upstream_strikes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(model_id.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1).min(8);
+            *entry
+        };
+        let secs = 30u64
+            .saturating_mul(1u64 << strikes.saturating_sub(1).min(4))
+            .min(300);
+        let dur = Duration::from_secs(secs);
+        self.record_model_cooldown(model_id, billing_family, dur, false);
+        dur
+    }
+
     fn record_auto_model_success(&self, model_id: &str, billing_family: &str) {
         self.auto_hard_failed
             .lock()
@@ -2281,6 +2332,10 @@ impl ApiLlmClient {
             .unwrap_or_else(|e| e.into_inner())
             .remove(billing_family);
         self.model_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model_id);
+        self.model_upstream_strikes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(model_id);
@@ -2982,14 +3037,15 @@ impl ApiLlmClient {
                         );
                     } else if matches!(code, 429 | 502 | 503 | 504) {
                         // Transient rate-limit 429 or upstream gateway 502/503/504 ("all upstreams
-                        // failed" / router_error): cool down this model briefly (30s) so parallel
-                        // sessions and subsequent rounds jump straight to a healthy backup in 0ms
-                        // (still skipped only when a viable backup exists; never trips provider CB).
-                        self.record_model_cooldown(
-                            &route.model_id,
-                            &route_family,
-                            Duration::from_secs(30),
-                            false,
+                        // failed" / router_error): apply exponential per-model cooldown
+                        // (30s -> 60s -> 120s -> 240s -> 300s cap) so sustained model outages
+                        // jump straight to healthy backups in 0ms without tripping provider CB.
+                        let cd = self.record_transient_upstream_cooldown(&route.model_id, &route_family);
+                        tracing::warn!(
+                            model = %route.model_id,
+                            http_status = code,
+                            cooldown_secs = cd.as_secs(),
+                            "per-model exponential upstream cooldown applied"
                         );
                     } else if matches!(code, 401 | 403 | 404) {
                         self.record_auto_model_hard_failure(&route.model_id, &route_family, false);
@@ -3044,6 +3100,21 @@ impl ApiLlmClient {
                     self.mark_failure_excluding_network(&route.provider_id, &error);
                     if error.is_quota_billing_class() {
                         quota_exhausted_families.insert(route_family.clone());
+                        self.record_model_cooldown(
+                            &route.model_id,
+                            &route_family,
+                            Duration::from_secs(600),
+                            true,
+                        );
+                    } else if error.is_upstream_class() {
+                        let cd = self
+                            .record_transient_upstream_cooldown(&route.model_id, &route_family);
+                        tracing::warn!(
+                            model = %route.model_id,
+                            cooldown_secs = cd.as_secs(),
+                            error = %error,
+                            "pre-stream upstream failure triggered per-model exponential cooldown"
+                        );
                     }
                     let msg = error.to_string();
                     self.log_call_ctx(CallLogEntry {
@@ -6785,5 +6856,29 @@ mod tests {
         assert_eq!(a.len(), 36);
         assert_eq!(a.chars().filter(|&ch| ch == '-').count(), 4);
         assert!(format_grok_conv_id("   ").is_none());
+    }
+
+    #[test]
+    fn record_transient_upstream_cooldown_escalates_and_resets_on_success() {
+        let router = ApiLlmClient::new(None, "MiniMax-M4").expect("client");
+        let d1 = router.record_transient_upstream_cooldown("MiniMax-M4", "hub:minimax");
+        let d2 = router.record_transient_upstream_cooldown("MiniMax-M4", "hub:minimax");
+        let d3 = router.record_transient_upstream_cooldown("MiniMax-M4", "hub:minimax");
+        let d4 = router.record_transient_upstream_cooldown("MiniMax-M4", "hub:minimax");
+        let d5 = router.record_transient_upstream_cooldown("MiniMax-M4", "hub:minimax");
+        assert_eq!(d1, Duration::from_secs(30));
+        assert_eq!(d2, Duration::from_secs(60));
+        assert_eq!(d3, Duration::from_secs(120));
+        assert_eq!(d4, Duration::from_secs(240));
+        assert_eq!(d5, Duration::from_secs(300));
+        let (models, families) = router.active_cooldown_snapshot();
+        assert!(models.contains("MiniMax-M4"));
+        assert!(!families.contains("hub:minimax"), "upstream 502 cooldown must stay per-model, not family-wide");
+
+        router.record_auto_model_success("MiniMax-M4", "hub:minimax");
+        let (models_after, _) = router.active_cooldown_snapshot();
+        assert!(!models_after.contains("MiniMax-M4"));
+        let d_reset = router.record_transient_upstream_cooldown("MiniMax-M4", "hub:minimax");
+        assert_eq!(d_reset, Duration::from_secs(30), "strike counter must reset after a successful call");
     }
 }

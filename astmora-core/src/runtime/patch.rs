@@ -52,8 +52,10 @@ struct VirtualFile {
 /// If any hunk or file check fails during planning, zero files are modified on disk.
 #[derive(Clone, Debug)]
 pub struct PatchPlan {
+    base_cwd: PathBuf,
     touched_paths: Vec<PathBuf>,
     final_states: BTreeMap<PathBuf, VirtualFile>,
+    before_contents: BTreeMap<PathBuf, String>,
     added: Vec<String>,
     updated: Vec<String>,
     deleted: Vec<String>,
@@ -149,18 +151,46 @@ pub fn commit_apply_patch(plan: PatchPlan) -> ToolExecutionOutput {
         None
     };
 
+    let mut payload = json!({
+        "ok": true,
+        "files_changed": files_changed,
+        "hunks_applied": plan.hunks_applied,
+        "added": plan.added,
+        "updated": plan.updated,
+        "moved": moved_json,
+        "deleted": plan.deleted,
+    });
+
+    // Attach bounded cross-file AST symbol impact hints for updated production files (max 2 files).
+    let mut impacts: Vec<Value> = Vec::new();
+    for (path, before) in &plan.before_contents {
+        if impacts.len() >= 2 {
+            break;
+        }
+        let Some(after) = plan
+            .final_states
+            .get(path)
+            .and_then(|st| st.content.as_deref())
+        else {
+            continue;
+        };
+        if let Some(Value::Array(items)) =
+            super::symbols::compute_edit_symbol_impact(path, before, after, &plan.base_cwd)
+        {
+            for item in items {
+                if impacts.len() < 4 {
+                    impacts.push(item);
+                }
+            }
+        }
+    }
+    if !impacts.is_empty() {
+        payload["symbol_impact"] = Value::Array(impacts);
+    }
+
     ToolExecutionOutput {
         ok: true,
-        content: json!({
-            "ok": true,
-            "files_changed": files_changed,
-            "hunks_applied": plan.hunks_applied,
-            "added": plan.added,
-            "updated": plan.updated,
-            "moved": moved_json,
-            "deleted": plan.deleted,
-        })
-        .to_string(),
+        content: payload.to_string(),
         images: Vec::new(),
         tool_path: single_live_path,
         tool_paths: all_canonical_paths,
@@ -489,6 +519,7 @@ fn parse_hunk_header_context(line: &str) -> Option<String> {
 
 fn plan_patch(ops: &[PatchOp], base_cwd: &Path) -> Result<PatchPlan, String> {
     let mut overlay: BTreeMap<PathBuf, VirtualFile> = BTreeMap::new();
+    let mut before_contents: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut touched_paths: Vec<PathBuf> = Vec::new();
     let mut touched_seen: HashSet<PathBuf> = HashSet::new();
 
@@ -574,6 +605,9 @@ fn plan_patch(ops: &[PatchOp], base_cwd: &Path) -> Result<PatchPlan, String> {
                     std::fs::read_to_string(&src)
                         .map_err(|e| format!("cannot read `{path}` for update: {e}"))?
                 };
+                before_contents
+                    .entry(src.clone())
+                    .or_insert_with(|| existing_content.clone());
 
                 #[cfg(unix)]
                 let src_perms = overlay
@@ -645,8 +679,10 @@ fn plan_patch(ops: &[PatchOp], base_cwd: &Path) -> Result<PatchPlan, String> {
     }
 
     Ok(PatchPlan {
+        base_cwd: base_cwd.to_path_buf(),
         touched_paths,
         final_states: overlay,
+        before_contents,
         added,
         updated,
         deleted,

@@ -1,0 +1,50 @@
+schema_version: 2
+id: harness-coding-booster
+name: Harness Coding Booster
+version: 1.0.0
+category: engineering
+tags:
+  - harness
+  - coding
+  - booster
+  - zero-overhead
+description: >
+  Zero-prompt-bloat, KV-cache-safe coding harness booster plugin using native
+  sub-15ms builtin lifecycle hooks (repo toolchain probe, post-edit related test
+  discovery, and pre-finish debug-trap diff guard).
+auto_activate:
+  enabled: true
+  workspace_markers:
+    - pyproject.toml
+    - pytest.ini
+    - setup.py
+    - setup.cfg
+    - Cargo.toml
+    - package.json
+    - go.mod
+    - pom.xml
+    - build.gradle
+    - build.gradle.kts
+  exclude_categories:
+    - life
+    - creative
+hooks:
+  - event: before_turn
+    action: builtin
+    builtin: repo_toolchain_probe
+    mode: advisory
+    priority: 10
+  - event: after_tool
+    matcher: "edit|apply_patch"
+    action: builtin
+    builtin: related_tests_hint
+    mode: advisory
+    priority: 10
+  - event: before_finish
+    action: builtin
+    builtin: diff_contract_guard
+    mode: advisory
+    max_per_turn: 1
+    priority: 10
+compatibility:
+  min_core_version: "0.1.0"

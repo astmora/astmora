@@ -597,6 +597,20 @@ impl Runtime {
                     "[实时语音通话] 当前回复将实时转语音播报：请保持自然口语风格、优先 1~3 句先给核心结论（复杂问题简明说清要点，严禁 Markdown 标题/粗体/表格/代码块/长列表）；需要查证、控设备、查记忆或派任务时照常调用工具。",
                 );
             }
+            if !matches!(session.kind, SessionKind::Compact | SessionKind::Review) {
+                for plugin_note in self
+                    .evaluate_plugin_before_turn_hooks(agent, &session, user_message, &base_cwd)
+                    .await
+                {
+                    turn_board_notes = self.append_session_turn_note(
+                        &agent.id,
+                        &session.id,
+                        session.watermark_seq,
+                        user_seq,
+                        &plugin_note,
+                    );
+                }
+            }
             let effective_reasoning_effort: Option<String> = if is_voice_turn {
                 let voice_effort = std::env::var("ASTMORA_VOICE_REASONING_EFFORT")
                     .ok()
@@ -649,31 +663,17 @@ impl Runtime {
             let mut empty_thinking_retries: u8 = 0;
             let mut premature_stop_nudges: u8 = 0;
             let mut verify_before_done_nudged = false;
+            let mut plugin_finish_nudges: HashMap<String, u8> = HashMap::new();
             let mut unverified_code_edits: Vec<String> = Vec::new();
             let mut unresolved_diag_files: Vec<String> = Vec::new();
             let mut round_budget_warned = false;
             let mut wall_budget_warned = false;
-            let wall_budget_secs: Option<u64> = match session.kind {
-                SessionKind::Background => Some(
-                    std::env::var("ASTMORA_BG_WALL_BUDGET_SECS")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .filter(|&n| n >= 60)
-                        .unwrap_or(360),
-                ),
-                SessionKind::Fork => Some(if agent.is_hub {
-                    crate::domain::HubForkRole::from_capability(session.capability.as_deref())
-                        .unwrap_or(crate::domain::HubForkRole::General)
-                        .default_timeout_secs()
-                } else {
-                    std::env::var("ASTMORA_FORK_WALL_BUDGET_SECS")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .filter(|&n| n >= 60)
-                        .unwrap_or(360)
-                }),
-                _ => None,
-            };
+            let wall_budget_secs: Option<u64> = resolve_wall_budget_secs(
+                session.kind,
+                &session.id,
+                agent.is_hub,
+                session.capability.as_deref(),
+            );
             let mut overflow_retries: u8 = 0;
             let mut force_trim_ratio: Option<f32> = None;
             let mut loop_guard = DoomLoopDetector::from_env();
@@ -1330,6 +1330,7 @@ impl Runtime {
                         empty_thinking_retries: &mut empty_thinking_retries,
                         premature_stop_nudges: &mut premature_stop_nudges,
                         verify_before_done_nudged: &mut verify_before_done_nudged,
+                        plugin_finish_nudges: &mut plugin_finish_nudges,
                         unverified_code_edits: &mut unverified_code_edits,
                         unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
@@ -1377,6 +1378,7 @@ impl Runtime {
                         empty_thinking_retries: &mut empty_thinking_retries,
                         premature_stop_nudges: &mut premature_stop_nudges,
                         verify_before_done_nudged: &mut verify_before_done_nudged,
+                        plugin_finish_nudges: &mut plugin_finish_nudges,
                         unverified_code_edits: &mut unverified_code_edits,
                         unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
@@ -1509,6 +1511,28 @@ impl Runtime {
                     turn_total_tokens,
                     turn_latency_ms,
                 );
+            }
+            if !matches!(session.kind, SessionKind::Compact | SessionKind::Review) {
+                self.evaluate_plugin_on_turn_end_hooks(
+                    &crate::runtime::plugin_hooks::PluginTurnEndContext {
+                        agent,
+                        session_id: &session.id,
+                        model: &effective_model,
+                        outcome: outcome_label,
+                        base_cwd: &base_cwd,
+                        rounds: rounds_executed,
+                        tool_calls: turn_tool_calls,
+                        tool_errors: turn_tool_errors,
+                        edit_mismatches: turn_edit_mismatches,
+                        prompt_tokens: turn_prompt_tokens,
+                        cached_tokens: turn_cached_tokens,
+                        completion_tokens: turn_completion_tokens,
+                        cache_hit_ratio: turn_cache_ratio,
+                        latency_ms: turn_latency_ms,
+                        assistant_content: &final_content,
+                    },
+                )
+                .await;
             }
 
             // Zero-token implicit utility feedback: reward pre-turn recalled memories whose

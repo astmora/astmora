@@ -267,6 +267,8 @@ pub struct Runtime {
     runtime_policy: Arc<RwLock<RuntimePolicy>>,
     capability_plugin_enabled: Arc<AtomicBool>,
     disabled_plugins: Arc<RwLock<HashSet<String>>>,
+    extra_hook_plugins: Arc<RwLock<Vec<String>>>,
+    auto_activate_plugins: Arc<AtomicBool>,
     max_turn_tokens_override: Arc<AtomicU64>,
     pub(in crate::runtime) memory_embedder: Arc<RwLock<MemoryEmbedder>>,
     pub(in crate::runtime) memory_reranker: Arc<RwLock<MemoryReranker>>,
@@ -411,6 +413,8 @@ impl Runtime {
             runtime_policy,
             capability_plugin_enabled,
             disabled_plugins,
+            extra_hook_plugins: Arc::new(RwLock::new(parse_extra_hook_plugins_env())),
+            auto_activate_plugins: Arc::new(AtomicBool::new(parse_auto_activate_plugins_env())),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::from_env())),
             memory_reranker: Arc::new(RwLock::new(MemoryReranker::from_env())),
@@ -534,6 +538,8 @@ impl Runtime {
             runtime_policy,
             capability_plugin_enabled,
             disabled_plugins,
+            extra_hook_plugins: Arc::new(RwLock::new(Vec::new())),
+            auto_activate_plugins: Arc::new(AtomicBool::new(false)),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::disabled())),
             memory_reranker: Arc::new(RwLock::new(MemoryReranker::disabled())),
@@ -661,6 +667,31 @@ impl Runtime {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+    }
+
+    pub fn extra_hook_plugins(&self) -> Vec<String> {
+        self.extra_hook_plugins
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_extra_hook_plugins(&self, ids: Vec<String>) {
+        if let Ok(mut guard) = self.extra_hook_plugins.write() {
+            *guard = ids
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+
+    pub fn auto_activate_plugins(&self) -> bool {
+        self.auto_activate_plugins.load(Ordering::Relaxed)
+    }
+
+    pub fn set_auto_activate_plugins(&self, enabled: bool) {
+        self.auto_activate_plugins.store(enabled, Ordering::Relaxed);
     }
 
     pub fn board_context_mode(&self) -> crate::runtime::board_ops::BoardContextMode {
@@ -1483,5 +1514,28 @@ impl Runtime {
 
     pub(in crate::runtime) fn notify_idle_change(&self) {
         self.idle_notify.notify_waiters();
+    }
+}
+
+fn parse_extra_hook_plugins_env() -> Vec<String> {
+    std::env::var("ASTMORA_EXTRA_PLUGINS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_auto_activate_plugins_env() -> bool {
+    match std::env::var("ASTMORA_AUTO_ACTIVATE_PLUGINS") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
     }
 }
