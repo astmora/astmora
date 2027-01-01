@@ -1004,27 +1004,25 @@ fn def_pty() -> ToolDefinition {
 fn def_credential() -> ToolDefinition {
     ToolDefinition {
         name: "credential".into(),
-        description: "Encrypted external-system Credential Vault: list/inspect saved credentials (metadata & masked previews only), request the user to fill in a missing credential via an interactive encrypted popup (`request_input`, e.g. SSH host/user/key/password, DB DSN, API token — NEVER ask users to paste secrets in chat!), save/update credentials, execute authenticated HTTP API requests (`http_request`), delete credentials, or inspect usage audit logs.".into(),
+        description: "Encrypted Credential Vault: list/inspect metadata, pop up encrypted user fill dialog (`request_input` — never ask for plaintext secrets in chat), save/delete credentials, run authenticated `http_request`, or read `audit` logs.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "inspect", "request_input", "save", "delete", "http_request", "audit"],
-                    "description": "Vault operation. Use `request_input` when a needed external credential (e.g. SSH, DB, GitHub, Web login) is not configured yet to pop up an encrypted fill-in dialog for the user."
+                    "enum": ["list", "inspect", "request_input", "save", "delete", "http_request", "audit"]
                 },
-                "id": { "type": "string", "description": "Credential slug ID (e.g. 'prod-ssh', 'github-main', 'feishu-bot', 'prod-postgres')." },
-                "name": { "type": "string", "description": "Human-readable display name (for `save` or `request_input`)." },
+                "id": { "type": "string", "description": "Credential slug ID." },
+                "name": { "type": "string" },
                 "kind": {
                     "type": "string",
-                    "enum": ["api_key", "bearer_token", "basic_auth", "oauth2", "ssh_key", "database", "cookie", "custom"],
-                    "description": "Credential category (for `save`, `request_input`, or `list` filter)."
+                    "enum": ["api_key", "bearer_token", "basic_auth", "oauth2", "ssh_key", "database", "cookie", "custom"]
                 },
-                "system": { "type": "string", "description": "External system identifier (e.g. 'linux-ssh', 'github', 'feishu', 'postgres', 'jira')." },
-                "reason": { "type": "string", "description": "Human-readable explanation shown in the popup dialog for `request_input` (why this credential is needed)." },
+                "system": { "type": "string" },
+                "reason": { "type": "string", "description": "Explanation shown in `request_input` popup." },
                 "fields": {
                     "type": "array",
-                    "description": "Optional custom field specs for `request_input` (if omitted, smart defaults are generated for `kind`, e.g. SSH includes host/port/username/private_key/passphrase/password).",
+                    "description": "Optional custom field specs for `request_input`.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1040,48 +1038,29 @@ fn def_credential() -> ToolDefinition {
                         "required": ["key"]
                     }
                 },
-                "base_url": { "type": "string", "description": "Base API/portal URL (e.g. 'https://api.github.com')." },
-                "allowed_hosts": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Host allowlist for `http_request` & browser autofill (e.g. ['api.github.com', '*.github.com']). Defaults to `base_url` host."
-                },
+                "base_url": { "type": "string" },
+                "allowed_hosts": { "type": "array", "items": { "type": "string" } },
                 "tags": { "type": "array", "items": { "type": "string" } },
-                "description": { "type": "string", "description": "Usage notes for this credential." },
-                "scope": { "type": "string", "description": "'global' (default), 'agent:<id>', or 'domain:<project>'." },
-                "public_fields": {
-                    "type": "object",
-                    "description": "Non-secret metadata fields or pre-filled defaults (e.g. {\"host\": \"10.0.0.5\", \"port\": \"22\", \"username\": \"root\"})."
-                },
-                "secrets": {
-                    "type": "object",
-                    "description": "Encrypted secret fields (for `save`, e.g. {\"token\": \"...\"}, {\"username\": \"...\", \"password\": \"...\"}, {\"private_key\": \"...\"})."
-                },
-                "merge_secrets": { "type": "boolean", "description": "On update, preserve omitted/blank existing secret fields (default true)." },
+                "description": { "type": "string" },
+                "scope": { "type": "string", "description": "'global', 'agent:<id>', or 'domain:<project>'." },
+                "public_fields": { "type": "object" },
+                "secrets": { "type": "object" },
+                "merge_secrets": { "type": "boolean" },
                 "remove_secret_fields": { "type": "array", "items": { "type": "string" } },
-                "env_mapping": {
-                    "type": "object",
-                    "description": "Map field name -> child env var for `bash`/`pty`/`mcp` (e.g. {\"token\": \"GITHUB_TOKEN\", \"dsn\": \"DATABASE_URL\"})."
-                },
-                "auth_spec": {
-                    "type": "object",
-                    "description": "Optional HTTP auth rules: {placement: 'auto'|'header'|'query'|'basic'|'cookie'|'none', header_name, header_prefix, query_param, secret_field}."
-                },
-                "require_approval": { "type": "boolean", "description": "Require interactive user approval before using this credential." },
+                "env_mapping": { "type": "object", "description": "Map field -> env var for bash/pty/mcp." },
+                "auth_spec": { "type": "object", "description": "HTTP auth placement rules." },
+                "require_approval": { "type": "boolean" },
                 "enabled": { "type": "boolean" },
-                "expires_at": { "type": "string", "description": "Optional RFC3339 expiry timestamp." },
-                "query": { "type": "object", "description": "Query params object for `http_request` (or search query string for `list`)." },
-                "tag": { "type": "string", "description": "Optional tag filter for `list`." },
-                "method": { "type": "string", "description": "HTTP method for `http_request` (GET, POST, PUT, PATCH, DELETE, HEAD)." },
-                "url": { "type": "string", "description": "Relative path (resolved against `base_url`) or full https:// URL for `http_request`." },
-                "headers": { "type": "object", "description": "Extra HTTP headers for `http_request` (supports `{{cred.<field>}}` interpolation)." },
-                "body": { "description": "JSON object/array or string request body for `http_request` (supports `{{cred.<field>}}`)." },
-                "body_text": { "type": "string", "description": "Raw string request body for `http_request`." },
-                "skip_default_auth": { "type": "boolean", "description": "Disable auto-injected auth header/cookie when using explicit `{{cred.<field>}}`." },
-                "save_response_fields": {
-                    "type": "object",
-                    "description": "Blindly extract JSON pointers from a successful JSON response directly into encrypted secret fields (e.g. {\"access_token\": \"/access_token\"}) and scrub them from output."
-                },
+                "expires_at": { "type": "string" },
+                "query": { "type": "object", "description": "Query params (`http_request`) or search (`list`)." },
+                "tag": { "type": "string" },
+                "method": { "type": "string", "description": "HTTP method for `http_request`." },
+                "url": { "type": "string", "description": "Relative path or https:// URL for `http_request`." },
+                "headers": { "type": "object", "description": "Extra headers (supports `{{cred.<field>}}`)." },
+                "body": { "description": "JSON/string body (supports `{{cred.<field>}}`)." },
+                "body_text": { "type": "string" },
+                "skip_default_auth": { "type": "boolean" },
+                "save_response_fields": { "type": "object", "description": "JSON pointers extracted blindly into encrypted secrets." },
                 "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 180 },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
             },

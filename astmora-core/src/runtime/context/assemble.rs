@@ -877,7 +877,7 @@ impl ContextManager {
                         } else {
                             self.resolve_local_cwd_for_context(agent, session)
                         };
-                        let repo_map = render_compact_repo_map(&map_ws, 48);
+                        let repo_map = render_compact_repo_map(&map_ws, 24);
                         if !repo_map.is_empty() {
                             if !rendered.is_empty() {
                                 rendered.push_str("\n\n");

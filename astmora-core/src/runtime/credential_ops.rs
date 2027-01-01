@@ -598,12 +598,53 @@ pub fn extract_referenced_credential_ids(tool_name: &str, args: &Value) -> Vec<S
 /// accessible to `agent`, plus interactive missing-credential prompt guidance.
 /// Deliberately omits volatile stats (`use_count`, `last_used_at`) so the compiled system prompt
 /// prefix stays byte-identical across turns.
+const MAX_PROMPT_CREDENTIALS: usize = 8;
+const MAX_PROMPT_CRED_DESC_CHARS: usize = 60;
+
+fn credential_prompt_priority(c: &crate::domain::CredentialView, agent: &AgentConfig) -> u8 {
+    match &c.scope {
+        CredentialScope::Agent(id) if id == &agent.id => return 0,
+        CredentialScope::Domain(dom)
+            if agent
+                .owned_projects
+                .iter()
+                .any(|p| p.trim_start_matches("projects/").eq_ignore_ascii_case(dom)) =>
+        {
+            return 0;
+        }
+        _ => {}
+    }
+    if !agent.owned_projects.is_empty() {
+        let hay = format!(
+            "{} {} {} {}",
+            c.id,
+            c.name,
+            c.system,
+            c.tags.join(" ")
+        )
+        .to_ascii_lowercase();
+        if agent.owned_projects.iter().any(|p| {
+            let slug = p.trim_start_matches("projects/").to_ascii_lowercase();
+            slug.len() >= 2 && hay.contains(&slug)
+        }) {
+            return 1;
+        }
+    }
+    if c.kind != CredentialKind::SshKey && c.use_count > 0 {
+        return 2;
+    }
+    if c.kind != CredentialKind::SshKey {
+        return 3;
+    }
+    4
+}
+
 pub fn render_credentials_prompt_section(store: &CredentialStore, agent: &AgentConfig) -> String {
     let filter = CredentialFilter {
         include_disabled: false,
         ..Default::default()
     };
-    let active: Vec<_> = store
+    let mut active: Vec<_> = store
         .list_for_agent(agent, &filter)
         .unwrap_or_default()
         .into_iter()
@@ -619,12 +660,24 @@ pub fn render_credentials_prompt_section(store: &CredentialStore, agent: &AgentC
         })
         .collect();
 
-    let mut lines = Vec::with_capacity(active.len() + 4);
+    let total_active = active.len();
+    let overflowed = total_active > MAX_PROMPT_CREDENTIALS;
+    if overflowed {
+        active.sort_by(|a, b| {
+            credential_prompt_priority(a, agent)
+                .cmp(&credential_prompt_priority(b, agent))
+                .then_with(|| b.use_count.cmp(&a.use_count))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let shown = &active[..total_active.min(MAX_PROMPT_CREDENTIALS)];
+    let mut lines = Vec::with_capacity(shown.len() + 5);
     lines.push("## Saved External Credentials (`credential` tool)".to_owned());
-    if active.is_empty() {
+    if shown.is_empty() {
         lines.push("- (no external credentials saved yet)".to_owned());
     } else {
-        for c in &active {
+        for c in shown {
             let mut meta = vec![c.kind.as_str().to_owned()];
             if !c.system.is_empty() {
                 meta.push(c.system.clone());
@@ -633,7 +686,7 @@ pub fn render_credentials_prompt_section(store: &CredentialStore, agent: &AgentC
                 meta.push(c.base_url.clone());
             }
             let mut extras = Vec::new();
-            if !c.field_keys.is_empty() {
+            if !overflowed && !c.field_keys.is_empty() {
                 extras.push(format!("fields:[{}]", c.field_keys.join(",")));
             }
             if !c.env_mapping.is_empty() {
@@ -651,7 +704,15 @@ pub fn render_credentials_prompt_section(store: &CredentialStore, agent: &AgentC
             let desc = if c.description.is_empty() {
                 String::new()
             } else {
-                format!(" — {}", c.description)
+                let mut d: String = c
+                    .description
+                    .chars()
+                    .take(MAX_PROMPT_CRED_DESC_CHARS)
+                    .collect();
+                if c.description.chars().count() > MAX_PROMPT_CRED_DESC_CHARS {
+                    d.push('…');
+                }
+                format!(" — {d}")
             };
             lines.push(format!(
                 "- `{}` ({}){}{}",
@@ -661,13 +722,19 @@ pub fn render_credentials_prompt_section(store: &CredentialStore, agent: &AgentC
                 desc
             ));
         }
+        if overflowed {
+            lines.push(format!(
+                "- (+{} more saved credentials in vault; call `credential(action=\"list\", kind=...)` on demand)",
+                total_active - shown.len()
+            ));
+        }
     }
     lines.push(
-        "- **Missing credential? Pop up the encrypted form**: When operating an external system (e.g. SSH server, database, GitHub/Feishu API, Web login) without a saved credential, NEVER ask the user to paste plaintext passwords/keys in chat — call `credential(action=\"request_input\", id=\"<slug>\", kind=\"ssh_key\"|\"database\"|\"bearer_token\"|..., reason=\"...\", public_fields={...})` to pop up an encrypted fill-in modal (the user can fill & encrypt directly or pick an existing credential, then execution resumes seamlessly)."
+        "- Missing credential? NEVER ask for plaintext secrets in chat — call `credential(action=\"request_input\", id, kind, reason)` for an encrypted popup."
             .to_owned(),
     );
     lines.push(
-        "- Use `credential(action=\"http_request\", id=\"<id>\", ...)` for authenticated APIs, `bash(..., credentials=[\"<id>\"])` / `pty(..., credentials=[\"<id>\"])` for SSH/DB/CLI tools (SSH injects `$SSH_HOST`/`$SSH_PORT`/`$SSH_USER`/`$SSH_KEY_FILE`/`$SSHPASS` and auto-wipes temp keys), or `browser_control(action=\"fill_credential\", credential_id=\"<id>\", ...)` for web logins."
+        "- Usage: `credential(action=\"http_request\", id, ...)`, `bash/pty(..., credentials=[\"<id>\"])`, or `browser_control(action=\"fill_credential\", credential_id)`."
             .to_owned(),
     );
     lines.join("\n")
@@ -2211,4 +2278,64 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
         &input[..end],
         input.len().saturating_sub(end)
     )
+}
+
+#[cfg(test)]
+mod credential_prompt_cap_tests {
+    use super::*;
+
+    #[test]
+    fn render_credentials_prompt_section_caps_large_vaults_and_prioritizes_project_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = CredentialStore::open(&data_dir, &data_dir.join("astmora.db")).unwrap();
+
+        for i in 0..20 {
+            store
+                .upsert(UpsertCredentialRequest {
+                    id: format!("ssh-node-{i:02}"),
+                    name: Some(format!("SSH Node {i:02}")),
+                    kind: Some(CredentialKind::SshKey),
+                    system: Some("linux-ssh".into()),
+                    description: Some("Generic host".into()),
+                    scope: Some(CredentialScope::Global),
+                    secrets: Some(BTreeMap::from([("password".into(), "dummy".into())])),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        store
+            .upsert(UpsertCredentialRequest {
+                id: "mysql-myo-test".into(),
+                name: Some("Myo Test DB".into()),
+                kind: Some(CredentialKind::Database),
+                system: Some("mysql".into()),
+                tags: Some(vec!["myo".into()]),
+                description: Some("Myo local test database".into()),
+                scope: Some(CredentialScope::Global),
+                secrets: Some(BTreeMap::from([("password".into(), "dummy".into())])),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut agent = AgentConfig::default_hub();
+        agent.id = "proj-myo".into();
+        agent.is_hub = false;
+        agent.owned_projects = vec!["myo".into()];
+        let section = render_credentials_prompt_section(&store, &agent);
+        assert!(
+            section.contains("`mysql-myo-test`"),
+            "project-matching credential must be prioritized into top-8: {section}"
+        );
+        assert!(
+            section.contains("(+13 more saved credentials in vault"),
+            "overflow summary line must report omitted credentials: {section}"
+        );
+        assert!(
+            section.len() < 1500,
+            "capped credential section must stay compact, got {} bytes",
+            section.len()
+        );
+    }
 }
