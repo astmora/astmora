@@ -1,0 +1,261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://astmora.ai/schemas/app-yaml-v1.json",
+  "title": "Astmora Workbench App Manifest (APP.yaml v1)",
+  "description": "Canonical schema for standalone zero-iframe native ESM apps and managed service apps in Astmora Workbench.",
+  "type": "object",
+  "required": ["schema_version", "id", "name", "version", "description", "ui"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Manifest schema version. Must be 1."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,62}$",
+      "description": "Unique app slug matching the parent directory name."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "description": "Human-readable app name shown in App Store and Workbench."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+      "description": "Semantic version (SemVer)."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "engineering",
+        "ops",
+        "product",
+        "intelligence",
+        "productivity",
+        "data",
+        "life",
+        "creative",
+        "security",
+        "other"
+      ],
+      "description": "App Store category."
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "license": {
+      "type": "string",
+      "examples": ["Apache-2.0", "MIT"]
+    },
+    "authors": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "icon": {
+      "type": "string",
+      "description": "Lucide icon slug (e.g. sparkles, server, terminal, home, cpu) or relative SVG path."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 1000
+    },
+    "ui": {
+      "type": "object",
+      "description": "Binary UI contract: declare EITHER `ui_module` (native zero-iframe ESM) OR `url` (service proxy URL). `html_entry` is forbidden.",
+      "properties": {
+        "ui_module": {
+          "type": "string",
+          "description": "Relative ESM entry path for native apps (e.g. `ui/entry.mjs`). Must export `mount(container, sdk)`."
+        },
+        "url": {
+          "type": "string",
+          "description": "Service app URL (e.g. `${runtime.proxy_url}/` or `https://...`). Leave empty or omit for native apps."
+        },
+        "html_entry": {
+          "const": "",
+          "description": "DEPRECATED & FORBIDDEN. Legacy iframe HTML entry is rejected by strict validation and App Store."
+        },
+        "title": { "type": "string" },
+        "icon": { "type": "string" },
+        "open_mode": {
+          "type": "string",
+          "enum": ["embed", "external"],
+          "default": "embed"
+        },
+        "show_in_sidebar": { "type": "boolean", "default": true },
+        "app_chrome": { "type": "boolean", "default": true },
+        "accent_color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Recommended Astmora Jade `#16774e` or harmonious brand hex."
+        },
+        "bridge_scopes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "storage",
+              "agents:read",
+              "queues:read",
+              "queues:write",
+              "board:read",
+              "events:emit",
+              "rpc",
+              "chat:compose",
+              "ui:statusbar",
+              "workspace:read",
+              "net:fetch",
+              "credentials:read",
+              "credentials:write",
+              "mesh:read"
+            ]
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["ui_module"],
+          "properties": {
+            "ui_module": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "maxLength": 0 }
+          }
+        },
+        {
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string", "minLength": 1 },
+            "ui_module": { "type": "string", "maxLength": 0 }
+          }
+        }
+      ]
+    },
+    "contributes": {
+      "type": "object",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "title", "action"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "title": { "type": "string", "minLength": 1 },
+              "category": { "type": "string" },
+              "description": { "type": "string" },
+              "icon": { "type": "string" },
+              "action": {
+                "type": "object",
+                "required": ["type"],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": ["open_ui", "open_panel", "run_prompt", "emit_event", "rpc", "open_url"]
+                  },
+                  "target": { "type": "string" },
+                  "method": { "type": "string" },
+                  "prompt": { "type": "string" },
+                  "url": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "slash_commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "title", "action"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+              "title": { "type": "string" },
+              "description": { "type": "string" },
+              "arg_hint": { "type": "string" },
+              "action": { "type": "object", "required": ["type"] }
+            }
+          }
+        },
+        "workbench_panels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "title", "ui_module"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "title": { "type": "string", "minLength": 1 },
+              "icon": { "type": "string" },
+              "ui_module": { "type": "string", "minLength": 1 },
+              "default_width": { "type": "integer", "minimum": 240, "maximum": 960 },
+              "bridge_scopes": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["kind", "command"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["script_rpc", "http_service", "stdio_mcp"]
+        },
+        "command": { "type": "string", "minLength": 1 },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "health_path": { "type": "string", "default": "/health" },
+        "rpc_path": { "type": "string", "default": "/rpc" },
+        "ui_path": { "type": "string" },
+        "auto_start": { "type": "boolean", "default": true },
+        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "description": "AI-Native Skill + CLI collaboration bridge (zero always-on MCP token overhead).",
+      "properties": {
+        "guide": { "type": "string", "default": "SKILL.md" },
+        "cli": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "summary": { "type": "string" }
+          }
+        },
+        "required_tools": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "properties": {
+        "exec_scripts": { "type": "boolean", "default": false },
+        "filesystem_write": {
+          "type": "string",
+          "enum": ["none", "plugin_data_only", "workspace"]
+        },
+        "network_domains": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

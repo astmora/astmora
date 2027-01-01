@@ -1,0 +1,56 @@
+name: Verify Astmora Apps
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: APP.yaml v1 & Zero-Trust Validation (all apps)
+        run: |
+          set -euo pipefail
+          for dir in apps/*/; do
+            if [ -f "${dir}APP.yaml" ]; then
+              echo "=== validating ${dir} ==="
+              python3 tools/astmora_app_tool.py validate "${dir}"
+            fi
+          done
+
+      - name: Verify Store Sanitization, Source Integrity & registry.json
+        run: python3 tools/build_registry.py --check
+
+      - name: Validate JSON Schema syntax
+        run: python3 -c "import json; json.load(open('tools/app-yaml-schema.json')); print('app-yaml-schema.json OK')"
+
+      - name: Run App Automated Tests
+        run: |
+          set -euo pipefail
+          for test_file in apps/*/tests/*.test.mjs; do
+            [ -f "$test_file" ] || continue
+            echo "=== node --test ${test_file} ==="
+            node --test "$test_file"
+          done
+          for test_file in apps/*/tests/test_*.py; do
+            [ -f "$test_file" ] || continue
+            echo "=== python3 ${test_file} ==="
+            python3 -m unittest "$test_file"
+          done

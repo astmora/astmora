@@ -1,9 +1,25 @@
 {
   "name": "@astmora/app-sdk",
   "version": "1.0.0",
-  "private": true,
   "type": "module",
-  "description": "Zero-dependency official SDK for Astmora Workbench Apps (APP.yaml · Native Zero-Iframe ESM UI + Managed L1/L2 Backends + Agent Bridge MCP).",
+  "description": "Zero-dependency official SDK for Astmora Workbench Apps (APP.yaml v1 · Native Zero-Iframe ESM UI + Managed L1/L2 Backends + AI Skill/CLI Bridge).",
+  "keywords": [
+    "astmora",
+    "astmora-app",
+    "workbench",
+    "ai-agent",
+    "sdk",
+    "zero-iframe"
+  ],
+  "homepage": "https://astmora.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/astmora/astmora.git",
+    "directory": "packages/astmora-app-sdk"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "./index.mjs",
   "types": "./index.d.ts",
   "exports": {
