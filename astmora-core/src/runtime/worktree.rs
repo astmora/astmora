@@ -33,6 +33,21 @@ pub const EVOLVE_DEV_BRANCH: &str = "dev";
 const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 const MAX_INCLUDE_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Pre-merge baseline guard thresholds for `merge_into_dev_branch`.
+///
+/// When a worktree was branched off a *different* branch than the target dev branch
+/// (typical mistake: base `main`, target `dev`), the two branches may have diverged by
+/// hundreds of untouched files. Merging such a worktree makes unrelated files conflict,
+/// and hand-resolving them would drag an entire unpushed history into `dev`.
+///
+/// Guard trips only when the baseline↔dev divergence is BOTH large in absolute terms
+/// (`> BASE_MISMATCH_MIN_DIFF_FILES`) AND far larger than this worktree's own footprint
+/// (`> changed_files * BASE_MISMATCH_RATIO`), so small legitimate divergences still merge.
+const BASE_MISMATCH_MIN_DIFF_FILES: usize = 20;
+const BASE_MISMATCH_RATIO: usize = 5;
+/// Max entries listed inline in merge conflict / base-mismatch diagnostics.
+const DIAG_LIST_LIMIT: usize = 10;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeStatus {
@@ -709,6 +724,41 @@ impl WorktreeManager {
             });
         }
 
+        // Fail-closed pre-merge baseline check (read-only). Runs BEFORE any dev-branch
+        // worktree is created or touched, and never merges on mismatch.
+        let rec_base_branch = rec.base_branch.trim();
+        // Only probe when the target branch already exists: a missing dev branch is created
+        // from the current main in `ensure_dev_branch_worktree_locked` (zero divergence),
+        // so there is nothing that could have drifted out from under the worktree.
+        if !rec_base_branch.is_empty()
+            && rec_base_branch != dev_branch
+            && git_branch_exists(&rec.repo_root, dev_branch)
+        {
+            let base_short = short_sha(&rec.base_commit);
+            let (merge_base, base_dev_files) =
+                base_dev_divergence(&rec.repo_root, &rec.base_commit, dev_branch).map_err(|e| {
+                    format!(
+                        "基线校验未能完成（fail-closed，未执行合入，未改动 `{dev_branch}` 与 main）：\
+                         worktree 基线分支 `{rec_base_branch}`（base_commit `{base_short}`）与目标分支 \
+                         `{dev_branch}` 的只读 git 校验失败：{e}"
+                    )
+                })?;
+            if base_dev_files.len() > BASE_MISMATCH_MIN_DIFF_FILES
+                && base_dev_files.len() > changed_files.len() * BASE_MISMATCH_RATIO
+            {
+                return Err(format!(
+                    "基线疑似错配，已中止合入（未执行 merge，未改动 `{dev_branch}` 与 main）：\
+                     worktree 基线分支 `{rec_base_branch}`（base_commit `{base_short}`）与目标开发分支 \
+                     `{dev_branch}` 的 merge-base 为 `{}`，两者差异文件数 {} 远超本单改动 {} 个文件\
+                     （阈值：> {BASE_MISMATCH_MIN_DIFF_FILES} 个 且 > {BASE_MISMATCH_RATIO} 倍）。\
+                     请以 `{dev_branch}` 为基线重开 worktree，或先 cherry-pick 本单改动到 `{dev_branch}` 后再合入。",
+                    short_sha(&merge_base),
+                    base_dev_files.len(),
+                    changed_files.len(),
+                ));
+            }
+        }
+
         let dev_wt = self.ensure_dev_branch_worktree_locked(&rec.repo_root, dev_branch)?;
         if is_worktree_dirty(&dev_wt) {
             return Err(format!(
@@ -728,6 +778,9 @@ impl WorktreeManager {
             .output()
             .map_err(|e| format!("git merge into {dev_branch}: {e}"))?;
         if !merge_out.status.success() {
+            // Collect unmerged paths BEFORE aborting so we can tell the reviewer whether the
+            // conflict actually touches this worktree's own files (see conflict_correlation_note).
+            let conflict_files = unmerged_files(&dev_wt);
             let aborted = Command::new("git")
                 .args(["merge", "--abort"])
                 .current_dir(&dev_wt)
@@ -741,9 +794,11 @@ impl WorktreeManager {
             }
             let err_txt = String::from_utf8_lossy(&merge_out.stderr).trim().to_owned();
             let out_txt = String::from_utf8_lossy(&merge_out.stdout).trim().to_owned();
+            let raw_txt = if !err_txt.is_empty() { err_txt } else { out_txt };
+            let raw_txt: String = raw_txt.chars().take(600).collect();
+            let correlation = conflict_correlation_note(&conflict_files, &changed_files);
             return Err(format!(
-                "合入开发分支 `{dev_branch}` 出现冲突，已自动中止（main 未受影响）：{}",
-                if !err_txt.is_empty() { err_txt } else { out_txt }
+                "合入开发分支 `{dev_branch}` 出现冲突，已自动中止（main 未受影响，未自动解冲突）：\n{correlation}\ngit 原始输出：{raw_txt}"
             ));
         }
 
@@ -1276,6 +1331,157 @@ fn diff_three_dot(repo_root: &Path, base_ref: &str, head_ref: &str) -> Result<Ve
     let mut files = parse_unified_diff(&String::from_utf8_lossy(&out.stdout), false);
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// Shorten a git SHA (or any ref-ish string) to 8 chars for diagnostics.
+fn short_sha(sha: &str) -> String {
+    sha.trim().chars().take(8).collect()
+}
+
+/// Read-only probe of how far `base_commit` and `dev_branch` have diverged:
+/// returns `(merge_base_sha, files differing between the two)`.
+///
+/// Any git failure is surfaced as `Err` so callers can fail closed instead of silently
+/// letting a mismatched-baseline merge through.
+fn base_dev_divergence(
+    repo_root: &Path,
+    base_commit: &str,
+    dev_branch: &str,
+) -> Result<(String, Vec<String>), String> {
+    let base_commit = base_commit.trim();
+    if base_commit.is_empty() {
+        return Err("worktree 记录缺少 base_commit".to_owned());
+    }
+    let mb = Command::new("git")
+        .args(["merge-base", base_commit, dev_branch])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("git merge-base: {e}"))?;
+    if !mb.status.success() {
+        return Err(format!(
+            "git merge-base {base_commit} {dev_branch} 失败：{}",
+            String::from_utf8_lossy(&mb.stderr).trim()
+        ));
+    }
+    let merge_base = String::from_utf8_lossy(&mb.stdout).trim().to_owned();
+    if merge_base.is_empty() {
+        return Err(format!(
+            "git merge-base {base_commit} {dev_branch} 无输出（两条历史无公共祖先）"
+        ));
+    }
+    let range = format!("{base_commit}..{dev_branch}");
+    let diff = Command::new("git")
+        .args(["-c", "core.quotepath=false", "diff", "--name-only", &range])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("git diff --name-only {range}: {e}"))?;
+    if !diff.status.success() {
+        return Err(format!(
+            "git diff --name-only {range} 失败：{}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        ));
+    }
+    let files: Vec<String> = String::from_utf8_lossy(&diff.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(normalize_rel_path)
+        .collect();
+    Ok((merge_base, files))
+}
+
+/// Normalize a repo-relative path for set comparisons.
+fn normalize_rel_path(path: &str) -> String {
+    let slash = path.trim().replace('\\', "/");
+    slash.trim_start_matches("./").to_owned()
+}
+
+/// List files still unmerged in `wt_path` (`git diff --name-only --diff-filter=U`).
+/// Best-effort: returns an empty list when git fails.
+fn unmerged_files(wt_path: &Path) -> Vec<String> {
+    Command::new("git")
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+        ])
+        .current_dir(wt_path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(normalize_rel_path)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Render a file list for error messages, truncated after `DIAG_LIST_LIMIT` entries.
+fn truncate_file_list(files: &[String], limit: usize) -> String {
+    if files.is_empty() {
+        return "（无）".to_owned();
+    }
+    let head: Vec<&str> = files.iter().take(limit).map(String::as_str).collect();
+    if files.len() > limit {
+        format!("{} 等共 {} 个", head.join(", "), files.len())
+    } else {
+        head.join(", ")
+    }
+}
+
+/// Build the conflict-correlation note attached to merge conflicts on the dev branch.
+///
+/// Intersects the unmerged paths with this worktree's own `changed_files`:
+/// - empty intersection ⇒ unrelated conflict (almost always caused by a baseline
+///   mismatch); hand-resolving it would drag foreign history into the dev branch, so the
+///   note explicitly forbids manual resolution and points at discard/re-open/cherry-pick.
+/// - non-empty intersection ⇒ list the genuinely related conflict files.
+fn conflict_correlation_note(conflict_files: &[String], changed_files: &[String]) -> String {
+    if conflict_files.is_empty() {
+        return "未能采集冲突文件列表（git diff --diff-filter=U 无输出），无法判定冲突是否与本单改动相关，请人工核对后再决定。"
+            .to_owned();
+    }
+    let changed: std::collections::HashSet<String> =
+        changed_files.iter().map(|f| normalize_rel_path(f)).collect();
+    let mut related: Vec<String> = Vec::new();
+    let mut unrelated: Vec<String> = Vec::new();
+    for file in conflict_files {
+        if changed.contains(&normalize_rel_path(file)) {
+            related.push(normalize_rel_path(file));
+        } else {
+            unrelated.push(normalize_rel_path(file));
+        }
+    }
+    if related.is_empty() {
+        format!(
+            "冲突文件与本 worktree 改动**无交集**＝无关冲突（通常由基线错配引起），**禁止手工解冲突**：\
+             请 discard_worktree 后以 dev 为基线重开，或 cherry-pick 本单改动到 dev。\n\
+             冲突文件（{} 个）：{}\n\
+             本单改动文件（{} 个）：{}",
+            conflict_files.len(),
+            truncate_file_list(conflict_files, DIAG_LIST_LIMIT),
+            changed_files.len(),
+            truncate_file_list(changed_files, DIAG_LIST_LIMIT),
+        )
+    } else {
+        format!(
+            "相关冲突文件（{} 个与本单改动相交，需审阅者判断语义）：{}；其余无关冲突文件 {} 个{}",
+            related.len(),
+            truncate_file_list(&related, DIAG_LIST_LIMIT),
+            unrelated.len(),
+            if unrelated.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", truncate_file_list(&unrelated, DIAG_LIST_LIMIT))
+            }
+        )
+    }
 }
 
 fn count_dirty_files(repo_root: &Path) -> usize {
@@ -1852,5 +2058,212 @@ mod tests {
         // After promotion, `astmora/evolve-dev` is aligned with `main` (ahead_count == 0).
         let st_after = mgr.dev_branch_status(&repo, EVOLVE_DEV_BRANCH).unwrap();
         assert_eq!(st_after.ahead_count, 0);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn merge_into_dev_branch_blocks_baseline_mismatch_before_merge() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        // `dev` diverges from `main` by 30 untouched files.
+        git_in(&repo, &["checkout", "-q", "-b", "dev"]);
+        for i in 0..30 {
+            fs::write(
+                repo.join(format!("dev_only_{i}.rs")),
+                format!("pub const V: i32 = {i};\n"),
+            )
+            .unwrap();
+        }
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "dev divergence"]);
+        let dev_head = git_in(&repo, &["rev-parse", "dev"]);
+        git_in(&repo, &["checkout", "-q", "main"]);
+
+        let mgr = WorktreeManager::new(&data);
+        // Worktree branched off `main` (base_branch = "main") touching a single file.
+        let wt = mgr
+            .create(&repo, "proj-astmora", "wt-mismatch", "fix one file")
+            .unwrap();
+        assert_eq!(wt.base_branch, "main");
+        fs::write(wt.path.join("fix.rs"), "pub fn fixed() {}\n").unwrap();
+
+        let err = mgr
+            .merge_into_dev_branch("wt-mismatch", "dev", None)
+            .unwrap_err();
+        assert!(err.contains("基线疑似错配"), "err={err}");
+        assert!(err.contains("merge-base"), "err={err}");
+        assert!(err.contains("30"), "err={err}");
+        assert!(err.contains("cherry-pick"), "err={err}");
+
+        // No merge happened at all: dev HEAD unchanged, no dev worktree, worktree intact.
+        assert_eq!(git_in(&repo, &["rev-parse", "dev"]), dev_head);
+        assert!(!repo
+            .join(WORKTREE_SUBDIR)
+            .join(EVOLVE_DEV_WORKTREE_DIR)
+            .exists());
+        assert!(wt.path.is_dir());
+        assert_eq!(mgr.get("wt-mismatch").unwrap().status, WorktreeStatus::Active);
+    }
+
+    #[test]
+    fn merge_into_dev_branch_annotates_unrelated_conflict_and_aborts() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        // dev edits main.rs relative to the shared base...
+        git_in(&repo, &["checkout", "-q", "-b", "dev"]);
+        fs::write(repo.join("main.rs"), "fn main() { println!(\"dev\"); }\n").unwrap();
+        git_in(&repo, &["add", "main.rs"]);
+        git_in(&repo, &["commit", "-q", "-m", "dev edit main.rs"]);
+        let dev_head = git_in(&repo, &["rev-parse", "dev"]);
+        // ...and main edits the same line, so a main-based worktree conflicts on main.rs.
+        git_in(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("main.rs"), "fn main() { println!(\"main\"); }\n").unwrap();
+        git_in(&repo, &["add", "main.rs"]);
+        git_in(&repo, &["commit", "-q", "-m", "main edit main.rs"]);
+
+        let mgr = WorktreeManager::new(&data);
+        let wt = mgr
+            .create(&repo, "proj-astmora", "wt-unrelated", "add beta")
+            .unwrap();
+        fs::write(wt.path.join("beta.rs"), "pub fn beta() {}\n").unwrap();
+
+        let err = mgr
+            .merge_into_dev_branch("wt-unrelated", "dev", None)
+            .unwrap_err();
+        assert!(err.contains("无交集"), "err={err}");
+        assert!(err.contains("禁止手工解冲突"), "err={err}");
+        assert!(err.contains("main.rs"), "err={err}");
+        assert!(err.contains("beta.rs"), "err={err}");
+
+        // Conflict was still auto-aborted: dev HEAD unchanged, dev worktree clean, no MERGE_HEAD.
+        assert_eq!(git_in(&repo, &["rev-parse", "dev"]), dev_head);
+        let dev_wt = repo.join(WORKTREE_SUBDIR).join(EVOLVE_DEV_WORKTREE_DIR);
+        assert!(dev_wt.is_dir());
+        assert!(git_in(&dev_wt, &["status", "--porcelain"]).is_empty());
+        assert!(!git_ok(&dev_wt, &["rev-parse", "--verify", "MERGE_HEAD"]));
+        // main checkout untouched.
+        assert!(fs::read_to_string(repo.join("main.rs"))
+            .unwrap()
+            .contains("main"));
+    }
+
+    #[test]
+    fn merge_into_dev_branch_fails_closed_when_baseline_probe_errors() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        git_in(&repo, &["branch", "dev", "main"]);
+
+        let mgr = WorktreeManager::new(&data);
+        let wt = mgr
+            .create(&repo, "proj-astmora", "wt-probe", "probe error")
+            .unwrap();
+        fs::write(wt.path.join("probe.rs"), "pub fn probe() {}\n").unwrap();
+
+        // Corrupt the recorded base_commit so the read-only probe fails → must fail closed.
+        let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+        let idx = data.join("worktrees.json");
+        let txt = fs::read_to_string(&idx).unwrap();
+        assert!(txt.contains(&head_sha), "index should carry base_commit");
+        fs::write(
+            &idx,
+            txt.replace(&head_sha, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        )
+        .unwrap();
+        let mgr = WorktreeManager::new(&data);
+
+        let err = mgr
+            .merge_into_dev_branch("wt-probe", "dev", None)
+            .unwrap_err();
+        // Fail-closed: an unresolvable base_commit must surface as Err (either from an earlier
+        // git probe or from the baseline pre-check) and must never reach the merge step.
+        assert!(
+            err.contains("基线校验未能完成") || err.contains("bad object"),
+            "err={err}"
+        );
+        assert!(wt.path.is_dir());
+        // dev was not touched and no merge happened.
+        assert!(!repo
+            .join(WORKTREE_SUBDIR)
+            .join(EVOLVE_DEV_WORKTREE_DIR)
+            .exists());
+    }
+
+    #[test]
+    fn conflict_correlation_note_marks_unrelated_and_related_conflicts() {
+        let conflicted = vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()];
+
+        let unrelated = conflict_correlation_note(&conflicted, &["src/c.rs".to_owned()]);
+        assert!(unrelated.contains("无交集"), "{unrelated}");
+        assert!(unrelated.contains("禁止手工解冲突"), "{unrelated}");
+        assert!(unrelated.contains("src/a.rs"), "{unrelated}");
+        assert!(unrelated.contains("src/c.rs"), "{unrelated}");
+
+        let related = conflict_correlation_note(&conflicted, &["./src/a.rs".to_owned()]);
+        assert!(related.contains("相关冲突文件"), "{related}");
+        assert!(related.contains("src/a.rs"), "{related}");
+        assert!(!related.contains("禁止手工解冲突"), "{related}");
+    }
+
+    #[test]
+    fn merge_into_dev_branch_clean_merge_still_succeeds() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // dev starts at the same commit as main (small/zero divergence → pre-check passes).
+        git_in(&repo, &["branch", "dev", "main"]);
+
+        let mgr = WorktreeManager::new(&data);
+        let wt = mgr
+            .create(&repo, "proj-astmora", "wt-clean", "add gamma")
+            .unwrap();
+        fs::write(wt.path.join("gamma.rs"), "pub fn gamma() {}\n").unwrap();
+
+        let merged = mgr
+            .merge_into_dev_branch("wt-clean", "dev", Some("LGTM"))
+            .unwrap();
+        assert_eq!(merged.branch, "dev");
+        assert_eq!(merged.changed_files, vec!["gamma.rs".to_owned()]);
+        assert!(!wt.path.exists(), "temporary worktree must be cleaned up");
+        assert!(repo
+            .join(WORKTREE_SUBDIR)
+            .join(EVOLVE_DEV_WORKTREE_DIR)
+            .join("gamma.rs")
+            .is_file());
+        // main untouched.
+        assert!(!repo.join("gamma.rs").exists());
     }
 }
