@@ -1116,9 +1116,9 @@ fn def_memory_write() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["write", "forget"], "description": "Defaults to 'write'. Use 'forget' with memory_id to remove an entry." },
-                "scope": { "type": "string", "description": "'user', 'workspace:<slug>', 'agent:<id>' (default), or 'domain:<project>'." },
+                "scope": { "type": "string", "description": "Prefer 'domain:<project>' for project-level facts (lands in projects/<project>/.astmora/memory.md), 'user' for cross-project preferences, or 'agent:<id>' (default) for agent-private workflow habits." },
                 "kind": { "type": "string", "enum": ["fact", "rule", "todo", "semantic", "procedural", "episodic"] },
-                "content": { "type": "string", "description": "Concise 1-2 sentence entry (required when action='write')." },
+                "content": { "type": "string", "description": "Concise 1-2 sentence timeless fact/rule/todo (required when action='write'). Never store plaintext secrets or one-off dated patrol logs/cluster/proposal IDs." },
                 "tier": { "type": "string", "enum": ["hot", "archive"] },
                 "pinned": { "type": "boolean", "description": "Pin high-priority entry so it ranks first in recall." },
                 "supersede_id": { "type": "string", "description": "Optional prior memory ID to atomically mark obsolete and replace." },

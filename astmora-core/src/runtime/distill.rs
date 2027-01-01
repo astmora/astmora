@@ -41,8 +41,8 @@ Your job is to inspect a conversation excerpt and emit ONLY genuinely durable, r
 STRICT RULES:
 1. Extract ONLY:
    - Explicit user preferences, workflows, naming/style rules, or hard constraints ("user" scope).
-   - Stable project architecture decisions, ports/endpoints, build/deploy invariants, or verified recurring fixes ("domain:<slug>" or "agent:<id>" scope).
-2. NEVER store raw bash/test outputs ("test result: ok", "passed", stack traces), one-off debugging chatter, transient file reads, or facts already listed in Existing Active Memories.
+   - Stable project architecture decisions, ports/endpoints, test DB conventions, build/deploy invariants, or verified recurring fixes (MUST use "domain:<slug>" so they land in `projects/<slug>/.astmora/memory.md`; reserve "agent:<id>" strictly for agent-private workflow habits).
+2. NEVER store raw bash/test outputs ("test result: ok", "passed", stack traces), plaintext secrets/tokens, one-off debugging chatter, date-stamped patrol/briefing logs, specific news stories, or transient IDs (`cluster_*`, `prop-*`, `dir_*`), nor facts already listed in Existing Active Memories.
 3. If an existing memory is superseded/updated by newer facts, use action="supersede" with its exact "supersede_id".
 4. If nothing meets this high bar, return {"operations": []}. Do NOT invent memories just to fill slots.
 5. Output valid JSON object ONLY matching:
