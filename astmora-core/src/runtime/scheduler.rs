@@ -408,40 +408,37 @@ impl Runtime {
                         },
                     );
                 }
-            } else {
-                let reports = self.inspect_sessions(Some(&agent.id)).await?;
-                for rep in reports {
-                    if rep.session_id == MAIN_SESSION_ID
-                        && rep.needs_compact
-                        && !rep.has_inflight_compact
+            } else if let Some(rep) = self
+                .inspect_single_session(&agent.id, MAIN_SESSION_ID)
+                .await?
+            {
+                if rep.needs_compact && !rep.has_inflight_compact {
+                    if let Ok((task, created)) = self
+                        .schedule_compact_task(
+                            &agent.id,
+                            MAIN_SESSION_ID,
+                            "condition_probe",
+                            None,
+                            Some("condition_probe detected soft watermark exceeded"),
+                            None,
+                        )
+                        .await
                     {
-                        if let Ok((task, created)) = self
-                            .schedule_compact_task(
+                        if created {
+                            triggered += 1;
+                            self.publish_event(
                                 &agent.id,
-                                MAIN_SESSION_ID,
-                                "condition_probe",
-                                None,
-                                Some("condition_probe detected soft watermark exceeded"),
-                                None,
-                            )
-                            .await
-                        {
-                            if created {
-                                triggered += 1;
-                                self.publish_event(
-                                    &agent.id,
-                                    &None,
-                                    RuntimeEvent::TriggerFired {
-                                        trigger: "condition_probe".into(),
-                                        session_id: MAIN_SESSION_ID.into(),
-                                        reason: format!(
-                                            "scheduled compact task {} ({:.0}%)",
-                                            task.id,
-                                            rep.usage_ratio * 100.0
-                                        ),
-                                    },
-                                );
-                            }
+                                &None,
+                                RuntimeEvent::TriggerFired {
+                                    trigger: "condition_probe".into(),
+                                    session_id: MAIN_SESSION_ID.into(),
+                                    reason: format!(
+                                        "scheduled compact task {} ({:.0}%)",
+                                        task.id,
+                                        rep.usage_ratio * 100.0
+                                    ),
+                                },
+                            );
                         }
                     }
                 }

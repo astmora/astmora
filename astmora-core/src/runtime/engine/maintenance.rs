@@ -280,6 +280,42 @@ impl Runtime {
                 "endurance maintenance pruned aged tool-outputs entries (>14d)"
             );
         }
+        // Reap idle/dead LSP servers, reconcile & cap worktree terminal history, and prune
+        // aged closed `fork-*.json` hot files (SQLite `chat_history` remains untouched).
+        let reaped_lsp = self.lsp.reap_idle_clients().await;
+        if reaped_lsp > 0 {
+            tracing::info!(reaped_lsp, "endurance maintenance reaped idle LSP server(s)");
+        }
+        let _ = self.worktrees.list();
+        let closed_fork_retention_hours = std::env::var("ASTMORA_CLOSED_FORK_JSON_RETENTION_HOURS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|h| h.clamp(24, 720))
+            .unwrap_or(72);
+        if let Ok(agents) = self.agents.list() {
+            let mut remaining = 100usize;
+            let mut pruned_fork_files = 0usize;
+            for agent in agents {
+                if remaining == 0 {
+                    break;
+                }
+                if let Ok(n) = self
+                    .sessions
+                    .prune_aged_closed_fork_sessions(&agent.id, closed_fork_retention_hours, remaining)
+                    .await
+                {
+                    pruned_fork_files += n;
+                    remaining = remaining.saturating_sub(n);
+                }
+            }
+            if pruned_fork_files > 0 {
+                tracing::info!(
+                    pruned_fork_files,
+                    retention_hours = closed_fork_retention_hours,
+                    "endurance maintenance pruned aged closed fork hot session files"
+                );
+            }
+        }
         let report = EnduranceMaintenanceReport {
             ran_at: Utc::now(),
             sweep,
@@ -1007,5 +1043,49 @@ mod recovery_tests {
         assert!(format_restart_interrupted_notice(steps).contains("2 次工具调用结果"));
         assert!(!is_internal_non_user_prompt(&msg));
         assert!(is_internal_non_user_prompt("[系统唤醒] 检查后台任务"));
+    }
+
+    #[tokio::test]
+    async fn prune_aged_closed_fork_sessions_only_removes_expired_closed_forks() {
+        use crate::domain::SessionStatus;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::domain::DataPaths::from_data_dir(tmp.path().join(".data"));
+        let store = crate::domain::SessionStore::new(paths.clone());
+
+        let old_ts = Utc::now() - chrono::Duration::hours(96);
+        let fresh_ts = Utc::now() - chrono::Duration::hours(6);
+
+        let mut aged_closed_fork = HotSession::new_main(HUB_AGENT_ID);
+        aged_closed_fork.id = "fork-aged01".to_owned();
+        aged_closed_fork.kind = SessionKind::Fork;
+        aged_closed_fork.status = SessionStatus::Closed;
+        aged_closed_fork.updated_at = old_ts;
+        store.create(&aged_closed_fork).await.unwrap();
+
+        let mut fresh_closed_fork = aged_closed_fork.clone();
+        fresh_closed_fork.id = "fork-fresh01".to_owned();
+        fresh_closed_fork.updated_at = fresh_ts;
+        store.create(&fresh_closed_fork).await.unwrap();
+
+        let mut aged_active_fork = aged_closed_fork.clone();
+        aged_active_fork.id = "fork-active01".to_owned();
+        aged_active_fork.status = SessionStatus::Active;
+        store.create(&aged_active_fork).await.unwrap();
+
+        let mut aged_closed_chat = HotSession::new_main(HUB_AGENT_ID);
+        aged_closed_chat.id = "chat-aged01".to_owned();
+        aged_closed_chat.status = SessionStatus::Closed;
+        aged_closed_chat.updated_at = old_ts;
+        store.create(&aged_closed_chat).await.unwrap();
+
+        let removed = store
+            .prune_aged_closed_fork_sessions(HUB_AGENT_ID, 72, 10)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(store.get(HUB_AGENT_ID, "fork-aged01").await.is_err());
+        assert!(store.get(HUB_AGENT_ID, "fork-fresh01").await.is_ok());
+        assert!(store.get(HUB_AGENT_ID, "fork-active01").await.is_ok());
+        assert!(store.get(HUB_AGENT_ID, "chat-aged01").await.is_ok());
     }
 }

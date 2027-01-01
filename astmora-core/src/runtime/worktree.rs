@@ -32,6 +32,7 @@ const EVOLVE_DEV_WORKTREE_DIR: &str = "evolve-dev";
 pub const EVOLVE_DEV_BRANCH: &str = "dev";
 const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 const MAX_INCLUDE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_RETAINED_TERMINAL_WORKTREES: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,7 +161,8 @@ impl WorktreeManager {
     }
 
     fn save_unlocked(&self, records: &[WorktreeRecord]) {
-        let _ = atomic_write_json(&self.index_path(), &records);
+        let pruned = prune_terminal_worktree_records(records, MAX_RETAINED_TERMINAL_WORKTREES);
+        let _ = atomic_write_json(&self.index_path(), &pruned);
     }
 
     /// Create an isolated Git worktree for a Fork sub-session branching from current `HEAD`.
@@ -348,10 +350,10 @@ impl WorktreeManager {
             .find(|r| r.id == needle || r.session_id == needle || r.branch == needle)
     }
 
-    /// Pure index reconciliation: one-line status lines for every OTHER tracked worktree that
-    /// shares this session's repo root (no git subprocess, no side effects). Lets a fork's
-    /// "zero findings" conclusion carry an honest "but N sibling worktrees are still in flight"
-    /// caveat before anyone merges or reuses the repo.
+    /// Pure index reconciliation: one-line status lines for every OTHER live/unmerged worktree
+    /// that shares this session's repo root (no git subprocess, no side effects). Filters out
+    /// historical `Discarded`/`Merged`/`MergedToDev` entries and missing directories so sibling
+    /// prompts stay clean and noise-free.
     pub fn scan_sibling_worktree_drafts(&self, session_id: &str) -> Vec<String> {
         let needle = session_id.trim();
         if needle.is_empty() {
@@ -368,7 +370,15 @@ impl WorktreeManager {
         };
         records
             .into_iter()
-            .filter(|r| r.session_id != needle && r.repo_root == repo_root)
+            .filter(|r| {
+                r.session_id != needle
+                    && r.repo_root == repo_root
+                    && matches!(
+                        r.status,
+                        WorktreeStatus::Active | WorktreeStatus::ReadyForReview
+                    )
+                    && r.path.is_dir()
+            })
             .map(|r| {
                 format!(
                     "{} ({}, {:?}, {} 个变更文件, {})",
@@ -1853,4 +1863,77 @@ mod tests {
         let st_after = mgr.dev_branch_status(&repo, EVOLVE_DEV_BRANCH).unwrap();
         assert_eq!(st_after.ahead_count, 0);
     }
+
+    #[test]
+    fn scan_sibling_drafts_ignores_terminal_records_and_prunes_old_terminal_history() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let mgr = WorktreeManager::new(&data);
+        let active_a = mgr.create(&repo, "hub", "fork-live-a", "live a").unwrap();
+        let active_b = mgr.create(&repo, "hub", "fork-live-b", "live b").unwrap();
+        let discarded = mgr.create(&repo, "hub", "fork-dead", "dead").unwrap();
+        fs::write(discarded.path.join("tmp.txt"), "x\n").unwrap();
+        mgr.discard("fork-dead", true).unwrap();
+
+        let drafts = mgr.scan_sibling_worktree_drafts(&active_a.session_id);
+        assert_eq!(drafts.len(), 1, "only live sibling should surface: {drafts:?}");
+        assert!(drafts[0].contains(&active_b.id));
+        assert!(!drafts[0].contains("fork-dead"));
+
+        // Verify terminal record pruning preserves all Active/ReadyForReview entries and caps
+        // Discarded/Merged/MergedToDev history to the newest `max_terminal`.
+        let mut synthetic = Vec::new();
+        let base_ts = Utc::now();
+        synthetic.push(active_a.clone());
+        for i in 0..30i64 {
+            let mut rec = active_b.clone();
+            rec.id = format!("fork-old-{i:02}");
+            rec.session_id = rec.id.clone();
+            rec.status = WorktreeStatus::Discarded;
+            rec.updated_at = base_ts + chrono::Duration::seconds(i);
+            synthetic.push(rec);
+        }
+        let pruned = prune_terminal_worktree_records(&synthetic, 20);
+        assert_eq!(pruned.len(), 21);
+        assert!(pruned.iter().any(|r| r.id == active_a.id));
+        assert!(!pruned.iter().any(|r| r.id == "fork-old-00"));
+        assert!(pruned.iter().any(|r| r.id == "fork-old-29"));
+    }
+}
+
+fn prune_terminal_worktree_records(
+    records: &[WorktreeRecord],
+    max_terminal: usize,
+) -> Vec<WorktreeRecord> {
+    let mut terminal_indices: Vec<(usize, DateTime<Utc>)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            matches!(
+                r.status,
+                WorktreeStatus::Discarded | WorktreeStatus::Merged | WorktreeStatus::MergedToDev
+            )
+        })
+        .map(|(idx, r)| (idx, r.updated_at))
+        .collect();
+    if terminal_indices.len() <= max_terminal {
+        return records.to_vec();
+    }
+    terminal_indices.sort_by_key(|(_, ts)| *ts);
+    let drop_count = terminal_indices.len() - max_terminal;
+    let drop_set: std::collections::HashSet<usize> = terminal_indices
+        .into_iter()
+        .take(drop_count)
+        .map(|(idx, _)| idx)
+        .collect();
+    records
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !drop_set.contains(idx))
+        .map(|(_, r)| r.clone())
+        .collect()
 }

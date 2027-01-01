@@ -1896,6 +1896,58 @@ impl SessionStore {
         Ok(recovered)
     }
 
+    /// Prune aged closed ephemeral `fork-*.json` hot files older than `retention_hours` while
+    /// preserving active forks, fresh reusable forks, main/chat/brain sessions, and full SQLite
+    /// `chat_history` records.
+    pub async fn prune_aged_closed_fork_sessions(
+        &self,
+        agent_id: &str,
+        retention_hours: i64,
+        max_remove: usize,
+    ) -> Result<usize, DomainError> {
+        validate_id(agent_id)?;
+        if retention_hours <= 0 || max_remove == 0 {
+            return Ok(0);
+        }
+        let dir = self.paths.agent_sessions_dir(agent_id);
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let cutoff = Utc::now() - chrono::Duration::hours(retention_hours);
+        let mut expired: Vec<(DateTime<Utc>, String)> = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !stem.starts_with("fork-") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(session) = serde_json::from_str::<HotSession>(&raw) {
+                    if session.kind == SessionKind::Fork
+                        && session.status == SessionStatus::Closed
+                        && session.updated_at < cutoff
+                    {
+                        expired.push((session.updated_at, stem.to_owned()));
+                    }
+                }
+            }
+        }
+        expired.sort_by_key(|(ts, _)| *ts);
+        let mut removed = 0usize;
+        for (_, sid) in expired.into_iter().take(max_remove) {
+            if self.close_and_remove(agent_id, &sid).await.is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Clean up orphaned ephemeral `bg-*.json` and `job-*.json` background session files left
     /// behind after a restart or completed autonomy job. Full transcripts remain permanently
     /// archived in SQLite `chat_history`.

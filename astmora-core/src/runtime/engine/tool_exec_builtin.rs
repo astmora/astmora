@@ -619,7 +619,7 @@ impl Runtime {
         let mut lsp_env: Vec<(String, String)> = Vec::new();
         if std::env::var_os("CARGO_TARGET_DIR").is_none() {
             if let Some(repo_root) = self.worktrees.repo_root_for_session(session_id) {
-                if repo_root.join("Cargo.toml").is_file() {
+                if crate::runtime::lsp::has_cargo_manifest_in_tree(&repo_root) {
                     lsp_env.push((
                         "CARGO_TARGET_DIR".to_owned(),
                         repo_root.join("target").display().to_string(),
@@ -932,7 +932,7 @@ impl Runtime {
             && std::env::var_os("CARGO_TARGET_DIR").is_none()
         {
             if let Some(repo_root) = self.worktrees.repo_root_for_session(session_id) {
-                if repo_root.join("Cargo.toml").is_file() {
+                if crate::runtime::lsp::has_cargo_manifest_in_tree(&repo_root) {
                     env_map.insert(
                         "CARGO_TARGET_DIR".to_owned(),
                         repo_root.join("target").display().to_string(),

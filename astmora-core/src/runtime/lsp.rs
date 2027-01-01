@@ -10,11 +10,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -33,6 +33,10 @@ const MAX_LSP_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_REPORTED_DIAGNOSTICS: usize = 12;
 const MAX_FILES_PER_EDIT_BATCH: usize = 6;
 const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_LSP_MAX_CLIENTS: usize = 4;
+const DEFAULT_LSP_MAX_RUST_CLIENTS: usize = 2;
+const DEFAULT_LSP_IDLE_TTL_SECS: u64 = 600;
+const LSP_REAPER_INTERVAL_SECS: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditDiagnostic {
@@ -119,11 +123,183 @@ struct LspManagerInner {
     /// Per-file pre-edit diagnostic fingerprints `(line, message)` used to tag newly introduced
     /// diagnostics (`[NEW]`) and separate them from pre-existing repository noise.
     pre_edit_baselines: Mutex<HashMap<PathBuf, HashSet<(usize, String)>>>,
+    reaper_started: AtomicBool,
+    max_clients_override: Mutex<Option<usize>>,
+    max_rust_clients_override: Mutex<Option<usize>>,
+    idle_ttl_override: Mutex<Option<Duration>>,
 }
 
 impl LspManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn max_clients(&self) -> usize {
+        if let Some(v) = *self
+            .inner
+            .max_clients_override
+            .lock()
+            .expect("lsp max_clients mutex poisoned")
+        {
+            return v.max(1);
+        }
+        std::env::var("ASTMORA_LSP_MAX_CLIENTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(DEFAULT_LSP_MAX_CLIENTS)
+    }
+
+    pub fn max_rust_clients(&self) -> usize {
+        if let Some(v) = *self
+            .inner
+            .max_rust_clients_override
+            .lock()
+            .expect("lsp max_rust_clients mutex poisoned")
+        {
+            return v.max(1);
+        }
+        std::env::var("ASTMORA_LSP_MAX_RUST_CLIENTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 8))
+            .unwrap_or(DEFAULT_LSP_MAX_RUST_CLIENTS)
+    }
+
+    pub fn idle_ttl(&self) -> Duration {
+        if let Some(v) = *self
+            .inner
+            .idle_ttl_override
+            .lock()
+            .expect("lsp idle_ttl mutex poisoned")
+        {
+            return v;
+        }
+        let secs = std::env::var("ASTMORA_LSP_IDLE_TTL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(30, 3600))
+            .unwrap_or(DEFAULT_LSP_IDLE_TTL_SECS);
+        Duration::from_secs(secs)
+    }
+
+    #[cfg(test)]
+    fn with_pool_limits(
+        self,
+        max_clients: Option<usize>,
+        max_rust_clients: Option<usize>,
+        idle_ttl: Option<Duration>,
+    ) -> Self {
+        *self
+            .inner
+            .max_clients_override
+            .lock()
+            .expect("lsp max_clients mutex poisoned") = max_clients;
+        *self
+            .inner
+            .max_rust_clients_override
+            .lock()
+            .expect("lsp max_rust_clients mutex poisoned") = max_rust_clients;
+        *self
+            .inner
+            .idle_ttl_override
+            .lock()
+            .expect("lsp idle_ttl mutex poisoned") = idle_ttl;
+        self
+    }
+
+    fn ensure_reaper_started(&self) {
+        if self
+            .inner
+            .reaper_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.inner.reaper_started.store(false, Ordering::SeqCst);
+            return;
+        };
+        let weak: Weak<LspManagerInner> = Arc::downgrade(&self.inner);
+        handle.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(LSP_REAPER_INTERVAL_SECS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let mgr = LspManager { inner };
+                let reaped = mgr.reap_idle_clients().await;
+                if reaped > 0 {
+                    tracing::debug!(reaped, "reaped dead or idle LSP client(s)");
+                }
+            }
+        });
+    }
+
+    /// Reap dead or idle LSP child processes immediately and return how many were removed.
+    pub async fn reap_idle_clients(&self) -> usize {
+        let idle_ttl = self.idle_ttl();
+        let evicted = {
+            let mut guard = self.inner.clients.lock().await;
+            drain_dead_or_idle_clients(&mut guard, idle_ttl)
+        };
+        let count = evicted.len();
+        for client in evicted {
+            client.shutdown();
+        }
+        count
+    }
+
+    /// Shut down and evict all LSP clients rooted at or inside `workspace_root` (including
+    /// per-crate Rust clients spawned under a worktree) and clear stale pre-edit baselines.
+    pub async fn shutdown_workspace(&self, workspace_root: &Path) -> usize {
+        let raw = workspace_root.to_path_buf();
+        let canon = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| raw.clone());
+        let evicted = {
+            let mut guard = self.inner.clients.lock().await;
+            let keys: Vec<(PathBuf, LspLanguage)> = guard
+                .keys()
+                .filter(|(ws, _)| ws.starts_with(&canon) || ws.starts_with(&raw))
+                .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(client) = guard.remove(&key) {
+                    removed.push(client);
+                }
+            }
+            removed
+        };
+        {
+            let mut baselines = self
+                .inner
+                .pre_edit_baselines
+                .lock()
+                .expect("lsp baselines poisoned");
+            baselines.retain(|path, _| !path.starts_with(&canon) && !path.starts_with(&raw));
+        }
+        let count = evicted.len();
+        for client in evicted {
+            client.shutdown();
+        }
+        count
+    }
+
+    /// Fire-and-forget wrapper around [`shutdown_workspace`](Self::shutdown_workspace) for sync
+    /// cleanup paths.
+    pub fn shutdown_workspace_background(&self, workspace_root: PathBuf) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mgr = self.clone();
+            handle.spawn(async move {
+                let _ = mgr.shutdown_workspace(&workspace_root).await;
+            });
+        }
     }
 
     /// Default per-edit LSP collection timeout, overridable via `ASTMORA_LSP_TIMEOUT_MS`.
@@ -306,21 +482,26 @@ impl LspManager {
 
     /// Fire-and-forget workspace LSP pre-warming spawned at session turn start so background
     /// language-server initialization and indexing overlap with Turn-1 LLM latency.
+    ///
+    /// Isolated fork worktrees and multi-crate Rust monorepos without a root `Cargo.toml`
+    /// intentionally skip eager prewarming and lazy-start per-crate LSP only when a source
+    /// file is actually touched, avoiding multi-GB `rust-analyzer` bloat on non-Rust turns.
     pub fn prewarm_workspace(&self, workspace_root: PathBuf, extra_env: Vec<(String, String)>) {
         if !Self::is_enabled() || !workspace_root.is_dir() {
             return;
         }
         let canon_ws = workspace_root.canonicalize().unwrap_or(workspace_root);
-        let lang = if has_manifest_in_tree(&canon_ws, "Cargo.toml") {
+        let is_worktree = is_isolated_worktree_path(&canon_ws);
+        let lang = if !is_worktree && canon_ws.join("Cargo.toml").is_file() {
             Some(LspLanguage::Rust)
-        } else if has_manifest_in_tree(&canon_ws, "tsconfig.json")
-            || has_manifest_in_tree(&canon_ws, "package.json")
+        } else if canon_ws.join("tsconfig.json").is_file()
+            || canon_ws.join("package.json").is_file()
         {
             Some(LspLanguage::TypeScript)
-        } else if has_manifest_in_tree(&canon_ws, "go.mod") {
+        } else if canon_ws.join("go.mod").is_file() {
             Some(LspLanguage::Go)
-        } else if has_manifest_in_tree(&canon_ws, "pyproject.toml")
-            || has_manifest_in_tree(&canon_ws, "setup.py")
+        } else if canon_ws.join("pyproject.toml").is_file()
+            || canon_ws.join("setup.py").is_file()
         {
             Some(LspLanguage::Python)
         } else {
@@ -384,8 +565,8 @@ impl LspManager {
         }
 
         let mut all_diags: Vec<EditDiagnostic> = Vec::new();
-        let mut lang_order: Vec<LspLanguage> = Vec::new();
-        let mut by_lang: HashMap<LspLanguage, Vec<PathBuf>> = HashMap::new();
+        let mut group_order: Vec<(PathBuf, LspLanguage)> = Vec::new();
+        let mut by_group: HashMap<(PathBuf, LspLanguage), Vec<PathBuf>> = HashMap::new();
 
         for path in &unique_paths {
             let Ok(meta) = std::fs::metadata(path) else {
@@ -412,13 +593,15 @@ impl LspManager {
                 }
             }
             if let Some(lang) = LspLanguage::from_path(path) {
+                let lsp_root = resolve_lsp_root_for_file(&canon_ws, path, lang);
                 // Skip slow subprocess fallbacks if Tree-sitter already found syntax errors,
                 // while still querying live LSP servers if available for richer type diagnostics.
-                if !ast_had_errors || self.resolve_server_command_for(&canon_ws, lang).is_some() {
-                    by_lang
-                        .entry(lang)
+                if !ast_had_errors || self.resolve_server_command_for(&lsp_root, lang).is_some() {
+                    let group_key = (lsp_root, lang);
+                    by_group
+                        .entry(group_key.clone())
                         .or_insert_with(|| {
-                            lang_order.push(lang);
+                            group_order.push(group_key);
                             Vec::new()
                         })
                         .push(path.clone());
@@ -426,16 +609,17 @@ impl LspManager {
             }
         }
 
-        for lang in lang_order {
+        for (lsp_root, lang) in group_order {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let Some((program, args)) = self.resolve_server_command_for(&canon_ws, lang) else {
+            let group_key = (lsp_root.clone(), lang);
+            let Some((program, args)) = self.resolve_server_command_for(&lsp_root, lang) else {
                 match lang {
                     LspLanguage::Python => {
-                        if let Some(paths) = by_lang.get(&lang) {
+                        if let Some(paths) = by_group.get(&group_key) {
                             let py_diags = check_python_ast_diagnostics(
                                 &canon_ws,
                                 paths,
@@ -446,7 +630,7 @@ impl LspManager {
                         }
                     }
                     LspLanguage::Go => {
-                        if let Some(paths) = by_lang.get(&lang) {
+                        if let Some(paths) = by_group.get(&group_key) {
                             let go_diags = check_go_fallback_diagnostics(
                                 &canon_ws,
                                 paths,
@@ -457,7 +641,7 @@ impl LspManager {
                         }
                     }
                     LspLanguage::TypeScript | LspLanguage::JavaScript => {
-                        if let Some(paths) = by_lang.get(&lang) {
+                        if let Some(paths) = by_group.get(&group_key) {
                             let ts_diags = check_ts_js_fallback_diagnostics(
                                 &canon_ws,
                                 paths,
@@ -468,7 +652,7 @@ impl LspManager {
                         }
                     }
                     LspLanguage::Rust => {
-                        if let Some(paths) = by_lang.get(&lang) {
+                        if let Some(paths) = by_group.get(&group_key) {
                             let rs_diags = check_rust_fallback_diagnostics(
                                 &canon_ws,
                                 paths,
@@ -484,7 +668,7 @@ impl LspManager {
             };
             let init_budget = Self::cold_start_grace_timeout(remaining);
             let (client, was_cold_start) = match self
-                .get_or_start_client(&canon_ws, lang, &program, &args, init_budget, extra_env)
+                .get_or_start_client(&lsp_root, lang, &program, &args, init_budget, extra_env)
                 .await
             {
                 Ok(res) => res,
@@ -498,7 +682,7 @@ impl LspManager {
             if wait_budget.is_zero() {
                 break;
             }
-            let Some(paths) = by_lang.get(&lang) else {
+            let Some(paths) = by_group.get(&group_key) else {
                 continue;
             };
             let ws_ref = &canon_ws;
@@ -700,10 +884,11 @@ impl LspManager {
         let canon_file = file_path
             .canonicalize()
             .unwrap_or_else(|_| file_path.to_path_buf());
-        let (program, args) = self.resolve_server_command_for(&canon_ws, lang)?;
+        let lsp_root = resolve_lsp_root_for_file(&canon_ws, &canon_file, lang);
+        let (program, args) = self.resolve_server_command_for(&lsp_root, lang)?;
         let (client, _) = self
             .get_or_start_client(
-                &canon_ws,
+                &lsp_root,
                 lang,
                 &program,
                 &args,
@@ -725,16 +910,58 @@ impl LspManager {
         init_budget: Duration,
         extra_env: &[(String, String)],
     ) -> Result<(Arc<LspClient>, bool), String> {
+        self.ensure_reaper_started();
         let key = (workspace_root.to_path_buf(), lang);
+        let idle_ttl = self.idle_ttl();
+        let max_clients = self.max_clients();
+        let max_rust_clients = self.max_rust_clients();
+
         let mut guard = self.inner.clients.lock().await;
+        let mut to_shutdown = drain_dead_or_idle_clients(&mut guard, idle_ttl);
+
         if let Some(existing) = guard.get(&key) {
             if existing.is_alive() {
-                return Ok((Arc::clone(existing), false));
+                existing.touch();
+                let cloned = Arc::clone(existing);
+                drop(guard);
+                for client in to_shutdown {
+                    client.shutdown();
+                }
+                return Ok((cloned, false));
             }
-            guard.remove(&key);
+            if let Some(dead) = guard.remove(&key) {
+                to_shutdown.push(dead);
+            }
         }
+
+        // Enforce per-language (Rust) and global pool limits via LRU eviction *before* spawning
+        // the replacement server so memory/swap from idle worktrees is released first.
+        if lang == LspLanguage::Rust {
+            while count_clients_for_lang(&guard, LspLanguage::Rust) >= max_rust_clients {
+                let Some(evict_key) = oldest_client_key(&guard, Some(LspLanguage::Rust)) else {
+                    break;
+                };
+                if let Some(old) = guard.remove(&evict_key) {
+                    to_shutdown.push(old);
+                }
+            }
+        }
+        while guard.len() >= max_clients {
+            let Some(evict_key) = oldest_client_key(&guard, None) else {
+                break;
+            };
+            if let Some(old) = guard.remove(&evict_key) {
+                to_shutdown.push(old);
+            }
+        }
+
+        for client in to_shutdown {
+            client.shutdown();
+        }
+
+        let effective_env = augment_rust_lsp_env(workspace_root, lang, extra_env);
         let client =
-            LspClient::start(workspace_root, program, args, init_budget, extra_env).await?;
+            LspClient::start(workspace_root, program, args, init_budget, &effective_env).await?;
         guard.insert(key, Arc::clone(&client));
         Ok((client, true))
     }
@@ -866,7 +1093,7 @@ struct RawLspDiagnostic {
 }
 
 struct LspClient {
-    _child: Mutex<Child>,
+    child: Mutex<Option<Child>>,
     write_tx: mpsc::UnboundedSender<Value>,
     pending_responses: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, PublishedDiagnostics>>>,
@@ -877,6 +1104,13 @@ struct LspClient {
     supports_pull_diagnostics: AtomicBool,
     primed: Arc<AtomicBool>,
     started_at: Mutex<Instant>,
+    last_used_at: Mutex<Instant>,
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl LspClient {
@@ -886,6 +1120,48 @@ impl LspClient {
 
     fn is_primed(&self) -> bool {
         self.primed.load(Ordering::Relaxed)
+    }
+
+    fn touch(&self) {
+        *self
+            .last_used_at
+            .lock()
+            .expect("lsp last_used_at poisoned") = Instant::now();
+    }
+
+    fn last_used(&self) -> Instant {
+        *self
+            .last_used_at
+            .lock()
+            .expect("lsp last_used_at poisoned")
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        self.last_used().elapsed()
+    }
+
+    fn shutdown(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        let _ = self.write_tx.send(json!({
+            "jsonrpc": "2.0",
+            "method": "exit",
+            "params": Value::Null,
+        }));
+        let child_opt = self
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(mut child) = child_opt {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                });
+            } else {
+                let _ = child.try_wait();
+            }
+        }
     }
 
     fn is_warmed(&self) -> bool {
@@ -902,6 +1178,16 @@ impl LspClient {
     fn mark_started_ago(&self, ago: Duration) {
         if let Some(backdated) = Instant::now().checked_sub(ago) {
             *self.started_at.lock().expect("lsp started_at poisoned") = backdated;
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_last_used_ago(&self, ago: Duration) {
+        if let Some(backdated) = Instant::now().checked_sub(ago) {
+            *self
+                .last_used_at
+                .lock()
+                .expect("lsp last_used_at poisoned") = backdated;
         }
     }
 
@@ -1036,8 +1322,9 @@ impl LspClient {
             r_diag_tx.send_modify(|v| *v = v.wrapping_add(1));
         });
 
+        let now = Instant::now();
         let client = Arc::new(Self {
-            _child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             write_tx,
             pending_responses,
             diagnostics,
@@ -1047,7 +1334,8 @@ impl LspClient {
             alive,
             supports_pull_diagnostics: AtomicBool::new(false),
             primed,
-            started_at: Mutex::new(Instant::now()),
+            started_at: Mutex::new(now),
+            last_used_at: Mutex::new(now),
         });
 
         client.initialize(workspace_root, init_budget).await?;
@@ -1060,6 +1348,7 @@ impl LspClient {
         params: Value,
         budget: Duration,
     ) -> Result<Value, String> {
+        self.touch();
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -1430,6 +1719,7 @@ impl LspClient {
         if !self.is_alive() {
             return;
         }
+        self.touch();
         let Ok(text) = std::fs::read_to_string(file_path) else {
             return;
         };
@@ -2812,7 +3102,184 @@ fn canonical_uri_key(uri: &str) -> String {
     uri.to_owned()
 }
 
+/// Returns true when `root` itself or a direct/2-level nested crate directory contains a
+/// `Cargo.toml` manifest (covers multi-crate monorepos without a root `Cargo.toml`, e.g.
+/// `astmora-core/Cargo.toml` or `astmora-app/server/Cargo.toml`).
+pub fn has_cargo_manifest_in_tree(root: &Path) -> bool {
+    if root.join("Cargo.toml").is_file() {
+        return true;
+    }
+    let skip_dir = |name: &str| {
+        name.starts_with('.')
+            || matches!(
+                name,
+                "target" | "node_modules" | "dist" | "build" | "__pycache__" | "vendor"
+            )
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten().take(64) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_str().is_some_and(skip_dir) {
+            continue;
+        }
+        if path.join("Cargo.toml").is_file() {
+            return true;
+        }
+        if let Ok(sub_entries) = std::fs::read_dir(&path) {
+            for sub in sub_entries.flatten().take(24) {
+                let sub_path = sub.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                if sub.file_name().to_str().is_some_and(skip_dir) {
+                    continue;
+                }
+                if sub_path.join("Cargo.toml").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_isolated_worktree_path(path: &Path) -> bool {
+    let comps: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    comps
+        .windows(2)
+        .any(|w| w[0] == ".astmora" && w[1] == "worktrees")
+}
+
+fn infer_worktree_repo_root(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        if dir.file_name().and_then(|s| s.to_str()) == Some("worktrees") {
+            let parent = dir.parent()?;
+            if parent.file_name().and_then(|s| s.to_str()) == Some(".astmora") {
+                return parent.parent().map(Path::to_path_buf);
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn cargo_toml_defines_workspace(manifest_path: &Path) -> bool {
+    std::fs::read_to_string(manifest_path)
+        .ok()
+        .is_some_and(|raw| {
+            raw.lines()
+                .any(|line| line.trim_start().starts_with("[workspace]"))
+        })
+}
+
+/// Anchor Rust LSP servers to the narrowest owning Cargo workspace or standalone sub-crate
+/// within `workspace_root`, preventing a single edit in a multi-crate monorepo from spawning
+/// `rust-analyzer` across dozens of unrelated crates.
+fn resolve_lsp_root_for_file(workspace_root: &Path, file_path: &Path, lang: LspLanguage) -> PathBuf {
+    if lang != LspLanguage::Rust {
+        return workspace_root.to_path_buf();
+    }
+    let mut nearest_crate: Option<PathBuf> = None;
+    let mut workspace_crate: Option<PathBuf> = None;
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(workspace_root) {
+            break;
+        }
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file() {
+            if nearest_crate.is_none() {
+                nearest_crate = Some(dir.to_path_buf());
+            }
+            if cargo_toml_defines_workspace(&manifest) {
+                workspace_crate = Some(dir.to_path_buf());
+            }
+        }
+        if dir == workspace_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    workspace_crate
+        .or(nearest_crate)
+        .unwrap_or_else(|| workspace_root.to_path_buf())
+}
+
+fn augment_rust_lsp_env(
+    workspace_root: &Path,
+    lang: LspLanguage,
+    extra_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out = extra_env.to_vec();
+    if lang != LspLanguage::Rust {
+        return out;
+    }
+    let has_target_env = out.iter().any(|(k, _)| k == "CARGO_TARGET_DIR")
+        || std::env::var_os("CARGO_TARGET_DIR").is_some();
+    if !has_target_env {
+        if let Some(repo_root) = infer_worktree_repo_root(workspace_root) {
+            out.push((
+                "CARGO_TARGET_DIR".to_owned(),
+                repo_root.join("target").display().to_string(),
+            ));
+        }
+    }
+    out
+}
+
+fn drain_dead_or_idle_clients(
+    clients: &mut HashMap<(PathBuf, LspLanguage), Arc<LspClient>>,
+    idle_ttl: Duration,
+) -> Vec<Arc<LspClient>> {
+    let stale_keys: Vec<(PathBuf, LspLanguage)> = clients
+        .iter()
+        .filter(|(_, c)| !c.is_alive() || c.idle_elapsed() >= idle_ttl)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut removed = Vec::with_capacity(stale_keys.len());
+    for key in stale_keys {
+        if let Some(client) = clients.remove(&key) {
+            removed.push(client);
+        }
+    }
+    removed
+}
+
+fn count_clients_for_lang(
+    clients: &HashMap<(PathBuf, LspLanguage), Arc<LspClient>>,
+    lang: LspLanguage,
+) -> usize {
+    clients.keys().filter(|(_, l)| *l == lang).count()
+}
+
+fn oldest_client_key(
+    clients: &HashMap<(PathBuf, LspLanguage), Arc<LspClient>>,
+    lang_filter: Option<LspLanguage>,
+) -> Option<(PathBuf, LspLanguage)> {
+    clients
+        .iter()
+        .filter(|((_, l), _)| lang_filter.is_none_or(|want| *l == want))
+        .min_by_key(|(_, c)| c.last_used())
+        .map(|(k, _)| k.clone())
+}
+
 fn has_manifest_in_tree(workspace_root: &Path, manifest_name: &str) -> bool {
+    if manifest_name == "Cargo.toml" {
+        return has_cargo_manifest_in_tree(workspace_root);
+    }
     if workspace_root.join(manifest_name).is_file() {
         return true;
     }
@@ -3801,5 +4268,205 @@ process.stdin.on('end', () => process.exit(0));
             elapsed < Duration::from_millis(600),
             "warmed clean pull diagnostics took {elapsed:?}, expected < 600ms"
         );
+    }
+
+    #[test]
+    fn has_cargo_manifest_in_tree_detects_nested_monorepo_crates() {
+        let dir = tempdir().unwrap();
+        assert!(!has_cargo_manifest_in_tree(dir.path()));
+
+        // Hidden / build directories must be ignored.
+        std::fs::create_dir_all(dir.path().join(".astmora/worktrees/fork-1")).unwrap();
+        std::fs::write(
+            dir.path().join(".astmora/worktrees/fork-1/Cargo.toml"),
+            "[package]\nname = \"ignored\"\n",
+        )
+        .unwrap();
+        assert!(!has_cargo_manifest_in_tree(dir.path()));
+
+        // 2-level nested crate (e.g. astmora-app/server/Cargo.toml) is detected.
+        std::fs::create_dir_all(dir.path().join("astmora-app/server")).unwrap();
+        std::fs::write(
+            dir.path().join("astmora-app/server/Cargo.toml"),
+            "[package]\nname = \"server\"\n",
+        )
+        .unwrap();
+        assert!(has_cargo_manifest_in_tree(dir.path()));
+    }
+
+    #[test]
+    fn resolve_lsp_root_anchors_single_subcrate_and_respects_cargo_workspace() {
+        let mono = tempdir().unwrap();
+        let crate_a = mono.path().join("astmora-app/server");
+        let src_a = crate_a.join("src/autonomy");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::write(
+            crate_a.join("Cargo.toml"),
+            "[package]\nname = \"astmora-server\"\n",
+        )
+        .unwrap();
+        let file_a = src_a.join("evolution.rs");
+        std::fs::write(&file_a, "pub fn ok() {}\n").unwrap();
+
+        // Multi-crate monorepo with no root Cargo.toml anchors to the owning sub-crate.
+        let anchored = resolve_lsp_root_for_file(mono.path(), &file_a, LspLanguage::Rust);
+        assert_eq!(anchored, crate_a);
+
+        // When an ancestor within workspace_root defines `[workspace]`, prefer that workspace root.
+        let ws_root = mono.path().join("astmora-app");
+        std::fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"server\"]\n",
+        )
+        .unwrap();
+        let anchored_ws = resolve_lsp_root_for_file(mono.path(), &file_a, LspLanguage::Rust);
+        assert_eq!(anchored_ws, ws_root);
+    }
+
+    #[test]
+    fn augment_rust_lsp_env_infers_shared_target_dir_for_worktree_subcrate() {
+        let repo = Path::new("/tmp/demo-repo");
+        let subcrate = repo.join(".astmora/worktrees/fork-1234abcd/astmora-app/server");
+        let env = augment_rust_lsp_env(&subcrate, LspLanguage::Rust, &[]);
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            assert_eq!(
+                env,
+                vec![(
+                    "CARGO_TARGET_DIR".to_owned(),
+                    repo.join("target").display().to_string()
+                )]
+            );
+        }
+        assert!(is_isolated_worktree_path(&subcrate));
+        assert!(!is_isolated_worktree_path(repo));
+    }
+
+    #[tokio::test]
+    async fn lsp_pool_enforces_rust_lru_cap_idle_reaper_and_workspace_shutdown() {
+        let Some(node) = find_binary_in_path("node") else {
+            eprintln!("skipping lsp pool governance test: node not on PATH");
+            return;
+        };
+        let root = tempdir().unwrap();
+        let server_js = root.path().join("mock_rust_lsp.js");
+        std::fs::write(
+            &server_js,
+            r#"
+let buf = Buffer.alloc(0);
+function send(obj) {
+  const s = JSON.stringify(obj);
+  process.stdout.write(`Content-Length: ${Buffer.byteLength(s)}\r\n\r\n${s}`);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const idx = buf.indexOf('\r\n\r\n');
+    if (idx === -1) break;
+    const hdr = buf.slice(0, idx).toString('utf8');
+    const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+    if (!m) break;
+    const len = parseInt(m[1], 10);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.slice(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.slice(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1 } } });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+"#,
+        )
+        .unwrap();
+
+        let ws1 = root.path().join(".astmora/worktrees/fork-1/crate-a");
+        let ws2 = root.path().join(".astmora/worktrees/fork-2/crate-a");
+        let ws3 = root.path().join(".astmora/worktrees/fork-3/crate-a");
+        for ws in [&ws1, &ws2, &ws3] {
+            std::fs::create_dir_all(ws).unwrap();
+            std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        }
+        let c1 = ws1.canonicalize().unwrap();
+        let c2 = ws2.canonicalize().unwrap();
+        let c3 = ws3.canonicalize().unwrap();
+
+        let mgr = LspManager::new()
+            .with_command_override(
+                LspLanguage::Rust,
+                node.clone(),
+                vec![server_js.display().to_string()],
+            )
+            .with_pool_limits(Some(4), Some(2), Some(Duration::from_secs(60)));
+
+        // Isolated worktree prewarm must NOT eagerly spawn rust-analyzer.
+        let wt1_root = root.path().join(".astmora/worktrees/fork-1");
+        mgr.prewarm_workspace(wt1_root.clone(), Vec::new());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(mgr.inner.clients.lock().await.len(), 0);
+
+        // Start 2 Rust clients (reaches max_rust_clients=2).
+        let (client1, _) = mgr
+            .get_or_start_client(
+                &c1,
+                LspLanguage::Rust,
+                &node,
+                &[server_js.display().to_string()],
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        client1.mark_last_used_ago(Duration::from_secs(20));
+        let (client2, _) = mgr
+            .get_or_start_client(
+                &c2,
+                LspLanguage::Rust,
+                &node,
+                &[server_js.display().to_string()],
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        client2.mark_last_used_ago(Duration::from_secs(5));
+        assert_eq!(mgr.inner.clients.lock().await.len(), 2);
+
+        // Starting a 3rd Rust client must LRU-evict client1 (oldest) and mark it dead.
+        let (_client3, _) = mgr
+            .get_or_start_client(
+                &c3,
+                LspLanguage::Rust,
+                &node,
+                &[server_js.display().to_string()],
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        {
+            let guard = mgr.inner.clients.lock().await;
+            assert_eq!(guard.len(), 2);
+            assert!(!guard.contains_key(&(c1.clone(), LspLanguage::Rust)));
+            assert!(guard.contains_key(&(c2.clone(), LspLanguage::Rust)));
+            assert!(guard.contains_key(&(c3.clone(), LspLanguage::Rust)));
+        }
+        assert!(!client1.is_alive());
+
+        // Shutting down fork-2's parent worktree root evicts the sub-crate client rooted inside it.
+        let wt2_root = root.path().join(".astmora/worktrees/fork-2");
+        assert_eq!(mgr.shutdown_workspace(&wt2_root).await, 1);
+        assert!(!client2.is_alive());
+        assert_eq!(mgr.inner.clients.lock().await.len(), 1);
+
+        // Backdating remaining client past idle_ttl triggers reap_idle_clients.
+        {
+            let guard = mgr.inner.clients.lock().await;
+            let rem = guard.get(&(c3.clone(), LspLanguage::Rust)).unwrap();
+            rem.mark_last_used_ago(Duration::from_secs(120));
+        }
+        assert_eq!(mgr.reap_idle_clients().await, 1);
+        assert_eq!(mgr.inner.clients.lock().await.len(), 0);
     }
 }

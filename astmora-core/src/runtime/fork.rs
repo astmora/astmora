@@ -400,6 +400,99 @@ impl ForkRegistry {
     }
 }
 
+/// RAII cancel-safety guard ensuring an in-flight sync or background fork NEVER remains
+/// permanently stuck in `ForkRunStatus::Running` (leaking its session, worktree, and LSP
+/// server) if its future is dropped by a parent `tokio::time::timeout`, client disconnect,
+/// or task abort.
+struct ForkCleanupGuard {
+    runtime: Runtime,
+    agent_id: String,
+    session_id: String,
+    keep_open: bool,
+    is_acp: bool,
+    fork_turn_id: Option<u64>,
+    armed: bool,
+}
+
+impl ForkCleanupGuard {
+    fn new(
+        runtime: Runtime,
+        agent_id: impl Into<String>,
+        session_id: impl Into<String>,
+        keep_open: bool,
+        is_acp: bool,
+        fork_turn_id: Option<u64>,
+    ) -> Self {
+        Self {
+            runtime,
+            agent_id: agent_id.into(),
+            session_id: session_id.into(),
+            keep_open,
+            is_acp,
+            fork_turn_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForkCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let reason = "fork cancelled or dropped before completion (parent timeout or abort)".to_owned();
+        self.runtime.forks.mark_finished(
+            &self.session_id,
+            ForkRunStatus::Cancelled,
+            None,
+            Some(reason.clone()),
+        );
+        if let Some(tid) = self.fork_turn_id {
+            self.runtime
+                .clear_cancel(&self.agent_id, &self.session_id, tid);
+        }
+        self.runtime
+            .cleanup_closed_session_state(&self.agent_id, &self.session_id);
+        let _ = self.runtime.archive.record_event(
+            &self.agent_id,
+            &self.session_id,
+            "session_finished",
+            &json!({
+                "ok": false,
+                "cancelled": true,
+                "dropped": true,
+                "error": reason,
+            }),
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let rt = self.runtime.clone();
+            let agent_id = self.agent_id.clone();
+            let sid = self.session_id.clone();
+            let keep_open = self.keep_open;
+            let is_acp = self.is_acp;
+            handle.spawn(async move {
+                if is_acp {
+                    rt.acp.close_window(&agent_id, &sid).await;
+                }
+                if keep_open {
+                    let _ = rt.sessions.mark_closed(&agent_id, &sid).await;
+                } else {
+                    let _ = rt.sessions.close_and_remove(&agent_id, &sid).await;
+                }
+                if let Some(wt_root) = rt.worktrees.worktree_root_for_session(&sid) {
+                    rt.lsp.shutdown_workspace(&wt_root).await;
+                }
+                let _ = rt.worktrees.finalize_after_fork(&sid);
+            });
+        }
+    }
+}
+
 /// Resolves the target session for async background delegation / collaboration
 /// callbacks; Hub callbacks default back to the calling session (or `main`).
 pub(super) fn resolve_async_callback_session(
@@ -1066,6 +1159,14 @@ impl Runtime {
         // authorizes the child; a disk read failure keeps the parent snapshot.
         let agent = self.fresh_agent(agent);
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
+        let mut sync_cleanup_guard = ForkCleanupGuard::new(
+            self.clone(),
+            agent.id.clone(),
+            sid.clone(),
+            keep_open,
+            is_acp,
+            None,
+        );
         let sync_exec = async {
             match engine {
                 SessionEngine::Api => self
@@ -1167,6 +1268,9 @@ impl Runtime {
         }
         self.cleanup_closed_session_state(&agent.id, &sid);
 
+        if let Some(wt_root) = self.worktrees.worktree_root_for_session(&sid) {
+            self.lsp.shutdown_workspace(&wt_root).await;
+        }
         let wt_note = match self.worktrees.finalize_after_fork(&sid) {
             Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
                 "\n[Worktree `{}` (`{}`) 已保留供审阅：{} 个文件 +{} -{}；可用 `/diff` 切 Worktree 审阅或 `/worktree merge {}` 合并]",
@@ -1200,6 +1304,7 @@ impl Runtime {
                     Some(summary.clone()),
                     None,
                 );
+                sync_cleanup_guard.disarm();
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -1278,6 +1383,7 @@ impl Runtime {
                 };
                 self.forks
                     .mark_finished(&sid, status, None, Some(err.clone()));
+                sync_cleanup_guard.disarm();
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -1682,6 +1788,14 @@ impl Runtime {
         let agent = self.fresh_agent(&agent);
         let sid = child.id.clone();
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
+        let mut bg_cleanup_guard = ForkCleanupGuard::new(
+            self.clone(),
+            agent.id.clone(),
+            sid.clone(),
+            keep_open,
+            is_acp,
+            Some(fork_turn_id),
+        );
         let bg_exec = async {
             match engine {
                 SessionEngine::Api => self
@@ -1803,6 +1917,9 @@ impl Runtime {
             if auto_retried {
                 None
             } else {
+                if let Some(wt_root) = self.worktrees.worktree_root_for_session(&sid) {
+                    self.lsp.shutdown_workspace(&wt_root).await;
+                }
                 match self.worktrees.finalize_after_fork(&sid) {
                     Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
                         "\n[Worktree `{}` (`{}`) 已保留供审阅：{} 个文件 +{} -{}；可用 `/diff` 切 Worktree 审阅或 `/worktree merge {}` 合并]",
@@ -1817,6 +1934,9 @@ impl Runtime {
                 }
             }
         } else {
+            if let Some(wt_root) = self.worktrees.worktree_root_for_session(&sid) {
+                self.lsp.shutdown_workspace(&wt_root).await;
+            }
             match self.worktrees.finalize_after_fork(&sid) {
                 Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
                     "\n[Worktree `{}` (`{}`) 已保留供审阅：{} 个文件 +{} -{}；可用 `/diff` 切 Worktree 审阅或 `/worktree merge {}` 合并]",
@@ -1861,6 +1981,7 @@ impl Runtime {
                     Some(summary.clone()),
                     None,
                 );
+                bg_cleanup_guard.disarm();
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -1882,6 +2003,7 @@ impl Runtime {
                 }
                 self.forks
                     .mark_finished(&sid, ForkRunStatus::Cancelled, None, Some(msg.clone()));
+                bg_cleanup_guard.disarm();
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -1913,6 +2035,7 @@ impl Runtime {
                 };
                 self.forks
                     .mark_finished(&sid, status, None, Some(err.clone()));
+                bg_cleanup_guard.disarm();
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -6181,10 +6304,78 @@ impl Runtime {
 mod tests {
     use super::{
         durable_fact_prefix_hit, format_fork_callback_message_for, format_read_only_handoff_note,
-        resolve_async_callback_session, PendingForkCallback,
+        resolve_async_callback_session, ForkCleanupGuard, ForkRunRecord, ForkRunStatus,
+        PendingForkCallback,
     };
-    use crate::domain::{BRAIN_OPS_SESSION_ID, HUB_AGENT_ID, MAIN_SESSION_ID};
+    use crate::domain::{
+        HotSession, SessionKind, SessionStatus, BRAIN_OPS_SESSION_ID, HUB_AGENT_ID,
+        MAIN_SESSION_ID,
+    };
     use chrono::Utc;
+
+    #[tokio::test]
+    async fn fork_cleanup_guard_marks_cancelled_and_closes_session_when_dropped_mid_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (runtime, _) = crate::runtime::tests::build_custom_runtime_for_test(
+            &tmp,
+            std::sync::Arc::new(crate::runtime::tests::ScriptedLlm::new(vec![])),
+            crate::runtime::CompactPolicy::default(),
+        );
+        let sid = "fork-dropped01".to_owned();
+        let mut child = HotSession::new_main(HUB_AGENT_ID);
+        child.id = sid.clone();
+        child.kind = SessionKind::Fork;
+        child.parent_session_id = Some(MAIN_SESSION_ID.to_owned());
+        child.status = SessionStatus::Active;
+        runtime.sessions().create(&child).await.unwrap();
+
+        runtime.forks.register_started(ForkRunRecord {
+            session_id: sid.clone(),
+            agent_id: HUB_AGENT_ID.to_owned(),
+            parent_session_id: MAIN_SESSION_ID.to_owned(),
+            engine: "api".to_owned(),
+            capability: None,
+            goal: "simulate parent timeout".to_owned(),
+            background: false,
+            keep_open: true,
+            callback: false,
+            status: ForkRunStatus::Running,
+            started_at: Utc::now(),
+            finished_at: None,
+            summary: None,
+            error: None,
+        });
+
+        // Drop the armed guard inside a timed-out future (simulating parent 420s timeout).
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(15), async {
+            let _guard = ForkCleanupGuard::new(
+                runtime.clone(),
+                HUB_AGENT_ID,
+                sid.clone(),
+                true,
+                false,
+                None,
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        })
+        .await;
+
+        let rec = runtime.forks.get(&sid).expect("fork record must exist");
+        assert_eq!(rec.status, ForkRunStatus::Cancelled);
+        assert!(rec.finished_at.is_some());
+
+        // Detached async session close runs immediately on the tokio runtime.
+        for _ in 0..30 {
+            if let Ok(sess) = runtime.sessions().get(HUB_AGENT_ID, &sid).await {
+                if sess.status == SessionStatus::Closed {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let sess = runtime.sessions().get(HUB_AGENT_ID, &sid).await.unwrap();
+        assert_eq!(sess.status, SessionStatus::Closed);
+    }
 
     #[test]
     fn format_read_only_handoff_note_embeds_worktree_goal_and_fallback() {

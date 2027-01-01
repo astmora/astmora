@@ -145,7 +145,7 @@ impl Runtime {
                     .or(session.target_device.as_deref()),
             )
             .is_some();
-            if !has_remote_device {
+            if !has_remote_device && self.worktrees.worktree_root_for_session(&session.id).is_none() {
                 let (lsp_ws, lsp_env) = self.resolve_lsp_workspace_and_env(&session.id);
                 self.lsp.prewarm_workspace(lsp_ws, lsp_env);
             }

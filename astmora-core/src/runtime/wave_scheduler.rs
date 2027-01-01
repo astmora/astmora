@@ -1167,6 +1167,9 @@ impl Runtime {
         let Ok(Some(retried)) = self.board.retry_dag_node(dag_id, dag_node_id, &compact_err) else {
             return false;
         };
+        if let Some(wt_root) = self.worktrees.worktree_root_for_session(fork_session_id) {
+            self.lsp.shutdown_workspace_background(wt_root);
+        }
         let _ = self.worktrees.discard(fork_session_id, true);
         let _ = self.archive.record_event(
             &plan_state.agent_id,
@@ -1208,6 +1211,9 @@ impl Runtime {
         // user-staged edits so `HEAD` advances and downstream Wave worktrees automatically inherit
         // upstream Wave outputs (e.g. Wave 0 shared contracts). Fall back to `--squash` when the
         // user already has unrelated staged edits in the index.
+        if let Some(wt_root) = self.worktrees.worktree_root_for_session(fork_session_id) {
+            self.lsp.shutdown_workspace_background(wt_root);
+        }
         let use_squash = self.worktrees.has_staged_changes_in_repo(fork_session_id);
         match self.worktrees.merge_into_main(fork_session_id, use_squash) {
             Ok(merged) => Some(format!(

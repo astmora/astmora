@@ -1,4 +1,5 @@
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -33,6 +34,11 @@ const COMPACT_COOLDOWN_HOURS: i64 = 24;
 
 impl Runtime {
     /// Inspect active sessions and live token watermarks across all agents (or one specific agent).
+    ///
+    /// Closed and retired sessions are skipped (they never need live watermark tracking or
+    /// auto-compaction). Active non-`Main` sessions use lightweight token estimation instead of
+    /// full prompt assembly, and `Main` budget assembly runs on blocking threads with bounded
+    /// concurrency so `/api/hub/sessions` stays responsive under hundreds of historical forks.
     pub async fn inspect_sessions(
         &self,
         agent_filter: Option<&str>,
@@ -42,47 +48,186 @@ impl Runtime {
                 let _ = self.agents.get(aid)?;
                 vec![aid.to_owned()]
             }
-            None => self.agents.list()?.into_iter().map(|a| a.id).collect(),
+            None => self
+                .agents
+                .list()?
+                .into_iter()
+                .filter(|a| !a.is_archived())
+                .map(|a| a.id)
+                .collect(),
         };
 
+        let mut results: Vec<Result<Vec<SessionHealthReport>, DomainError>> =
+            stream::iter(agent_ids)
+                .map(|aid| {
+                    let rt = self.clone();
+                    async move { rt.inspect_agent_active_sessions(&aid).await }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
         let mut reports = Vec::new();
-        for aid in agent_ids {
-            let agent = self.agents.get(&aid)?;
-            let model_context_tokens = self.resolve_effective_context_tokens(&agent, None).await;
-            let summaries = self.sessions.list(&aid)?;
-            for summary in summaries {
-                if summary.status == SessionStatus::Retired {
-                    // Retired sessions never re-enter patrol/inspection: their business has
-                    // migrated to a successor session and auto-compaction is terminal.
-                    continue;
-                }
-                if let Ok(hot) = self.sessions.get(&aid, &summary.id).await {
-                    let available_acp = self.available_acp_agent_ids_for_session(&agent, &hot);
-                    let inflight = self.tasks.has_inflight_compact(&aid, &hot.id)?;
-                    let eff_engine = hot.effective_engine(&agent.engine);
-                    let report = match self.context.inspect_budget_with_context_tokens(
-                        &agent,
-                        &hot,
-                        &available_acp,
-                        model_context_tokens,
-                    ) {
-                        Ok(budget) => build_session_health_with_budget_for_engine(
-                            &hot,
-                            &eff_engine,
-                            self.compact_policy,
-                            inflight,
-                            budget,
-                        ),
-                        Err(_) => build_session_health_for_engine(
-                            &hot,
-                            &eff_engine,
-                            self.compact_policy,
-                            inflight,
-                        ),
-                    };
-                    reports.push(report);
+        for res in results.drain(..) {
+            reports.extend(res?);
+        }
+        Ok(reports)
+    }
+
+    async fn inspect_agent_active_sessions(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<SessionHealthReport>, DomainError> {
+        let agent = self.agents.get(agent_id)?;
+        let model_context_tokens = self.resolve_effective_context_tokens(&agent, None).await;
+        let summaries = self.sessions.list(agent_id)?;
+        let mut reports = Vec::new();
+        for summary in summaries {
+            if summary.status != SessionStatus::Active {
+                // Closed and retired sessions never re-enter live inspection or auto-compaction.
+                continue;
+            }
+            if let Ok(hot) = self.sessions.get(agent_id, &summary.id).await {
+                let report = self
+                    .build_inspected_session_report(&agent, hot, model_context_tokens)
+                    .await?;
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Inspect a single active session (used by targeted scheduler probes so `condition_probe`
+    /// only touches `main` instead of scanning every session under an agent).
+    pub async fn inspect_single_session(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<Option<SessionHealthReport>, DomainError> {
+        let agent = self.agents.get(agent_id)?;
+        let hot = match self.sessions.get(agent_id, session_id).await {
+            Ok(s) => s,
+            Err(DomainError::SessionNotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if hot.status != SessionStatus::Active {
+            return Ok(None);
+        }
+        let model_context_tokens = self.resolve_effective_context_tokens(&agent, None).await;
+        let report = self
+            .build_inspected_session_report(&agent, hot, model_context_tokens)
+            .await?;
+        Ok(Some(report))
+    }
+
+    async fn build_inspected_session_report(
+        &self,
+        agent: &AgentConfig,
+        hot: HotSession,
+        model_context_tokens: Option<usize>,
+    ) -> Result<SessionHealthReport, DomainError> {
+        let inflight = self.tasks.has_inflight_compact(&agent.id, &hot.id)?;
+        let eff_engine = hot.effective_engine(&agent.engine);
+        let mut fallback_policy = self.compact_policy;
+        if let Some(ctx_tokens) = model_context_tokens.filter(|&n| n > 0) {
+            fallback_policy.context_tokens = ctx_tokens;
+        }
+        if hot.kind != SessionKind::Main {
+            return Ok(build_session_health_for_engine(
+                &hot,
+                &eff_engine,
+                fallback_policy,
+                inflight,
+            ));
+        }
+        let available_acp = self.available_acp_agent_ids_for_session(agent, &hot);
+        let context = self.context.clone();
+        let agent_cloned = agent.clone();
+        let policy = self.compact_policy;
+        let report = tokio::task::spawn_blocking(move || {
+            match context.inspect_budget_with_context_tokens(
+                &agent_cloned,
+                &hot,
+                &available_acp,
+                model_context_tokens,
+            ) {
+                Ok(budget) => build_session_health_with_budget_for_engine(
+                    &hot,
+                    &eff_engine,
+                    policy,
+                    inflight,
+                    budget,
+                ),
+                Err(_) => {
+                    build_session_health_for_engine(&hot, &eff_engine, fallback_policy, inflight)
                 }
             }
+        })
+        .await
+        .map_err(|err| DomainError::Storage(format!("session health inspection failed: {err}")))?;
+        Ok(report)
+    }
+
+    async fn inspect_compact_candidate_sessions(
+        &self,
+    ) -> Result<Vec<SessionHealthReport>, DomainError> {
+        let min_entries = self
+            .compact_policy
+            .keep_recent_entries
+            .saturating_add(self.compact_policy.min_compactable_entries);
+        let agent_ids: Vec<String> = self
+            .agents
+            .list()?
+            .into_iter()
+            .filter(|a| !a.is_archived())
+            .map(|a| a.id)
+            .collect();
+
+        let results: Vec<Result<Vec<SessionHealthReport>, DomainError>> = stream::iter(agent_ids)
+            .map(|aid| {
+                let rt = self.clone();
+                async move {
+                    let agent = rt.agents.get(&aid)?;
+                    let summaries = rt.sessions.list(&aid)?;
+                    let candidates: Vec<_> = summaries
+                        .into_iter()
+                        .filter(|s| {
+                            s.status == SessionStatus::Active
+                                && s.kind == SessionKind::Main
+                                && s.entry_count >= min_entries
+                        })
+                        .collect();
+                    if candidates.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let model_context_tokens =
+                        rt.resolve_effective_context_tokens(&agent, None).await;
+                    let mut out = Vec::new();
+                    for summary in candidates {
+                        if rt.tasks.has_inflight_compact(&aid, &summary.id)? {
+                            continue;
+                        }
+                        if let Ok(hot) = rt.sessions.get(&aid, &summary.id).await {
+                            if matches!(hot.effective_engine(&agent.engine), SessionEngine::Acp { .. })
+                            {
+                                continue;
+                            }
+                            let report = rt
+                                .build_inspected_session_report(&agent, hot, model_context_tokens)
+                                .await?;
+                            out.push(report);
+                        }
+                    }
+                    Ok(out)
+                }
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        let mut reports = Vec::new();
+        for res in results {
+            reports.extend(res?);
         }
         Ok(reports)
     }
@@ -266,7 +411,7 @@ impl Runtime {
         created_by: &str,
         events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
     ) -> Result<Vec<HubTask>, DomainError> {
-        let reports = self.inspect_sessions(None).await?;
+        let reports = self.inspect_compact_candidate_sessions().await?;
         let mut created = Vec::new();
         for report in reports {
             if !report.needs_compact {
@@ -925,5 +1070,143 @@ impl Runtime {
         Err(format!(
             "compact session exceeded max rounds ({MAX_COMPACT_ROUNDS}) without applying patch"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use tempfile::tempdir;
+
+    use crate::{
+        domain::{HotSession, SessionEntry, SessionKind, SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID},
+        llm::MessageRole,
+        runtime::{
+            tests::{build_custom_runtime_for_test, ScriptedLlm},
+            CompactPolicy,
+        },
+    };
+
+    #[tokio::test]
+    async fn inspect_sessions_skips_closed_and_retired_and_supports_single_session_probe() {
+        let tmp = tempdir().unwrap();
+        let (runtime, _) = build_custom_runtime_for_test(
+            &tmp,
+            Arc::new(ScriptedLlm::new(vec![])),
+            CompactPolicy {
+                context_tokens: 8_000,
+                soft_watermark_ratio: 0.65,
+                keep_recent_entries: 4,
+                min_compactable_entries: 2,
+            },
+        );
+
+        let main = runtime.sessions().load_or_create_main(HUB_AGENT_ID).await.unwrap();
+        assert_eq!(main.id, MAIN_SESSION_ID);
+
+        // Active background window stays visible (fast lightweight path).
+        let mut bg = HotSession::new_hub_mind(HUB_AGENT_ID, "brain-ops");
+        bg.status = SessionStatus::Active;
+        runtime.sessions().create(&bg).await.unwrap();
+
+        // Closed historical fork must be skipped during live inspection.
+        let mut closed_fork = HotSession::new_main(HUB_AGENT_ID);
+        closed_fork.id = "fork-closed01".to_owned();
+        closed_fork.kind = SessionKind::Fork;
+        closed_fork.parent_session_id = Some(MAIN_SESSION_ID.to_owned());
+        closed_fork.status = SessionStatus::Closed;
+        runtime.sessions().create(&closed_fork).await.unwrap();
+
+        // Retired session must also be skipped.
+        let mut retired = HotSession::new_main(HUB_AGENT_ID);
+        retired.id = "chat-retired01".to_owned();
+        retired.status = SessionStatus::Retired;
+        runtime.sessions().create(&retired).await.unwrap();
+
+        let reports = runtime.inspect_sessions(Some(HUB_AGENT_ID)).await.unwrap();
+        let ids: Vec<&str> = reports.iter().map(|r| r.session_id.as_str()).collect();
+        assert!(ids.contains(&MAIN_SESSION_ID), "missing main: {ids:?}");
+        assert!(ids.contains(&"brain-ops"), "missing active background: {ids:?}");
+        assert!(!ids.contains(&"fork-closed01"), "closed fork should be skipped: {ids:?}");
+        assert!(!ids.contains(&"chat-retired01"), "retired session should be skipped: {ids:?}");
+
+        let main_rep = reports.iter().find(|r| r.session_id == MAIN_SESSION_ID).unwrap();
+        assert!(main_rep.budget.is_some(), "active main must include full context budget");
+        let bg_rep = reports.iter().find(|r| r.session_id == "brain-ops").unwrap();
+        assert_eq!(bg_rep.kind, SessionKind::Background);
+        assert!(!bg_rep.needs_compact);
+
+        // Targeted single-session probe returns active main and ignores closed/retired sessions.
+        let single_main = runtime
+            .inspect_single_session(HUB_AGENT_ID, MAIN_SESSION_ID)
+            .await
+            .unwrap();
+        assert!(single_main.is_some());
+        assert!(
+            runtime
+                .inspect_single_session(HUB_AGENT_ID, "fork-closed01")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .inspect_single_session(HUB_AGENT_ID, "chat-retired01")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_candidate_prefilter_finds_heavy_active_main_and_skips_closed_or_small() {
+        let tmp = tempdir().unwrap();
+        let (runtime, _) = build_custom_runtime_for_test(
+            &tmp,
+            Arc::new(ScriptedLlm::new(vec![])),
+            CompactPolicy {
+                context_tokens: 20_000,
+                soft_watermark_ratio: 0.40,
+                keep_recent_entries: 2,
+                min_compactable_entries: 2,
+            },
+        );
+
+        let now = Utc::now();
+        let mut heavy_main = HotSession::new_main(HUB_AGENT_ID);
+        heavy_main.id = "chat-heavy01".to_owned();
+        for seq in 1..=8 {
+            heavy_main.entries.push(SessionEntry {
+                seq,
+                role: if seq % 2 == 1 { MessageRole::User } else { MessageRole::Assistant },
+                content: format!("heavy turn {seq} {}", "payload ".repeat(600)),
+                thinking: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: now,
+            });
+        }
+        runtime.sessions().create(&heavy_main).await.unwrap();
+
+        let mut tiny_main = HotSession::new_main(HUB_AGENT_ID);
+        tiny_main.id = "chat-tiny01".to_owned();
+        runtime.sessions().create(&tiny_main).await.unwrap();
+
+        let mut closed_heavy = heavy_main.clone();
+        closed_heavy.id = "chat-closed01".to_owned();
+        closed_heavy.status = SessionStatus::Closed;
+        runtime.sessions().create(&closed_heavy).await.unwrap();
+
+        let candidates = runtime.inspect_compact_candidate_sessions().await.unwrap();
+        let ids: Vec<&str> = candidates.iter().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["chat-heavy01"]);
+        assert!(candidates[0].needs_compact);
     }
 }

@@ -228,6 +228,9 @@ impl Runtime {
         }
         self.acp.close_window(agent_id, session_id).await;
         self.ptys.close_for_session(agent_id, session_id);
+        if let Some(wt_root) = self.worktrees.worktree_root_for_session(session_id) {
+            self.lsp.shutdown_workspace(&wt_root).await;
+        }
         let _ = self.worktrees.finalize_after_fork(session_id);
         let res = match self.sessions.close_and_remove(agent_id, session_id).await {
             Ok(()) => Ok(was_stopped),
@@ -268,6 +271,9 @@ impl Runtime {
             .await;
         self.acp.close_window(agent_id, session_id).await;
         self.ptys.close_for_session(agent_id, session_id);
+        if let Some(wt_root) = self.worktrees.worktree_root_for_session(session_id) {
+            self.lsp.shutdown_workspace(&wt_root).await;
+        }
         let _ = self.worktrees.finalize_after_fork(session_id);
         self.sessions.mark_closed(agent_id, session_id).await?;
         self.cleanup_closed_session_state(agent_id, session_id);
