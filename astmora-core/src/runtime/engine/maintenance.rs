@@ -258,6 +258,20 @@ impl Runtime {
         let telemetry = self
             .archive
             .prune_telemetry(&TelemetryRetentionPolicy::from_env())?;
+        let ephemeral_retention_days =
+            crate::domain::ArchiveStore::ephemeral_chat_retention_days_from_env();
+        if let Ok(pruned_ephemeral) = self
+            .archive
+            .prune_ephemeral_chat_history(ephemeral_retention_days, 5_000)
+        {
+            if pruned_ephemeral > 0 {
+                tracing::info!(
+                    pruned_ephemeral,
+                    retention_days = ephemeral_retention_days,
+                    "endurance maintenance pruned aged ephemeral chat_history rows"
+                );
+            }
+        }
         let report = EnduranceMaintenanceReport {
             ran_at: Utc::now(),
             sweep,

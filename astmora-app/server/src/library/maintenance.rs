@@ -471,8 +471,22 @@ impl EnduranceService {
             None
         };
 
-        // 2. Prune aged archive telemetry (`run_events` / `kernel_metrics`)
+        // 2. Prune aged archive telemetry (`run_events` / `kernel_metrics`) + expired ephemeral
+        //    worker `chat_history` (>14d `background`/`fork`/`compact`/`review`/`coach`, keeping `main` forever)
         let telemetry = if let Some(ref archive) = self.archive {
+            let retention_days =
+                astmora_core::domain::ArchiveStore::ephemeral_chat_retention_days_from_env();
+            match archive.prune_ephemeral_chat_history(retention_days, 5_000) {
+                Ok(pruned) if pruned > 0 => {
+                    notes.push(format!(
+                        "ephemeral chat_history pruned: {pruned} rows (retention={retention_days}d)"
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    notes.push(format!("ephemeral chat_history prune failed: {err}"));
+                }
+            }
             match archive.prune_telemetry(&TelemetryRetentionPolicy::default()) {
                 Ok(rep) => Some(rep),
                 Err(err) => {

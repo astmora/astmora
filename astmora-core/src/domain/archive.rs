@@ -1311,6 +1311,85 @@ impl ArchiveStore {
         })
     }
 
+    /// Resolve ephemeral worker `chat_history` retention days from env
+    /// (`ASTMORA_EPHEMERAL_CHAT_RETENTION_DAYS`, default 14; set `0` to disable).
+    pub fn ephemeral_chat_retention_days_from_env() -> i64 {
+        match std::env::var("ASTMORA_EPHEMERAL_CHAT_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            Some(0) => 0,
+            Some(n) => n.clamp(1, 3650),
+            None => 14,
+        }
+    }
+
+    /// Prune aged non-interactive ephemeral `chat_history` rows (`background`, `fork`,
+    /// `compact`, `review`, `coach`) and their matching `chat_history_fts` entries in bounded
+    /// batches while STRICTLY preserving all `main` interactive chat history and
+    /// `memory_distill_watermarks`.
+    pub fn prune_ephemeral_chat_history(
+        &self,
+        retention_days: i64,
+        max_delete_per_cycle: usize,
+    ) -> Result<usize, DomainError> {
+        if retention_days <= 0 || max_delete_per_cycle == 0 {
+            return Ok(0);
+        }
+        let cutoff = (Utc::now() - chrono::Duration::days(retention_days)).to_rfc3339();
+        let limit = max_delete_per_cycle.clamp(1, 50_000) as i64;
+        let mut conn = self.conn.lock().expect("archive sqlite mutex poisoned");
+        let seqs: Vec<i64> = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT seq FROM chat_history
+                     WHERE session_kind IN ('background', 'fork', 'compact', 'review', 'coach')
+                       AND created_at < ?1
+                     ORDER BY seq ASC
+                     LIMIT ?2",
+                )
+                .map_err(|e| DomainError::Storage(format!("prepare prune_ephemeral_chat_history: {e}")))?;
+            let rows = stmt
+                .query_map(params![cutoff, limit], |r| r.get::<_, i64>(0))
+                .map_err(|e| DomainError::Storage(format!("query prune_ephemeral_chat_history: {e}")))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        if seqs.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::Storage(format!("begin prune_ephemeral_chat_history tx: {e}")))?;
+        let mut deleted = 0usize;
+        {
+            let mut del_fts = tx
+                .prepare_cached("DELETE FROM chat_history_fts WHERE seq = ?1")
+                .map_err(|e| DomainError::Storage(format!("prepare fts delete: {e}")))?;
+            let mut del_row = tx
+                .prepare_cached("DELETE FROM chat_history WHERE seq = ?1")
+                .map_err(|e| DomainError::Storage(format!("prepare chat_history delete: {e}")))?;
+            for seq in &seqs {
+                let _ = del_fts.execute(params![seq]);
+                deleted += del_row
+                    .execute(params![seq])
+                    .map_err(|e| DomainError::Storage(format!("delete chat_history seq {seq}: {e}")))?;
+            }
+        }
+        if deleted >= 500 {
+            let _ = tx.execute(
+                "INSERT INTO chat_history_fts(chat_history_fts) VALUES('optimize')",
+                [],
+            );
+        }
+        tx.commit()
+            .map_err(|e| DomainError::Storage(format!("commit prune_ephemeral_chat_history: {e}")))?;
+        if deleted > 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        Ok(deleted)
+    }
+
     /// Record one structured runtime trace span (turn / context / llm_call / tool_exec / etc.).
     pub fn record_trace_span(&self, s: &NewTraceSpan<'_>) -> Result<i64, DomainError> {
         let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
@@ -3280,5 +3359,100 @@ mod tests {
         assert!(fts_hits.is_empty());
 
         assert!(store.get_by_seq(seq_other).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_ephemeral_chat_history_removes_aged_worker_rows_and_fts_while_preserving_main_and_recent()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArchiveStore::open(&dir.path().join("archive.db")).unwrap();
+        let now = Utc::now();
+        let aged = now - chrono::Duration::days(30);
+        let recent = now - chrono::Duration::days(2);
+
+        let aged_main = store
+            .append(&NewHistoryEntry {
+                agent_id: "proj-myo",
+                session_id: "main",
+                session_kind: SessionKind::Main,
+                role: MessageRole::User,
+                content: "永久保留的人工主会话 aged_main_marker_991",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: aged,
+            })
+            .unwrap();
+        let aged_bg = store
+            .append(&NewHistoryEntry {
+                agent_id: "proj-myo",
+                session_id: "bg-old",
+                session_kind: SessionKind::Background,
+                role: MessageRole::Assistant,
+                content: "超期后台巡检 aged_bg_marker_992",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: aged,
+            })
+            .unwrap();
+        let aged_fork = store
+            .append(&NewHistoryEntry {
+                agent_id: "proj-myo",
+                session_id: "fork-old",
+                session_kind: SessionKind::Fork,
+                role: MessageRole::Assistant,
+                content: "超期子分叉 aged_fork_marker_993",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: aged,
+            })
+            .unwrap();
+        let recent_bg = store
+            .append(&NewHistoryEntry {
+                agent_id: "proj-myo",
+                session_id: "bg-recent",
+                session_kind: SessionKind::Background,
+                role: MessageRole::Assistant,
+                content: "近期后台巡检 recent_bg_marker_994",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: recent,
+            })
+            .unwrap();
+
+        let pruned = store.prune_ephemeral_chat_history(14, 100).unwrap();
+        assert_eq!(pruned, 2);
+
+        assert!(store.get_by_seq(aged_main).unwrap().is_some());
+        assert!(store.get_by_seq(recent_bg).unwrap().is_some());
+        assert!(store.get_by_seq(aged_bg).unwrap().is_none());
+        assert!(store.get_by_seq(aged_fork).unwrap().is_none());
+
+        assert!(store
+            .search_history("aged_bg_marker_992", Some("proj-myo"), None, 5)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .search_history("aged_fork_marker_993", Some("proj-myo"), None, 5)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .search_history("aged_main_marker_991", Some("proj-myo"), None, 5)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
