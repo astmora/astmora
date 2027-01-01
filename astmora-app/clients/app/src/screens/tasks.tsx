@@ -1753,7 +1753,7 @@ export function TasksScreen() {
 
       {/* Create Task Dialog */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="max-h-[85vh] max-w-xl overflow-y-auto">
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
             <DialogTitle className="text-base">新建任务卡</DialogTitle>
             <DialogDescription className="text-xs">
@@ -1970,7 +1970,7 @@ export function TasksScreen() {
 
       {/* Human Gate Modal: Review `main...dev` and Promote to `main` */}
       <Dialog open={devBranchModalOpen} onOpenChange={setDevBranchModalOpen}>
-        <DialogContent className="flex max-h-[85vh] max-w-3xl flex-col gap-0 overflow-hidden p-0">
+        <DialogContent className="flex max-h-[85vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
           <DialogHeader className="border-b border-border px-5 py-4">
             <DialogTitle className="flex items-center gap-2 text-base">
               <GitMerge size={16} className="text-emerald-600 dark:text-emerald-400" />

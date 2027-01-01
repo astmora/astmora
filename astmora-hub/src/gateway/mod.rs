@@ -722,8 +722,14 @@ pub fn recent_requests_json(
         .unwrap_or_default();
     let has_more = rows.len() > limit;
     rows.truncate(limit);
+    for row in &mut rows {
+        if row.failover_from.as_deref() == Some(row.upstream.as_str()) {
+            row.failover_from = None;
+        }
+    }
     let (total_requests, total_input, total_output, total_tokens) =
         app.store.usage_totals(since).unwrap_or((0, 0, 0, 0));
+    let failed_requests = app.store.usage_error_count(since).unwrap_or(0);
     let fmt_usage = |by: &str| -> Vec<serde_json::Value> {
         app.store
             .usage_summary(by, since)
@@ -746,6 +752,7 @@ pub fn recent_requests_json(
         "has_more": has_more,
         "totals": {
             "requests": total_requests,
+            "failed_requests": failed_requests,
             "input_tokens": total_input,
             "output_tokens": total_output,
             "total_tokens": total_tokens,

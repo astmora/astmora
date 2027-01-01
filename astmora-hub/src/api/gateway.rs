@@ -1086,12 +1086,27 @@ pub async fn admin_list_gateway_logs(
         .filter(|&h| h > 0)
         .map(|h| Utc::now().timestamp().saturating_sub(h.min(24 * 365) * 3600))
         .unwrap_or(0);
-    Ok(Json(gateway::recent_requests_json(
+    let mut payload = gateway::recent_requests_json(
         &state.gateway,
         query.limit.unwrap_or(50),
         query.before_id,
         since,
-    )))
+    );
+    let now_unix = Utc::now().timestamp();
+    let has_ent_license = crate::api::billing::active_verified_enterprise_license(
+        state.store.as_ref(),
+        state.signing_key.public(),
+        now_unix,
+    )
+    .await
+    .is_some();
+    let billing = resolve_billing_config(&state).await;
+    let billing_enforced = !has_ent_license && billing.billing_mode == BillingMode::Subscription;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("billing_mode".to_owned(), json!(billing.billing_mode));
+        obj.insert("billing_enforced".to_owned(), json!(billing_enforced));
+    }
+    Ok(Json(payload))
 }
 
 /// `GET /api/v1/admin/gateway/logs/{id}` — detailed request/response body preview for troubleshooting.

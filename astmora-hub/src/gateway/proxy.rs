@@ -367,6 +367,9 @@ pub async fn handle(
                         headers: buffered.headers,
                         body: buffered.body,
                         translation,
+                        failover_from: failover_from
+                            .clone()
+                            .filter(|prev| prev != &up.name),
                     });
                     failover_from = Some(up.name.clone());
                     continue;
@@ -395,6 +398,9 @@ pub async fn handle(
                         headers: buffered.headers,
                         body: buffered.body,
                         translation,
+                        failover_from: failover_from
+                            .clone()
+                            .filter(|prev| prev != &up.name),
                     });
                     failover_from = Some(up.name.clone());
                     continue;
@@ -450,7 +456,7 @@ pub async fn handle(
                 path: &path_query,
                 status: Some(held.status),
                 started,
-                failover_from,
+                failover_from: held.failover_from,
                 error: Some(message),
                 request: &body,
                 client_ip: &client_ip,
@@ -713,6 +719,7 @@ struct HeldResponse {
     headers: reqwest::header::HeaderMap,
     body: Vec<u8>,
     translation: Option<Translation>,
+    failover_from: Option<String>,
 }
 
 /// log_and_record 的入参：一次请求写入 usage 流水与运行日志所需的全部要素。
@@ -731,6 +738,9 @@ struct LogRecord<'a> {
 
 fn log_and_record(app: &GatewayState, key_id: i64, rec: LogRecord<'_>) -> Option<i64> {
     let latency_ms = rec.started.elapsed().as_millis() as u64;
+    let failover_from = rec
+        .failover_from
+        .filter(|prev| !prev.is_empty() && prev != rec.upstream);
     app.log.push(LogEntry {
         id: 0,
         ts_ms: 0,
@@ -739,7 +749,7 @@ fn log_and_record(app: &GatewayState, key_id: i64, rec: LogRecord<'_>) -> Option
         upstream: rec.upstream.into(),
         status: rec.status,
         latency_ms,
-        failover_from: rec.failover_from.clone(),
+        failover_from: failover_from.clone(),
         error: rec.error.map(String::from),
     });
     let id = app.store.record_usage(crate::gateway::store::UsageRecord {
@@ -749,7 +759,7 @@ fn log_and_record(app: &GatewayState, key_id: i64, rec: LogRecord<'_>) -> Option
         path: rec.path,
         status: rec.status,
         latency_ms,
-        failover_from: rec.failover_from.as_deref(),
+        failover_from: failover_from.as_deref(),
         error: rec.error,
     })?;
     app.store.set_request_body(id, rec.request);
@@ -1169,12 +1179,13 @@ async fn buffer_error(resp: reqwest::Response) -> BufferedError {
 }
 
 fn stopped_message(status: u16) -> &'static str {
-    if status == StatusCode::PAYMENT_REQUIRED.as_u16()
-        || status == StatusCode::TOO_MANY_REQUESTS.as_u16()
-    {
-        "upstream stopped after quota exhaustion"
-    } else {
-        "upstream stopped after the vendor rejected the credential"
+    match status {
+        401 | 403 => "upstream stopped after the vendor rejected the credential",
+        402 | 429 => "upstream stopped after quota exhaustion",
+        404 => "upstream model or endpoint not found",
+        408 | 504 => "upstream request timed out",
+        500..=599 => "upstream service error or overloaded",
+        _ => "upstream returned an error status",
     }
 }
 

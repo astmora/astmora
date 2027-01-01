@@ -592,12 +592,12 @@ export function GatewayPanel({
   ]
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Top Gateway Summary Bar */}
-      <div className="rounded-2xl border border-line bg-elevated p-4 shadow-[var(--shadow-card)]">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="rounded-xl border border-line bg-elevated px-4 py-3 shadow-[var(--shadow-card)]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2.5">
-            <Sparkles className="size-4 text-brand" />
+            <Sparkles className="size-4 text-brand-text" />
             <h2 className="text-sm font-semibold text-fg">Astmora Hub 原生 AI 模型网关</h2>
             <Badge
               tone={gatewayStatus?.active && gatewayStatus.router_reachable ? 'jade' : 'amber'}
@@ -612,7 +612,7 @@ export function GatewayPanel({
             <button
               type="button"
               onClick={() => copyText(endpointBase, 'endpoint')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-bg px-2.5 py-1 font-mono text-[11px] text-fg-secondary hover:border-line-strong hover:text-fg"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-bg px-2.5 py-1 font-mono text-[11px] text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
               title="复制客户端推理端点"
             >
               <span>{endpointBase}</span>
@@ -623,7 +623,7 @@ export function GatewayPanel({
               )}
             </button>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <Badge tone="sky">渠道 {upstreams.length}</Badge>
             <Badge tone="jade">模型 {modelCatalog.length}</Badge>
             <Badge tone="neutral">已发账号 Key {gatewayStatus?.provisioned_accounts ?? 0}</Badge>
@@ -631,7 +631,7 @@ export function GatewayPanel({
         </div>
 
         {/* Sub-tabs */}
-        <div className="mt-4 flex flex-wrap gap-1.5 border-t border-line pt-3">
+        <div className="mt-3 flex flex-wrap gap-1 border-t border-line pt-2.5">
           {subTabs.map((t) => {
             const Icon = t.icon
             const active = subTab === t.id
@@ -640,18 +640,18 @@ export function GatewayPanel({
                 key={t.id}
                 type="button"
                 onClick={() => setSubTab(t.id)}
-                className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition-colors ${
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                   active
-                    ? 'bg-brand text-white shadow-sm'
-                    : 'border border-line bg-bg text-fg-secondary hover:border-line-strong hover:text-fg'
+                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-brand-text'
+                    : 'border-transparent bg-transparent text-fg-secondary hover:bg-subtle/70 hover:text-fg'
                 }`}
               >
                 <Icon className="size-3.5" />
                 <span>{t.label}</span>
                 {t.count !== undefined && (
                   <span
-                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                      active ? 'bg-white/20 text-white' : 'bg-subtle text-fg-muted'
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                      active ? 'bg-brand/20 text-brand-text' : 'bg-subtle text-fg-secondary'
                     }`}
                   >
                     {t.count}
@@ -1398,7 +1398,7 @@ export function GatewayPanel({
       {subTab === 'logs' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            <div className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-elevated p-0.5">
               {[
                 { h: 24, label: '近 24 小时' },
                 { h: 24 * 7, label: '近 7 天' },
@@ -1411,190 +1411,315 @@ export function GatewayPanel({
                     setLogsHours(opt.h)
                     void loadLogs(opt.h)
                   }}
-                  className={`h-8 rounded-lg px-3 text-xs font-medium ${
+                  className={`h-7 rounded-md px-3 text-xs font-medium transition-colors ${
                     logsHours === opt.h
-                      ? 'bg-brand text-white'
-                      : 'border border-line bg-elevated text-fg-secondary hover:text-fg'
+                      ? 'bg-[var(--accent-soft)] text-brand-text ring-1 ring-[var(--accent-border)]'
+                      : 'text-fg-secondary hover:text-fg'
                   }`}
                 >
                   {opt.label}
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              disabled={logsLoading}
-              onClick={() => void loadLogs(logsHours)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-elevated px-3 text-xs text-fg hover:border-line-strong"
-            >
-              <RefreshCw className={`size-3.5 ${logsLoading ? 'animate-spin' : ''}`} />
-              <span>刷新日志</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {logsResp && logsResp.billing_enforced === false && (
+                <Badge tone="neutral">免费/免扣模式 · 仅统计参考用量</Badge>
+              )}
+              <button
+                type="button"
+                disabled={logsLoading}
+                onClick={() => void loadLogs(logsHours)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-elevated px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle"
+              >
+                <RefreshCw className={`size-3.5 ${logsLoading ? 'animate-spin' : ''}`} />
+                <span>刷新日志</span>
+              </button>
+            </div>
           </div>
 
-          {logsResp && (
-            <>
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                <div className="rounded-xl border border-line bg-elevated p-3.5">
-                  <div className="text-[11px] text-fg-muted">累计请求</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-fg">
-                    {logsResp.totals.requests.toLocaleString()}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-line bg-elevated p-3.5">
-                  <div className="text-[11px] text-fg-muted">输入 Tokens</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-fg">
-                    {logsResp.totals.input_tokens.toLocaleString()}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-line bg-elevated p-3.5">
-                  <div className="text-[11px] text-fg-muted">输出 Tokens</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-fg">
-                    {logsResp.totals.output_tokens.toLocaleString()}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-line bg-elevated p-3.5">
-                  <div className="text-[11px] text-fg-muted">总计 Tokens</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-fg">
-                    {logsResp.totals.total_tokens.toLocaleString()}
-                  </div>
-                </div>
-              </div>
-
-              {(logsResp.by_model?.length || logsResp.by_upstream?.length) ? (
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <div className="rounded-xl border border-line bg-elevated p-4">
-                    <div className="text-xs font-semibold text-fg">按模型用量 Top</div>
-                    <div className="mt-2 space-y-1.5 text-[11.5px]">
-                      {(logsResp.by_model ?? []).slice(0, 8).map((r) => (
-                        <div key={r.dim} className="flex items-center justify-between font-mono">
-                          <span className="truncate text-fg">{r.dim}</span>
-                          <span className="text-fg-secondary">
-                            {r.requests} 次 · {r.total_tokens.toLocaleString()} tok · {r.avg_latency_ms}ms
-                          </span>
-                        </div>
-                      ))}
+          {logsResp && (() => {
+            const totalReq = logsResp.totals.requests
+            const failedReq = logsResp.totals.failed_requests ?? 0
+            const okReq = Math.max(0, totalReq - failedReq)
+            const successRate = totalReq > 0 ? ((okReq / totalReq) * 100).toFixed(1) : '100.0'
+            const modelMax = Math.max(1, ...(logsResp.by_model ?? []).slice(0, 8).map((r) => r.requests))
+            const upstreamRows = (logsResp.by_upstream ?? []).filter(
+              (r) => r.dim && r.dim !== '-',
+            )
+            const upstreamMax = Math.max(1, ...upstreamRows.slice(0, 8).map((r) => r.requests))
+            const billingEnforced = logsResp.billing_enforced !== false
+            const formatKeyLabel = (raw: string) => {
+              if (!raw) return { tag: null as string | null, label: '-' }
+              if (raw.startsWith('hub:acc_')) {
+                const id = raw.slice(4)
+                const short = id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
+                return { tag: 'Hub', label: short }
+              }
+              if (raw.startsWith('hub:')) {
+                return { tag: 'Hub', label: raw.slice(4) }
+              }
+              return { tag: null, label: raw }
+            }
+            return (
+              <>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
+                  <div className="rounded-xl border border-line bg-elevated px-4 py-3.5">
+                    <div className="text-[11.5px] text-fg-secondary">累计请求</div>
+                    <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-fg">
+                      {totalReq.toLocaleString()}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-line bg-elevated p-4">
-                    <div className="text-xs font-semibold text-fg">按渠道用量 Top</div>
-                    <div className="mt-2 space-y-1.5 text-[11.5px]">
-                      {(logsResp.by_upstream ?? []).slice(0, 8).map((r) => (
-                        <div key={r.dim} className="flex items-center justify-between font-mono">
-                          <span className="truncate text-fg">{r.dim}</span>
-                          <span className="text-fg-secondary">
-                            {r.requests} 次 · {r.total_tokens.toLocaleString()} tok · {r.avg_latency_ms}ms
-                          </span>
-                        </div>
-                      ))}
+                  <div className="rounded-xl border border-line bg-elevated px-4 py-3.5">
+                    <div className="flex items-center justify-between text-[11.5px] text-fg-secondary">
+                      <span>成功率</span>
+                      {failedReq > 0 && (
+                        <span className="font-mono text-[10.5px] text-rose-500 dark:text-rose-400">
+                          失败 {failedReq.toLocaleString()}
+                        </span>
+                      )}
                     </div>
-                  </div>
-                </div>
-              ) : null}
-
-              <div className="overflow-hidden rounded-2xl border border-line bg-elevated shadow-[var(--shadow-card)]">
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[820px] border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-line bg-subtle/40 text-[11px] font-medium text-fg-muted">
-                        <th className="px-3.5 py-2.5">时间</th>
-                        <th className="px-3.5 py-2.5">Key / 账号</th>
-                        <th className="px-3.5 py-2.5">模型</th>
-                        <th className="px-3.5 py-2.5">上游</th>
-                        <th className="px-3.5 py-2.5">状态</th>
-                        <th className="px-3.5 py-2.5">Tokens</th>
-                        <th className="px-3.5 py-2.5">Credits</th>
-                        <th className="px-3.5 py-2.5">延迟</th>
-                        <th className="px-3.5 py-2.5 text-right">排障</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line font-mono text-[11px]">
-                      {logsResp.requests.map((r) => (
-                        <tr key={r.id} className="hover:bg-subtle/30">
-                          <td className="px-3.5 py-2 text-fg-muted">
-                            {new Date(r.ts * 1000).toLocaleString('zh-CN', { hour12: false })}
-                          </td>
-                          <td className="px-3.5 py-2 text-fg">{r.key_name || '-'}</td>
-                          <td className="px-3.5 py-2 text-fg">{r.model || '-'}</td>
-                          <td className="px-3.5 py-2 text-fg-secondary">
-                            {r.upstream}
-                            {r.failover_from && (
-                              <span className="ml-1 text-amber-500">(←{r.failover_from})</span>
-                            )}
-                          </td>
-                          <td className="px-3.5 py-2">
-                            <Badge
-                              tone={
-                                r.status && r.status >= 200 && r.status < 300
-                                  ? 'jade'
-                                  : r.status === 402
-                                    ? 'amber'
-                                    : 'rose'
-                              }
-                            >
-                              {r.status ?? 'ERR'}
-                            </Badge>
-                          </td>
-                          <td className="px-3.5 py-2 text-fg">
-                            {r.input_tokens}/{r.output_tokens}
-                          </td>
-                          <td className="px-3.5 py-2 text-amber-500">
-                            {r.credits_cost > 0 ? `-${r.credits_cost}` : '0'}
-                          </td>
-                          <td className="px-3.5 py-2 text-fg-muted">{r.latency_ms}ms</td>
-                          <td className="px-3.5 py-2 text-right">
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                try {
-                                  const res = await adminApi<{ detail: GatewayRequestDetail }>(
-                                    adminKey,
-                                    `/api/v1/admin/gateway/logs/${r.id}`,
-                                  )
-                                  setLogDetail(res.detail)
-                                } catch (e) {
-                                  onNotify(
-                                    `加载详情失败：${e instanceof Error ? e.message : String(e)}`,
-                                    true,
-                                  )
-                                }
-                              }}
-                              className="inline-flex h-6 items-center gap-1 rounded border border-line bg-bg px-2 text-[10.5px] text-fg hover:border-line-strong"
-                            >
-                              <Eye className="size-3" />
-                              <span>详情</span>
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                {logsResp.requests.length === 0 && (
-                  <div className="px-6 py-8 text-center text-xs text-fg-muted">
-                    该时间窗口内暂无调用记录。
-                  </div>
-                )}
-                {logsResp.has_more && logsResp.requests.length > 0 && (
-                  <div className="border-t border-line p-3 text-center">
-                    <button
-                      type="button"
-                      disabled={logsLoading}
-                      onClick={() =>
-                        void loadLogs(
-                          logsHours,
-                          logsResp.requests[logsResp.requests.length - 1]?.id,
-                        )
-                      }
-                      className="h-8 rounded-lg border border-line bg-bg px-4 text-xs text-fg hover:border-line-strong"
+                    <div
+                      className={`mt-1 font-mono text-lg font-semibold tabular-nums ${
+                        failedReq === 0
+                          ? 'text-brand-text'
+                          : Number(successRate) >= 95
+                            ? 'text-fg'
+                            : 'text-amber-500 dark:text-amber-400'
+                      }`}
                     >
-                      加载更早记录
-                    </button>
+                      {successRate}%
+                    </div>
                   </div>
-                )}
-              </div>
-            </>
-          )}
+                  <div className="rounded-xl border border-line bg-elevated px-4 py-3.5">
+                    <div className="text-[11.5px] text-fg-secondary">输入 Tokens</div>
+                    <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-fg">
+                      {logsResp.totals.input_tokens.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-line bg-elevated px-4 py-3.5">
+                    <div className="text-[11.5px] text-fg-secondary">输出 Tokens</div>
+                    <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-fg">
+                      {logsResp.totals.output_tokens.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-line bg-elevated px-4 py-3.5">
+                    <div className="text-[11.5px] text-fg-secondary">总计 Tokens</div>
+                    <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-fg">
+                      {logsResp.totals.total_tokens.toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+
+                {(logsResp.by_model?.length || upstreamRows.length) ? (
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    <div className="rounded-xl border border-line bg-elevated p-4">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-fg">按模型用量 Top</span>
+                        <span className="text-[11px] text-fg-muted">请求数 · Tokens · 均延</span>
+                      </div>
+                      <div className="mt-3 space-y-2 text-[11.5px]">
+                        {(logsResp.by_model ?? []).slice(0, 8).map((r) => {
+                          const pct = Math.max(2, Math.round((r.requests / modelMax) * 100))
+                          return (
+                            <div key={r.dim} className="space-y-1">
+                              <div className="flex items-center justify-between gap-3 font-mono">
+                                <span className="truncate font-medium text-fg">{r.dim}</span>
+                                <span className="shrink-0 tabular-nums text-fg-secondary">
+                                  {r.requests.toLocaleString()} 次 · {r.total_tokens.toLocaleString()} tok ·{' '}
+                                  {r.avg_latency_ms}ms
+                                </span>
+                              </div>
+                              <div className="h-1 w-full overflow-hidden rounded-full bg-subtle">
+                                <div
+                                  className="h-full rounded-full bg-brand/65"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-line bg-elevated p-4">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-fg">按渠道用量 Top</span>
+                        <span className="text-[11px] text-fg-muted">已排除未路由失败请求</span>
+                      </div>
+                      <div className="mt-3 space-y-2 text-[11.5px]">
+                        {upstreamRows.slice(0, 8).map((r) => {
+                          const pct = Math.max(2, Math.round((r.requests / upstreamMax) * 100))
+                          return (
+                            <div key={r.dim} className="space-y-1">
+                              <div className="flex items-center justify-between gap-3 font-mono">
+                                <span className="truncate font-medium text-fg">{r.dim}</span>
+                                <span className="shrink-0 tabular-nums text-fg-secondary">
+                                  {r.requests.toLocaleString()} 次 · {r.total_tokens.toLocaleString()} tok ·{' '}
+                                  {r.avg_latency_ms}ms
+                                </span>
+                              </div>
+                              <div className="h-1 w-full overflow-hidden rounded-full bg-subtle">
+                                <div
+                                  className="h-full rounded-full bg-sky-500/65"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          )
+                        })}
+                        {upstreamRows.length === 0 && (
+                          <div className="py-4 text-center text-xs text-fg-muted">暂无渠道用量记录</div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="overflow-hidden rounded-xl border border-line bg-elevated shadow-[var(--shadow-card)]">
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[880px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-line bg-subtle/50 text-[11px] font-medium text-fg-secondary">
+                          <th className="px-4 py-2.5">时间</th>
+                          <th className="px-4 py-2.5">Key / 账号</th>
+                          <th className="px-4 py-2.5">模型</th>
+                          <th className="px-4 py-2.5">上游</th>
+                          <th className="px-4 py-2.5">状态</th>
+                          <th className="px-4 py-2.5">Tokens</th>
+                          <th className="px-4 py-2.5">
+                            {billingEnforced ? 'Credits' : '参考用量'}
+                          </th>
+                          <th className="px-4 py-2.5">延迟</th>
+                          <th className="px-4 py-2.5 text-right">排障</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line font-mono text-[11.5px]">
+                        {logsResp.requests.map((r) => {
+                          const keyMeta = formatKeyLabel(r.key_name)
+                          const realFailover =
+                            r.failover_from && r.failover_from !== r.upstream ? r.failover_from : null
+                          const hasUpstream = Boolean(r.upstream && r.upstream !== '-')
+                          return (
+                            <tr key={r.id} className="transition-colors hover:bg-subtle/35">
+                              <td className="px-4 py-2.5 whitespace-nowrap tabular-nums text-fg-secondary">
+                                {new Date(r.ts * 1000).toLocaleString('zh-CN', { hour12: false })}
+                              </td>
+                              <td className="px-4 py-2.5 text-fg" title={r.key_name || undefined}>
+                                <span className="inline-flex items-center gap-1.5">
+                                  {keyMeta.tag && (
+                                    <span className="rounded bg-subtle px-1.5 py-0.5 font-sans text-[10px] font-medium text-fg-secondary">
+                                      {keyMeta.tag}
+                                    </span>
+                                  )}
+                                  <span>{keyMeta.label}</span>
+                                </span>
+                              </td>
+                              <td className="px-4 py-2.5 font-medium text-fg">{r.model || '-'}</td>
+                              <td className="px-4 py-2.5 text-fg-secondary">
+                                {hasUpstream ? (
+                                  <>
+                                    <span>{r.upstream}</span>
+                                    {realFailover && (
+                                      <span className="ml-1.5 text-amber-500 dark:text-amber-400">
+                                        (←{realFailover})
+                                      </span>
+                                    )}
+                                  </>
+                                ) : (
+                                  <span className="font-sans text-fg-muted">未路由</span>
+                                )}
+                              </td>
+                              <td className="px-4 py-2.5">
+                                <Badge
+                                  tone={
+                                    r.status && r.status >= 200 && r.status < 300
+                                      ? 'jade'
+                                      : r.status === 402
+                                        ? 'amber'
+                                        : 'rose'
+                                  }
+                                >
+                                  {r.status ?? 'ERR'}
+                                </Badge>
+                              </td>
+                              <td className="px-4 py-2.5 tabular-nums text-fg">
+                                {r.input_tokens.toLocaleString()}/{r.output_tokens.toLocaleString()}
+                              </td>
+                              <td className="px-4 py-2.5 tabular-nums">
+                                {r.credits_cost > 0 ? (
+                                  billingEnforced ? (
+                                    <span className="text-amber-600 dark:text-amber-400">
+                                      -{r.credits_cost}
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="font-sans text-fg-muted"
+                                      title={`免费/免扣模式，仅折合估算 ${r.credits_cost} Credits，不扣余额`}
+                                    >
+                                      免扣 <span className="font-mono">({r.credits_cost})</span>
+                                    </span>
+                                  )
+                                ) : (
+                                  <span className="text-fg-muted">0</span>
+                                )}
+                              </td>
+                              <td className="px-4 py-2.5 tabular-nums text-fg-secondary">
+                                {r.latency_ms}ms
+                              </td>
+                              <td className="px-4 py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      const res = await adminApi<{ detail: GatewayRequestDetail }>(
+                                        adminKey,
+                                        `/api/v1/admin/gateway/logs/${r.id}`,
+                                      )
+                                      setLogDetail(res.detail)
+                                    } catch (e) {
+                                      onNotify(
+                                        `加载详情失败：${e instanceof Error ? e.message : String(e)}`,
+                                        true,
+                                      )
+                                    }
+                                  }}
+                                  className="inline-flex h-6.5 items-center gap-1 rounded-md border border-line bg-bg px-2.5 font-sans text-[11px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle"
+                                >
+                                  <Eye className="size-3 text-fg-secondary" />
+                                  <span>详情</span>
+                                </button>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {logsResp.requests.length === 0 && (
+                    <div className="px-6 py-8 text-center text-xs text-fg-muted">
+                      该时间窗口内暂无调用记录。
+                    </div>
+                  )}
+                  {logsResp.has_more && logsResp.requests.length > 0 && (
+                    <div className="border-t border-line p-3 text-center">
+                      <button
+                        type="button"
+                        disabled={logsLoading}
+                        onClick={() =>
+                          void loadLogs(
+                            logsHours,
+                            logsResp.requests[logsResp.requests.length - 1]?.id,
+                          )
+                        }
+                        className="h-8 rounded-lg border border-line bg-bg px-4 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle"
+                      >
+                        加载更早记录
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )
+          })()}
         </div>
       )}
 

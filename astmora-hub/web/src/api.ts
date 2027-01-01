@@ -540,8 +540,11 @@ export type GatewayUsageDimRow = {
 export type AdminGatewayLogsResponse = {
   requests: GatewayRequestLogRow[]
   has_more?: boolean
+  billing_mode?: string
+  billing_enforced?: boolean
   totals: {
     requests: number
+    failed_requests?: number
     input_tokens: number
     output_tokens: number
     total_tokens: number

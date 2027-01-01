@@ -704,14 +704,14 @@ export function AdminConsole({
 
   const sidebarContent = (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3.5">
+      <div className="flex items-center justify-between gap-2 border-b border-sidebar-line px-4 py-3.5">
         <button
           type="button"
           onClick={() => navigateSpa('/')}
           title="返回 Hub 首页"
           className="group flex min-w-0 items-center gap-2.5 text-left"
         >
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line-strong bg-subtle text-brand transition-colors group-hover:border-brand/40">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-sidebar-line bg-sidebar-hover text-brand-text transition-colors group-hover:border-brand/40">
             <AstmoraLogo className="size-4" />
           </div>
           <div className="min-w-0">
@@ -735,8 +735,8 @@ export function AdminConsole({
 
       <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-3.5">
         {navGroups.map((group) => (
-          <div key={group.title} className="space-y-1">
-            <div className="px-3 text-[10px] font-semibold tracking-wider text-fg-muted uppercase">
+          <div key={group.title} className="space-y-0.5">
+            <div className="px-3 pb-1 text-[10.5px] font-semibold tracking-wider text-fg-muted uppercase">
               {group.title}
             </div>
             {group.items.map((item) => {
@@ -750,15 +750,15 @@ export function AdminConsole({
                     selectTab(item.id)
                     setMobileNavOpen(false)
                   }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] font-medium transition-colors ${
                     active
-                      ? 'bg-subtle text-fg ring-1 ring-line-strong'
-                      : 'text-fg-secondary hover:bg-subtle/60 hover:text-fg'
+                      ? 'bg-sidebar-selected text-fg ring-1 ring-brand/25'
+                      : 'text-fg-secondary hover:bg-sidebar-hover hover:text-fg'
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
                     <Icon
-                      className={`size-4 shrink-0 ${active ? 'text-brand' : 'text-fg-muted'}`}
+                      className={`size-4 shrink-0 ${active ? 'text-brand-text' : 'text-fg-muted'}`}
                     />
                     <span className="truncate">{item.label}</span>
                   </span>
@@ -768,8 +768,8 @@ export function AdminConsole({
                         item.highlight === 'amber'
                           ? 'bg-amber-500/20 font-semibold text-amber-600 dark:text-amber-300'
                           : active
-                            ? 'bg-elevated text-fg'
-                            : 'bg-subtle text-fg-muted'
+                            ? 'bg-brand/15 font-semibold text-brand-text'
+                            : 'bg-sidebar-hover text-fg-secondary'
                       }`}
                     >
                       {item.count}
@@ -782,20 +782,20 @@ export function AdminConsole({
         ))}
       </nav>
 
-      <div className="space-y-2 border-t border-line p-3">
+      <div className="space-y-2 border-t border-sidebar-line p-3">
         <button
           type="button"
           onClick={() => navigateSpa('/remote')}
-          className="flex w-full items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11.5px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/15 dark:text-emerald-300"
+          className="flex w-full items-center justify-between rounded-lg border border-sidebar-line bg-sidebar-hover/80 px-3 py-2 text-[11.5px] font-medium text-fg transition-colors hover:border-brand/35 hover:bg-sidebar-selected"
         >
           <span className="flex items-center gap-2">
-            <MonitorPlay className="size-3.5" />
+            <MonitorPlay className="size-3.5 text-brand-text" />
             <span>Web 浏览器远控</span>
           </span>
-          <span className="font-mono text-[10px] opacity-80">/remote</span>
+          <span className="font-mono text-[10px] text-fg-muted">/remote</span>
         </button>
 
-        <label className="flex cursor-pointer items-center justify-between rounded-xl border border-line bg-bg/60 px-3 py-2 text-[11.5px] text-fg-secondary select-none">
+        <label className="flex cursor-pointer items-center justify-between rounded-lg border border-sidebar-line bg-sidebar-hover/50 px-3 py-2 text-[11.5px] text-fg-secondary select-none">
           <span className="flex items-center gap-1.5">
             <span
               className={`size-1.5 rounded-full ${
@@ -816,7 +816,7 @@ export function AdminConsole({
           <button
             type="button"
             onClick={onToggleTheme}
-            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-xl border border-line bg-bg/60 text-xs text-fg-secondary hover:border-line-strong hover:text-fg"
+            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-sidebar-line bg-sidebar-hover/50 text-xs text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
           >
             {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
             <span>{dark ? '浅色' : '深色'}</span>
@@ -824,7 +824,7 @@ export function AdminConsole({
           <button
             type="button"
             onClick={() => void onLogout()}
-            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-xl border border-line bg-bg/60 text-xs text-fg-secondary hover:border-rose-500/30 hover:text-rose-500"
+            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-sidebar-line bg-sidebar-hover/50 text-xs text-fg-secondary transition-colors hover:border-rose-500/30 hover:text-rose-500"
           >
             <LogOut className="size-3.5" />
             <span>退出</span>
@@ -837,7 +837,7 @@ export function AdminConsole({
   return (
     <div className="flex min-h-screen bg-bg text-fg">
       {/* Desktop Sidebar */}
-      <aside className="sticky top-0 hidden h-screen w-[248px] shrink-0 border-r border-line bg-elevated lg:block">
+      <aside className="sticky top-0 hidden h-screen w-[240px] shrink-0 border-r border-sidebar-line bg-sidebar lg:block">
         {sidebarContent}
       </aside>
 
@@ -848,7 +848,7 @@ export function AdminConsole({
           onClick={() => setMobileNavOpen(false)}
         >
           <aside
-            className="h-full w-[268px] border-r border-line bg-elevated"
+            className="h-full w-[264px] border-r border-sidebar-line bg-sidebar"
             onClick={(e) => e.stopPropagation()}
           >
             {sidebarContent}
@@ -858,7 +858,7 @@ export function AdminConsole({
 
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="nav-glass sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-line px-4 sm:px-6">
+        <header className="nav-glass sticky top-0 z-20 flex h-13 items-center justify-between gap-3 border-b border-line px-4 sm:px-6 lg:px-7">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
@@ -870,9 +870,9 @@ export function AdminConsole({
             </button>
             <h1 className="truncate text-sm font-semibold text-fg">{currentNav.label}</h1>
             {lastSync && (
-              <span className="hidden items-center gap-1.5 text-[11px] text-fg-muted sm:inline-flex">
-                <span>·</span>
-                <span>同步于 {lastSync}</span>
+              <span className="hidden items-center gap-1.5 text-[11.5px] text-fg-secondary sm:inline-flex">
+                <span className="text-fg-muted">·</span>
+                <span className="tabular-nums">同步于 {lastSync}</span>
               </span>
             )}
           </div>
@@ -881,19 +881,19 @@ export function AdminConsole({
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              className="hidden h-8 items-center gap-2 rounded-xl border border-line bg-elevated px-2.5 text-xs text-fg-muted transition-colors hover:border-line-strong hover:text-fg md:inline-flex"
+              className="hidden h-8 items-center gap-2 rounded-lg border border-line bg-elevated px-2.5 text-xs text-fg-secondary transition-colors hover:border-line-strong hover:text-fg md:inline-flex"
             >
-              <Search className="size-3.5" />
+              <Search className="size-3.5 text-fg-muted" />
               <span>搜索模块或操作…</span>
               <span className="kbd-chip">⌘K</span>
             </button>
             <button
               type="button"
               onClick={openCredentialsModal}
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-line bg-elevated px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-elevated px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle"
               title="修改管理员账号与密码"
             >
-              <KeyRound className="size-3.5 text-brand" />
+              <KeyRound className="size-3.5 text-brand-text" />
               <span className="hidden sm:inline">{adminProfile?.username ?? 'admin'} · </span>
               <span>改密</span>
             </button>
@@ -901,7 +901,7 @@ export function AdminConsole({
               type="button"
               disabled={refreshing}
               onClick={() => void loadTabData(tab, false)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-line bg-elevated px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-elevated px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle disabled:opacity-50"
             >
               <RefreshCw className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} />
               <span className="hidden sm:inline">刷新</span>
@@ -910,8 +910,8 @@ export function AdminConsole({
         </header>
 
         {adminProfile?.is_default_password && (
-          <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 sm:px-6">
-            <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300">
+          <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 sm:px-6 lg:px-7">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="size-4 shrink-0" />
                 <span>
@@ -929,7 +929,7 @@ export function AdminConsole({
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-[1320px] flex-1 p-4 sm:p-6">
+        <main className="w-full flex-1 px-4 py-5 sm:px-6 lg:px-7">
           <div key={tab} className="animate-tab-enter">
             <Suspense fallback={<PanelFallback />}>
               {tab === 'overview' && (

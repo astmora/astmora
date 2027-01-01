@@ -1410,7 +1410,7 @@ export function TriggersScreen() {
 
       {/* Create / Edit Trigger Dialog */}
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
-        <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto">
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>{editingId ? '编辑触发器' : '新建触发器'}</DialogTitle>
             <DialogDescription>
@@ -2079,7 +2079,7 @@ export function TriggersScreen() {
           if (!open) setRevealedSecret(null)
         }}
       >
-        <DialogContent className="max-w-xl">
+        <DialogContent className="sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>外部触发器密钥已生成</DialogTitle>
             <DialogDescription>
@@ -2163,7 +2163,7 @@ export function TriggersScreen() {
           }
         }}
       >
-        <DialogContent className="max-w-lg">
+        <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>手动测试触发 · {testTarget?.name}</DialogTitle>
             <DialogDescription>

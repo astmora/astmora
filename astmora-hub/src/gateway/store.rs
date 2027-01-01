@@ -792,16 +792,22 @@ impl Store {
 
     pub fn usage_summary(&self, by: &str, since: i64) -> anyhow::Result<Vec<UsageRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let expr = match by {
-            "model" => "model",
-            "upstream" => "upstream",
-            "day" => "date(ts, 'unixepoch')",
-            _ => "(SELECT name FROM gateway_api_keys k WHERE k.id = key_id)",
+        let (expr, extra_where) = match by {
+            "model" => ("model", "AND model IS NOT NULL AND TRIM(model) != ''"),
+            "upstream" => (
+                "upstream",
+                "AND upstream IS NOT NULL AND TRIM(upstream) != '' AND TRIM(upstream) != '-'",
+            ),
+            "day" => ("date(ts, 'unixepoch')", ""),
+            _ => (
+                "(SELECT name FROM gateway_api_keys k WHERE k.id = key_id)",
+                "",
+            ),
         };
         let sql = format!(
             "SELECT {expr} AS dim, COUNT(*), SUM(latency_ms),
                     SUM(input_tokens), SUM(output_tokens), SUM(total_tokens)
-             FROM gateway_usage WHERE ts >= ?1 GROUP BY dim ORDER BY COUNT(*) DESC LIMIT 200"
+             FROM gateway_usage WHERE ts >= ?1 {extra_where} GROUP BY dim ORDER BY COUNT(*) DESC LIMIT 200"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([since], |r| {
@@ -1007,13 +1013,23 @@ impl Store {
         .map_err(Into::into)
     }
 
+    pub fn usage_error_count(&self, since: i64) -> anyhow::Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT COUNT(*) FROM gateway_usage WHERE ts >= ?1 AND (status IS NULL OR status >= 400)",
+            [since],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     pub fn upstream_usage_totals(&self, since: i64) -> anyhow::Result<Vec<UpstreamUsage>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT COALESCE(upstream, ''), COUNT(*),
                     COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
                     COALESCE(SUM(total_tokens), 0)
-             FROM gateway_usage WHERE ts >= ?1 AND upstream IS NOT NULL AND upstream != ''
+             FROM gateway_usage WHERE ts >= ?1 AND upstream IS NOT NULL AND TRIM(upstream) != '' AND TRIM(upstream) != '-'
              GROUP BY upstream ORDER BY COUNT(*) DESC LIMIT 200",
         )?;
         let rows = stmt.query_map([since], |row| {

@@ -8,6 +8,10 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --color-bg: var(--bg);
+  --color-sidebar: var(--bg-sidebar);
+  --color-sidebar-hover: var(--sidebar-hover);
+  --color-sidebar-selected: var(--sidebar-selected);
+  --color-sidebar-line: var(--sidebar-border);
   --color-elevated: var(--bg-elevated);
   --color-subtle: var(--bg-subtle);
   --color-canvas: var(--bg-canvas);
@@ -33,14 +37,18 @@
   color-scheme: light;
   --radius: 0.625rem;
   --bg: #f6f8fa;
+  --bg-sidebar: #eef1f5;
+  --sidebar-hover: #e4e9f0;
+  --sidebar-selected: #dff0e7;
+  --sidebar-border: #dce2ea;
   --bg-elevated: #ffffff;
   --bg-subtle: #eef1f5;
   --bg-canvas: #fbfcfd;
   --bg-glass: rgba(246, 248, 250, 0.86);
 
   --fg: #1c2127;
-  --fg-secondary: #525b66;
-  --fg-muted: #737d8c;
+  --fg-secondary: #4c5560;
+  --fg-muted: #66707e;
 
   --border: #dfe4ec;
   --border-strong: #cad2de;
@@ -64,6 +72,10 @@
 :root[data-theme='ivory'] {
   color-scheme: light;
   --bg: #f5f0e7;
+  --bg-sidebar: #ece5d9;
+  --sidebar-hover: #e5ddd0;
+  --sidebar-selected: #dde8dc;
+  --sidebar-border: #ded6c7;
   --bg-elevated: #fffdf9;
   --bg-subtle: #ece5d9;
   --bg-canvas: #fbf8f3;
@@ -90,17 +102,21 @@
 .dark {
   color-scheme: dark;
   --bg: #121515;
+  --bg-sidebar: #0b0e0e;
+  --sidebar-hover: #161b1b;
+  --sidebar-selected: #1a2420;
+  --sidebar-border: #1c2322;
   --bg-elevated: #181d1d;
-  --bg-subtle: #1b2121;
+  --bg-subtle: #1e2424;
   --bg-canvas: #0b0e0e;
-  --bg-glass: rgba(18, 21, 21, 0.84);
+  --bg-glass: rgba(18, 21, 21, 0.88);
 
   --fg: #f2f5f4;
-  --fg-secondary: #96a09e;
-  --fg-muted: #687371;
+  --fg-secondary: #a8b2b0;
+  --fg-muted: #869290;
 
-  --border: #212827;
-  --border-strong: #2e3837;
+  --border: #232b2a;
+  --border-strong: #323e3d;
   --rule-tick: #5ad497;
 
   --cta-bg: #1e8755;

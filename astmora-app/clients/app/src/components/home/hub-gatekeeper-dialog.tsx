@@ -6,6 +6,7 @@ import {
   Clock,
   Forward,
   GitBranch,
+  History,
   Loader2,
   Play,
   RotateCcw,
@@ -14,7 +15,7 @@ import {
   Sparkles,
   Square,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import {
   approveEvolutionProposal,
@@ -176,6 +177,42 @@ export function GlobalHubConsoleController() {
   )
 }
 
+function ToggleSwitch({
+  checked,
+  disabled,
+  onChange,
+  ariaLabel,
+}: {
+  checked: boolean
+  disabled?: boolean
+  onChange: (next: boolean) => void
+  ariaLabel: string
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45 ${
+        checked
+          ? 'border-brand/70 bg-brand'
+          : 'border-border-accent bg-surface-3/70 dark:bg-surface-3'
+      }`}
+    >
+      <span
+        className={`pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform ${
+          checked ? 'translate-x-[18px]' : 'translate-x-[2px]'
+        }`}
+      />
+    </button>
+  )
+}
+
+type ConsoleTab = 'runtime' | 'evolution' | 'decisions'
+
 export function HubGatekeeperDialog({
   open,
   onOpenChange,
@@ -187,8 +224,9 @@ export function HubGatekeeperDialog({
 }) {
   const queryClient = useQueryClient()
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({})
-  const evolutionSectionRef = useRef<HTMLDivElement | null>(null)
-  const scrolledSectionRef = useRef(false)
+  const [activeTab, setActiveTab] = useState<ConsoleTab>(() =>
+    initialFocusSection === 'evolution' ? 'evolution' : 'runtime',
+  )
 
   const gkQuery = useQuery({
     queryKey: ['hub-gatekeeper'],
@@ -447,17 +485,9 @@ export function HubGatekeeperDialog({
   ])
 
   useEffect(() => {
-    if (!open) {
-      scrolledSectionRef.current = false
-      return
-    }
-    if (initialFocusSection !== 'evolution' || scrolledSectionRef.current || !evolution) return
-    scrolledSectionRef.current = true
-    const raf = window.requestAnimationFrame(() => {
-      evolutionSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    })
-    return () => window.cancelAnimationFrame(raf)
-  }, [open, initialFocusSection, evolution])
+    if (!open) return
+    setActiveTab(initialFocusSection === 'evolution' ? 'evolution' : 'runtime')
+  }, [open, initialFocusSection])
 
   const commitModelField = (field: HubModelOverrideField) => {
     if (!autonomy?.policy) return
@@ -467,658 +497,768 @@ export function HubGatekeeperDialog({
     autonomyPatchMutation.mutate({ [field]: nextTrimmed })
   }
 
+  const pendingProposalCount =
+    (evolution?.pending_proposals?.length ?? 0) +
+    (evolution?.recently_executed_proposals?.length ?? 0)
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] max-w-2xl flex-col gap-0 overflow-hidden p-0">
-        <DialogHeader className="border-b border-border px-5 py-4">
-          <DialogTitle className="flex items-center gap-2 text-base">
-            <ShieldCheck size={17} className="text-link" />
+      <DialogContent className="flex h-[min(86vh,780px)] w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-[740px]">
+        <DialogHeader className="shrink-0 border-b border-border px-5 pt-4 pb-3">
+          <DialogTitle className="flex items-center gap-2 text-[15px] font-semibold">
+            <ShieldCheck size={17} className="text-brand dark:text-brand-bright" />
             <span>{hubName}</span>
+            {activeTotal > 0 ? (
+              <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 tabular-nums">
+                {activeTotal} 个运行中
+              </span>
+            ) : null}
           </DialogTitle>
-          <DialogDescription className="text-xs">
+          <DialogDescription className="text-xs leading-relaxed">
             手机、电脑、语音和多个窗口里聊的都是同一个助手，记忆自动互通；同时处理多件事互不卡顿，后台维护也不会打扰对话。
           </DialogDescription>
+
+          {/* Top Segmented Tabs */}
+          <div className="mt-2.5 flex items-center gap-1 rounded-xl border border-border/80 bg-muted/45 p-1">
+            {(
+              [
+                {
+                  id: 'runtime' as const,
+                  label: '代决与运行',
+                  Icon: BrainCircuit,
+                  badge: activeTotal > 0 ? String(activeTotal) : undefined,
+                },
+                {
+                  id: 'evolution' as const,
+                  label: isMaintainerMode ? '自进化与反馈' : '记忆进化与反馈',
+                  Icon: Sparkles,
+                  badge: pendingProposalCount > 0 ? String(pendingProposalCount) : undefined,
+                },
+                {
+                  id: 'decisions' as const,
+                  label: '决策台账',
+                  Icon: History,
+                  badge: decisions.length > 0 ? String(decisions.length) : undefined,
+                },
+              ] as const
+            ).map(({ id, label, Icon, badge }) => {
+              const selected = activeTab === id
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={`inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors ${
+                    selected
+                      ? 'bg-card text-foreground shadow-xs ring-1 ring-border'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Icon
+                    size={13.5}
+                    className={selected ? 'text-brand dark:text-brand-bright' : 'text-muted-foreground'}
+                  />
+                  <span>{label}</span>
+                  {badge ? (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
+                        selected
+                          ? 'bg-brand/15 text-brand dark:text-brand-bright'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {badge}
+                    </span>
+                  ) : null}
+                </button>
+              )
+            })}
+          </div>
         </DialogHeader>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {policy ? (
-            <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
-              <label className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="font-medium text-foreground">自动帮我处理</div>
-                  <div className="text-[11px] text-muted-foreground">
-                    关闭后，所有提问和权限确认都会弹窗等你亲自决定
+          {activeTab === 'runtime' && (
+            <>
+              {policy ? (
+                <section className="space-y-3.5 rounded-2xl border border-border bg-muted/20 p-4 text-xs">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-foreground">自动帮我处理</div>
+                      <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+                        关闭后，所有提问和权限确认都会弹窗等你亲自决定
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={policy.enabled}
+                      disabled={patchMutation.isPending}
+                      onChange={(next) => patchMutation.mutate({ enabled: next })}
+                      ariaLabel="启用自动帮我处理"
+                    />
                   </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={policy.enabled}
-                  disabled={patchMutation.isPending}
-                  onChange={(e) => patchMutation.mutate({ enabled: e.target.checked })}
-                  className="size-4 accent-foreground"
-                />
-              </label>
 
-              <div className="grid grid-cols-1 gap-2.5 border-t border-border/60 pt-3 sm:grid-cols-2">
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>自动替我回答常规问题</span>
-                  <input
-                    type="checkbox"
-                    checked={policy.intercept_choices}
-                    disabled={!policy.enabled || patchMutation.isPending}
-                    onChange={(e) =>
-                      patchMutation.mutate({ intercept_choices: e.target.checked })
-                    }
-                    className="size-4 accent-foreground"
-                  />
-                </label>
+                  {/* Boolean toggles in a clean 2x2 grid */}
+                  <div className="grid grid-cols-1 gap-2 border-t border-border/70 pt-3.5 sm:grid-cols-2">
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/75 px-3.5 py-2.5">
+                      <span className="text-xs font-medium text-foreground">自动替我回答常规问题</span>
+                      <ToggleSwitch
+                        checked={policy.intercept_choices}
+                        disabled={!policy.enabled || patchMutation.isPending}
+                        onChange={(next) => patchMutation.mutate({ intercept_choices: next })}
+                        ariaLabel="自动替我回答常规问题"
+                      />
+                    </div>
 
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>等待超时时间 (秒)</span>
-                  <Select value={policy.choice_timeout_secs}
-                  disabled={!policy.enabled || !policy.intercept_choices || patchMutation.isPending}
-                  onChange={(e) =>
-                    patchMutation.mutate({ choice_timeout_secs: Number(e.target.value) })
-                  }
-                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"><option value={30}>30s</option>
-                  <option value={60}>60s</option>
-                  <option value={90}>90s</option>
-                  <option value={150}>150s</option></Select>
-                </label>
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/75 px-3.5 py-2.5">
+                      <span className="text-xs font-medium text-foreground">自动通过低/中风险操作</span>
+                      <ToggleSwitch
+                        checked={policy.intercept_approvals}
+                        disabled={!policy.enabled || patchMutation.isPending}
+                        onChange={(next) => patchMutation.mutate({ intercept_approvals: next })}
+                        ariaLabel="自动通过低/中风险操作"
+                      />
+                    </div>
 
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>自动通过低/中风险操作</span>
-                  <input
-                    type="checkbox"
-                    checked={policy.intercept_approvals}
-                    disabled={!policy.enabled || patchMutation.isPending}
-                    onChange={(e) =>
-                      patchMutation.mutate({ intercept_approvals: e.target.checked })
-                    }
-                    className="size-4 accent-foreground"
-                  />
-                </label>
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/75 px-3.5 py-2.5">
+                      <span className="text-xs font-medium text-foreground">后台自动排查报错</span>
+                      <ToggleSwitch
+                        checked={policy.intercept_incidents}
+                        disabled={!policy.enabled || patchMutation.isPending}
+                        onChange={(next) => patchMutation.mutate({ intercept_incidents: next })}
+                        ariaLabel="后台自动排查报错"
+                      />
+                    </div>
 
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>自动通过的最高风险</span>
-                  <Select value={policy.max_auto_approve_risk}
-                  disabled={!policy.enabled || !policy.intercept_approvals || patchMutation.isPending}
-                  onChange={(e) =>
-                    patchMutation.mutate({
-                      max_auto_approve_risk: e.target.value as 'low' | 'medium' | 'high',
-                    })
-                  }
-                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="low">仅低风险</option>
-                  <option value="medium">低 / 中风险（推荐）</option>
-                  <option value="high">含高风险（不含关键安全项）</option></Select>
-                </label>
-
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>后台自动排查报错</span>
-                  <input
-                    type="checkbox"
-                    checked={policy.intercept_incidents}
-                    disabled={!policy.enabled || patchMutation.isPending}
-                    onChange={(e) =>
-                      patchMutation.mutate({ intercept_incidents: e.target.checked })
-                    }
-                    className="size-4 accent-foreground"
-                  />
-                </label>
-
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
-                  <span>自动处理后留一条摘要</span>
-                  <input
-                    type="checkbox"
-                    checked={policy.notify_on_auto_decision}
-                    disabled={!policy.enabled || patchMutation.isPending}
-                    onChange={(e) =>
-                      patchMutation.mutate({ notify_on_auto_decision: e.target.checked })
-                    }
-                    className="size-4 accent-foreground"
-                  />
-                </label>
-              </div>
-
-              <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
-                <ShieldAlert size={14} className="mt-0.5 shrink-0" />
-                <span>
-                  安全底线：永久权限、高危操作、读取密码凭证及跨设备远程控制，一律必须由你亲自确认，系统不会越权代决。
-                </span>
-              </div>
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">正在加载设置…</p>
-          )}
-
-          {autonomy ? (
-            <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-start gap-2">
-                  <BrainCircuit size={15} className="mt-0.5 shrink-0 text-link" />
-                  <div>
-                    <div className="font-medium text-foreground">当前运行状态</div>
-                    <div className="text-[11px] text-muted-foreground tabular-nums">
-                      正在处理 {runningCount + liveBranches.length + runningForksCount} 项 ·
-                      后台巡检 {ephemeralWorkers.length} 项 · 异常告警{' '}
-                      {autonomy.sensor.health_alerts.length} 条
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/75 px-3.5 py-2.5">
+                      <span className="text-xs font-medium text-foreground">自动处理后留一条摘要</span>
+                      <ToggleSwitch
+                        checked={policy.notify_on_auto_decision}
+                        disabled={!policy.enabled || patchMutation.isPending}
+                        onChange={(next) => patchMutation.mutate({ notify_on_auto_decision: next })}
+                        ariaLabel="自动处理后留一条摘要"
+                      />
                     </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {activeTotal > 0 ? (
-                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
-                      {activeTotal} 个运行中
+
+                  {/* Select controls with generous room — zero wrapping or text clipping */}
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                    <div className="flex flex-col gap-1.5 rounded-xl border border-border/70 bg-background/75 px-3.5 py-2.5 sm:col-span-5">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        等待超时时间
+                      </span>
+                      <Select
+                        value={policy.choice_timeout_secs}
+                        disabled={
+                          !policy.enabled || !policy.intercept_choices || patchMutation.isPending
+                        }
+                        onChange={(e) =>
+                          patchMutation.mutate({ choice_timeout_secs: Number(e.target.value) })
+                        }
+                        className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
+                      >
+                        <option value={30}>30 秒</option>
+                        <option value={60}>60 秒</option>
+                        <option value={90}>90 秒</option>
+                        <option value={150}>150 秒</option>
+                      </Select>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 rounded-xl border border-border/70 bg-background/75 px-3.5 py-2.5 sm:col-span-7">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        自动通过的最高风险等级
+                      </span>
+                      <Select
+                        value={policy.max_auto_approve_risk}
+                        disabled={
+                          !policy.enabled || !policy.intercept_approvals || patchMutation.isPending
+                        }
+                        onChange={(e) =>
+                          patchMutation.mutate({
+                            max_auto_approve_risk: e.target.value as 'low' | 'medium' | 'high',
+                          })
+                        }
+                        className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
+                      >
+                        <option value="low">仅低风险</option>
+                        <option value="medium">低 / 中风险（推荐）</option>
+                        <option value="high">含高风险（不含关键安全底线）</option>
+                      </Select>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-amber-800 dark:text-amber-200">
+                    <ShieldAlert size={14} className="mt-0.5 shrink-0" />
+                    <span>
+                      安全底线：永久权限、高危操作、读取密码凭证及跨设备远程控制，一律必须由你亲自确认，系统不会越权代决。
                     </span>
-                  ) : null}
-                  <input
-                    type="checkbox"
-                    checked={autonomy.policy.enabled}
-                    disabled={autonomyPatchMutation.isPending}
-                    onChange={(e) =>
-                      autonomyPatchMutation.mutate({ enabled: e.target.checked })
-                    }
-                    className="size-4 accent-foreground"
-                    aria-label="启用中枢自主大脑"
-                  />
-                </div>
-              </div>
+                  </div>
+                </section>
+              ) : (
+                <p className="text-xs text-muted-foreground">正在加载设置…</p>
+              )}
 
-              <div className="space-y-2">
-                {brains.map((brain) => {
-                  const busy = brain.running || brain.queued_count > 0
-                  const field = BRAIN_MODEL_FIELD_BY_ID[brain.session_id]
-                  const draftVal = field ? (modelDrafts[field] ?? '') : ''
-                  return (
-                    <div
-                      key={brain.session_id}
-                      className="rounded-lg border border-border/65 bg-background/70 px-3 py-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          {brain.running ? (
-                            <Loader2 size={12} className="shrink-0 animate-spin text-amber-500" />
-                          ) : (
-                            <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/45" />
-                          )}
-                          <span className="font-medium text-foreground">{brain.label}</span>
-                          <span className="font-mono text-[10.5px] text-muted-foreground">
-                            {brain.session_id}
-                          </span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              brain.running
-                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                : 'bg-muted text-muted-foreground'
-                            }`}
-                          >
-                            {brain.running ? '运行中' : '空闲'}
-                          </span>
-                          {brain.queued_count > 0 ? (
-                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400 tabular-nums">
-                              +{brain.queued_count} 排队
-                            </span>
-                          ) : null}
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          {field ? (
-                            <input
-                              type="text"
-                              aria-label={`${brain.label}模型覆盖`}
-                              value={draftVal}
-                              placeholder={`跟随${hubName}默认模型`}
-                              disabled={autonomyPatchMutation.isPending}
-                              onChange={(e) =>
-                                setModelDrafts((curr) => ({
-                                  ...curr,
-                                  [field]: e.target.value,
-                                }))
-                              }
-                              onBlur={() => commitModelField(field)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault()
-                                  commitModelField(field)
-                                }
-                              }}
-                              className="h-6 w-40 rounded border border-border bg-background px-2 font-mono text-[11px] text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-muted-foreground"
-                            />
-                          ) : null}
-                          {busy ? (
-                            <button
-                              type="button"
-                              disabled={stopMutation.isPending}
-                              onClick={() => stopMutation.mutate(brain.session_id)}
-                              className="inline-flex h-6 items-center gap-1 rounded border border-destructive/35 bg-destructive/10 px-2 text-[10.5px] font-medium text-destructive transition hover:bg-destructive/20 disabled:opacity-50"
-                            >
-                              <Square size={10} />
-                              <span>停止</span>
-                            </button>
-                          ) : null}
+              {autonomy ? (
+                <section className="space-y-3.5 rounded-2xl border border-border bg-muted/20 p-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <BrainCircuit
+                        size={16}
+                        className="mt-0.5 shrink-0 text-brand dark:text-brand-bright"
+                      />
+                      <div>
+                        <div className="text-[13px] font-semibold text-foreground">当前运行状态</div>
+                        <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+                          正在处理 {runningCount + liveBranches.length + runningForksCount} 项 ·
+                          后台巡检 {ephemeralWorkers.length} 项 · 异常告警{' '}
+                          {autonomy.sensor.health_alerts.length} 条
                         </div>
                       </div>
-                      <p className="mt-1 truncate text-[11px] text-muted-foreground">
-                        {brain.active_directive
-                          ? `当前指令：${brain.active_directive.title}`
-                          : brain.goal}
-                      </p>
                     </div>
-                  )
-                })}
-              </div>
-
-              <div className="space-y-1.5 rounded-lg border border-border/60 bg-background/50 p-2.5">
-                <div className="text-[11px] font-medium text-muted-foreground">
-                  分支角色模型覆盖（可选，留空跟随{hubName}默认）
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {FORK_ROLE_MODEL_FIELDS.map(({ key, label }) => (
-                    <label
-                      key={key}
-                      className="flex items-center justify-between gap-2 rounded border border-border/50 bg-background/70 px-2.5 py-1.5"
-                    >
-                      <span className="shrink-0 text-[11px] text-foreground">{label}</span>
-                      <input
-                        type="text"
-                        aria-label={`${label}模型覆盖`}
-                        value={modelDrafts[key] ?? ''}
-                        placeholder={`跟随${hubName}默认模型`}
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-[11.5px] font-medium text-muted-foreground">
+                        自主运行
+                      </span>
+                      <ToggleSwitch
+                        checked={autonomy.policy.enabled}
                         disabled={autonomyPatchMutation.isPending}
-                        onChange={(e) =>
-                          setModelDrafts((curr) => ({
-                            ...curr,
-                            [key]: e.target.value,
-                          }))
-                        }
-                        onBlur={() => commitModelField(key)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            commitModelField(key)
-                          }
-                        }}
-                        className="h-6 min-w-0 flex-1 rounded border border-border bg-background px-2 font-mono text-[11px] text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-muted-foreground"
+                        onChange={(next) => autonomyPatchMutation.mutate({ enabled: next })}
+                        ariaLabel="启用中枢自主大脑"
                       />
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              {sortedForks.length > 0 ? (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
-                    <span>活跃与最近上下文分支</span>
-                    <span className="tabular-nums">共 {forks.length} 个</span>
+                    </div>
                   </div>
-                  <div className="space-y-1.5">
-                    {sortedForks.map((fork) => {
-                      const forkStatusBadge =
-                        fork.status === 'running'
-                          ? {
-                              text: '运行中',
-                              cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
-                            }
-                          : fork.status === 'completed'
-                            ? {
-                                text: '已完成',
-                                cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
-                              }
-                            : fork.status === 'failed'
-                              ? {
-                                  text: '失败',
-                                  cls: 'bg-destructive/12 text-destructive',
-                                }
-                              : {
-                                  text: '已取消',
-                                  cls: 'bg-muted text-muted-foreground',
-                                }
-                      const forkDetail = fork.running
-                        ? fork.goal
-                        : fork.summary || fork.error || fork.goal
+
+                  {/* Primary Hub Brain */}
+                  <div className="space-y-2">
+                    {brains.map((brain) => {
+                      const busy = brain.running || brain.queued_count > 0
+                      const field = BRAIN_MODEL_FIELD_BY_ID[brain.session_id]
+                      const draftVal = field ? (modelDrafts[field] ?? '') : ''
                       return (
                         <div
-                          key={fork.session_id}
-                          className="rounded-lg border border-border/65 bg-background/70 px-3 py-2"
+                          key={brain.session_id}
+                          className="rounded-xl border border-border/75 bg-background/80 p-3"
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              {fork.running ? (
-                                <Loader2 size={12} className="shrink-0 animate-spin text-amber-500" />
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex min-w-0 items-center gap-2">
+                              {brain.running ? (
+                                <Loader2 size={13} className="shrink-0 animate-spin text-amber-500" />
                               ) : (
-                                <GitBranch size={11} className="shrink-0 text-sky-500" />
+                                <span className="size-2 shrink-0 rounded-full bg-emerald-500/75" />
                               )}
-                              <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
-                                {fork.label}
+                              <span className="text-[13px] font-semibold text-foreground">
+                                {brain.label}
                               </span>
-                              <span className="truncate font-mono text-[10.5px] text-muted-foreground">
-                                {fork.session_id}
+                              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                                {brain.session_id}
                               </span>
                               <span
-                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${forkStatusBadge.cls}`}
+                                className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                  brain.running
+                                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                    : 'bg-muted text-muted-foreground'
+                                }`}
                               >
-                                {forkStatusBadge.text}
+                                {brain.running ? '运行中' : '空闲'}
                               </span>
+                              {brain.queued_count > 0 ? (
+                                <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-medium text-sky-600 dark:text-sky-400 tabular-nums">
+                                  +{brain.queued_count} 排队
+                                </span>
+                              ) : null}
                             </div>
-                            {fork.running ? (
-                              <button
-                                type="button"
-                                disabled={stopMutation.isPending}
-                                onClick={() => stopMutation.mutate(fork.session_id)}
-                                className="inline-flex h-6 items-center gap-1 rounded border border-destructive/35 bg-destructive/10 px-2 text-[10.5px] font-medium text-destructive transition hover:bg-destructive/20 disabled:opacity-50"
-                              >
-                                <Square size={10} />
-                                <span>停止</span>
-                              </button>
-                            ) : null}
+
+                            <div className="flex items-center gap-2">
+                              {field ? (
+                                <label className="flex items-center gap-2">
+                                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                                    默认模型
+                                  </span>
+                                  <input
+                                    type="text"
+                                    aria-label={`${brain.label}模型覆盖`}
+                                    value={draftVal}
+                                    placeholder={`跟随${hubName}默认`}
+                                    disabled={autonomyPatchMutation.isPending}
+                                    onChange={(e) =>
+                                      setModelDrafts((curr) => ({
+                                        ...curr,
+                                        [field]: e.target.value,
+                                      }))
+                                    }
+                                    onBlur={() => commitModelField(field)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault()
+                                        commitModelField(field)
+                                      }
+                                    }}
+                                    className="h-7 w-52 rounded-lg border border-border bg-background px-2.5 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-brand"
+                                  />
+                                </label>
+                              ) : null}
+                              {busy ? (
+                                <button
+                                  type="button"
+                                  disabled={stopMutation.isPending}
+                                  onClick={() => stopMutation.mutate(brain.session_id)}
+                                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 text-[11px] font-medium text-destructive transition hover:bg-destructive/20 disabled:opacity-50"
+                                >
+                                  <Square size={10} />
+                                  <span>停止</span>
+                                </button>
+                              ) : null}
+                            </div>
                           </div>
-                          {forkDetail ? (
-                            <p
-                              className="mt-1 truncate text-[11px] text-muted-foreground"
-                              title={forkDetail}
-                            >
-                              {forkDetail}
-                            </p>
-                          ) : null}
+                          <p
+                            className="mt-1.5 truncate text-[11.5px] text-muted-foreground"
+                            title={
+                              brain.active_directive
+                                ? `当前指令：${brain.active_directive.title}`
+                                : brain.goal
+                            }
+                          >
+                            {brain.active_directive
+                              ? `当前指令：${brain.active_directive.title}`
+                              : brain.goal}
+                          </p>
                         </div>
                       )
                     })}
                   </div>
-                </div>
-              ) : null}
 
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {(
-                  [
-                    ['ops', '运维巡检'],
-                    ['dispatch', '队列推进'],
-                    ['research', '战略诊断'],
-                    ['evolve', '触发进化'],
-                  ] as const
-                ).map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    disabled={pulseMutation.isPending || evolveNowMutation.isPending}
-                    onClick={() => {
-                      if (mode === 'evolve') {
-                        evolveNowMutation.mutate()
-                      } else {
-                        pulseMutation.mutate(mode)
-                      }
-                    }}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
-                  >
-                    <Play size={11} />
-                    <span>{label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {evolution ? (
-            <div
-              ref={evolutionSectionRef}
-              id="hub-evolution-section"
-              className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-start gap-2">
-                  <Sparkles size={15} className="mt-0.5 shrink-0 text-link" />
-                  <div>
-                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
-                      <span>
-                        {isMaintainerMode
-                          ? '中枢自进化引擎（官方研发模式）'
-                          : '记忆与经验进化（客户端模式）'}
+                  {/* Branch Role Model Overrides — spacious full-width inputs */}
+                  <div className="space-y-2 rounded-xl border border-border/70 bg-background/60 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11.5px] font-medium text-foreground">
+                        分支角色模型覆盖
                       </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                          isMaintainerMode
-                            ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
-                            : 'bg-muted text-muted-foreground'
-                        }`}
-                      >
-                        {isMaintainerMode ? 'maintainer · 全量超集' : 'client · 仅记忆/经验'}
+                      <span className="text-[11px] text-muted-foreground">
+                        可选，留空跟随{hubName}默认
                       </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase ${
-                          evolution.sensor.energy === 'green'
-                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                            : evolution.sensor.energy === 'yellow'
-                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                              : 'bg-destructive/15 text-destructive'
-                        }`}
-                      >
-                        {evolution.sensor.energy}
-                      </span>
-                      {evolution.patrol ? (
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal tabular-nums text-muted-foreground">
-                          今日巡检 {evolution.patrol.today_count}/{evolution.patrol.daily_cap}
-                        </span>
-                      ) : null}
                     </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      {isMaintainerMode
-                        ? evolution.sensor.energy_reason
-                        : '通过整理个人记忆、偏好条款与可复用 SOP 经验持续变聪明；不修改平台源码，平台异常通过下方反馈群上报。'}
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {FORK_ROLE_MODEL_FIELDS.map(({ key, label }) => (
+                        <label
+                          key={key}
+                          className="flex flex-col gap-1 rounded-lg border border-border/60 bg-background/85 px-3 py-2"
+                        >
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            {label}
+                          </span>
+                          <input
+                            type="text"
+                            aria-label={`${label}模型覆盖`}
+                            value={modelDrafts[key] ?? ''}
+                            placeholder={`跟随${hubName}默认模型`}
+                            disabled={autonomyPatchMutation.isPending}
+                            onChange={(e) =>
+                              setModelDrafts((curr) => ({
+                                ...curr,
+                                [key]: e.target.value,
+                              }))
+                            }
+                            onBlur={() => commitModelField(key)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                commitModelField(key)
+                              }
+                            }}
+                            className="h-7 w-full rounded-md border border-border bg-background px-2.5 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-brand"
+                          />
+                        </label>
+                      ))}
                     </div>
                   </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {autonomy ? (
-                    <>
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                        <input
-                          type="checkbox"
-                          checked={autonomy.policy.allow_self_evolution !== false}
-                          disabled={autonomyPatchMutation.isPending}
-                          onChange={(e) =>
-                            autonomyPatchMutation.mutate({
-                              allow_self_evolution: e.target.checked,
-                            })
-                          }
-                          className="size-3.5 accent-foreground"
-                        />
-                        <span>自动进化</span>
-                      </label>
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                        <input
-                          type="checkbox"
-                          checked={autonomy.policy.proactive_patrol_enabled !== false}
-                          disabled={autonomyPatchMutation.isPending}
-                          onChange={(e) =>
-                            autonomyPatchMutation.mutate({
-                              proactive_patrol_enabled: e.target.checked,
-                            })
-                          }
-                          className="size-3.5 accent-foreground"
-                        />
-                        <span>空闲巡检</span>
-                      </label>
-                    </>
+
+                  {/* Active & Recent Forks */}
+                  {sortedForks.length > 0 ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
+                        <span>活跃与最近上下文分支</span>
+                        <span className="tabular-nums">共 {forks.length} 个</span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {sortedForks.map((fork) => {
+                          const forkStatusBadge =
+                            fork.status === 'running'
+                              ? {
+                                  text: '运行中',
+                                  cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
+                                }
+                              : fork.status === 'completed'
+                                ? {
+                                    text: '已完成',
+                                    cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
+                                  }
+                                : fork.status === 'failed'
+                                  ? {
+                                      text: '失败',
+                                      cls: 'bg-destructive/12 text-destructive',
+                                    }
+                                  : {
+                                      text: '已取消',
+                                      cls: 'bg-muted text-muted-foreground',
+                                    }
+                          const forkDetail = fork.running
+                            ? fork.goal
+                            : fork.summary || fork.error || fork.goal
+                          return (
+                            <div
+                              key={fork.session_id}
+                              className="rounded-xl border border-border/70 bg-background/80 px-3.5 py-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-2">
+                                  {fork.running ? (
+                                    <Loader2
+                                      size={12.5}
+                                      className="shrink-0 animate-spin text-amber-500"
+                                    />
+                                  ) : (
+                                    <GitBranch size={12} className="shrink-0 text-sky-500" />
+                                  )}
+                                  <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-600 dark:text-sky-400">
+                                    {fork.label}
+                                  </span>
+                                  <span className="truncate font-mono text-[11px] text-muted-foreground">
+                                    {fork.session_id}
+                                  </span>
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${forkStatusBadge.cls}`}
+                                  >
+                                    {forkStatusBadge.text}
+                                  </span>
+                                </div>
+                                {fork.running ? (
+                                  <button
+                                    type="button"
+                                    disabled={stopMutation.isPending}
+                                    onClick={() => stopMutation.mutate(fork.session_id)}
+                                    className="inline-flex h-6.5 items-center gap-1 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 text-[11px] font-medium text-destructive transition hover:bg-destructive/20 disabled:opacity-50"
+                                  >
+                                    <Square size={10} />
+                                    <span>停止</span>
+                                  </button>
+                                ) : null}
+                              </div>
+                              {forkDetail ? (
+                                <p
+                                  className="mt-1.5 line-clamp-2 text-[11.5px] leading-relaxed text-muted-foreground"
+                                  title={forkDetail}
+                                >
+                                  {forkDetail}
+                                </p>
+                              ) : null}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
                   ) : null}
-                  <button
-                    type="button"
-                    disabled={patrolNowMutation.isPending}
-                    onClick={() => patrolNowMutation.mutate()}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
-                  >
-                    {patrolNowMutation.isPending ? (
-                      <Loader2 size={11} className="animate-spin" />
-                    ) : (
-                      <Sparkles size={11} />
-                    )}
-                    <span>检查一次</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={evolveNowMutation.isPending}
-                    onClick={() => evolveNowMutation.mutate()}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
-                  >
-                    {evolveNowMutation.isPending ? (
-                      <Loader2 size={11} className="animate-spin" />
-                    ) : (
-                      <Play size={11} />
-                    )}
-                    <span>立即优化</span>
-                  </button>
-                </div>
-              </div>
 
-              {evolutionMessage ? (
-                <div className="rounded-lg border border-border/70 bg-background/70 px-2.5 py-1.5 text-[11px] text-foreground">
-                  {evolutionMessage}
-                </div>
+                  {/* Quick Dispatch Bar */}
+                  <div className="space-y-2 border-t border-border/70 pt-3">
+                    <div className="text-[11px] font-medium text-muted-foreground">手动触发调度</div>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      {(
+                        [
+                          ['ops', '运维巡检'],
+                          ['dispatch', '队列推进'],
+                          ['research', '战略诊断'],
+                          ['evolve', '触发进化'],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          disabled={pulseMutation.isPending || evolveNowMutation.isPending}
+                          onClick={() => {
+                            if (mode === 'evolve') {
+                              evolveNowMutation.mutate()
+                            } else {
+                              pulseMutation.mutate(mode)
+                            }
+                          }}
+                          className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition hover:border-border-accent hover:bg-muted disabled:opacity-50"
+                        >
+                          <Play size={11.5} className="text-brand dark:text-brand-bright" />
+                          <span>{label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </section>
               ) : null}
+            </>
+          )}
 
-              {evolution.today_fitness ? (
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
-                    <div className="text-[10.5px] text-muted-foreground">活跃基因</div>
-                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
-                      {evolution.today_fitness.genes_active}
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
-                    <div className="text-[10.5px] text-muted-foreground">任务首通率</div>
-                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
-                      {Math.round(evolution.today_fitness.first_pass_rate * 100)}%
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
-                    <div className="text-[10.5px] text-muted-foreground">自愈成功率</div>
-                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
-                      {Math.round(evolution.today_fitness.self_heal_rate * 100)}%
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
-                    <div className="text-[10.5px] text-muted-foreground">学习 ROI</div>
-                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
-                      {Math.round(evolution.today_fitness.learning_roi * 100)}%
-                    </div>
-                  </div>
-                </div>
-              ) : null}
-
-              {autonomy ? (
-                <div className="space-y-2.5 rounded-lg border border-border/75 bg-background/75 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="font-medium text-foreground">
-                        {isMaintainerMode
-                          ? '跨端问题反馈群 · 定时巡检自动建工单'
-                          : '跨端问题反馈群 · 异常上报开关'}
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        {isMaintainerMode
-                          ? '官方研发中枢按间隔自动读取反馈群新增异常与用户反馈，在「任务」中心去重创建 bugfix 工单。'
-                          : '开启后，遇到平台工具异常时自动脱敏上报至反馈群（不建本地工单、不改源码）；可随时关闭。'}
-                      </div>
-                    </div>
-                    <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(autonomy.policy.feedback_group_enabled)}
-                        disabled={autonomyPatchMutation.isPending}
-                        onChange={(e) =>
-                          autonomyPatchMutation.mutate({
-                            feedback_group_enabled: e.target.checked,
-                          })
-                        }
-                        className="size-4 accent-foreground"
+          {activeTab === 'evolution' && (
+            <>
+              {evolution ? (
+                <section
+                  id="hub-evolution-section"
+                  className="space-y-3.5 rounded-2xl border border-border bg-muted/20 p-4 text-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      <Sparkles
+                        size={16}
+                        className="mt-0.5 shrink-0 text-brand dark:text-brand-bright"
                       />
-                      <span>{autonomy.policy.feedback_group_enabled ? '已开启' : '已关闭'}</span>
-                    </label>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold text-foreground">
+                          <span>
+                            {isMaintainerMode
+                              ? '中枢自进化引擎（官方研发模式）'
+                              : '记忆与经验进化（客户端模式）'}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                              isMaintainerMode
+                                ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                                : 'bg-muted text-muted-foreground'
+                            }`}
+                          >
+                            {isMaintainerMode ? 'maintainer · 全量超集' : 'client · 仅记忆/经验'}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium uppercase ${
+                              evolution.sensor.energy === 'green'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : evolution.sensor.energy === 'yellow'
+                                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                  : 'bg-destructive/15 text-destructive'
+                            }`}
+                          >
+                            {evolution.sensor.energy}
+                          </span>
+                          {evolution.patrol ? (
+                            <span className="rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-normal tabular-nums text-muted-foreground">
+                              今日巡检 {evolution.patrol.today_count}/{evolution.patrol.daily_cap}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
+                          {isMaintainerMode
+                            ? evolution.sensor.energy_reason
+                            : '通过整理个人记忆、偏好条款与可复用 SOP 经验持续变聪明；不修改平台源码，平台异常通过下方反馈群上报。'}
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <label className="flex flex-col gap-1">
-                      <span className="text-[10.5px] text-muted-foreground">目标反馈群（跨端云群）</span>
-                      <Select
-                        value={autonomy.policy.feedback_group_id ?? ''}
-                        disabled={autonomyPatchMutation.isPending}
-                        onChange={(e) =>
-                          autonomyPatchMutation.mutate({
-                            feedback_group_id: e.target.value,
-                          })
-                        }
-                        className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
+                  {/* Evolution switches & action bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/75 px-3.5 py-2.5">
+                    {autonomy ? (
+                      <div className="flex flex-wrap items-center gap-4">
+                        <div className="inline-flex items-center gap-2 text-xs font-medium text-foreground">
+                          <ToggleSwitch
+                            checked={autonomy.policy.allow_self_evolution !== false}
+                            disabled={autonomyPatchMutation.isPending}
+                            onChange={(next) =>
+                              autonomyPatchMutation.mutate({ allow_self_evolution: next })
+                            }
+                            ariaLabel="启用自动进化"
+                          />
+                          <span>自动进化</span>
+                        </div>
+                        <div className="inline-flex items-center gap-2 text-xs font-medium text-foreground">
+                          <ToggleSwitch
+                            checked={autonomy.policy.proactive_patrol_enabled !== false}
+                            disabled={autonomyPatchMutation.isPending}
+                            onChange={(next) =>
+                              autonomyPatchMutation.mutate({ proactive_patrol_enabled: next })
+                            }
+                            ariaLabel="启用空闲巡检"
+                          />
+                          <span>空闲巡检</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div />
+                    )}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={patrolNowMutation.isPending}
+                        onClick={() => patrolNowMutation.mutate()}
+                        className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
                       >
-                        <option value="">
-                          {feedbackGroupStatus?.effective_group_id
-                            ? `默认官方群（${feedbackGroupStatus.effective_group_id}）`
-                            : '未选择反馈群'}
-                        </option>
-                        {availableCloudGroups.map((g) => (
-                          <option key={g.id} value={g.id}>
-                            {g.name} ({g.id})
-                          </option>
-                        ))}
-                      </Select>
-                    </label>
+                        {patrolNowMutation.isPending ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Sparkles size={12} />
+                        )}
+                        <span>检查一次</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={evolveNowMutation.isPending}
+                        onClick={() => evolveNowMutation.mutate()}
+                        className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-brand/35 bg-brand/10 px-3 text-xs font-medium text-brand transition hover:bg-brand/15 dark:text-brand-bright disabled:opacity-50"
+                      >
+                        {evolveNowMutation.isPending ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Play size={12} />
+                        )}
+                        <span>立即优化</span>
+                      </button>
+                    </div>
+                  </div>
 
-                    {isMaintainerMode ? (
-                      <div className="flex items-end justify-between gap-2">
-                        <label className="flex flex-1 flex-col gap-1">
-                          <span className="text-[10.5px] text-muted-foreground">定时巡检间隔</span>
+                  {evolutionMessage ? (
+                    <div className="rounded-xl border border-border/75 bg-background/80 px-3 py-2 text-[11.5px] text-foreground">
+                      {evolutionMessage}
+                    </div>
+                  ) : null}
+
+                  {evolution.today_fitness ? (
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      <div className="rounded-xl border border-border/70 bg-background/80 px-3 py-2.5">
+                        <div className="text-[11px] text-muted-foreground">活跃基因</div>
+                        <div className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                          {evolution.today_fitness.genes_active}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-border/70 bg-background/80 px-3 py-2.5">
+                        <div className="text-[11px] text-muted-foreground">任务首通率</div>
+                        <div className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                          {Math.round(evolution.today_fitness.first_pass_rate * 100)}%
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-border/70 bg-background/80 px-3 py-2.5">
+                        <div className="text-[11px] text-muted-foreground">自愈成功率</div>
+                        <div className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                          {Math.round(evolution.today_fitness.self_heal_rate * 100)}%
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-border/70 bg-background/80 px-3 py-2.5">
+                        <div className="text-[11px] text-muted-foreground">学习 ROI</div>
+                        <div className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                          {Math.round(evolution.today_fitness.learning_roi * 100)}%
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {autonomy ? (
+                    <div className="space-y-3 rounded-xl border border-border/75 bg-background/80 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-foreground">
+                            {isMaintainerMode
+                              ? '跨端问题反馈群 · 定时巡检自动建工单'
+                              : '跨端问题反馈群 · 异常上报开关'}
+                          </div>
+                          <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                            {isMaintainerMode
+                              ? '官方研发中枢按间隔自动读取反馈群新增异常与用户反馈，在「任务」中心去重创建 bugfix 工单。'
+                              : '开启后，遇到平台工具异常时自动脱敏上报至反馈群（不建本地工单、不改源码）；可随时关闭。'}
+                          </div>
+                        </div>
+                        <div className="inline-flex shrink-0 items-center gap-2 text-[11.5px] font-medium text-foreground">
+                          <span className="text-muted-foreground">
+                            {autonomy.policy.feedback_group_enabled ? '已开启' : '已关闭'}
+                          </span>
+                          <ToggleSwitch
+                            checked={Boolean(autonomy.policy.feedback_group_enabled)}
+                            disabled={autonomyPatchMutation.isPending}
+                            onChange={(next) =>
+                              autonomyPatchMutation.mutate({ feedback_group_enabled: next })
+                            }
+                            ariaLabel="开启反馈群自动巡检与上报"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <label className="flex flex-col gap-1">
+                          <span className="text-[11px] text-muted-foreground">
+                            目标反馈群（跨端云群）
+                          </span>
                           <Select
-                            value={autonomy.policy.feedback_group_poll_mins ?? 10}
+                            value={autonomy.policy.feedback_group_id ?? ''}
                             disabled={autonomyPatchMutation.isPending}
                             onChange={(e) =>
                               autonomyPatchMutation.mutate({
-                                feedback_group_poll_mins: Number(e.target.value),
+                                feedback_group_id: e.target.value,
                               })
                             }
-                            className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
+                            className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
                           >
-                            <option value={5}>每 5 分钟</option>
-                            <option value={10}>每 10 分钟</option>
-                            <option value={30}>每 30 分钟</option>
-                            <option value={60}>每 60 分钟</option>
+                            <option value="">
+                              {feedbackGroupStatus?.effective_group_id
+                                ? `默认官方群（${feedbackGroupStatus.effective_group_id}）`
+                                : '未选择反馈群'}
+                            </option>
+                            {availableCloudGroups.map((g) => (
+                              <option key={g.id} value={g.id}>
+                                {g.name} ({g.id})
+                              </option>
+                            ))}
                           </Select>
                         </label>
-                        <button
-                          type="button"
-                          disabled={
-                            pollFeedbackGroupMutation.isPending ||
-                            !(
-                              autonomy.policy.feedback_group_id ||
-                              feedbackGroupStatus?.effective_group_id
-                            )
-                          }
-                          onClick={() => pollFeedbackGroupMutation.mutate()}
-                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
-                        >
-                          {pollFeedbackGroupMutation.isPending ? (
-                            <Loader2 size={11} className="animate-spin" />
-                          ) : (
-                            <Play size={11} />
-                          )}
-                          <span>立即巡检建单</span>
-                        </button>
+
+                        {isMaintainerMode ? (
+                          <div className="flex items-end justify-between gap-2">
+                            <label className="flex flex-1 flex-col gap-1">
+                              <span className="text-[11px] text-muted-foreground">定时巡检间隔</span>
+                              <Select
+                                value={autonomy.policy.feedback_group_poll_mins ?? 10}
+                                disabled={autonomyPatchMutation.isPending}
+                                onChange={(e) =>
+                                  autonomyPatchMutation.mutate({
+                                    feedback_group_poll_mins: Number(e.target.value),
+                                  })
+                                }
+                                className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
+                              >
+                                <option value={5}>每 5 分钟</option>
+                                <option value={10}>每 10 分钟</option>
+                                <option value={30}>每 30 分钟</option>
+                                <option value={60}>每 60 分钟</option>
+                              </Select>
+                            </label>
+                            <button
+                              type="button"
+                              disabled={
+                                pollFeedbackGroupMutation.isPending ||
+                                !(
+                                  autonomy.policy.feedback_group_id ||
+                                  feedbackGroupStatus?.effective_group_id
+                                )
+                              }
+                              onClick={() => pollFeedbackGroupMutation.mutate()}
+                              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
+                            >
+                              {pollFeedbackGroupMutation.isPending ? (
+                                <Loader2 size={11.5} className="animate-spin" />
+                              ) : (
+                                <Play size={11.5} />
+                              )}
+                              <span>立即巡检建单</span>
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
-                    ) : null}
-                  </div>
 
-                  {isMaintainerMode && feedbackGroupStatus ? (
-                    <div className="text-[10.5px] text-muted-foreground">
-                      当前巡检游标：#{feedbackGroupStatus.last_seen_seq}
-                      {feedbackGroupStatus.last_poll_at
-                        ? ` · 上次巡检：${new Date(feedbackGroupStatus.last_poll_at).toLocaleString('zh-CN', { hour12: false })}`
-                        : ' · 尚未巡检'}
+                      {isMaintainerMode && feedbackGroupStatus ? (
+                        <div className="text-[11px] text-muted-foreground tabular-nums">
+                          当前巡检游标：#{feedbackGroupStatus.last_seen_seq}
+                          {feedbackGroupStatus.last_poll_at
+                            ? ` · 上次巡检：${new Date(feedbackGroupStatus.last_poll_at).toLocaleString('zh-CN', { hour12: false })}`
+                            : ' · 尚未巡检'}
+                        </div>
+                      ) : null}
+
+                      {feedbackGroupMessage ? (
+                        <div className="rounded-lg border border-border/70 bg-muted/35 px-2.5 py-1.5 text-[11px] text-foreground">
+                          {feedbackGroupMessage}
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
-
-                  {feedbackGroupMessage ? (
-                    <div className="rounded-md border border-border/70 bg-muted/35 px-2 py-1 text-[11px] text-foreground">
-                      {feedbackGroupMessage}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
 
               {isMaintainerMode &&
               evolution.pending_proposals &&
@@ -1364,29 +1504,36 @@ export function HubGatekeeperDialog({
                   </div>
                 </div>
               ) : null}
-            </div>
-          ) : null}
+            </section>
+              ) : (
+                <p className="py-8 text-center text-xs text-muted-foreground">
+                  正在加载进化引擎状态…
+                </p>
+              )}
+            </>
+          )}
 
-          <div className="space-y-2">
+          {activeTab === 'decisions' && (
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between">
-              <h4 className="text-xs font-medium text-foreground">最近中枢决策台账</h4>
+              <h4 className="text-xs font-semibold text-foreground">最近中枢决策台账</h4>
               <span className="text-[11px] tabular-nums text-muted-foreground">
                 近 {decisions.length} 条
               </span>
             </div>
             {decisions.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
+              <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center text-xs text-muted-foreground">
                 暂无中枢代决或分诊记录
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 {decisions.map((rec) => {
                   const st = statusLabel(rec.status)
                   const Icon = st.Icon
                   return (
                     <div
                       key={rec.id}
-                      className="rounded-xl border border-border/75 bg-card px-3 py-2 text-xs"
+                      className="rounded-xl border border-border/75 bg-background/80 px-3.5 py-2.5 text-xs"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
@@ -1396,18 +1543,18 @@ export function HubGatekeeperDialog({
                           <span className="truncate font-medium text-foreground">{rec.summary}</span>
                         </div>
                         <span
-                          className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium ${st.cls}`}
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${st.cls}`}
                         >
                           <Icon size={11} />
                           <span>{st.text}</span>
                         </span>
                       </div>
                       {rec.rationale && rec.rationale !== rec.summary && (
-                        <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
+                        <p className="mt-1.5 line-clamp-2 text-[11.5px] leading-relaxed text-muted-foreground">
                           {rec.rationale}
                         </p>
                       )}
-                      <div className="mt-1 flex items-center justify-between text-[10.5px] text-muted-foreground/80">
+                      <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-muted-foreground/85">
                         <span>来源：{rec.source_agent_id}</span>
                         <span className="tabular-nums">
                           {new Date(rec.created_at).toLocaleString('zh-CN', { hour12: false })}
@@ -1419,6 +1566,7 @@ export function HubGatekeeperDialog({
               </div>
             )}
           </div>
+          )}
         </div>
       </DialogContent>
     </Dialog>
