@@ -36,9 +36,12 @@ use hyper::{
     header::{self, HeaderName, HeaderValue},
     server::conn::http1 as server_http1,
     service::service_fn,
-    Request, Response, StatusCode,
+    Request, Response, StatusCode, Uri, Version,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto as server_auto,
+};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::ring::sign::any_supported_type,
@@ -336,7 +339,7 @@ pub async fn start_node_ingress(
         .map_err(|e| format!("初始化 Ingress TLS 协议版本失败：{e}"))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
-    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tls_acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
 
     let https_listener = TcpListener::bind(cfg.https_bind)
@@ -461,9 +464,8 @@ pub async fn start_node_ingress(
                             Ok::<_, Infallible>(handle_ingress_http(st, client_ip, req).await)
                         }
                     });
-                    if let Err(err) = server_http1::Builder::new()
-                        .serve_connection(io, service)
-                        .with_upgrades()
+                    if let Err(err) = server_auto::Builder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(io, service)
                         .await
                     {
                         debug!(%peer_addr, %err, "Ingress HTTPS connection closed");
@@ -576,16 +578,79 @@ fn html_error_response(status: StatusCode, msg: &str) -> Response<BoxBody<Bytes,
         .unwrap()
 }
 
+fn select_safe_self_ingress_addr(
+    addrs: &[SocketAddr],
+) -> Result<SocketAddr, &'static str> {
+    if addrs.is_empty() {
+        return Err("无法解析本机目标主机地址。");
+    }
+    // Reject the target if ANY resolved address falls into blocked SSRF ranges
+    // (cloud metadata 169.254.0.0/16, link-local fe80::/10, 0.0.0.0/8, multicast, broadcast,
+    // NAT64/SIIT transitions) or hits a protected local management port on loopback.
+    for addr in addrs {
+        let canonical = addr.ip().to_canonical();
+        if astmora_mesh::forward::is_always_blocked_ssrf_ip(canonical) {
+            return Err("拒绝访问受保护的内网链路本地或云元数据地址。");
+        }
+        if canonical.is_loopback() && astmora_mesh::forward::is_blocked_local_jump_port(addr.port())
+        {
+            return Err("拒绝访问受保护的本机管理端口。");
+        }
+    }
+    Ok(addrs[0])
+}
+
+async fn resolve_and_connect_self_ingress(
+    target_host: &str,
+    target_port: u16,
+) -> Result<tokio::net::TcpStream, (StatusCode, String)> {
+    let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+        UPSTREAM_DIAL_TIMEOUT,
+        tokio::net::lookup_host((target_host, target_port)),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.collect(),
+        Ok(Err(err)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("解析本机目标服务 {target_host}:{target_port} 失败：{err}"),
+            ));
+        }
+        Err(_) => {
+            return Err((StatusCode::GATEWAY_TIMEOUT, "解析本机目标服务地址超时。".to_owned()));
+        }
+    };
+    let safe_addr = select_safe_self_ingress_addr(&resolved)
+        .map_err(|msg| (StatusCode::FORBIDDEN, msg.to_owned()))?;
+    match tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, tokio::net::TcpStream::connect(safe_addr))
+        .await
+    {
+        Ok(Ok(s)) => {
+            let _ = s.set_nodelay(true);
+            Ok(s)
+        }
+        Ok(Err(err)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("连接本机目标服务 {target_host}:{target_port} 失败：{err}"),
+        )),
+        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "连接本机目标服务超时。".to_owned())),
+    }
+}
+
 async fn handle_ingress_http(
     state: Arc<IngressState>,
     client_ip: IpAddr,
     mut req: Request<Incoming>,
 ) -> Response<BoxBody<Bytes, hyper::Error>> {
+    let incoming_is_h2 = req.version() == Version::HTTP_2;
     let raw_host = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_owned()))
         .unwrap_or_default();
     let Some(slug) = extract_ingress_slug(&raw_host, &state.domain_base) else {
         return html_error_response(
@@ -615,7 +680,7 @@ async fn handle_ingress_http(
         return html_error_response(StatusCode::BAD_GATEWAY, "路由目标节点 ID 无效。");
     };
 
-    let is_upgrade = req.headers().contains_key(header::UPGRADE);
+    let is_upgrade = !incoming_is_h2 && req.headers().contains_key(header::UPGRADE);
     let client_upgrade = if is_upgrade {
         Some(hyper::upgrade::on(&mut req))
     } else {
@@ -639,6 +704,11 @@ async fn handle_ingress_http(
     for k in to_strip {
         headers.remove(k);
     }
+    if !headers.contains_key(header::HOST) {
+        if let Ok(v) = HeaderValue::from_str(&raw_host) {
+            headers.insert(header::HOST, v);
+        }
+    }
     if let Ok(v) = HeaderValue::from_str(&raw_host) {
         headers.insert(HeaderName::from_static("x-forwarded-host"), v);
     }
@@ -651,6 +721,21 @@ async fn handle_ingress_http(
         headers.insert(HeaderName::from_static("x-forwarded-for"), v);
     }
 
+    // Normalize HTTP/2 requests to origin-form HTTP/1.1 before forwarding to HTTP/1.1 upstreams.
+    if incoming_is_h2 {
+        *req.version_mut() = Version::HTTP_11;
+        if req.uri().scheme().is_some() || req.uri().authority().is_some() {
+            let pq = req
+                .uri()
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/");
+            if let Ok(origin_uri) = pq.parse::<Uri>() {
+                *req.uri_mut() = origin_uri;
+            }
+        }
+    }
+
     // Fast-path when this edge node IS the target node (avoids QUIC self-dial loops, e.g.
     // `hub.astmora.ai -> server-184:16990` landing on `server-184` itself).
     if peer == state.node.node_id() {
@@ -660,41 +745,26 @@ async fn handle_ingress_http(
                 "当前边缘节点不支持本机 web_ui 入口模式。",
             );
         }
-        if astmora_mesh::forward::is_blocked_local_jump_port(route.target_port) {
-            return html_error_response(
-                StatusCode::FORBIDDEN,
-                "拒绝访问受保护的本机管理端口。",
-            );
-        }
         let target_host = if route.target_host.trim().is_empty() {
             "127.0.0.1".to_owned()
         } else {
             route.target_host.clone()
         };
-        let local_stream = match tokio::time::timeout(
-            UPSTREAM_DIAL_TIMEOUT,
-            tokio::net::TcpStream::connect((target_host.as_str(), route.target_port)),
-        )
-        .await
+        let local_stream = match resolve_and_connect_self_ingress(&target_host, route.target_port)
+            .await
         {
-            Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
-                s
-            }
-            Ok(Err(err)) => {
-                return html_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("连接本机目标服务 {target_host}:{} 失败：{err}", route.target_port),
-                );
-            }
-            Err(_) => {
-                return html_error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "连接本机目标服务超时。",
-                );
-            }
+            Ok(s) => s,
+            Err((status, msg)) => return html_error_response(status, &msg),
         };
-        return forward_to_io(&state, &route, local_stream, req, client_upgrade).await;
+        return forward_to_io(
+            &state,
+            &route,
+            local_stream,
+            req,
+            client_upgrade,
+            incoming_is_h2,
+        )
+        .await;
     }
 
     let (purpose, fwd_host, fwd_port) = match route.target_kind {
@@ -748,7 +818,15 @@ async fn handle_ingress_http(
     };
 
     let bi = QuicBiIo::new(send, recv);
-    forward_to_io(&state, &route, bi, req, client_upgrade).await
+    forward_to_io(&state, &route, bi, req, client_upgrade, incoming_is_h2).await
+}
+
+fn strip_h2_forbidden_response_headers(headers: &mut hyper::HeaderMap) {
+    headers.remove(header::CONNECTION);
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::UPGRADE);
+    headers.remove(HeaderName::from_static("keep-alive"));
+    headers.remove(HeaderName::from_static("proxy-connection"));
 }
 
 async fn forward_to_io<IO>(
@@ -757,6 +835,7 @@ async fn forward_to_io<IO>(
     io: IO,
     req: Request<Incoming>,
     client_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    incoming_is_h2: bool,
 ) -> Response<BoxBody<Bytes, hyper::Error>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -775,7 +854,9 @@ where
         )
         .await
         {
-            Ok(Ok(tls_bi)) => proxy_http1_over_io(tls_bi, req, client_upgrade).await,
+            Ok(Ok(tls_bi)) => {
+                proxy_http1_over_io(tls_bi, req, client_upgrade, incoming_is_h2).await
+            }
             Ok(Err(err)) => html_error_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("上游 HTTPS 握手失败：{err}"),
@@ -783,7 +864,7 @@ where
             Err(_) => html_error_response(StatusCode::GATEWAY_TIMEOUT, "上游 HTTPS 握手超时。"),
         }
     } else {
-        proxy_http1_over_io(io, req, client_upgrade).await
+        proxy_http1_over_io(io, req, client_upgrade, incoming_is_h2).await
     }
 }
 
@@ -791,6 +872,7 @@ async fn proxy_http1_over_io<IO>(
     io: IO,
     req: Request<Incoming>,
     client_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    incoming_is_h2: bool,
 ) -> Response<BoxBody<Bytes, hyper::Error>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -840,6 +922,8 @@ where
                 }
             });
         }
+    } else if incoming_is_h2 {
+        strip_h2_forbidden_response_headers(resp.headers_mut());
     }
 
     resp.map(|body| body.boxed())
@@ -863,5 +947,42 @@ mod tests {
         assert_eq!(extract_ingress_slug("a.b.astmora.ai", "astmora.ai"), None);
         assert_eq!(extract_ingress_slug("home.other.com", "astmora.ai"), None);
         assert_eq!(extract_ingress_slug("[::1]:443", "astmora.ai"), None);
+    }
+
+    #[test]
+    fn strip_h2_forbidden_headers_keeps_application_headers() {
+        let mut map = hyper::HeaderMap::new();
+        map.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        map.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        map.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        map.insert(HeaderName::from_static("keep-alive"), HeaderValue::from_static("timeout=5"));
+        map.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        map.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        strip_h2_forbidden_response_headers(&mut map);
+
+        assert!(!map.contains_key(header::CONNECTION));
+        assert!(!map.contains_key(header::TRANSFER_ENCODING));
+        assert!(!map.contains_key(header::UPGRADE));
+        assert!(!map.contains_key("keep-alive"));
+        assert_eq!(map.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(map.get(header::CONTENT_TYPE).unwrap(), "application/json");
+    }
+
+    #[test]
+    fn self_ingress_blocks_metadata_and_protected_loopback_ports() {
+        let metadata: SocketAddr = "169.254.169.254:80".parse().unwrap();
+        assert!(select_safe_self_ingress_addr(&[metadata]).is_err());
+
+        let protected_local: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+        assert!(select_safe_self_ingress_addr(&[protected_local]).is_err());
+
+        // Mixed DNS results must still reject if ANY address is SSRF-blocked.
+        let safe_local: SocketAddr = "127.0.0.1:16880".parse().unwrap();
+        assert!(select_safe_self_ingress_addr(&[safe_local, metadata]).is_err());
+        assert_eq!(
+            select_safe_self_ingress_addr(&[safe_local]).unwrap(),
+            safe_local
+        );
     }
 }

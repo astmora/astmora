@@ -427,7 +427,7 @@ export function BillingPanel({
               setLicenseError('')
             }}
             rows={4}
-            placeholder='{"license":{"id":"lic_...","org_name":"Acme","edition":"enterprise","max_seats":100,"max_devices":500,"features":["enterprise_sso"],"issued_at":...,"expires_at":...},"issuer_key":"...","sig_ed25519":"..."}'
+            placeholder='{"license":{"id":"lic_...","org_name":"Acme","edition":"enterprise","max_seats":100,"max_devices":500,"features":["enterprise_sso"],"issued_at":...,"expires_at":...},"issuer_key":"...","signature":"..."}'
             className="w-full rounded-xl border border-line bg-bg p-3 font-mono text-[11.5px] text-fg outline-none focus:border-brand"
           />
           {licenseError && <p className="text-xs text-rose-500">{licenseError}</p>}
@@ -439,9 +439,17 @@ export function BillingPanel({
                 setLicenseError('')
                 let parsed: SignedEnterpriseLicense
                 try {
-                  parsed = JSON.parse(licenseDraft) as SignedEnterpriseLicense
-                  if (!parsed?.license?.id || !parsed?.sig_ed25519) {
-                    throw new Error('缺少 license.id 或 sig_ed25519 字段')
+                  const raw = JSON.parse(licenseDraft) as Partial<SignedEnterpriseLicense> & {
+                    sig_ed25519?: string
+                  }
+                  const sig = raw?.signature || raw?.sig_ed25519
+                  if (!raw?.license?.id || !sig || !raw?.issuer_key) {
+                    throw new Error('缺少 license.id、issuer_key 或 signature 字段')
+                  }
+                  parsed = {
+                    license: raw.license,
+                    issuer_key: raw.issuer_key,
+                    signature: sig,
                   }
                 } catch (err) {
                   setLicenseError(

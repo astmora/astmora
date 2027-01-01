@@ -7,7 +7,7 @@ mod sqlite_mesh_groups;
 
 pub use sqlite_admin::{
     AdminAccountView, AdminAuditLogView, AdminControlSessionView, AdminDeviceGroupRef,
-    AdminDeviceView, AdminRelayView,
+    AdminDeviceView, AdminOverviewStats, AdminRelayView,
 };
 pub use sqlite_mesh_groups::{RedeemControlInviteStoreResult, RefreshControlInviteStoreResult};
 
@@ -982,6 +982,11 @@ pub trait HubStore: Send + Sync {
     // ------------------------------------------------------------------------
     // Hub Admin Console Store API
     // ------------------------------------------------------------------------
+
+    async fn admin_overview_stats(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<AdminOverviewStats, StoreError>;
 
     async fn admin_list_accounts(
         &self,

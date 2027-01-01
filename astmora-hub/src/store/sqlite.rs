@@ -23,9 +23,9 @@ use uuid::Uuid;
 
 use super::{
     AccountRecord, AdminAccountView, AdminAuditLogView, AdminControlSessionView, AdminDeviceView,
-    AdminRelayView, CreateAccountProfileInput, DeviceEndpointRecord, DeviceRecord,
-    EnrollDeviceInput, HubStore, NodeWithStatus, OAuthUpsertAccountInput, PeerGrantRecord,
-    RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError,
+    AdminOverviewStats, AdminRelayView, CreateAccountProfileInput, DeviceEndpointRecord,
+    DeviceRecord, EnrollDeviceInput, HubStore, NodeWithStatus, OAuthUpsertAccountInput,
+    PeerGrantRecord, RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError,
     SubmitHubStorePackageInput, UpsertDeviceInput,
 };
 
@@ -4555,6 +4555,13 @@ impl HubStore for SqliteHubStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<RelayEndpointView>, StoreError> {
         self.list_global_relays_impl(now).await
+    }
+
+    async fn admin_overview_stats(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<AdminOverviewStats, StoreError> {
+        self.admin_overview_stats_impl(now).await
     }
 
     async fn admin_list_accounts(

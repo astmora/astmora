@@ -54,7 +54,7 @@ export type EnterpriseLicensePayload = {
 export type SignedEnterpriseLicense = {
   license: EnterpriseLicensePayload
   issuer_key: string
-  sig_ed25519: string
+  signature: string
 }
 
 export type EnterpriseLicenseStatus = {
@@ -110,6 +110,17 @@ export type HubNetConfig = {
   allow_self_claim_domain: boolean
 }
 
+export type PublicExtraRelay = {
+  node_id: string
+  name: string
+  relay_url: string
+  quic_port?: number | null
+  scope: string
+  region: string
+  updated_at?: string
+  expires_at?: string
+}
+
 export type PublicHubInfo = {
   version: string
   relay_url: string
@@ -119,9 +130,11 @@ export type PublicHubInfo = {
   anonymous_enroll: boolean
   requires_hub_key: boolean
   blob_backend?: string
+  extra_relays?: PublicExtraRelay[]
   auth_providers?: AuthProvidersInfo
   edition?: 'personal_saas' | 'enterprise'
   billing?: BillingConfig
+  web_remote_url?: string | null
   hubnet?: HubNetConfig
 }
 
@@ -155,6 +168,15 @@ export type AdminOverview = {
     edge_relays_total: number
     total_relays_online: number
     active_control_sessions: number
+    domain_routes_total?: number
+    domain_routes_enabled?: number
+    pending_market_apps?: number
+    total_market_apps?: number
+    pending_store_packages?: number
+    total_store_packages?: number
+    audit_logs_total?: number
+    gateway_upstreams_count?: number
+    gateway_models_count?: number
   }
 }
 

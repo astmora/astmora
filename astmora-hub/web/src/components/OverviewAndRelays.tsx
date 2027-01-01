@@ -1,5 +1,7 @@
 import {
   Activity,
+  AlertTriangle,
+  ArrowRight,
   Cpu,
   Globe,
   KeyRound,
@@ -7,6 +9,8 @@ import {
   Network,
   Radio,
   ShieldCheck,
+  Sparkles,
+  Store,
   Trash2,
   Users,
 } from 'lucide-react'
@@ -21,11 +25,17 @@ import {
 } from '../api'
 import { Badge, CopyPill, EmptyState } from './ui'
 
+function ratioPct(part: number, total: number): number {
+  if (total <= 0) return 0
+  return Math.min(100, Math.max(0, Math.round((part / total) * 100)))
+}
+
 export function OverviewPanel({
   overview,
   relaysCount,
   domainRoutesCount,
   onNavigate,
+  onCopy,
   onUpdateHubNet,
   onEditHubNetSuffix,
 }: {
@@ -33,6 +43,7 @@ export function OverviewPanel({
   relaysCount: number
   domainRoutesCount: number
   onNavigate: (tab: string) => void
+  onCopy?: (label: string, val: string) => void
   onUpdateHubNet: (next: HubNetConfig) => void
   onEditHubNetSuffix: (current: HubNetConfig) => void
 }) {
@@ -45,12 +56,27 @@ export function OverviewPanel({
     allow_self_claim_domain: true,
   }
 
+  const pendingReviews =
+    (s?.pending_market_apps ?? 0) + (s?.pending_store_packages ?? 0)
+  const effectiveRelays = Math.max(relaysCount, (s?.edge_relays_total ?? 0) + 1)
+  const effectiveRoutes = s?.domain_routes_total ?? domainRoutesCount
+  const deviceOnlinePct = ratioPct(s?.online_devices ?? 0, s?.total_devices ?? 0)
+  const exitOnlinePct = ratioPct(s?.exit_nodes_online ?? 0, s?.exit_nodes_total ?? 0)
+  const relayOnlinePct = ratioPct(s?.total_relays_online ?? 1, effectiveRelays)
+
+  const publicUrlIsInsecureIp =
+    Boolean(h?.public_hub_url) &&
+    /^http:\/\/\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?/.test(h?.public_hub_url || '') &&
+    !h?.public_hub_url?.startsWith('http://127.')
+
   const metrics = [
     {
       label: '在线设备',
       value: `${s?.online_devices ?? 0}`,
       total: `/ ${s?.total_devices ?? 0}`,
-      sub: `已吊销 ${s?.revoked_devices ?? 0} 台`,
+      sub: `在线率 ${deviceOnlinePct}% · 已吊销 ${s?.revoked_devices ?? 0} 台`,
+      barPct: deviceOnlinePct,
+      barColor: 'bg-emerald-500',
       icon: Cpu,
       accent: 'text-emerald-500',
       tab: 'devices',
@@ -58,8 +84,10 @@ export function OverviewPanel({
     {
       label: '在线中继池',
       value: `${s?.total_relays_online ?? 1}`,
-      total: `节点`,
+      total: `/ ${effectiveRelays} 节点`,
       sub: `内置 1 · 边缘 ${s?.edge_relays_online ?? 0}/${s?.edge_relays_total ?? 0}`,
+      barPct: relayOnlinePct,
+      barColor: 'bg-sky-500',
       icon: Radio,
       accent: 'text-sky-500',
       tab: 'relays',
@@ -69,6 +97,8 @@ export function OverviewPanel({
       value: `${s?.exit_nodes_online ?? 0}`,
       total: `/ ${s?.exit_nodes_total ?? 0}`,
       sub: '仅限同账号或同分组使用',
+      barPct: exitOnlinePct,
+      barColor: 'bg-violet-500',
       icon: Globe,
       accent: 'text-violet-500',
       tab: 'devices',
@@ -77,34 +107,75 @@ export function OverviewPanel({
       label: '注册账号',
       value: `${s?.registered_accounts ?? 0}`,
       total: `账号`,
-      sub: `总主体 ${s?.total_accounts ?? 0} · 禁用 ${s?.disabled_accounts ?? 0}`,
+      sub: `总主体 ${s?.total_accounts ?? 0} · 付费 ${s?.paid_accounts ?? 0} · 禁用 ${s?.disabled_accounts ?? 0}`,
       icon: Users,
       accent: 'text-fg',
       tab: 'accounts',
     },
     {
-      label: 'Mesh 分组',
+      label: 'Mesh 分组 & 路由',
       value: `${s?.total_groups ?? 0}`,
       total: `分组`,
-      sub: `公网域名路由 ${domainRoutesCount} 条`,
+      sub: `公网域名路由 ${s?.domain_routes_enabled ?? effectiveRoutes}/${effectiveRoutes} 条启用`,
       icon: Network,
       accent: 'text-fg',
       tab: 'groups',
     },
     {
-      label: '活跃远控会话',
-      value: `${s?.active_control_sessions ?? 0}`,
-      total: `会话`,
-      sub: `心跳 TTL ${h?.addr_ttl_secs ?? 300}s`,
-      icon: MonitorPlay,
+      label: 'AI 网关 & 远控',
+      value: `${s?.gateway_upstreams_count ?? 0}`,
+      total: `渠道 · ${s?.gateway_models_count ?? 0} 模型`,
+      sub: `活跃远控会话 ${s?.active_control_sessions ?? 0} · 心跳 TTL ${h?.addr_ttl_secs ?? 300}s`,
+      icon: Sparkles,
       accent: 'text-amber-500',
-      tab: 'sessions',
+      tab: 'gateway',
     },
   ]
 
   return (
     <div className="space-y-6">
-      {/* Metric Grid */}
+      {/* Contextual Action Alerts */}
+      {(pendingReviews > 0 || publicUrlIsInsecureIp) && (
+        <div className="space-y-2.5">
+          {pendingReviews > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/8 px-4 py-3 text-xs">
+              <div className="flex items-center gap-2.5 text-amber-700 dark:text-amber-300">
+                <Store className="size-4 shrink-0" />
+                <span>
+                  开放平台有 <strong>{pendingReviews}</strong> 项待审核申请（本地应用包{' '}
+                  {s?.pending_store_packages ?? 0} · 在线应用 {s?.pending_market_apps ?? 0}
+                  ），等待管理员审核上架。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('market_apps')}
+                className="inline-flex h-7 items-center gap-1 rounded-full bg-amber-500 px-3 text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
+              >
+                <span>前往审核</span>
+                <ArrowRight className="size-3" />
+              </button>
+            </div>
+          )}
+
+          {publicUrlIsInsecureIp && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/8 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="size-4 shrink-0" />
+                <span>
+                  配置提醒：<code className="font-mono">ASTMORA_HUB_PUBLIC_URL</code> 当前为明文 IP（
+                  <code className="font-mono">{h?.public_hub_url}</code>
+                  ），建议改为 HTTPS 正式域名（如{' '}
+                  <code className="font-mono">https://{window.location.host}</code>
+                  ）以启用 WebCodecs 硬件远控与剪贴板安全上下文。
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* KPI Metric Grid */}
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
         {metrics.map((m) => {
           const Icon = m.icon
@@ -113,11 +184,11 @@ export function OverviewPanel({
               key={m.label}
               type="button"
               onClick={() => onNavigate(m.tab)}
-              className="group rounded-2xl border border-line bg-elevated p-5 text-left shadow-[var(--shadow-card)] transition-colors hover:border-line-strong"
+              className="surface-card surface-card-interactive group p-5 text-left"
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-fg-secondary">{m.label}</span>
-                <div className="flex size-8 items-center justify-center rounded-xl border border-line bg-subtle text-fg-muted transition-colors group-hover:text-fg">
+                <div className="flex size-8 items-center justify-center rounded-xl border border-line bg-subtle text-fg-muted transition-colors group-hover:border-line-strong group-hover:text-fg">
                   <Icon className="size-4" />
                 </div>
               </div>
@@ -127,7 +198,18 @@ export function OverviewPanel({
                 </span>
                 <span className="text-xs text-fg-muted">{m.total}</span>
               </div>
-              <div className="mt-1.5 text-[11.5px] text-fg-muted">{m.sub}</div>
+              {typeof m.barPct === 'number' && (
+                <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-subtle">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${m.barColor}`}
+                    style={{ width: `${m.barPct}%` }}
+                  />
+                </div>
+              )}
+              <div className="mt-2 flex items-center justify-between gap-2 text-[11.5px] text-fg-muted">
+                <span className="truncate">{m.sub}</span>
+                <ArrowRight className="size-3 shrink-0 opacity-0 transition-all group-hover:translate-x-0.5 group-hover:opacity-100" />
+              </div>
             </button>
           )
         })}
@@ -135,7 +217,7 @@ export function OverviewPanel({
 
       {/* Infrastructure & Auth Status */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="rounded-2xl border border-line bg-elevated p-5 shadow-[var(--shadow-card)]">
+        <div className="surface-card p-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <ShieldCheck className="size-4 text-brand" />
@@ -183,31 +265,43 @@ export function OverviewPanel({
           </div>
         </div>
 
-        <div className="rounded-2xl border border-line bg-elevated p-5 shadow-[var(--shadow-card)]">
+        <div className="surface-card p-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Activity className="size-4 text-sky-500" />
               <h2 className="text-sm font-semibold text-fg">Hub 控制面与中继端点</h2>
             </div>
-            <Badge tone="sky">{relaysCount} 个中继</Badge>
+            <Badge tone="sky">{effectiveRelays} 个中继</Badge>
           </div>
           <p className="mt-1.5 text-xs text-fg-secondary">
             内置 iroh-relay 与 QUIC Address Discovery（QAD）提供 NAT 打洞探测与中继兜底。
           </p>
-          <dl className="mt-4 space-y-2.5 text-xs">
+          <dl className="mt-4 space-y-2 text-xs">
             <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-subtle/60 px-3 py-2">
-              <dt className="text-fg-secondary">Public Hub URL</dt>
-              <dd className="font-mono text-fg">{h?.public_hub_url || window.location.origin}</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-subtle/60 px-3 py-2">
-              <dt className="text-fg-secondary">内置 Relay URL</dt>
-              <dd className="truncate font-mono text-fg">{h?.relay_url || '-'}</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-subtle/60 px-3 py-2">
-              <dt className="text-fg-secondary">泛域名基础域</dt>
-              <dd className="font-mono text-fg">
-                *.{h?.public_domain_base || 'astmora.ai'}
+              <dt className="shrink-0 text-fg-secondary">Public Hub URL</dt>
+              <dd className="min-w-0">
+                <CopyPill
+                  value={h?.public_hub_url || window.location.origin}
+                  onCopied={(v) => onCopy?.('Public Hub URL', v)}
+                />
               </dd>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-subtle/60 px-3 py-2">
+              <dt className="shrink-0 text-fg-secondary">内置 Relay URL</dt>
+              <dd className="min-w-0">
+                {h?.relay_url ? (
+                  <CopyPill
+                    value={h.relay_url}
+                    onCopied={(v) => onCopy?.('内置 Relay URL', v)}
+                  />
+                ) : (
+                  <span className="font-mono text-fg-muted">-</span>
+                )}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-subtle/60 px-3 py-2">
+              <dt className="shrink-0 text-fg-secondary">泛域名基础域</dt>
+              <dd className="font-mono text-fg">*.{h?.public_domain_base || 'astmora.ai'}</dd>
             </div>
             <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-subtle/60 px-3 py-2">
               <dt className="flex items-center gap-1.5 text-fg-secondary">
@@ -223,7 +317,7 @@ export function OverviewPanel({
       </div>
 
       {/* HubNet (Global Private Network) Card */}
-      <div className="rounded-2xl border border-line bg-elevated p-5 shadow-[var(--shadow-card)]">
+      <div className="surface-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Network className="size-4 text-brand" />
@@ -272,10 +366,40 @@ export function OverviewPanel({
             </button>
           </div>
         </div>
-        <p className="mt-2 text-xs text-fg-secondary">
+        <p className="mt-2 text-xs leading-relaxed text-fg-secondary">
           开启后，本 Hub 下所有入网设备组成统一全局私网（设备即 IP，仅开放 L3 网络层穿透，严禁跨账号访问工作台、远程桌控与个人跳板）。
           设备申请的唯一域名支持真泛解析：全局私网 <code className="font-mono">*.&lt;设备&gt;.{hubnet.domain_suffix}</code>，个人私网（同账号） <code className="font-mono">*.&lt;设备&gt;.astmora</code>。
         </p>
+      </div>
+
+      {/* Quick Shortcuts Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-subtle/40 px-4 py-3 text-xs">
+        <div className="flex items-center gap-2 text-fg-secondary">
+          <MonitorPlay className="size-4 text-brand" />
+          <span>按</span>
+          <span className="kbd-chip">⌘K</span>
+          <span>或</span>
+          <span className="kbd-chip">Ctrl+K</span>
+          <span>随时全局检索模块、设备与账号。</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('gateway')}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-elevated px-2.5 text-[11px] font-medium text-fg hover:border-line-strong"
+          >
+            <Sparkles className="size-3 text-brand" />
+            <span>管理 AI 网关</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('sessions')}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-elevated px-2.5 text-[11px] font-medium text-fg hover:border-line-strong"
+          >
+            <MonitorPlay className="size-3 text-sky-500" />
+            <span>查看远控会话</span>
+          </button>
+        </div>
       </div>
     </div>
   )

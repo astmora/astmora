@@ -213,20 +213,20 @@ pub async fn resolve_account_entitlement(
     let mut plan_name = effective_plan.name.clone();
     let mut effective_enforced = billing_enforced;
 
-    if let Ok(Some(signed_lic)) = state.store.get_active_enterprise_license().await {
-        let issuer = resolve_license_issuer_key(state);
-        if astmora_mesh::proto::verify_enterprise_license(&issuer, &signed_lic, issued_at).is_ok() {
-            edition = signed_lic.license.edition;
-            plan_id = astmora_mesh::proto::PLAN_ENTERPRISE.to_owned();
-            plan_name = format!("企业私有化版 ({})", signed_lic.license.org_name);
-            effective_enforced = false;
-            limits.max_devices = signed_lic.license.max_devices;
-            limits.max_groups = 0;
-            limits.max_mesh_groups = 0;
-            limits.max_domain_routes = 0;
-            if !signed_lic.license.features.is_empty() {
-                features = signed_lic.license.features;
-            }
+    if let Some(signed_lic) =
+        active_verified_enterprise_license(state.store.as_ref(), state.signing_key.public(), issued_at)
+            .await
+    {
+        edition = signed_lic.license.edition;
+        plan_id = astmora_mesh::proto::PLAN_ENTERPRISE.to_owned();
+        plan_name = format!("企业私有化版 ({})", signed_lic.license.org_name);
+        effective_enforced = false;
+        limits.max_devices = signed_lic.license.max_devices;
+        limits.max_groups = 0;
+        limits.max_mesh_groups = 0;
+        limits.max_domain_routes = 0;
+        if !signed_lic.license.features.is_empty() {
+            features = signed_lic.license.features;
         }
     }
 
@@ -249,14 +249,77 @@ pub async fn resolve_account_entitlement(
     Ok(sign_entitlement_snapshot(&state.signing_key, snapshot))
 }
 
-fn resolve_license_issuer_key(state: &AppState) -> astmora_mesh::EndpointId {
+pub fn resolve_license_issuer_key_from_pubkey(
+    hub_pubkey: astmora_mesh::EndpointId,
+) -> astmora_mesh::EndpointId {
     if let Ok(raw) = std::env::var("ASTMORA_HUB_LICENSE_ISSUER_PUBKEY") {
         let trimmed = raw.trim();
         if let Ok(id) = trimmed.parse::<astmora_mesh::EndpointId>() {
             return id;
         }
     }
-    state.signing_key.public()
+    hub_pubkey
+}
+
+fn resolve_license_issuer_key(state: &AppState) -> astmora_mesh::EndpointId {
+    resolve_license_issuer_key_from_pubkey(state.signing_key.public())
+}
+
+/// Returns the currently installed offline Enterprise License if present, validly signed by the
+/// configured issuer key, and not expired at `now_unix`.
+pub async fn active_verified_enterprise_license(
+    store: &dyn crate::store::HubStore,
+    hub_pubkey: astmora_mesh::EndpointId,
+    now_unix: i64,
+) -> Option<astmora_mesh::proto::SignedEnterpriseLicense> {
+    let signed_lic = store.get_active_enterprise_license().await.ok().flatten()?;
+    let issuer = resolve_license_issuer_key_from_pubkey(hub_pubkey);
+    astmora_mesh::proto::verify_enterprise_license(&issuer, &signed_lic, now_unix)
+        .ok()
+        .map(|()| signed_lic)
+}
+
+/// Enforces `max_seats` on account registration when an active verified Enterprise License sets
+/// a non-zero seat cap.
+pub async fn enforce_enterprise_seat_quota(state: &AppState) -> Result<(), ApiError> {
+    let now = Utc::now();
+    let Some(lic) = active_verified_enterprise_license(
+        state.store.as_ref(),
+        state.signing_key.public(),
+        now.timestamp(),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let max_seats = lic.license.max_seats;
+    if max_seats == 0 {
+        return Ok(());
+    }
+    let accounts = state.store.admin_list_accounts(now).await?;
+    let active_seats = accounts
+        .iter()
+        .filter(|a| a.disabled_at.is_none())
+        .count() as u32;
+    if active_seats < max_seats {
+        return Ok(());
+    }
+    let msg = format!(
+        "企业授权证书「{}」的席位上限为 {}（当前已激活 {}），请联系管理员扩容或停用闲置账号。",
+        lic.license.org_name, max_seats, active_seats
+    );
+    Err(ApiError::with_payload(
+        StatusCode::PAYMENT_REQUIRED,
+        msg.clone(),
+        json!({
+            "error": "enterprise_seat_quota_exceeded",
+            "quota": "max_seats",
+            "current": active_seats,
+            "limit": max_seats,
+            "plan_id": astmora_mesh::proto::PLAN_ENTERPRISE,
+            "message": msg,
+        }),
+    ))
 }
 
 /// Resolves the effective max file upload size (in bytes) for `account_id`:
@@ -292,6 +355,44 @@ pub async fn enforce_account_quota(
     account_id: &str,
     kind: QuotaKind,
 ) -> Result<(), ApiError> {
+    let now = Utc::now();
+    if let Some(lic) = active_verified_enterprise_license(
+        state.store.as_ref(),
+        state.signing_key.public(),
+        now.timestamp(),
+    )
+    .await
+    {
+        if matches!(kind, QuotaKind::Devices) && lic.license.max_devices > 0 {
+            let devices = state.store.admin_list_devices(now).await?;
+            let active_devices = devices
+                .iter()
+                .filter(|d| d.revoked_at.is_none())
+                .count() as u32;
+            if active_devices >= lic.license.max_devices {
+                let msg = format!(
+                    "企业授权证书「{}」的设备总数上限为 {}（当前已注册 {}），请吊销闲置设备或升级授权。",
+                    lic.license.org_name, lic.license.max_devices, active_devices
+                );
+                return Err(ApiError::with_payload(
+                    StatusCode::PAYMENT_REQUIRED,
+                    msg.clone(),
+                    json!({
+                        "error": "quota_exceeded",
+                        "quota": kind.key(),
+                        "current": active_devices,
+                        "limit": lic.license.max_devices,
+                        "plan_id": astmora_mesh::proto::PLAN_ENTERPRISE,
+                        "plan_name": format!("企业私有化版 ({})", lic.license.org_name),
+                        "billing_mode": "enterprise",
+                        "message": msg,
+                    }),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
     let token = resolve_account_entitlement(state, account_id).await?;
     let ent = &token.entitlement;
     if !ent.billing_enforced {

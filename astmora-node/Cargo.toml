@@ -88,8 +88,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 astmora-acp = { path = "../astmora-acp", optional = true }
 astmora-hands = { path = "../astmora-hands", optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
-hyper = { version = "1", features = ["client", "http1", "server"], optional = true }
-hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 
 # Optional: Remote control host feature

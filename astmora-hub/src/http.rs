@@ -55,7 +55,19 @@ const MAX_RELAY_URL_LEN: usize = 512;
 
 pub struct ClientIp(pub String);
 
-fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+fn configured_trusted_proxies() -> &'static [std::net::IpAddr] {
+    static TRUSTED_PROXIES: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    TRUSTED_PROXIES.get_or_init(|| {
+        std::env::var("ASTMORA_HUB_TRUSTED_PROXIES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .collect()
+    })
+}
+
+fn is_local_or_private_ip(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         std::net::IpAddr::V6(v6) => {
@@ -63,6 +75,11 @@ fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
             v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
         }
     }
+}
+
+fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    is_local_or_private_ip(canonical) || configured_trusted_proxies().contains(&canonical)
 }
 
 pub(crate) fn client_ip_from_extensions(extensions: &axum::http::Extensions) -> String {
@@ -75,6 +92,28 @@ pub(crate) fn client_ip_from_extensions(extensions: &axum::http::Extensions) -> 
                 .map(|ci| ci.0.ip().to_string())
         })
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+pub(crate) fn extract_client_ip_from_xff(
+    xff: &str,
+    is_trusted: impl Fn(std::net::IpAddr) -> bool,
+) -> Option<String> {
+    let parsed: Vec<std::net::IpAddr> = xff
+        .split(',')
+        .filter_map(|part| part.trim().parse::<std::net::IpAddr>().ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    // Walk right-to-left (closest hop first) and strip trusted proxies so an external client
+    // cannot spoof `X-Forwarded-For: 127.0.0.1` ahead of a proxy that appends `$remote_addr`.
+    for ip in parsed.iter().rev() {
+        if !is_trusted(*ip) {
+            return Some(ip.to_canonical().to_string());
+        }
+    }
+    // Every hop in XFF is a trusted/internal address; pick the rightmost (closest) hop.
+    parsed.last().map(|ip| ip.to_canonical().to_string())
 }
 
 pub(crate) fn client_ip_from_parts(
@@ -92,20 +131,18 @@ pub(crate) fn client_ip_from_parts(
     if let Some(peer) = direct_ip {
         if is_trusted_proxy_ip(peer) {
             if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-                if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                    if first.parse::<std::net::IpAddr>().is_ok() {
-                        return first.to_owned();
-                    }
+                if let Some(resolved) = extract_client_ip_from_xff(xff, is_trusted_proxy_ip) {
+                    return resolved;
                 }
             }
             if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
                 let trimmed = xri.trim();
-                if trimmed.parse::<std::net::IpAddr>().is_ok() {
-                    return trimmed.to_owned();
+                if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                    return ip.to_canonical().to_string();
                 }
             }
         }
-        return peer.to_string();
+        return peer.to_canonical().to_string();
     }
     "unknown".to_owned()
 }
@@ -237,10 +274,8 @@ impl IntoResponse for ApiError {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .route(
-            "/",
-            get(|| async { axum::response::Redirect::temporary("/admin") }),
-        )
+        .route("/", get(admin_http::serve_admin_ui))
+        .route("/robots.txt", get(admin_http::serve_robots_txt))
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/metrics", get(prometheus_metrics))
@@ -722,8 +757,97 @@ pub fn build_router(state: AppState) -> Router {
         )
         .with_state(state.clone())
         .merge(crate::gateway::client_gateway_routes(state.gateway.clone()))
+        .layer(axum::middleware::from_fn(gzip_and_transport_headers_middleware))
         .layer(axum::middleware::from_fn(request_id_middleware))
         .layer(billing_http::build_hub_cors_layer())
+}
+
+async fn gzip_and_transport_headers_middleware(
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::body::HttpBody as _;
+    use axum::http::{header, HeaderValue};
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write as _;
+
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
+    let wants_gzip = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|part| {
+                let enc = part.split(';').next().unwrap_or("").trim();
+                enc.eq_ignore_ascii_case("gzip") && !part.contains("q=0")
+            })
+        });
+
+    let mut resp = next.run(req).await;
+
+    if is_https {
+        resp.headers_mut().insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+
+    if !wants_gzip
+        || resp.status() != StatusCode::OK
+        || resp.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return resp;
+    }
+
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let compressible = (content_type.starts_with("application/json")
+        || content_type.starts_with("text/plain")
+        || content_type.starts_with("text/html")
+        || content_type.starts_with("application/javascript")
+        || content_type.starts_with("text/css")
+        || content_type.starts_with("image/svg+xml"))
+        && !content_type.starts_with("text/event-stream");
+    if !compressible {
+        return resp;
+    }
+
+    // Only compress fixed-size in-memory bodies so SSE / streaming endpoints are never buffered.
+    let Some(exact_len) = resp.body().size_hint().exact() else {
+        return resp;
+    };
+    if !(1024..=16 * 1024 * 1024).contains(&exact_len) {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(raw) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+    if encoder.write_all(&raw).is_ok() {
+        if let Ok(compressed) = encoder.finish() {
+            if compressed.len() < raw.len() {
+                parts.headers.remove(header::CONTENT_LENGTH);
+                parts.headers.insert(
+                    header::CONTENT_ENCODING,
+                    HeaderValue::from_static("gzip"),
+                );
+                parts
+                    .headers
+                    .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                return Response::from_parts(parts, axum::body::Body::from(compressed));
+            }
+        }
+    }
+    Response::from_parts(parts, axum::body::Body::from(raw))
 }
 
 async fn request_id_middleware(
@@ -860,7 +984,35 @@ async fn ready(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+async fn prometheus_metrics(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
+    let is_local = client_ip
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(is_local_or_private_ip);
+    if !is_local {
+        let metrics_token_ok = std::env::var("ASTMORA_HUB_METRICS_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .is_some_and(|expected| {
+                extract_bearer_token(&headers)
+                    .as_deref()
+                    .is_some_and(|tok| constant_time_eq_secret(tok.trim(), &expected))
+            });
+        let admin_ok =
+            crate::api::mesh_groups::verify_hub_admin_key(&state, &headers, &client_ip).is_ok();
+        if !metrics_token_ok && !admin_ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "metrics endpoint requires internal network access or admin token",
+            )
+                .into_response();
+        }
+    }
+
     let db_ready = if state.store.health_check().await.is_ok() {
         1
     } else {
@@ -1231,6 +1383,7 @@ async fn register_account(
             "account registration is disabled on this hub",
         ));
     }
+    billing_http::enforce_enterprise_seat_quota(&state).await?;
     state
         .invite_rate_limiter
         .check_limit("auth_register", &client_ip, 60)?;
@@ -1737,11 +1890,12 @@ async fn delete_my_account(
                 "注销账号需要验证当前密码",
             ));
         }
-    } else if let Some(ref confirm) = req.confirm_handle {
-        if !confirm.trim().eq_ignore_ascii_case(&acc.handle) {
+    } else {
+        let confirm = req.confirm_handle.as_deref().unwrap_or("").trim();
+        if confirm.is_empty() || !confirm.eq_ignore_ascii_case(&acc.handle) {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "确认用户名不匹配",
+                "注销无密码账号必须提供 confirm_handle 并与当前用户名一致",
             ));
         }
     }
@@ -3181,4 +3335,51 @@ async fn revoke_grant(
         .revoke_grant(&grant_id, &dev.node_id, &dev.account_id)
         .await?;
     Ok(Json(json!({ "ok": true, "revoked": grant_id })))
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn xff_spoofed_loopback_leftmost_is_rejected_for_rightmost_public_client() {
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(axum::extract::ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            12345,
+        )));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, 203.0.113.9"),
+        );
+        assert_eq!(client_ip_from_parts(&ext, &headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn xff_multi_hop_strips_trusted_proxies_from_right() {
+        let trusted = |ip: IpAddr| {
+            is_local_or_private_ip(ip) || ip == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
+        };
+        assert_eq!(
+            extract_client_ip_from_xff("1.1.1.1, 203.0.113.42, 198.51.100.10, 127.0.0.1", trusted)
+                .as_deref(),
+            Some("203.0.113.42")
+        );
+    }
+
+    #[test]
+    fn untrusted_direct_peer_ignores_spoofed_forwarded_headers() {
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(axum::extract::ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+            44321,
+        )));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+        headers.insert("x-real-ip", HeaderValue::from_static("127.0.0.1"));
+        assert_eq!(client_ip_from_parts(&ext, &headers), "203.0.113.7");
+    }
 }

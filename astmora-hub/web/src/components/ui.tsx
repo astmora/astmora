@@ -1,5 +1,14 @@
-import { AlertTriangle, Check, Copy, X } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import {
+  AlertTriangle,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  CornerDownLeft,
+  Search,
+  X,
+} from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 export function AstmoraLogo({ className = 'size-5' }: { className?: string }) {
   return (
@@ -128,6 +137,54 @@ export function EmptyState({
   )
 }
 
+export function PaginationBar({
+  total,
+  page,
+  pageSize,
+  onPageChange,
+}: {
+  total: number
+  page: number
+  pageSize: number
+  onPageChange: (next: number) => void
+}) {
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  if (total <= pageSize) return null
+  const start = (page - 1) * pageSize + 1
+  const end = Math.min(total, page * pageSize)
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-subtle/30 px-4 py-2.5 text-[11.5px] text-fg-muted">
+      <span className="tabular-nums">
+        显示 {start}–{end} / 共 {total} 条
+      </span>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-elevated px-2.5 text-xs text-fg transition-colors hover:border-line-strong disabled:opacity-40"
+        >
+          <ChevronLeft className="size-3.5" />
+          <span>上一页</span>
+        </button>
+        <span className="px-2 font-mono text-[11px] text-fg-secondary tabular-nums">
+          {page} / {totalPages}
+        </span>
+        <button
+          type="button"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-elevated px-2.5 text-xs text-fg transition-colors hover:border-line-strong disabled:opacity-40"
+        >
+          <span>下一页</span>
+          <ChevronRight className="size-3.5" />
+        </button>
+      </div>
+    </div>
+  )
+}
+
 export function ConfirmDialog({
   open,
   title,
@@ -147,14 +204,25 @@ export function ConfirmDialog({
   onConfirm: () => void
   onClose: () => void
 }) {
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, busy, onClose])
+
   if (!open) return null
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={() => !busy && onClose()}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-line-strong bg-elevated p-5 shadow-[var(--shadow-modal)]"
+        role="dialog"
+        aria-modal="true"
+        className="animate-modal-in w-full max-w-md rounded-2xl border border-line-strong bg-elevated p-5 shadow-[var(--shadow-modal)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start gap-3">
@@ -169,8 +237,10 @@ export function ConfirmDialog({
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="rounded-lg p-1 text-fg-muted hover:bg-subtle hover:text-fg"
+            aria-label="关闭弹窗"
+            className="rounded-lg p-1 text-fg-muted hover:bg-subtle hover:text-fg disabled:opacity-40"
           >
             <X className="size-4" />
           </button>
@@ -225,14 +295,25 @@ export function InputDialog({
 }) {
   const [value, setValue] = useState(initialValue)
 
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, busy, onClose])
+
   if (!open) return null
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={() => !busy && onClose()}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-line-strong bg-elevated p-5 shadow-[var(--shadow-modal)]"
+        role="dialog"
+        aria-modal="true"
+        className="animate-modal-in w-full max-w-md rounded-2xl border border-line-strong bg-elevated p-5 shadow-[var(--shadow-modal)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
@@ -242,8 +323,10 @@ export function InputDialog({
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="rounded-lg p-1 text-fg-muted hover:bg-subtle hover:text-fg"
+            aria-label="关闭弹窗"
+            className="rounded-lg p-1 text-fg-muted hover:bg-subtle hover:text-fg disabled:opacity-40"
           >
             <X className="size-4" />
           </button>
@@ -280,6 +363,169 @@ export function InputDialog({
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  )
+}
+
+export type CommandItem = {
+  id: string
+  group: string
+  label: string
+  subtitle?: string
+  keywords?: string
+  icon?: ReactNode
+  badge?: string
+  run: () => void
+}
+
+export function CommandPalette({
+  open,
+  items,
+  onClose,
+}: {
+  open: boolean
+  items: CommandItem[]
+  onClose: () => void
+}) {
+  const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return items.slice(0, 24)
+    return items
+      .filter((item) =>
+        `${item.label} ${item.subtitle || ''} ${item.group} ${item.keywords || ''}`
+          .toLowerCase()
+          .includes(q),
+      )
+      .slice(0, 24)
+  }, [items, query])
+
+  useEffect(() => {
+    if (!open) return
+    setQuery('')
+    setActiveIndex(0)
+    window.setTimeout(() => inputRef.current?.focus(), 10)
+  }, [open])
+
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [query])
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setActiveIndex((idx) => (filtered.length ? (idx + 1) % filtered.length : 0))
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setActiveIndex((idx) =>
+          filtered.length ? (idx - 1 + filtered.length) % filtered.length : 0,
+        )
+      } else if (e.key === 'Enter' && filtered[activeIndex]) {
+        e.preventDefault()
+        const target = filtered[activeIndex]
+        onClose()
+        target.run()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, filtered, activeIndex, onClose])
+
+  if (!open) return null
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-4 pt-[12vh] backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="animate-modal-in w-full max-w-lg overflow-hidden rounded-2xl border border-line-strong bg-elevated shadow-[var(--shadow-modal)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-2.5 border-b border-line px-4 py-3">
+          <Search className="size-4 shrink-0 text-fg-muted" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索功能模块、设备、账号或快捷操作…"
+            className="w-full bg-transparent text-xs text-fg placeholder:text-fg-muted outline-none"
+          />
+          <span className="kbd-chip shrink-0">ESC</span>
+        </div>
+
+        <div className="max-h-[360px] overflow-y-auto p-2">
+          {filtered.length === 0 ? (
+            <div className="py-10 text-center text-xs text-fg-muted">
+              没有找到与「{query}」匹配的模块或资源
+            </div>
+          ) : (
+            <div className="space-y-0.5">
+              {filtered.map((item, idx) => {
+                const selected = idx === activeIndex
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    onClick={() => {
+                      onClose()
+                      item.run()
+                    }}
+                    className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
+                      selected ? 'bg-subtle text-fg' : 'text-fg-secondary hover:bg-subtle/60'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {item.icon && (
+                        <span className={selected ? 'text-brand' : 'text-fg-muted'}>
+                          {item.icon}
+                        </span>
+                      )}
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-fg">{item.label}</div>
+                        {item.subtitle && (
+                          <div className="truncate font-mono text-[10.5px] text-fg-muted">
+                            {item.subtitle}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="rounded-md bg-bg px-1.5 py-0.5 text-[10px] text-fg-muted">
+                        {item.badge || item.group}
+                      </span>
+                      {selected && <CornerDownLeft className="size-3 text-brand" />}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between border-t border-line bg-subtle/35 px-4 py-2 text-[10.5px] text-fg-muted">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1">
+              <span className="kbd-chip">↑↓</span> 选择
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="kbd-chip">↵</span> 打开
+            </span>
+          </div>
+          <span>Astmora Hub 快捷命令</span>
+        </div>
       </div>
     </div>
   )

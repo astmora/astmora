@@ -1,7 +1,11 @@
 import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   Check,
   ClipboardCopy,
   ClipboardPaste,
+  Cpu,
   Eye,
   KeyRound,
   Laptop,
@@ -11,9 +15,11 @@ import {
   Minimize2,
   Monitor,
   MonitorPlay,
+  Moon,
   MousePointerClick,
   RefreshCw,
   ShieldCheck,
+  Sun,
   Unplug,
   Volume2,
   VolumeX,
@@ -31,6 +37,9 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react'
+
+import { AstmoraLogo, Badge } from '../components/ui'
+import { navigateSpa, normalizeRemoteCodeInput, useTheme } from '../lib/theme'
 
 import {
   isH264WsPacket,
@@ -304,6 +313,7 @@ function parseDisplaysList(raw: unknown): RemoteDisplayOption[] {
 }
 
 export function WebRemoteApp() {
+  const { dark, toggleTheme } = useTheme()
   const [config, setConfig] = useState<WebRemotePublicConfig | null>(null)
   const [configLoading, setConfigLoading] = useState(true)
 
@@ -322,7 +332,7 @@ export function WebRemoteApp() {
   const initialUrlCode = useMemo(() => {
     if (typeof window === 'undefined') return ''
     const params = new URLSearchParams(window.location.search)
-    return (params.get('code') || '').trim().toUpperCase()
+    return normalizeRemoteCodeInput(params.get('code') || '')
   }, [])
 
   const [codeInput, setCodeInput] = useState(initialUrlCode)
@@ -1353,156 +1363,282 @@ export function WebRemoteApp() {
 
   // ==================== LANDING / INVITE CODE ENTRY ====================
   const needsLogin = Boolean(config?.require_auth && !authToken)
+  const browserSecure = typeof window === 'undefined' ? true : window.isSecureContext
+  const hasWebCodecs = typeof window !== 'undefined' && 'VideoDecoder' in window
+  const hasWebRtc = typeof window !== 'undefined' && 'RTCPeerConnection' in window
+
+  const handlePasteInviteCode = async () => {
+    try {
+      const txt = await navigator.clipboard.readText()
+      const clean = normalizeRemoteCodeInput(txt)
+      if (clean) setCodeInput(clean)
+    } catch {
+      // clipboard permission blocked; user can paste natively
+    }
+  }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[#090c10] px-4 py-10 text-slate-100">
-      <div className="w-full max-w-lg space-y-6">
-        <div className="space-y-2 text-center">
-          <div className="mx-auto inline-flex size-12 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/12 text-emerald-400">
-            <MonitorPlay size={24} />
-          </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">
-            Astmora Web 远程控制
-          </h1>
-          <p className="text-xs leading-relaxed text-slate-400">
-            无需安装客户端，输入目标电脑的远控邀请码即可直接控制。
-            <br />
-            通过 Hub 发现源电脑并优先建立 <span className="text-emerald-400">WebRTC P2P 直连</span>，受限网络自动中继兜底。
-          </p>
-        </div>
+    <div className="relative flex min-h-screen flex-col overflow-hidden bg-bg text-fg">
+      <div className="ambient-halo pointer-events-none fixed inset-0" />
+      <div className="ambient-grid pointer-events-none fixed inset-0" />
 
-        <div className="rounded-2xl border border-white/10 bg-[#10151e] p-6 shadow-2xl">
-          {configLoading ? (
-            <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-400">
-              <Loader2 size={16} className="animate-spin" />
-              <span>正在检查 Hub 远控入口状态…</span>
+      {/* Unified Editorial Obsidian Frosted Header */}
+      <header className="nav-glass relative z-10 border-b border-line">
+        <div className="mx-auto flex h-14 max-w-[1120px] items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => navigateSpa('/')}
+              className="group flex shrink-0 items-center gap-2.5 text-left"
+              title="返回 Hub 首页"
+            >
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line-strong bg-elevated text-brand shadow-xs transition-colors group-hover:border-brand/40">
+                <AstmoraLogo className="size-4" />
+              </div>
+              <span className="whitespace-nowrap text-sm font-semibold tracking-tight text-fg">
+                Astmora Hub
+              </span>
+            </button>
+            <span className="hidden sm:inline-flex">
+              <Badge tone="jade" dot="on">
+                Web 远控
+              </Badge>
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => navigateSpa('/')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium whitespace-nowrap text-fg-secondary transition-colors hover:bg-subtle hover:text-fg sm:px-3"
+              title="返回 Hub 首页"
+            >
+              <ArrowLeft className="size-3.5" />
+              <span className="hidden sm:inline">Hub 首页</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateSpa('/admin')}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line bg-elevated px-3 text-xs font-medium whitespace-nowrap text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
+            >
+              <span className="sm:hidden">控制台</span>
+              <span className="hidden sm:inline">管理控制台</span>
+              <ArrowRight className="size-3" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={dark ? '切换浅色外观' : '切换深色外观'}
+              className="inline-flex size-8 items-center justify-center rounded-full border border-line bg-elevated text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
+            >
+              {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="relative z-10 flex flex-1 items-center justify-center px-4 py-10">
+        <div className="animate-tab-enter w-full max-w-[496px] space-y-6">
+          <div className="space-y-2.5 text-center">
+            <div className="mx-auto inline-flex size-12 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/10 text-brand shadow-xs">
+              <MonitorPlay size={22} />
             </div>
-          ) : config && !config.enabled ? (
-            <div className="space-y-2 py-6 text-center">
-              <p className="text-sm font-medium text-rose-300">当前 Hub 未启用 Web 远控入口</p>
-              <p className="text-xs text-slate-400">
-                请联系管理员设置 <code className="rounded bg-white/10 px-1.5 py-0.5">ASTMORA_HUB_WEB_REMOTE_ENABLED=1</code>。
-              </p>
+            <h1 className="font-[var(--font-display)] text-2xl font-semibold tracking-tight text-fg sm:text-[28px]">
+              Astmora Web 远程控制
+            </h1>
+            <p className="mx-auto max-w-[420px] text-xs leading-relaxed text-fg-secondary text-balance">
+              无需安装客户端，输入目标电脑的远控邀请码即可直连操控。优先建立{' '}
+              <span className="font-medium text-brand-text">WebRTC P2P 加密直连</span>
+              ，受限网络自动中继兜底。
+            </p>
+          </div>
+
+          {!browserSecure && (
+            <div className="flex items-start gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <span>
+                当前页面运行在非 HTTPS 环境中，浏览器的 WebCodecs 硬件解码与系统剪贴板同步将受限；建议使用 HTTPS 域名访问。
+              </span>
             </div>
-          ) : needsLogin ? (
-            <form onSubmit={(e) => void handleHubAccountLogin(e)} className="space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-white">先登录 Astmora 账号</h2>
-                <p className="text-xs text-slate-400">
-                  当前 Hub 已开启访问认证，请登录后再输入远控邀请码。
+          )}
+
+          <div className="rounded-2xl border border-line-strong bg-elevated/95 p-6 shadow-[var(--shadow-card)] backdrop-blur-md">
+            {configLoading ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-fg-muted">
+                <Loader2 size={16} className="animate-spin text-brand" />
+                <span>正在检查 Hub 远控入口状态…</span>
+              </div>
+            ) : config && !config.enabled ? (
+              <div className="space-y-2 py-6 text-center">
+                <p className="text-sm font-medium text-rose-600 dark:text-rose-300">
+                  当前 Hub 未启用 Web 远控入口
+                </p>
+                <p className="text-xs text-fg-muted">
+                  请联系管理员设置{' '}
+                  <code className="rounded bg-subtle px-1.5 py-0.5 font-mono text-fg">
+                    ASTMORA_HUB_WEB_REMOTE_ENABLED=1
+                  </code>
+                  。
                 </p>
               </div>
-              {error && (
-                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-                  {error}
+            ) : needsLogin ? (
+              <form onSubmit={(e) => void handleHubAccountLogin(e)} className="space-y-4">
+                <div className="space-y-1">
+                  <h2 className="text-sm font-semibold text-fg">先登录 Astmora 账号</h2>
+                  <p className="text-xs text-fg-secondary">
+                    当前 Hub 已开启访问认证，请登录后再输入远控邀请码。
+                  </p>
                 </div>
-              )}
-              <div className="space-y-2.5">
-                <input
-                  type="text"
-                  value={loginHandle}
-                  onChange={(e) => setLoginHandle(e.target.value)}
-                  placeholder="账号名 / 邮箱"
-                  className="h-10 w-full rounded-lg border border-white/10 bg-[#090d14] px-3 text-sm text-white outline-none focus:border-emerald-500/60"
-                />
-                <input
-                  type="password"
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="密码"
-                  className="h-10 w-full rounded-lg border border-white/10 bg-[#090d14] px-3 text-sm text-white outline-none focus:border-emerald-500/60"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={loginBusy || !loginHandle.trim() || !loginPassword}
-                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 text-sm font-medium text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {loginBusy ? <Loader2 size={15} className="animate-spin" /> : <LogIn size={15} />}
-                <span>登录并继续</span>
-              </button>
-            </form>
-          ) : (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                void handleConnect()
-              }}
-              className="space-y-4"
-            >
-              <div className="space-y-1.5">
-                <label className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
-                  <KeyRound size={13} className="text-emerald-400" />
-                  <span>远控邀请码</span>
-                </label>
-                <input
-                  type="text"
-                  autoFocus
-                  value={codeInput}
-                  onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                  placeholder="输入 RC1-XXX-XXX-XXX 或 RCP-XXXX-XXXX-XXXX"
-                  className="h-12 w-full rounded-xl border border-white/15 bg-[#090d14] px-4 font-mono text-base font-semibold tracking-wider text-white placeholder:text-xs placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-500 outline-none focus:border-emerald-500/70"
-                />
-              </div>
-
-              {error && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-                  <span>{error}</span>
-                  <button type="button" onClick={() => setError('')}>
-                    <X size={13} />
-                  </button>
-                </div>
-              )}
-
-              {notice && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
-                  <span>{notice}</span>
-                  <button type="button" onClick={() => setNotice('')}>
-                    <X size={13} />
-                  </button>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={connecting || !codeInput.trim()}
-                className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-sm font-semibold text-white shadow-lg shadow-emerald-950/50 transition-colors hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {connecting ? (
-                  <Loader2 size={16} className="animate-spin" />
-                ) : (
-                  <MonitorPlay size={16} />
+                {error && (
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300">
+                    {error}
+                  </div>
                 )}
-                <span>{connecting ? '正在定位源电脑…' : '立即远程控制'}</span>
-              </button>
+                <div className="space-y-2.5">
+                  <input
+                    type="text"
+                    value={loginHandle}
+                    onChange={(e) => setLoginHandle(e.target.value)}
+                    placeholder="账号名 / 邮箱"
+                    className="h-10 w-full rounded-xl border border-line-strong bg-bg px-3.5 text-xs text-fg placeholder:text-fg-muted outline-none focus:border-brand"
+                  />
+                  <input
+                    type="password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="密码"
+                    className="h-10 w-full rounded-xl border border-line-strong bg-bg px-3.5 text-xs text-fg placeholder:text-fg-muted outline-none focus:border-brand"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={loginBusy || !loginHandle.trim() || !loginPassword}
+                  className="pill-primary h-10 w-full text-xs"
+                >
+                  {loginBusy ? <Loader2 size={15} className="animate-spin" /> : <LogIn size={15} />}
+                  <span>登录并继续</span>
+                </button>
+              </form>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void handleConnect()
+                }}
+                className="space-y-4"
+              >
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-remote-code-input"
+                    className="flex items-center justify-between text-xs font-medium text-fg-secondary"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <KeyRound size={13} className="text-brand" />
+                      <span>远控邀请码</span>
+                    </span>
+                    <span className="font-mono text-[10.5px] text-fg-muted">支持粘贴完整链接</span>
+                  </label>
+                  <div className="relative flex items-center">
+                    <input
+                      id="web-remote-code-input"
+                      type="text"
+                      autoFocus
+                      value={codeInput}
+                      onChange={(e) => setCodeInput(normalizeRemoteCodeInput(e.target.value))}
+                      placeholder="输入 RC1-XXX-XXX-XXX 或 RCP-…"
+                      className="h-12 w-full rounded-xl border border-line-strong bg-bg pr-20 pl-4 font-mono text-sm font-semibold tracking-wider text-fg placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:tracking-normal placeholder:text-fg-muted outline-none transition-colors focus:border-brand sm:text-base"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteInviteCode()}
+                      title="从剪贴板粘贴邀请码"
+                      className="absolute right-2 inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-elevated px-2.5 text-[11px] font-medium text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
+                    >
+                      <ClipboardPaste className="size-3.5" />
+                      <span>粘贴</span>
+                    </button>
+                  </div>
+                </div>
 
-              <div className="space-y-2 rounded-xl border border-white/8 bg-white/[0.03] p-3.5 text-[11px] leading-relaxed text-slate-400">
-                <div className="flex items-start gap-2">
-                  <ShieldCheck size={14} className="mt-0.5 shrink-0 text-emerald-400" />
-                  <span>
-                    <strong className="text-slate-200">P2P 加密直连优先：</strong>
-                    Hub 仅验证邀请码并协助交换信令，打洞成功后画面与鼠键直连源电脑，不经服务器流量。
-                  </span>
+                {error && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300">
+                    <span>{error}</span>
+                    <button type="button" onClick={() => setError('')} aria-label="关闭提示">
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
+
+                {notice && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+                    <span>{notice}</span>
+                    <button type="button" onClick={() => setNotice('')} aria-label="关闭提示">
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={connecting || !codeInput.trim()}
+                  className="pill-primary h-11 w-full text-xs sm:text-sm"
+                >
+                  {connecting ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <MonitorPlay size={16} />
+                  )}
+                  <span>{connecting ? '正在定位源电脑…' : '立即远程控制'}</span>
+                </button>
+
+                <div className="space-y-2 rounded-xl border border-line bg-subtle/50 p-3.5 text-[11.5px] leading-relaxed text-fg-secondary">
+                  <div className="flex items-start gap-2">
+                    <ShieldCheck size={14} className="mt-0.5 shrink-0 text-brand" />
+                    <span>
+                      <strong className="text-fg">P2P 加密直连优先：</strong>
+                      Hub 仅验证邀请码并协助交换信令，打洞成功后画面与鼠键直连源电脑，不经服务器流量。
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <Wifi size={14} className="mt-0.5 shrink-0 text-sky-500" />
+                    <span>
+                      <strong className="text-fg">零组网暴露 &amp; 全电脑兼容：</strong>
+                      仅授予远程桌面控制权，支持所有接入本 Hub 的 Astmora 桌面端与轻量节点主机。
+                    </span>
+                  </div>
                 </div>
-                <div className="flex items-start gap-2">
-                  <Wifi size={14} className="mt-0.5 shrink-0 text-sky-400" />
-                  <span>
-                    <strong className="text-slate-200">零组网暴露 & 全电脑兼容：</strong>
-                    仅授予远程桌面控制权，支持所有接入本 Hub 的 Astmora 桌面端与轻量节点主机。
-                  </span>
-                </div>
+              </form>
+            )}
+
+            {/* Live Browser Hardware Capabilities Strip */}
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4">
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted">
+                <Cpu className="size-3.5" />
+                <span>本机浏览器能力</span>
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <Badge tone={hasWebRtc ? 'jade' : 'amber'}>
+                  {hasWebRtc ? 'WebRTC P2P 就绪' : '仅中继模式'}
+                </Badge>
+                <Badge tone={hasWebCodecs && browserSecure ? 'jade' : 'neutral'}>
+                  {hasWebCodecs && browserSecure ? 'WebCodecs 硬件 H.264' : 'MSE / JPEG 兼容'}
+                </Badge>
               </div>
-            </form>
-          )}
-        </div>
+            </div>
+          </div>
 
-        <div className="flex items-center justify-between px-1 text-[11px] text-slate-500">
-          <span>Hub Web Remote · P2P + 自动中继</span>
-          <a href="/admin" className="transition-colors hover:text-slate-300">
-            Hub 管理台 →
-          </a>
+          <div className="flex items-center justify-between px-1 text-[11px] text-fg-muted">
+            <span>Astmora Web Remote · P2P + 自动中继</span>
+            <button
+              type="button"
+              onClick={() => navigateSpa('/admin')}
+              className="transition-colors hover:text-fg"
+            >
+              Hub 管理台 →
+            </button>
+          </div>
         </div>
-      </div>
+      </main>
     </div>
   )
 }

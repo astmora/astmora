@@ -149,6 +149,30 @@ pub struct AdminControlSessionView {
     pub closed_at: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AdminOverviewStats {
+    pub total_accounts: usize,
+    pub registered_accounts: usize,
+    pub disabled_accounts: usize,
+    pub paid_accounts: usize,
+    pub total_devices: usize,
+    pub online_devices: usize,
+    pub revoked_devices: usize,
+    pub exit_nodes_online: usize,
+    pub exit_nodes_total: usize,
+    pub total_groups: usize,
+    pub edge_relays_online: usize,
+    pub edge_relays_total: usize,
+    pub active_control_sessions: usize,
+    pub domain_routes_total: usize,
+    pub domain_routes_enabled: usize,
+    pub pending_market_apps: usize,
+    pub total_market_apps: usize,
+    pub pending_store_packages: usize,
+    pub total_store_packages: usize,
+    pub audit_logs_total: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminAuditLogView {
     pub id: i64,
@@ -163,6 +187,140 @@ pub struct AdminAuditLogView {
 }
 
 impl SqliteHubStore {
+    pub(super) async fn admin_overview_stats_impl(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<AdminOverviewStats, StoreError> {
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let (total_accounts, registered_accounts, disabled_accounts, paid_accounts): (
+                i64,
+                i64,
+                i64,
+                i64,
+            ) = conn
+                .query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN a.auth_kind = 'password' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN a.disabled_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN COALESCE(s.plan_id, 'free') != 'free'
+                                               AND COALESCE(s.status, 'active') = 'active'
+                                              THEN 1 ELSE 0 END), 0)
+                     FROM accounts a
+                     LEFT JOIN account_subscriptions s ON s.account_id = a.id
+                     WHERE a.auth_kind != 'system'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(map_sqlite_err)?;
+
+            let (total_devices, online_devices, revoked_devices, exit_nodes_online, exit_nodes_total): (
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+            ) = conn
+                .query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN d.revoked_at IS NULL AND e.expires_at > ?1 THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN d.revoked_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN d.revoked_at IS NULL AND e.expires_at > ?1
+                                               AND COALESCE(json_extract(d.capabilities_json, '$.extra.advertise_exit'), 0) = 1
+                                              THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN d.revoked_at IS NULL
+                                               AND COALESCE(json_extract(d.capabilities_json, '$.extra.advertise_exit'), 0) = 1
+                                              THEN 1 ELSE 0 END), 0)
+                     FROM devices d
+                     LEFT JOIN accounts a ON a.id = d.account_id
+                     LEFT JOIN device_endpoints e ON e.node_id = d.node_id
+                     WHERE COALESCE(a.auth_kind, '') != 'system'",
+                    params![now_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .map_err(map_sqlite_err)?;
+
+            let (edge_relays_total, edge_relays_online): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN d.revoked_at IS NULL AND r.expires_at > ?1 THEN 1 ELSE 0 END), 0)
+                     FROM relay_nodes r
+                     LEFT JOIN devices d ON d.node_id = r.node_id",
+                    params![now_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(map_sqlite_err)?;
+
+            let total_groups: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM mesh_groups WHERE dissolved_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+
+            let active_control_sessions: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM control_sessions WHERE status = 'active' AND expires_at > ?1",
+                    params![now_str],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+
+            let (domain_routes_total, domain_routes_enabled): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled != 0 THEN 1 ELSE 0 END), 0) FROM domain_routes",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+
+            let (total_market_apps, pending_market_apps): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN review_status = 'pending' THEN 1 ELSE 0 END), 0) FROM hub_market_apps",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+
+            let (total_store_packages, pending_store_packages): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN review_status = 'pending' THEN 1 ELSE 0 END), 0) FROM hub_store_packages",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+
+            let audit_logs_total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))
+                .unwrap_or(0);
+
+            Ok(AdminOverviewStats {
+                total_accounts: total_accounts.max(0) as usize,
+                registered_accounts: registered_accounts.max(0) as usize,
+                disabled_accounts: disabled_accounts.max(0) as usize,
+                paid_accounts: paid_accounts.max(0) as usize,
+                total_devices: total_devices.max(0) as usize,
+                online_devices: online_devices.max(0) as usize,
+                revoked_devices: revoked_devices.max(0) as usize,
+                exit_nodes_online: exit_nodes_online.max(0) as usize,
+                exit_nodes_total: exit_nodes_total.max(0) as usize,
+                total_groups: total_groups.max(0) as usize,
+                edge_relays_online: edge_relays_online.max(0) as usize,
+                edge_relays_total: edge_relays_total.max(0) as usize,
+                active_control_sessions: active_control_sessions.max(0) as usize,
+                domain_routes_total: domain_routes_total.max(0) as usize,
+                domain_routes_enabled: domain_routes_enabled.max(0) as usize,
+                pending_market_apps: pending_market_apps.max(0) as usize,
+                total_market_apps: total_market_apps.max(0) as usize,
+                pending_store_packages: pending_store_packages.max(0) as usize,
+                total_store_packages: total_store_packages.max(0) as usize,
+                audit_logs_total: audit_logs_total.max(0) as usize,
+            })
+        })
+        .await
+    }
+
     pub(super) async fn admin_list_accounts_impl(
         &self,
         now: DateTime<Utc>,
@@ -172,21 +330,35 @@ impl SqliteHubStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT a.id, a.handle, a.auth_kind, a.email, a.display_name, a.created_at, a.disabled_at,
-                            (SELECT COUNT(*) FROM devices d
-                             WHERE d.account_id = a.id AND d.revoked_at IS NULL) AS dev_cnt,
-                            (SELECT COUNT(*) FROM devices d
-                             JOIN device_endpoints e ON e.node_id = d.node_id
-                             WHERE d.account_id = a.id AND d.revoked_at IS NULL
-                               AND e.expires_at > ?1) AS online_cnt,
-                            (SELECT g.id FROM mesh_groups g
-                             WHERE g.owner_account_id = a.id AND g.is_account_default = 1
-                               AND g.dissolved_at IS NULL
-                             LIMIT 1) AS def_grp,
-                            COALESCE((SELECT s.plan_id FROM account_subscriptions s WHERE s.account_id = a.id), 'free') AS plan_id,
-                            COALESCE((SELECT s.status FROM account_subscriptions s WHERE s.account_id = a.id), 'active') AS sub_status,
-                            (SELECT s.current_period_end FROM account_subscriptions s WHERE s.account_id = a.id) AS sub_end,
-                            COALESCE((SELECT SUM(delta) FROM billing_credit_ledger l WHERE l.account_id = a.id), 0) AS credits_bal
+                            COALESCE(ds.dev_cnt, 0) AS dev_cnt,
+                            COALESCE(ds.online_cnt, 0) AS online_cnt,
+                            dg.id AS def_grp,
+                            COALESCE(s.plan_id, 'free') AS plan_id,
+                            COALESCE(s.status, 'active') AS sub_status,
+                            s.current_period_end AS sub_end,
+                            COALESCE(cl.credits_bal, 0) AS credits_bal
                      FROM accounts a
+                     LEFT JOIN (
+                         SELECT d.account_id,
+                                COUNT(*) AS dev_cnt,
+                                COALESCE(SUM(CASE WHEN e.expires_at > ?1 THEN 1 ELSE 0 END), 0) AS online_cnt
+                         FROM devices d
+                         LEFT JOIN device_endpoints e ON e.node_id = d.node_id
+                         WHERE d.revoked_at IS NULL
+                         GROUP BY d.account_id
+                     ) ds ON ds.account_id = a.id
+                     LEFT JOIN (
+                         SELECT owner_account_id, MIN(id) AS id
+                         FROM mesh_groups
+                         WHERE is_account_default = 1 AND dissolved_at IS NULL
+                         GROUP BY owner_account_id
+                     ) dg ON dg.owner_account_id = a.id
+                     LEFT JOIN account_subscriptions s ON s.account_id = a.id
+                     LEFT JOIN (
+                         SELECT account_id, SUM(delta) AS credits_bal
+                         FROM billing_credit_ledger
+                         GROUP BY account_id
+                     ) cl ON cl.account_id = a.id
                      WHERE a.auth_kind != 'system'
                      ORDER BY CASE a.auth_kind WHEN 'password' THEN 0 ELSE 1 END ASC,
                               a.created_at DESC",

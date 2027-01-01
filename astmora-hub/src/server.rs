@@ -159,6 +159,26 @@ impl HubServer {
                 initial
             }
         };
+        if admin_creds.is_default_password {
+            tracing::warn!(
+                username = %admin_creds.username,
+                "Hub Admin Console is using the initial default password; please change it immediately after login or set ASTMORA_HUB_ADMIN_PASSWORD"
+            );
+        }
+        if public_hub_url.starts_with("http://") {
+            if let Ok(parsed) = Url::parse(&public_hub_url) {
+                let is_raw_public_ip = matches!(
+                    parsed.host(),
+                    Some(url::Host::Ipv4(v4)) if !v4.is_loopback() && !v4.is_private()
+                );
+                if is_raw_public_ip {
+                    tracing::warn!(
+                        public_hub_url = %public_hub_url,
+                        "ASTMORA_HUB_PUBLIC_URL points to a plaintext public IP; set it to your HTTPS domain (e.g. https://hub.astmora.ai) so Web Remote Control uses Secure Context & WebCodecs"
+                    );
+                }
+            }
+        }
 
         let gateway_http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
@@ -213,6 +233,7 @@ impl HubServer {
             store.clone(),
             bell_hub.clone(),
             options.default_billing.clone(),
+            signing_key.public(),
         ));
         let gateway_state = gateway::build_gateway_state(
             engine_cfg,

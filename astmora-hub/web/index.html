@@ -3,8 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="theme-color" content="#131211" />
+    <meta
+      name="description"
+      content="Astmora Hub — 全球加密组网控制面、WebRTC P2P 远程桌控与 AI 统一网关中枢"
+    />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Astmora Hub 管理控制台</title>
+    <script>
+      ;(function () {
+        try {
+          var saved = localStorage.getItem('astmora_hub_theme_v1')
+          var isLight = saved === 'light'
+          document.documentElement.classList.toggle('dark', !isLight)
+          var meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) meta.setAttribute('content', isLight ? '#F8F7F4' : '#131211')
+        } catch (e) {}
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

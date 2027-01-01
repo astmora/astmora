@@ -1,6 +1,7 @@
 import {
   Ban,
   CheckCircle2,
+  Code2,
   ExternalLink,
   FileText,
   Globe,
@@ -10,9 +11,10 @@ import {
   Search,
   Trash2,
   Users,
+  X,
   XCircle,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import {
   fmtTime,
@@ -24,9 +26,10 @@ import {
   type AdminDomainRoute,
   type BillingPlan,
 } from '../api'
-import { Badge, CopyPill, EmptyState } from './ui'
+import { Badge, CopyPill, EmptyState, PaginationBar } from './ui'
 
 type AccountFilter = 'password' | 'anonymous' | 'all' | 'disabled'
+const PAGE_SIZE = 25
 
 export function AccountsPanel({
   accounts,
@@ -41,6 +44,17 @@ export function AccountsPanel({
 }) {
   const [filter, setFilter] = useState<AccountFilter>('password')
   const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+
+  const counts = useMemo(
+    () => ({
+      password: accounts.filter((a) => a.auth_kind === 'password').length,
+      anonymous: accounts.filter((a) => a.auth_kind !== 'password').length,
+      all: accounts.length,
+      disabled: accounts.filter((a) => Boolean(a.disabled_at)).length,
+    }),
+    [accounts],
+  )
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -58,11 +72,20 @@ export function AccountsPanel({
     })
   }, [accounts, filter, query])
 
-  const chips: Array<{ id: AccountFilter; label: string }> = [
-    { id: 'password', label: '注册账号' },
-    { id: 'anonymous', label: '历史匿名主体' },
-    { id: 'all', label: '全部' },
-    { id: 'disabled', label: '已禁用' },
+  useEffect(() => {
+    setPage(1)
+  }, [filter, query])
+
+  const paged = useMemo(
+    () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    [filtered, page],
+  )
+
+  const chips: Array<{ id: AccountFilter; label: string; count: number }> = [
+    { id: 'password', label: '注册账号', count: counts.password },
+    { id: 'anonymous', label: '历史匿名主体', count: counts.anonymous },
+    { id: 'all', label: '全部', count: counts.all },
+    { id: 'disabled', label: '已禁用', count: counts.disabled },
   ]
 
   return (
@@ -74,13 +97,14 @@ export function AccountsPanel({
               key={c.id}
               type="button"
               onClick={() => setFilter(c.id)}
-              className={`h-8 rounded-full border px-3 text-xs font-medium transition-colors ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
                 filter === c.id
                   ? 'border-brand/40 bg-emerald-500/12 text-brand-text'
                   : 'border-line bg-elevated text-fg-secondary hover:border-line-strong hover:text-fg'
               }`}
             >
-              {c.label}
+              <span>{c.label}</span>
+              <span className="font-mono text-[10.5px] opacity-75 tabular-nums">{c.count}</span>
             </button>
           ))}
         </div>
@@ -103,117 +127,125 @@ export function AccountsPanel({
             description="当用户通过邮箱验证码、注册页或 Google / GitHub 登录后将自动出现在此处。"
           />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[780px] border-collapse text-left">
-              <thead>
-                <tr className="border-b border-line bg-subtle/50 text-[11px] font-medium text-fg-muted">
-                  <th className="px-4 py-3">账号 / 邮箱</th>
-                  <th className="px-4 py-3">类型</th>
-                  <th className="px-4 py-3">订阅套餐</th>
-                  <th className="px-4 py-3">状态</th>
-                  <th className="px-4 py-3">设备（在线 / 总计）</th>
-                  <th className="px-4 py-3">默认分组 ID</th>
-                  <th className="px-4 py-3">注册时间</th>
-                  <th className="px-4 py-3 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line text-xs">
-                {filtered.map((a) => (
-                  <tr key={a.id} className="transition-colors hover:bg-subtle/35">
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-fg">
-                        @{a.handle}
-                        {a.display_name && a.display_name !== a.handle && (
-                          <span className="ml-1.5 text-[11px] font-normal text-fg-muted">
-                            ({a.display_name})
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
-                        {a.email && (
-                          <span className="inline-flex items-center gap-1 text-fg-secondary">
-                            <Mail className="size-3" />
-                            {a.email}
-                          </span>
-                        )}
-                        <span className="font-mono">{a.id}</span>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      {a.auth_kind === 'password' ? (
-                        <Badge tone="jade">正式账号</Badge>
-                      ) : (
-                        <Badge tone="neutral">匿名主体</Badge>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {onSetPlan && plans.length > 0 ? (
-                        <select
-                          value={a.plan_id || 'free'}
-                          onChange={(e) => onSetPlan(a, e.target.value)}
-                          className="h-7 rounded-lg border border-line bg-bg px-2 text-[11px] font-medium text-fg outline-none focus:border-brand"
-                        >
-                          {plans.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <Badge tone={a.plan_id && a.plan_id !== 'free' ? 'amber' : 'neutral'}>
-                          {a.plan_id || 'free'}
-                        </Badge>
-                      )}
-                      {typeof a.credits_balance === 'number' && a.credits_balance !== 0 && (
-                        <div className="mt-0.5 font-mono text-[10.5px] text-fg-muted">
-                          额度 {a.credits_balance.toLocaleString()}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {a.disabled_at ? (
-                        <Badge tone="rose" dot="danger">
-                          已禁用
-                        </Badge>
-                      ) : (
-                        <Badge tone="jade" dot="on">
-                          正常
-                        </Badge>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-fg">
-                      {a.online_device_count} / {a.device_count}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11px] text-fg-muted">
-                      {a.default_group_id || '-'}
-                    </td>
-                    <td className="px-4 py-3 text-fg-muted">{fmtTime(a.created_at)}</td>
-                    <td className="px-4 py-3 text-right">
-                      {a.disabled_at ? (
-                        <button
-                          type="button"
-                          onClick={() => onToggleDisable(a, false)}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-subtle px-2.5 text-[11px] font-medium text-fg hover:border-line-strong"
-                        >
-                          <CheckCircle2 className="size-3 text-emerald-500" />
-                          <span>重新启用</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onToggleDisable(a, true)}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
-                        >
-                          <Ban className="size-3" />
-                          <span>禁用</span>
-                        </button>
-                      )}
-                    </td>
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[780px] border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-line bg-subtle/50 text-[11px] font-medium text-fg-muted">
+                    <th className="px-4 py-3">账号 / 邮箱</th>
+                    <th className="px-4 py-3">类型</th>
+                    <th className="px-4 py-3">订阅套餐</th>
+                    <th className="px-4 py-3">状态</th>
+                    <th className="px-4 py-3">设备（在线 / 总计）</th>
+                    <th className="px-4 py-3">默认分组 ID</th>
+                    <th className="px-4 py-3">注册时间</th>
+                    <th className="px-4 py-3 text-right">操作</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-line text-xs">
+                  {paged.map((a) => (
+                    <tr key={a.id} className="transition-colors hover:bg-subtle/35">
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-fg">
+                          @{a.handle}
+                          {a.display_name && a.display_name !== a.handle && (
+                            <span className="ml-1.5 text-[11px] font-normal text-fg-muted">
+                              ({a.display_name})
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
+                          {a.email && (
+                            <span className="inline-flex items-center gap-1 text-fg-secondary">
+                              <Mail className="size-3" />
+                              {a.email}
+                            </span>
+                          )}
+                          <span className="font-mono">{a.id}</span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        {a.auth_kind === 'password' ? (
+                          <Badge tone="jade">正式账号</Badge>
+                        ) : (
+                          <Badge tone="neutral">匿名主体</Badge>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        {onSetPlan && plans.length > 0 ? (
+                          <select
+                            value={a.plan_id || 'free'}
+                            onChange={(e) => onSetPlan(a, e.target.value)}
+                            className="h-7 rounded-lg border border-line bg-bg px-2 text-[11px] font-medium text-fg outline-none focus:border-brand"
+                          >
+                            {plans.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <Badge tone={a.plan_id && a.plan_id !== 'free' ? 'amber' : 'neutral'}>
+                            {a.plan_id || 'free'}
+                          </Badge>
+                        )}
+                        {typeof a.credits_balance === 'number' && a.credits_balance !== 0 && (
+                          <div className="mt-0.5 font-mono text-[10.5px] text-fg-muted">
+                            额度 {a.credits_balance.toLocaleString()}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        {a.disabled_at ? (
+                          <Badge tone="rose" dot="danger">
+                            已禁用
+                          </Badge>
+                        ) : (
+                          <Badge tone="jade" dot="on">
+                            正常
+                          </Badge>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-fg tabular-nums">
+                        {a.online_device_count} / {a.device_count}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-fg-muted">
+                        {a.default_group_id || '-'}
+                      </td>
+                      <td className="px-4 py-3 text-fg-muted">{fmtTime(a.created_at)}</td>
+                      <td className="px-4 py-3 text-right">
+                        {a.disabled_at ? (
+                          <button
+                            type="button"
+                            onClick={() => onToggleDisable(a, false)}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-subtle px-2.5 text-[11px] font-medium text-fg hover:border-line-strong"
+                          >
+                            <CheckCircle2 className="size-3 text-emerald-500" />
+                            <span>重新启用</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onToggleDisable(a, true)}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
+                          >
+                            <Ban className="size-3" />
+                            <span>禁用</span>
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              total={filtered.length}
+              page={page}
+              pageSize={PAGE_SIZE}
+              onPageChange={setPage}
+            />
+          </>
         )}
       </div>
     </div>
@@ -422,26 +454,76 @@ export function SessionsPanel({
   )
 }
 
+type AuditCategory = 'all' | 'danger' | 'admin' | 'system'
+
+function formatJsonPretty(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2)
+  } catch {
+    return raw
+  }
+}
+
 export function AuditPanel({ logs }: { logs: AdminAuditLog[] }) {
   const [query, setQuery] = useState('')
+  const [category, setCategory] = useState<AuditCategory>('all')
+  const [selectedLog, setSelectedLog] = useState<AdminAuditLog | null>(null)
+
+  useEffect(() => {
+    if (!selectedLog) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedLog(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selectedLog])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return logs
-    return logs.filter((l) =>
-      [l.action, l.actor_name, l.actor_node_id, l.target, l.detail_json]
+    return logs.filter((l) => {
+      const isDanger =
+        l.action.includes('revoke') ||
+        l.action.includes('delete') ||
+        l.action.includes('disable') ||
+        l.action.includes('evict')
+      const isAdmin = l.action.includes('admin')
+      if (category === 'danger' && !isDanger) return false
+      if (category === 'admin' && !isAdmin) return false
+      if (category === 'system' && (isDanger || isAdmin)) return false
+      if (!q) return true
+      return [l.action, l.actor_name, l.actor_node_id, l.target, l.detail_json]
         .join(' ')
         .toLowerCase()
-        .includes(q),
-    )
-  }, [logs, query])
+        .includes(q)
+    })
+  }, [logs, query, category])
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-xs text-fg-secondary">
-          展示最近 100 条控制面审计记录（注册、吊销、中继变更、管理操作等）。
-        </p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              ['all', '全部记录'],
+              ['admin', '管理操作'],
+              ['danger', '高危 / 吊销'],
+              ['system', '设备与常规'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setCategory(id)}
+              className={`h-8 rounded-full border px-3 text-xs font-medium transition-colors ${
+                category === id
+                  ? 'border-brand/40 bg-emerald-500/12 text-brand-text'
+                  : 'border-line bg-elevated text-fg-secondary hover:border-line-strong hover:text-fg'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-fg-muted" />
           <input
@@ -455,7 +537,7 @@ export function AuditPanel({ logs }: { logs: AdminAuditLog[] }) {
 
       <div className="overflow-hidden rounded-2xl border border-line bg-elevated shadow-[var(--shadow-card)]">
         {filtered.length === 0 ? (
-          <EmptyState icon={<FileText className="size-5" />} title="暂无审计日志" />
+          <EmptyState icon={<FileText className="size-5" />} title="暂无匹配的审计日志" />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] border-collapse text-left">
@@ -466,7 +548,7 @@ export function AuditPanel({ logs }: { logs: AdminAuditLog[] }) {
                   <th className="px-4 py-3">动作</th>
                   <th className="px-4 py-3">操作主体</th>
                   <th className="px-4 py-3">目标</th>
-                  <th className="px-4 py-3">详情</th>
+                  <th className="px-4 py-3">详情（点击展开）</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line text-xs">
@@ -481,7 +563,11 @@ export function AuditPanel({ logs }: { logs: AdminAuditLog[] }) {
                         ? 'amber'
                         : 'sky'
                   return (
-                    <tr key={l.id} className="transition-colors hover:bg-subtle/35">
+                    <tr
+                      key={l.id}
+                      onClick={() => setSelectedLog(l)}
+                      className="cursor-pointer transition-colors hover:bg-subtle/40"
+                    >
                       <td className="px-4 py-3 font-mono text-fg-muted">#{l.id}</td>
                       <td className="px-4 py-3 whitespace-nowrap text-fg-muted">
                         {fmtTime(l.created_at)}
@@ -508,11 +594,13 @@ export function AuditPanel({ logs }: { logs: AdminAuditLog[] }) {
                       <td className="px-4 py-3 font-mono text-fg-secondary">
                         {shortId(l.target)}
                       </td>
-                      <td
-                        title={l.detail_json}
-                        className="max-w-[320px] truncate px-4 py-3 font-mono text-[11px] text-fg-muted"
-                      >
-                        {l.detail_json}
+                      <td className="max-w-[320px] px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate font-mono text-[11px] text-fg-muted">
+                            {l.detail_json}
+                          </span>
+                          <Code2 className="size-3.5 shrink-0 text-fg-muted opacity-60" />
+                        </div>
                       </td>
                     </tr>
                   )
@@ -522,6 +610,62 @@ export function AuditPanel({ logs }: { logs: AdminAuditLog[] }) {
           </div>
         )}
       </div>
+
+      {/* Audit Detail JSON Modal */}
+      {selectedLog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          onClick={() => setSelectedLog(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="animate-modal-in w-full max-w-xl rounded-2xl border border-line-strong bg-elevated p-5 shadow-[var(--shadow-modal)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs text-fg-muted">#{selectedLog.id}</span>
+                  <Badge tone="sky">{selectedLog.action}</Badge>
+                </div>
+                <p className="mt-1 text-xs text-fg-muted">{fmtTime(selectedLog.created_at)}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedLog(null)}
+                aria-label="关闭详情"
+                className="rounded-lg p-1 text-fg-muted hover:bg-subtle hover:text-fg"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <dl className="mt-4 grid grid-cols-1 gap-2 rounded-xl border border-line bg-bg/60 p-3 text-xs sm:grid-cols-2">
+              <div>
+                <dt className="text-[10.5px] text-fg-muted">操作主体</dt>
+                <dd className="mt-0.5 font-mono text-fg">
+                  {selectedLog.actor_name || selectedLog.actor_node_id || 'Hub Admin'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[10.5px] text-fg-muted">目标对象</dt>
+                <dd className="mt-0.5 break-all font-mono text-fg">{selectedLog.target}</dd>
+              </div>
+            </dl>
+
+            <div className="mt-3 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-fg-secondary">事件详情 JSON</span>
+                <CopyPill value={formatJsonPretty(selectedLog.detail_json)} display="复制 JSON" />
+              </div>
+              <pre className="max-h-72 overflow-auto rounded-xl border border-line bg-canvas p-3 font-mono text-[11.5px] leading-relaxed text-fg">
+                {formatJsonPretty(selectedLog.detail_json)}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -714,7 +714,7 @@ fn validate_target_host(host: &str) -> Result<String, String> {
 /// Direct connections: cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`), unspecified
 /// (`0.0.0.0/8`, `::`), multicast, broadcast, and IPv6 transition prefixes embedding IPv4
 /// (handling IPv4-mapped IPv6 via `.to_canonical()`).
-fn is_always_blocked_ssrf_ip(ip: IpAddr) -> bool {
+pub fn is_always_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             v4.is_unspecified()

@@ -675,20 +675,20 @@ fn resolve_client_ip(
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
         {
-            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                if first.parse::<std::net::IpAddr>().is_ok() {
-                    return first.to_owned();
-                }
+            if let Some(resolved) = crate::http::extract_client_ip_from_xff(xff, |ip| {
+                crate::gateway::config::ip_matches_trusted(ip, trusted)
+            }) {
+                return resolved;
             }
         }
         if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
             let trimmed = xri.trim();
-            if trimmed.parse::<std::net::IpAddr>().is_ok() {
-                return trimmed.to_owned();
+            if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                return ip.to_canonical().to_string();
             }
         }
     }
-    peer.ip().to_string()
+    peer.ip().to_canonical().to_string()
 }
 
 /// 来源 IP 只采信 trusted_proxies 上的转发头。客户端是 User-Agent，最长 512 个字符。

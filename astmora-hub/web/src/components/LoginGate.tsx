@@ -1,10 +1,12 @@
 import {
+  ArrowLeft,
   ArrowRight,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
   Lock,
+  MonitorPlay,
   Moon,
   ShieldCheck,
   Sun,
@@ -13,6 +15,7 @@ import {
 import { useEffect, useState, type FormEvent } from 'react'
 
 import { fetchPublicHubInfo, type PublicHubInfo } from '../api'
+import { navigateSpa } from '../lib/theme'
 import { AstmoraLogo, Badge } from './ui'
 
 export function LoginGate({
@@ -31,7 +34,7 @@ export function LoginGate({
   onSubmitKey: (key: string, remember: boolean) => void
 }) {
   const [authTab, setAuthTab] = useState<'password' | 'key'>('password')
-  const [username, setUsername] = useState('admin')
+  const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [showPass, setShowPass] = useState(false)
   const [keyInput, setKeyInput] = useState('')
@@ -55,67 +58,101 @@ export function LoginGate({
     }
     const trimmed = keyInput.trim()
     if (!trimmed) return
-    onSubmitKey(trimmed, remember)
+    // Static master key is kept in sessionStorage only for tighter browser security.
+    onSubmitKey(trimmed, false)
   }
 
-  const providers = hubInfo?.auth_providers
   const submitDisabled =
     busy ||
     (authTab === 'password' ? !username.trim() || !password : !keyInput.trim())
+
+  const relayCount = 1 + (hubInfo?.extra_relays?.length ?? 0)
 
   return (
     <div className="relative flex min-h-screen flex-col overflow-hidden bg-bg text-fg">
       <div className="ambient-halo pointer-events-none fixed inset-0" />
       <div className="ambient-grid pointer-events-none fixed inset-0" />
 
-      {/* Minimal top header */}
-      <header className="relative z-10 flex items-center justify-between px-6 py-4 sm:px-8">
-        <div className="flex items-center gap-2.5">
-          <div className="flex size-8 items-center justify-center rounded-xl border border-line-strong bg-elevated text-fg shadow-xs">
-            <AstmoraLogo className="size-4 text-brand" />
+      {/* Minimal Frosted Header */}
+      <header className="nav-glass relative z-10 border-b border-line">
+        <div className="mx-auto flex h-14 max-w-[1120px] items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => navigateSpa('/')}
+              className="group flex shrink-0 items-center gap-2.5 text-left"
+              title="返回 Hub 首页"
+            >
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line-strong bg-elevated text-brand shadow-xs transition-colors group-hover:border-brand/40">
+                <AstmoraLogo className="size-4" />
+              </div>
+              <span className="whitespace-nowrap text-sm font-semibold tracking-tight text-fg">
+                Astmora Hub
+              </span>
+            </button>
+            {hubInfo && (
+              <span className="hidden sm:inline-flex">
+                <Badge tone="jade" dot="on">
+                  v{hubInfo.version} · {relayCount} 中继在线
+                </Badge>
+              </span>
+            )}
           </div>
-          <span className="text-sm font-semibold tracking-tight">Astmora Hub</span>
-          {hubInfo && (
-            <Badge tone="jade" dot="on">
-              v{hubInfo.version} · 在线
-            </Badge>
-          )}
+
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => navigateSpa('/')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium whitespace-nowrap text-fg-secondary transition-colors hover:bg-subtle hover:text-fg sm:px-3"
+            >
+              <ArrowLeft className="size-3.5" />
+              <span className="hidden sm:inline">Hub 首页</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateSpa('/remote')}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line bg-elevated px-3 text-xs font-medium whitespace-nowrap text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
+            >
+              <MonitorPlay className="size-3.5 text-brand" />
+              <span>Web 远控</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={dark ? '切换浅色外观' : '切换深色外观'}
+              className="inline-flex size-8 items-center justify-center rounded-full border border-line bg-elevated text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
+            >
+              {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+            </button>
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label="切换外观"
-          className="inline-flex size-8 items-center justify-center rounded-lg border border-line bg-elevated text-fg-secondary transition-colors hover:border-line-strong hover:text-fg"
-        >
-          {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
-        </button>
       </header>
 
-      {/* Main centered editorial card */}
+      {/* Main Centered Editorial Card */}
       <main className="relative z-10 flex flex-1 items-center justify-center px-4 py-10">
-        <div className="w-full max-w-[440px] space-y-6">
-          <div className="space-y-2 text-center">
-            <div className="mx-auto inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated/80 px-3 py-1 text-[11px] font-medium text-fg-secondary backdrop-blur-xs">
+        <div className="animate-tab-enter w-full max-w-[436px] space-y-6">
+          <div className="space-y-2.5 text-center">
+            <div className="mx-auto inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated/85 px-3 py-1 text-[11px] font-medium text-fg-secondary backdrop-blur-xs">
               <ShieldCheck className="size-3.5 text-brand" />
-              <span>控制面与中继管理中心</span>
+              <span>管理员控制面认证</span>
             </div>
-            <h1 className="text-2xl font-semibold tracking-tight text-fg">
+            <h1 className="font-[var(--font-display)] text-2xl font-semibold tracking-tight text-fg sm:text-[26px]">
               Astmora Hub 管理控制台
             </h1>
-            <p className="text-xs leading-relaxed text-fg-secondary">
-              集中管理全球中继池、出口节点、10.123.45.x 虚拟组网 IP、账号体系与公网域名路由
+            <p className="mx-auto max-w-[400px] text-xs leading-relaxed text-fg-secondary text-balance">
+              统一管控全球中继池、Mesh 组网、AI 网关、应用审核与公网域名路由
             </p>
           </div>
 
           <div className="rounded-2xl border border-line-strong bg-elevated/95 p-6 shadow-[var(--shadow-card)] backdrop-blur-md">
             {/* Mode Switcher */}
-            <div className="mb-4 grid grid-cols-2 gap-1 rounded-xl border border-line bg-bg/70 p-1">
+            <div className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-line bg-bg/70 p-1">
               <button
                 type="button"
                 onClick={() => setAuthTab('password')}
                 className={`rounded-lg py-1.5 text-xs font-medium transition-colors ${
                   authTab === 'password'
-                    ? 'bg-elevated text-fg shadow-xs'
+                    ? 'bg-elevated text-fg shadow-xs ring-1 ring-line'
                     : 'text-fg-secondary hover:text-fg'
                 }`}
               >
@@ -126,7 +163,7 @@ export function LoginGate({
                 onClick={() => setAuthTab('key')}
                 className={`rounded-lg py-1.5 text-xs font-medium transition-colors ${
                   authTab === 'key'
-                    ? 'bg-elevated text-fg shadow-xs'
+                    ? 'bg-elevated text-fg shadow-xs ring-1 ring-line'
                     : 'text-fg-secondary hover:text-fg'
                 }`}
               >
@@ -140,24 +177,22 @@ export function LoginGate({
                   <div className="space-y-1.5">
                     <label
                       htmlFor="hub-admin-user"
-                      className="flex items-center justify-between text-xs font-medium text-fg-secondary"
+                      className="block text-xs font-medium text-fg-secondary"
                     >
-                      <span>管理员账号</span>
-                      <span className="font-mono text-[10.5px] text-fg-muted">
-                        初始默认：admin
-                      </span>
+                      管理员账号
                     </label>
                     <div className="relative">
                       <User className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-fg-muted" />
                       <input
                         id="hub-admin-user"
                         type="text"
+                        autoFocus
                         autoComplete="username"
                         required
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
-                        placeholder="admin"
-                        className="h-10 w-full rounded-xl border border-line-strong bg-bg pr-3.5 pl-10 text-xs text-fg outline-none transition-colors focus:border-brand"
+                        placeholder="输入管理员用户名"
+                        className="h-10 w-full rounded-xl border border-line-strong bg-bg pr-3.5 pl-10 text-xs text-fg placeholder:text-fg-muted outline-none transition-colors focus:border-brand"
                       />
                     </div>
                   </div>
@@ -165,12 +200,9 @@ export function LoginGate({
                   <div className="space-y-1.5">
                     <label
                       htmlFor="hub-admin-pass"
-                      className="flex items-center justify-between text-xs font-medium text-fg-secondary"
+                      className="block text-xs font-medium text-fg-secondary"
                     >
-                      <span>管理员密码</span>
-                      <span className="font-mono text-[10.5px] text-fg-muted">
-                        初始默认：admin123
-                      </span>
+                      管理员密码
                     </label>
                     <div className="relative">
                       <Lock className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-fg-muted" />
@@ -181,8 +213,8 @@ export function LoginGate({
                         required
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="输入管理员密码（初始 admin123）…"
-                        className="h-10 w-full rounded-xl border border-line-strong bg-bg pr-10 pl-10 text-xs text-fg outline-none transition-colors focus:border-brand"
+                        placeholder="输入管理员密码"
+                        className="h-10 w-full rounded-xl border border-line-strong bg-bg pr-10 pl-10 text-xs text-fg placeholder:text-fg-muted outline-none transition-colors focus:border-brand"
                       />
                       <button
                         type="button"
@@ -195,9 +227,19 @@ export function LoginGate({
                       </button>
                     </div>
                   </div>
+
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-fg-secondary select-none">
+                    <input
+                      type="checkbox"
+                      checked={remember}
+                      onChange={(e) => setRemember(e.target.checked)}
+                      className="size-3.5 rounded accent-emerald-500"
+                    />
+                    <span>在本浏览器保持 7 天登录会话</span>
+                  </label>
                 </>
               ) : (
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <label
                     htmlFor="hub-admin-key"
                     className="flex items-center justify-between text-xs font-medium text-fg-secondary"
@@ -212,12 +254,13 @@ export function LoginGate({
                     <input
                       id="hub-admin-key"
                       type={showKey ? 'text' : 'password'}
-                      autoComplete="current-password"
+                      autoFocus
+                      autoComplete="off"
                       required
                       value={keyInput}
                       onChange={(e) => setKeyInput(e.target.value)}
-                      placeholder="输入管理员密钥…"
-                      className="h-10 w-full rounded-xl border border-line-strong bg-bg pr-10 pl-10 font-mono text-xs text-fg outline-none transition-colors focus:border-brand"
+                      placeholder="粘贴服务端配置的管理密钥…"
+                      className="h-10 w-full rounded-xl border border-line-strong bg-bg pr-10 pl-10 font-mono text-xs text-fg placeholder:font-sans placeholder:text-fg-muted outline-none transition-colors focus:border-brand"
                     />
                     <button
                       type="button"
@@ -229,23 +272,16 @@ export function LoginGate({
                       {showKey ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                     </button>
                   </div>
+                  <p className="text-[11px] text-fg-muted">
+                    出于安全策略，静态管理密钥仅保存在当前标签页会话中，关闭标签页自动清除。
+                  </p>
                 </div>
               )}
-
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-fg-secondary select-none">
-                <input
-                  type="checkbox"
-                  checked={remember}
-                  onChange={(e) => setRemember(e.target.checked)}
-                  className="size-3.5 rounded accent-emerald-500"
-                />
-                <span>在本浏览器保持登录状态</span>
-              </label>
 
               <button
                 type="submit"
                 disabled={submitDisabled}
-                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-cta px-4 text-xs font-semibold text-cta-fg transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="pill-primary h-10 w-full px-4 text-xs"
               >
                 {busy ? (
                   <>
@@ -267,30 +303,17 @@ export function LoginGate({
               )}
             </form>
 
-            {hubInfo && (
-              <div className="mt-5 border-t border-line pt-4">
-                <div className="mb-2 flex items-center justify-between text-[11px] text-fg-muted">
-                  <span>当前 Hub 账号认证能力</span>
-                  <span className="font-mono">{window.location.host}</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  <Badge tone="jade">密码登录</Badge>
-                  <Badge tone={providers?.email_code ? 'jade' : 'neutral'}>
-                    邮箱验证码{providers?.email_code ? '已启用' : '未配置'}
-                  </Badge>
-                  <Badge tone={providers?.google ? 'jade' : 'neutral'}>
-                    Google{providers?.google ? '已启用' : '未配置'}
-                  </Badge>
-                  <Badge tone={providers?.github ? 'jade' : 'neutral'}>
-                    GitHub{providers?.github ? '已启用' : '未配置'}
-                  </Badge>
-                </div>
-              </div>
-            )}
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4 text-[11px] text-fg-muted">
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldCheck className="size-3.5 text-brand" />
+                <span>Ed25519 签名会话 · 全操作审计保护</span>
+              </span>
+              <span className="font-mono">{window.location.host}</span>
+            </div>
           </div>
 
           <p className="text-center text-[11px] text-fg-muted">
-            登录后可在右上角随时修改管理员账号与密码
+            首次私有化部署的初始凭据请查阅服务端启动日志或环境变量配置
           </p>
         </div>
       </main>

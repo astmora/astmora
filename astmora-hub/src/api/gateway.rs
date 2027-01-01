@@ -39,6 +39,7 @@ pub struct HubBillingLedgerHook {
     store: Arc<dyn HubStore>,
     bell_hub: EventBellHub,
     default_billing: BillingPublicInfo,
+    hub_signing_pubkey: astmora_mesh::EndpointId,
 }
 
 impl HubBillingLedgerHook {
@@ -46,29 +47,46 @@ impl HubBillingLedgerHook {
         store: Arc<dyn HubStore>,
         bell_hub: EventBellHub,
         default_billing: BillingPublicInfo,
+        hub_signing_pubkey: astmora_mesh::EndpointId,
     ) -> Self {
         Self {
             store,
             bell_hub,
             default_billing,
+            hub_signing_pubkey,
         }
+    }
+
+    async fn is_subscription_billing_enforced(&self, now_unix: i64) -> bool {
+        if crate::api::billing::active_verified_enterprise_license(
+            self.store.as_ref(),
+            self.hub_signing_pubkey,
+            now_unix,
+        )
+        .await
+        .is_some()
+        {
+            return false;
+        }
+        let billing = self
+            .store
+            .get_billing_config(&self.default_billing)
+            .await
+            .unwrap_or_else(|_| self.default_billing.clone());
+        billing.billing_mode == BillingMode::Subscription
     }
 }
 
 #[async_trait]
 impl BillingLedgerHook for HubBillingLedgerHook {
     async fn check_account_credits_allowed(&self, account_id: &str) -> Result<bool, String> {
-        let billing = self
-            .store
-            .get_billing_config(&self.default_billing)
-            .await
-            .unwrap_or_else(|_| self.default_billing.clone());
-        if billing.billing_mode != BillingMode::Subscription {
+        let now = Utc::now();
+        if !self.is_subscription_billing_enforced(now.timestamp()).await {
             return Ok(true);
         }
         let usage = self
             .store
-            .get_account_usage_summary(account_id, Utc::now())
+            .get_account_usage_summary(account_id, now)
             .await
             .map_err(|e| e.to_string())?;
         Ok(usage.credits_balance > 0)
@@ -79,6 +97,27 @@ impl BillingLedgerHook for HubBillingLedgerHook {
         {
             return Ok(false);
         }
+        let now = Utc::now();
+        let billing_enforced = self.is_subscription_billing_enforced(now.timestamp()).await;
+
+        // In `free_all` or Enterprise License mode, never accrue negative credit debt against
+        // an account that has zero balance (otherwise future paid subscriptions would silently
+        // lose credits to beta-period debt). Existing positive balances still deduct cleanly.
+        let credits_to_deduct = if billing_enforced {
+            event.credits
+        } else {
+            let usage = self
+                .store
+                .get_account_usage_summary(&event.account_id, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            let clamped = event.credits.min(usage.credits_balance.max(0));
+            if clamped <= 0 {
+                return Ok(false);
+            }
+            clamped
+        };
+
         let model = if event.model.trim().is_empty() {
             "unknown"
         } else {
@@ -95,12 +134,11 @@ impl BillingLedgerHook for HubBillingLedgerHook {
                 event.input_tokens, event.output_tokens
             )
         };
-        let now = Utc::now();
         let (entry, _inserted) = self
             .store
             .consume_account_credits(
                 &event.account_id,
-                event.credits,
+                credits_to_deduct,
                 &reason,
                 &event.ref_id,
                 now,
@@ -108,12 +146,6 @@ impl BillingLedgerHook for HubBillingLedgerHook {
             .await
             .map_err(|e| e.to_string())?;
 
-        let billing = self
-            .store
-            .get_billing_config(&self.default_billing)
-            .await
-            .unwrap_or_else(|_| self.default_billing.clone());
-        let billing_enforced = billing.billing_mode == BillingMode::Subscription;
         let depleted = billing_enforced && entry.balance_after <= 0;
 
         if depleted {

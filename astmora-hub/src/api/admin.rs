@@ -1,13 +1,18 @@
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write as _,
+    sync::OnceLock,
+};
 
 use astmora_mesh::proto::HubBellEvent;
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
+use flate2::{write::GzEncoder, Compression};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,11 +24,139 @@ use crate::{
 
 include!(concat!(env!("OUT_DIR"), "/embedded_admin_dist.rs"));
 
+const ADMIN_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+const ADMIN_PERMISSIONS_POLICY: &str =
+    "geolocation=(), microphone=(), camera=(), payment=(), usb=()";
+
 fn lookup_embedded_asset(rel: &str) -> Option<&'static [u8]> {
     let clean = rel.trim_start_matches('/');
     EMBEDDED_ADMIN_DIST
         .iter()
         .find_map(|(path, bytes)| (*path == clean).then_some(*bytes))
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|part| {
+                let enc = part.split(';').next().unwrap_or("").trim();
+                enc.eq_ignore_ascii_case("gzip") && !part.contains("q=0")
+            })
+        })
+}
+
+fn is_compressible_mime(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || content_type.starts_with("application/javascript")
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("image/svg+xml")
+}
+
+fn lookup_embedded_gzip(rel: &str) -> Option<&'static [u8]> {
+    static GZIP_CACHE: OnceLock<HashMap<&'static str, Vec<u8>>> = OnceLock::new();
+    let cache = GZIP_CACHE.get_or_init(|| {
+        let mut map = HashMap::with_capacity(EMBEDDED_ADMIN_DIST.len());
+        for (path, bytes) in EMBEDDED_ADMIN_DIST {
+            if bytes.len() < 256 || !is_compressible_mime(mime_type_for_path(path)) {
+                continue;
+            }
+            let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 3), Compression::best());
+            if enc.write_all(bytes).is_ok() {
+                if let Ok(compressed) = enc.finish() {
+                    if compressed.len() < bytes.len() {
+                        map.insert(*path, compressed);
+                    }
+                }
+            }
+        }
+        map
+    });
+    let clean = rel.trim_start_matches('/');
+    cache.get(clean).map(Vec::as_slice)
+}
+
+fn attach_security_headers(resp: &mut Response, include_csp: bool) {
+    let headers = resp.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static(ADMIN_PERMISSIONS_POLICY),
+    );
+    if include_csp {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(ADMIN_CSP),
+        );
+    }
+}
+
+fn build_embedded_response(
+    req_headers: &HeaderMap,
+    rel: &str,
+    bytes: &'static [u8],
+    content_type: &'static str,
+    cache: &'static str,
+    include_csp: bool,
+) -> Response {
+    let compressible = is_compressible_mime(content_type);
+    let mut resp = if compressible && accepts_gzip(req_headers) {
+        if let Some(gz) = lookup_embedded_gzip(rel) {
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, cache),
+                    (header::CONTENT_ENCODING, "gzip"),
+                    (header::VARY, "Accept-Encoding"),
+                ],
+                gz,
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, cache),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+    } else if compressible {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            bytes,
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache),
+            ],
+            bytes,
+        )
+            .into_response()
+    };
+    attach_security_headers(&mut resp, include_csp);
+    resp
 }
 
 fn mime_type_for_path(path: &str) -> &'static str {
@@ -53,68 +186,81 @@ fn mime_type_for_path(path: &str) -> &'static str {
     }
 }
 
-fn render_admin_index() -> Response {
+fn render_admin_index(req_headers: &HeaderMap) -> Response {
     if let Some(bytes) = lookup_embedded_asset("index.html") {
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-                (header::X_FRAME_OPTIONS, "DENY"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
+        return build_embedded_response(
+            req_headers,
+            "index.html",
             bytes,
-        )
-            .into_response();
+            "text/html; charset=utf-8",
+            "no-store",
+            true,
+        );
     }
-    (
+    let mut resp = (
         StatusCode::SERVICE_UNAVAILABLE,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
-            (header::X_FRAME_OPTIONS, "DENY"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         Html("<!doctype html><meta charset=\"utf-8\"><title>Astmora Hub 管理控制台</title><p>Astmora Hub Web UI 尚未构建，请运行 <code>cd astmora-hub/web && pnpm run build</code> 后重新编译 astmora-hub。</p>"),
+    )
+        .into_response();
+    attach_security_headers(&mut resp, true);
+    resp
+}
+
+/// Serves `GET /robots.txt` to prevent search engines from indexing control plane endpoints.
+pub async fn serve_robots_txt() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        "User-agent: *\nDisallow: /\n",
     )
         .into_response()
 }
 
-/// Serves the embedded React + Vite + Tailwind Astmora Hub Admin Console (`/admin`).
-/// The static bundle contains zero secrets; all data APIs require `X-Astmora-Hub-Key`.
-pub async fn serve_admin_ui() -> Response {
-    render_admin_index()
+/// Serves the embedded React + Vite + Tailwind Astmora Hub Portal / Admin Console (`/`, `/admin`, `/remote`).
+/// The static bundle contains zero secrets; all data APIs require authentication.
+pub async fn serve_admin_ui(headers: HeaderMap) -> Response {
+    render_admin_index(&headers)
 }
 
-/// Serves hashed static assets under `/admin/*` with SPA fallback to `index.html`.
-pub async fn serve_admin_asset(Path(rel_path): Path<String>) -> Response {
+/// Serves hashed static assets under `/admin/*` with pre-compressed gzip and SPA fallback to `index.html`.
+pub async fn serve_admin_asset(headers: HeaderMap, Path(rel_path): Path<String>) -> Response {
     let trimmed = rel_path.trim_start_matches('/');
     if trimmed.is_empty() || trimmed.contains("..") {
-        return render_admin_index();
+        return render_admin_index(&headers);
     }
     if let Some(bytes) = lookup_embedded_asset(trimmed) {
         let content_type = mime_type_for_path(trimmed);
         let cache = if trimmed.starts_with("assets/") {
             "public, max-age=31536000, immutable"
+        } else if trimmed.ends_with(".svg")
+            || trimmed.ends_with(".ico")
+            || trimmed.ends_with(".png")
+            || trimmed.ends_with(".woff2")
+        {
+            "public, max-age=86400"
         } else {
             "no-store"
         };
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, cache),
-                (header::X_FRAME_OPTIONS, "DENY"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
+        return build_embedded_response(
+            &headers,
+            trimmed,
             bytes,
-        )
-            .into_response();
+            content_type,
+            cache,
+            trimmed.ends_with(".html"),
+        );
     }
     if trimmed.starts_with("assets/") || trimmed.contains('.') {
         return StatusCode::NOT_FOUND.into_response();
     }
-    render_admin_index()
+    render_admin_index(&headers)
 }
 
 fn verify_admin_access(
@@ -146,38 +292,30 @@ pub async fn admin_overview(
 ) -> Result<Json<Value>, ApiError> {
     verify_admin_access(&state, &headers, &client_ip)?;
     let now = Utc::now();
-    let (accounts, devices, edge_relays, groups, control_sessions) = tokio::try_join!(
-        state.store.admin_list_accounts(now),
-        state.store.admin_list_devices(now),
-        state.store.admin_list_relays(now),
-        state.store.admin_list_mesh_groups(now),
-        state.store.admin_list_control_sessions(now),
-    )?;
-
-    let registered_accounts = accounts.iter().filter(|a| a.auth_kind == "password").count();
-    let disabled_accounts = accounts.iter().filter(|a| a.disabled_at.is_some()).count();
-    let online_devices = devices.iter().filter(|d| d.online).count();
-    let revoked_devices = devices.iter().filter(|d| d.revoked_at.is_some()).count();
-    let exit_nodes_online = devices.iter().filter(|d| d.online && d.advertise_exit).count();
-    let exit_nodes_total = devices
-        .iter()
-        .filter(|d| d.revoked_at.is_none() && d.advertise_exit)
-        .count();
-    let edge_relays_online = edge_relays.iter().filter(|r| r.online).count();
-    let active_control_sessions = control_sessions
-        .iter()
-        .filter(|s| s.status == "active")
-        .count();
+    let stats = state.store.admin_overview_stats(now).await?;
     let billing = crate::api::billing::resolve_billing_config(&state).await;
     let hubnet = state
         .store
         .get_hubnet_config(&state.default_hubnet)
         .await
         .unwrap_or_else(|_| state.default_hubnet.clone());
-    let paid_accounts = accounts
-        .iter()
-        .filter(|a| a.plan_id != "free" && a.subscription_status == "active")
-        .count();
+    let (gateway_upstreams_count, gateway_models_count) = state
+        .gateway
+        .cfg
+        .read()
+        .map(|cfg| {
+            let upstreams = cfg.upstreams.len();
+            let mut models = HashSet::new();
+            for u in &cfg.upstreams {
+                if u.enabled {
+                    for m in &u.models {
+                        models.insert(m.as_str());
+                    }
+                }
+            }
+            (upstreams, models.len())
+        })
+        .unwrap_or((0, 0));
 
     Ok(Json(json!({
         "server_time": now.to_rfc3339(),
@@ -201,20 +339,29 @@ pub async fn admin_overview(
             },
         },
         "stats": {
-            "total_accounts": accounts.len(),
-            "registered_accounts": registered_accounts,
-            "disabled_accounts": disabled_accounts,
-            "paid_accounts": paid_accounts,
-            "total_devices": devices.len(),
-            "online_devices": online_devices,
-            "revoked_devices": revoked_devices,
-            "exit_nodes_online": exit_nodes_online,
-            "exit_nodes_total": exit_nodes_total,
-            "total_groups": groups.len(),
-            "edge_relays_online": edge_relays_online,
-            "edge_relays_total": edge_relays.len(),
-            "total_relays_online": edge_relays_online + 1,
-            "active_control_sessions": active_control_sessions,
+            "total_accounts": stats.total_accounts,
+            "registered_accounts": stats.registered_accounts,
+            "disabled_accounts": stats.disabled_accounts,
+            "paid_accounts": stats.paid_accounts,
+            "total_devices": stats.total_devices,
+            "online_devices": stats.online_devices,
+            "revoked_devices": stats.revoked_devices,
+            "exit_nodes_online": stats.exit_nodes_online,
+            "exit_nodes_total": stats.exit_nodes_total,
+            "total_groups": stats.total_groups,
+            "edge_relays_online": stats.edge_relays_online,
+            "edge_relays_total": stats.edge_relays_total,
+            "total_relays_online": stats.edge_relays_online + 1,
+            "active_control_sessions": stats.active_control_sessions,
+            "domain_routes_total": stats.domain_routes_total,
+            "domain_routes_enabled": stats.domain_routes_enabled,
+            "pending_market_apps": stats.pending_market_apps,
+            "total_market_apps": stats.total_market_apps,
+            "pending_store_packages": stats.pending_store_packages,
+            "total_store_packages": stats.total_store_packages,
+            "audit_logs_total": stats.audit_logs_total,
+            "gateway_upstreams_count": gateway_upstreams_count,
+            "gateway_models_count": gateway_models_count,
         }
     })))
 }

@@ -12,7 +12,7 @@ import {
   UserMinus,
   UserPlus,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import {
   fmtTime,
@@ -21,9 +21,10 @@ import {
   type AdminDevice,
   type AdminMeshGroup,
 } from '../api'
-import { Badge, CopyPill, EmptyState } from './ui'
+import { Badge, CopyPill, EmptyState, PaginationBar } from './ui'
 
 type DeviceFilter = 'all' | 'online' | 'exit' | 'relay' | 'revoked'
+const DEVICE_PAGE_SIZE = 25
 
 export function DevicesPanel({
   devices,
@@ -50,6 +51,18 @@ export function DevicesPanel({
 }) {
   const [filter, setFilter] = useState<DeviceFilter>('all')
   const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+
+  const counts = useMemo(
+    () => ({
+      all: devices.length,
+      online: devices.filter((d) => d.online).length,
+      exit: devices.filter((d) => d.advertise_exit).length,
+      relay: devices.filter((d) => d.is_relay).length,
+      revoked: devices.filter((d) => Boolean(d.revoked_at)).length,
+    }),
+    [devices],
+  )
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -78,12 +91,21 @@ export function DevicesPanel({
     })
   }, [devices, filter, query])
 
-  const chips: Array<{ id: DeviceFilter; label: string }> = [
-    { id: 'all', label: '全部' },
-    { id: 'online', label: '在线' },
-    { id: 'exit', label: '出口节点' },
-    { id: 'relay', label: '中继节点' },
-    { id: 'revoked', label: '已吊销' },
+  useEffect(() => {
+    setPage(1)
+  }, [filter, query])
+
+  const paged = useMemo(
+    () => filtered.slice((page - 1) * DEVICE_PAGE_SIZE, page * DEVICE_PAGE_SIZE),
+    [filtered, page],
+  )
+
+  const chips: Array<{ id: DeviceFilter; label: string; count: number }> = [
+    { id: 'all', label: '全部', count: counts.all },
+    { id: 'online', label: '在线', count: counts.online },
+    { id: 'exit', label: '出口节点', count: counts.exit },
+    { id: 'relay', label: '中继节点', count: counts.relay },
+    { id: 'revoked', label: '已吊销', count: counts.revoked },
   ]
 
   return (
@@ -95,13 +117,14 @@ export function DevicesPanel({
               key={c.id}
               type="button"
               onClick={() => setFilter(c.id)}
-              className={`h-8 rounded-full border px-3 text-xs font-medium transition-colors ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
                 filter === c.id
                   ? 'border-brand/40 bg-emerald-500/12 text-brand-text'
                   : 'border-line bg-elevated text-fg-secondary hover:border-line-strong hover:text-fg'
               }`}
             >
-              {c.label}
+              <span>{c.label}</span>
+              <span className="font-mono text-[10.5px] opacity-75 tabular-nums">{c.count}</span>
             </button>
           ))}
         </div>
@@ -135,6 +158,7 @@ export function DevicesPanel({
             description="调整筛选条件或等待设备登录接入本 Hub。"
           />
         ) : (
+          <>
           <div className="overflow-x-auto">
             <table className="w-full min-w-[920px] border-collapse text-left">
               <thead>
@@ -150,7 +174,7 @@ export function DevicesPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-line text-xs">
-                {filtered.map((d) => (
+                {paged.map((d) => (
                   <tr key={d.node_id} className="transition-colors hover:bg-subtle/35">
                     <td className="px-4 py-3">
                       <div className="font-medium text-fg">{d.name}</div>
@@ -319,6 +343,13 @@ export function DevicesPanel({
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            total={filtered.length}
+            page={page}
+            pageSize={DEVICE_PAGE_SIZE}
+            onPageChange={setPage}
+          />
+          </>
         )}
       </div>
     </div>

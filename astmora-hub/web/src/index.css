@@ -4,6 +4,7 @@
 
 @theme {
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --color-bg: var(--bg);
@@ -21,7 +22,12 @@
   --color-cta-fg: var(--cta-fg);
 }
 
-/* Astmora Editorial Obsidian Design System */
+/* ==========================================================================
+ * Astmora Editorial Obsidian v2 Design System
+ * Warm obsidian (#131211) & architectural paper (#F8F7F4), razor hairlines,
+ * high-contrast pill CTAs, and surgical Astmora jade accents.
+ * ========================================================================== */
+
 :root {
   color-scheme: light;
   --bg: #F8F7F4;
@@ -35,7 +41,8 @@
   --fg-muted: #7C7971;
 
   --border: rgba(19, 18, 17, 0.09);
-  --border-strong: rgba(19, 18, 17, 0.16);
+  --border-strong: rgba(19, 18, 17, 0.17);
+  --rule-tick: #131211;
 
   --cta-bg: #131211;
   --cta-fg: #FFFFFF;
@@ -44,9 +51,11 @@
   --accent: #059669;
   --accent-text: #047857;
   --accent-soft: rgba(5, 150, 105, 0.10);
-  --accent-border: rgba(5, 150, 105, 0.25);
+  --accent-border: rgba(5, 150, 105, 0.26);
 
-  --shadow-card: 0 1px 2px rgba(19, 18, 17, 0.04), 0 8px 24px -12px rgba(19, 18, 17, 0.08);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --shadow-card: 0 1px 2px rgba(19, 18, 17, 0.04), 0 10px 28px -14px rgba(19, 18, 17, 0.09);
   --shadow-modal: 0 24px 64px -16px rgba(19, 18, 17, 0.22), 0 0 0 1px rgba(19, 18, 17, 0.08);
 }
 
@@ -64,6 +73,7 @@
 
   --border: rgba(255, 255, 255, 0.085);
   --border-strong: rgba(255, 255, 255, 0.16);
+  --rule-tick: #FAF9F6;
 
   --cta-bg: #FAF9F6;
   --cta-fg: #131211;
@@ -74,7 +84,7 @@
   --accent-soft: rgba(52, 211, 153, 0.11);
   --accent-border: rgba(52, 211, 153, 0.25);
 
-  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 14px 36px -18px rgba(0, 0, 0, 0.55);
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.035) inset, 0 16px 40px -18px rgba(0, 0, 0, 0.58);
   --shadow-modal: 0 28px 80px -16px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.10);
 }
 
@@ -100,20 +110,45 @@
     background: var(--accent-soft);
     color: var(--fg);
   }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* Refined subtle scrollbars */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--fg-muted);
+  }
 }
+
+/* ==========================================================================
+ * Ambient Atmosphere — subtle architectural depth
+ * ========================================================================== */
 
 .ambient-halo {
   background: radial-gradient(
-    ellipse 62% 40% at 50% -4%,
-    rgba(52, 211, 153, 0.09) 0%,
-    rgba(255, 255, 255, 0.015) 45%,
+    ellipse 64% 42% at 50% -4%,
+    rgba(52, 211, 153, 0.085) 0%,
+    rgba(255, 255, 255, 0.018) 44%,
     transparent 74%
   );
 }
 
 :root:not(.dark) .ambient-halo {
   background: radial-gradient(
-    ellipse 62% 38% at 50% -4%,
+    ellipse 64% 38% at 50% -4%,
     rgba(5, 150, 105, 0.075) 0%,
     transparent 72%
   );
@@ -121,14 +156,176 @@
 
 .ambient-grid {
   background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
-  background-size: 64px 64px;
-  mask-image: radial-gradient(ellipse 80% 50% at 50% 0%, black 15%, transparent 78%);
+    linear-gradient(to right, rgba(255, 255, 255, 0.024) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+  background-size: 68px 68px;
+  mask-image: radial-gradient(ellipse 82% 48% at 50% 0%, black 16%, transparent 78%);
 }
 
 :root:not(.dark) .ambient-grid {
   background-image:
-    linear-gradient(to right, rgba(19, 18, 17, 0.035) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(19, 18, 17, 0.035) 1px, transparent 1px);
+    linear-gradient(to right, rgba(19, 18, 17, 0.032) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(19, 18, 17, 0.032) 1px, transparent 1px);
+}
+
+/* ==========================================================================
+ * Editorial Component Primitives
+ * ========================================================================== */
+
+@layer components {
+  .nav-glass {
+    background: var(--bg-glass);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+  }
+
+  .editorial-rule {
+    position: relative;
+    height: 1px;
+    width: 100%;
+    background: var(--border);
+  }
+  .editorial-rule::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 18px;
+    height: 1px;
+    background: var(--rule-tick);
+  }
+
+  .pill-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    border-radius: 9999px;
+    background: var(--cta-bg);
+    color: var(--cta-fg);
+    font-weight: 600;
+    transition:
+      background-color 180ms var(--ease-out-expo),
+      transform 180ms var(--ease-out-expo),
+      opacity 180ms var(--ease-out-expo),
+      box-shadow 180ms var(--ease-out-expo);
+  }
+  .pill-primary:hover:not(:disabled) {
+    background: var(--cta-hover);
+    transform: translateY(-1px);
+  }
+  .pill-primary:active:not(:disabled) {
+    transform: translateY(0);
+  }
+  .pill-primary:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .pill-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    border-radius: 9999px;
+    border: 1px solid var(--border-strong);
+    background: transparent;
+    color: var(--fg);
+    font-weight: 500;
+    transition:
+      background-color 180ms var(--ease-out-expo),
+      border-color 180ms var(--ease-out-expo),
+      transform 180ms var(--ease-out-expo);
+  }
+  .pill-ghost:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    border-color: var(--fg-muted);
+    transform: translateY(-1px);
+  }
+
+  .surface-card {
+    border-radius: 1.25rem;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-card);
+    transition:
+      border-color 220ms var(--ease-out-expo),
+      transform 240ms var(--ease-out-expo),
+      box-shadow 240ms var(--ease-out-expo);
+  }
+  .surface-card-interactive:hover {
+    border-color: var(--border-strong);
+    transform: translateY(-2px);
+  }
+
+  .kbd-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 0.375rem;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-subtle);
+    padding: 0.125rem 0.375rem;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    line-height: 1.2;
+    color: var(--fg-muted);
+  }
+}
+
+/* ==========================================================================
+ * Refined Micro-Motion
+ * ========================================================================== */
+
+@keyframes pulseLive {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.48;
+    transform: scale(0.84);
+  }
+}
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalPop {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-live-dot {
+  animation: pulseLive 2.2s ease-in-out infinite;
+}
+
+.animate-tab-enter {
+  animation: fadeSlideUp 260ms var(--ease-out-expo) both;
+}
+
+.animate-modal-in {
+  animation: modalPop 200ms var(--ease-out-expo) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-live-dot,
+  .animate-tab-enter,
+  .animate-modal-in {
+    animation: none;
+  }
 }
