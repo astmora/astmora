@@ -287,16 +287,27 @@ pub async fn handle(
             Ok(Ok(resp)) if resp.status().is_success() => {
                 let latency = attempt.elapsed().as_millis() as u64;
                 if health.record_success(&up.name, latency) {
+                    let title = format!("Upstream {} recovered", up.name);
+                    let detail = format!("Latency {latency}ms");
+                    let meta = serde_json::json!({
+                        "upstream": up.name,
+                        "latency_ms": latency,
+                    });
                     app.events.push(
                         EventLevel::Info,
                         "upstream_recovered",
-                        format!("Upstream {} recovered", up.name),
-                        format!("Latency {latency}ms"),
+                        title.clone(),
+                        detail.clone(),
                         Some("/overview"),
-                        Some(serde_json::json!({
-                            "upstream": up.name,
-                            "latency_ms": latency,
-                        })),
+                        Some(meta.clone()),
+                    );
+                    crate::gateway::dispatch_alert_webhook(
+                        &app,
+                        "upstream_recovered",
+                        "info",
+                        &title,
+                        &detail,
+                        meta,
                     );
                 }
                 let usage_id = log_and_record(
@@ -338,21 +349,32 @@ pub async fn handle(
                     &buffered.body,
                 ) {
                     if health.hold(&up.name, decision.duration, buffered.status.as_u16()) {
+                        let title = format!("Upstream {} stopped", up.name);
+                        let detail = format!(
+                            "HTTP {} · held {}s",
+                            buffered.status.as_u16(),
+                            decision.duration.as_secs()
+                        );
+                        let meta = serde_json::json!({
+                            "upstream": up.name,
+                            "status": buffered.status.as_u16(),
+                            "duration_secs": decision.duration.as_secs(),
+                        });
                         app.events.push(
                             EventLevel::Error,
                             "upstream_held",
-                            format!("Upstream {} stopped", up.name),
-                            format!(
-                                "HTTP {} · held {}s",
-                                buffered.status.as_u16(),
-                                decision.duration.as_secs()
-                            ),
+                            title.clone(),
+                            detail.clone(),
                             Some("/overview"),
-                            Some(serde_json::json!({
-                                "upstream": up.name,
-                                "status": buffered.status.as_u16(),
-                                "duration_secs": decision.duration.as_secs(),
-                            })),
+                            Some(meta.clone()),
+                        );
+                        crate::gateway::dispatch_alert_webhook(
+                            &app,
+                            "upstream_held",
+                            "error",
+                            &title,
+                            &detail,
+                            meta,
                         );
                     }
                     tracing::warn!(
@@ -540,18 +562,29 @@ fn record_upstream_failure(app: &GatewayState, name: &str, cooldown_ms: u64, rea
         .health
         .record_failure(name, Duration::from_millis(cooldown_ms))
     {
+        let title = format!("Upstream {name} cooling down");
+        let detail = format!("{failures} consecutive failures · {reason}");
+        let meta = serde_json::json!({
+            "upstream": name,
+            "failures": failures,
+            "reason": reason,
+            "cooldown_ms": cooldown_ms,
+        });
         app.events.push(
             EventLevel::Warning,
             "upstream_cooldown",
-            format!("Upstream {name} cooling down"),
-            format!("{failures} consecutive failures · {reason}"),
+            title.clone(),
+            detail.clone(),
             Some("/overview"),
-            Some(serde_json::json!({
-                "upstream": name,
-                "failures": failures,
-                "reason": reason,
-                "cooldown_ms": cooldown_ms,
-            })),
+            Some(meta.clone()),
+        );
+        crate::gateway::dispatch_alert_webhook(
+            app,
+            "upstream_cooldown",
+            "warning",
+            &title,
+            &detail,
+            meta,
         );
     }
 }
@@ -653,7 +686,11 @@ fn prepare_attempt(
 }
 
 fn skip_request_header(name: &str, target: Protocol) -> bool {
-    if HOP_BY_HOP.contains(&name) || name == "authorization" || name == "x-api-key" {
+    if HOP_BY_HOP.contains(&name)
+        || name == "authorization"
+        || name == "x-api-key"
+        || name == "accept-encoding"
+    {
         return true;
     }
     target != Protocol::Anthropic && (name == "anthropic-version" || name == "anthropic-beta")
@@ -1161,6 +1198,21 @@ struct BufferedError {
     body: Vec<u8>,
 }
 
+fn decode_gzip_if_needed(body: Vec<u8>, is_gzip_header: bool) -> (Vec<u8>, bool) {
+    let looks_gzip = is_gzip_header || (body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b);
+    if !looks_gzip {
+        return (body, false);
+    }
+    use std::io::Read;
+    const MAX_DECOMPRESSED_ERROR_BYTES: u64 = 4 * 1024 * 1024;
+    let mut decoder = flate2::read::GzDecoder::new(body.as_slice()).take(MAX_DECOMPRESSED_ERROR_BYTES);
+    let mut out = Vec::new();
+    match decoder.read_to_end(&mut out) {
+        Ok(n) if n > 0 => (out, true),
+        _ => (body, false),
+    }
+}
+
 async fn buffer_error(resp: reqwest::Response) -> BufferedError {
     let status = resp.status();
     let retry_after = resp
@@ -1168,8 +1220,17 @@ async fn buffer_error(resp: reqwest::Response) -> BufferedError {
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(crate::gateway::upstream_hold::parse_retry_after);
-    let headers = resp.headers().clone();
-    let body = resp.bytes().await.unwrap_or_default().to_vec();
+    let mut headers = resp.headers().clone();
+    let is_gzip = headers
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+    let raw_body = resp.bytes().await.unwrap_or_default().to_vec();
+    let (body, decoded) = decode_gzip_if_needed(raw_body, is_gzip);
+    if decoded {
+        headers.remove(reqwest::header::CONTENT_ENCODING);
+        headers.remove(reqwest::header::CONTENT_LENGTH);
+    }
     BufferedError {
         status,
         retry_after,
@@ -1335,6 +1396,27 @@ mod tests {
         let out_explicit = super::ensure_stream_include_usage(explicit_false.to_vec());
         let v_exp: serde_json::Value = serde_json::from_slice(&out_explicit).unwrap();
         assert_eq!(v_exp["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn skips_accept_encoding_and_decodes_gzip_error_bodies() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        assert!(super::skip_request_header("accept-encoding", super::Protocol::OpenAi));
+
+        let plain = br#"{"error":"model not found"}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(plain).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let (decoded, was_gzip) = super::decode_gzip_if_needed(gz, true);
+        assert!(was_gzip);
+        assert_eq!(decoded, plain);
+
+        let (unchanged, was_gzip_plain) = super::decode_gzip_if_needed(plain.to_vec(), false);
+        assert!(!was_gzip_plain);
+        assert_eq!(unchanged, plain);
     }
 }
 

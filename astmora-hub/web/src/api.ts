@@ -441,7 +441,16 @@ export type AdminGatewayStatus = {
     model_catalog?: EmbeddedModelCatalogItem[]
     model_routes?: EmbeddedModelRoute[]
     pricing: EmbeddedGatewayPricing
+    alert_webhook?: string | null
     last_scan_unix?: number | null
+    events?: Array<{
+      id: number
+      ts_ms: number
+      level: 'info' | 'warning' | 'error' | string
+      kind: string
+      title: string
+      detail: string
+    }>
   }
 }
 

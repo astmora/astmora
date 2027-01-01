@@ -1069,6 +1069,9 @@ async fn wildcard_domain_ingress_routes_https_over_mesh_and_enforces_guards() {
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
         cert_path: cert_path.clone(),
         key_path: key_path.clone(),
+        site_dir: None,
+        acme_webroot: None,
+        acme_proxy_upstream: None,
     });
 
     let (node_target, node_edge) = tokio::join!(start_node(cfg_target), start_node(cfg_edge));

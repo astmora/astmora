@@ -298,6 +298,11 @@ export function GatewayPanel({
   const [gwModelsCsv, setGwModelsCsv] = useState<string>(
     (gatewayStatus?.config.models ?? []).join(', '),
   )
+  const [alertWebhook, setAlertWebhook] = useState<string>(
+    gatewayStatus?.embedded?.alert_webhook ?? '',
+  )
+  const [alertTesting, setAlertTesting] = useState(false)
+  const [alertSaving, setAlertSaving] = useState(false)
 
   useEffect(() => {
     if (!gatewayStatus) return
@@ -307,6 +312,7 @@ export function GatewayPanel({
     setGwPublicUrl(gatewayStatus.config.router_public_url || '')
     setGwDefaultModel(gatewayStatus.config.default_model || '')
     setGwModelsCsv((gatewayStatus.config.models || []).join(', '))
+    setAlertWebhook(gatewayStatus.embedded?.alert_webhook || '')
     if (gatewayStatus.embedded?.pricing) {
       setPricingDraft({
         default_input_credits_per_1k: gatewayStatus.embedded.pricing.default_input_credits_per_1k,
@@ -1866,6 +1872,119 @@ export function GatewayPanel({
               <span>保存设置</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {subTab === 'settings' && (
+        <div className="rounded-xl border border-line bg-elevated p-5 shadow-[var(--shadow-card)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-fg">上游异常与额度告警 Webhook</h3>
+              <p className="mt-0.5 text-[11.5px] text-fg-secondary">
+                渠道熔断（401/403/429）、连续失败冷却、故障恢复或配额预警时自动推送（兼容飞书 / Slack / Discord / 自定义 JSON Webhook）。
+              </p>
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <input
+              value={alertWebhook}
+              onChange={(e) => setAlertWebhook(e.target.value)}
+              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/... 或 Slack / Discord Webhook"
+              className="h-8 min-w-[260px] flex-1 rounded-lg border border-line bg-bg px-3 font-mono text-xs text-fg outline-none focus:border-brand"
+            />
+            <button
+              type="button"
+              disabled={alertTesting || !alertWebhook.trim()}
+              onClick={async () => {
+                setAlertTesting(true)
+                try {
+                  const res = await adminApi<{ status: number }>(
+                    adminKey,
+                    '/api/v1/admin/gateway/alerts/test',
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({ webhook: alertWebhook.trim() }),
+                    },
+                  )
+                  onNotify(`测试告警推送成功（HTTP ${res.status}）`)
+                } catch (e) {
+                  onNotify(
+                    `测试告警失败：${e instanceof Error ? e.message : String(e)}`,
+                    true,
+                  )
+                } finally {
+                  setAlertTesting(false)
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle disabled:opacity-45"
+            >
+              <Zap className="size-3.5 text-amber-500" />
+              <span>{alertTesting ? '推送中…' : '测试推送'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={alertSaving}
+              onClick={async () => {
+                setAlertSaving(true)
+                try {
+                  await adminApi(adminKey, '/api/v1/admin/gateway/upstreams', {
+                    method: 'PUT',
+                    body: JSON.stringify({ alert_webhook: alertWebhook.trim() }),
+                  })
+                  onNotify(
+                    alertWebhook.trim()
+                      ? '已保存告警 Webhook'
+                      : '已清空告警 Webhook',
+                  )
+                  await onRefresh()
+                } catch (e) {
+                  onNotify(
+                    `保存告警 Webhook 失败：${e instanceof Error ? e.message : String(e)}`,
+                    true,
+                  )
+                } finally {
+                  setAlertSaving(false)
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-white hover:opacity-95 disabled:opacity-50"
+            >
+              <Save className="size-3.5" />
+              <span>保存 Webhook</span>
+            </button>
+          </div>
+
+          {(gatewayStatus?.embedded?.events?.length ?? 0) > 0 && (
+            <div className="mt-4 border-t border-line pt-3">
+              <div className="text-xs font-medium text-fg-secondary">最近网关运维事件</div>
+              <div className="mt-2 space-y-1.5">
+                {(gatewayStatus?.embedded?.events ?? []).slice(0, 8).map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg px-3 py-1.5 text-[11.5px]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Badge
+                        tone={
+                          ev.level === 'error'
+                            ? 'rose'
+                            : ev.level === 'warning'
+                              ? 'amber'
+                              : 'jade'
+                        }
+                      >
+                        {ev.kind}
+                      </Badge>
+                      <span className="font-medium text-fg">{ev.title}</span>
+                      <span className="truncate text-fg-secondary">{ev.detail}</span>
+                    </div>
+                    <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-fg-muted">
+                      {new Date(ev.ts_ms).toLocaleString('zh-CN', { hour12: false })}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

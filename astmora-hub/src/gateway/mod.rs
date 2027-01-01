@@ -198,11 +198,12 @@ pub fn pricing_config(app: &GatewayState) -> CreditsPricing {
     app.cfg.read().unwrap().pricing.clone()
 }
 
-/// Atomically update embedded gateway upstreams and/or pricing and persist to Hub SQLite.
+/// Atomically update embedded gateway upstreams, pricing, and/or alert webhook and persist to Hub SQLite.
 pub fn update_gateway_config(
     app: &GatewayState,
     upstreams: Option<Vec<UpstreamInput>>,
     pricing: Option<CreditsPricing>,
+    alert_webhook: Option<String>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut next = app.cfg.read().unwrap().clone();
     if let Some(upstreams) = upstreams {
@@ -214,15 +215,147 @@ pub fn update_gateway_config(
         next.pricing.web_search_credits = pricing.web_search_credits;
         next.pricing.model_pricing = pricing.model_pricing;
     }
+    if let Some(raw_hook) = alert_webhook {
+        let trimmed = raw_hook.trim();
+        next.quota_alerts.webhook = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
     next.validate()?;
     app.store.save_engine_config(&next)?;
+    let saved_hook = next.quota_alerts.webhook.clone();
     *app.cfg.write().unwrap() = next;
     Ok(serde_json::json!({
         "ok": true,
         "upstreams": sanitized_upstreams_json(app),
         "models": list_public_models(app),
         "pricing": pricing_config(app),
+        "alert_webhook": saved_hook,
     }))
+}
+
+/// Resolve the configured gateway alert webhook URL (`quota_alerts.webhook` or env fallback).
+pub fn resolve_alert_webhook_url(app: &GatewayState) -> Option<String> {
+    let configured = app
+        .cfg
+        .read()
+        .unwrap()
+        .quota_alerts
+        .webhook
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned);
+    if configured.is_some() {
+        return configured;
+    }
+    std::env::var("ASTMORA_HUB_ALERT_WEBHOOK_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+}
+
+/// Format an alert payload compatible with Feishu/Lark, Slack, Discord, and generic JSON webhooks.
+pub fn build_webhook_payload(
+    url: &str,
+    kind: &str,
+    level: &str,
+    title: &str,
+    detail: &str,
+    meta: serde_json::Value,
+) -> serde_json::Value {
+    let line = format!("[Astmora Hub][{}] {} — {}", level.to_uppercase(), title, detail);
+    let url_l = url.to_ascii_lowercase();
+    if url_l.contains("feishu.cn") || url_l.contains("larksuite.com") {
+        return serde_json::json!({
+            "msg_type": "text",
+            "content": { "text": line },
+        });
+    }
+    serde_json::json!({
+        "source": "astmora-hub-gateway",
+        "kind": kind,
+        "level": level,
+        "title": title,
+        "detail": detail,
+        "text": line,
+        "content": line,
+        "meta": meta,
+    })
+}
+
+/// Fire-and-forget operational webhook alert for upstream hold/cooldown/recovery/quota transitions.
+pub fn dispatch_alert_webhook(
+    app: &GatewayState,
+    kind: &str,
+    level: &str,
+    title: &str,
+    detail: &str,
+    meta: serde_json::Value,
+) {
+    let Some(url) = resolve_alert_webhook_url(app) else {
+        return;
+    };
+    let payload = build_webhook_payload(&url, kind, level, title, detail, meta);
+    let client = app.client.clone();
+    let kind_owned = kind.to_owned();
+    tokio::spawn(async move {
+        match client
+            .post(&url)
+            .timeout(Duration::from_secs(5))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if !resp.status().is_success() => {
+                tracing::warn!(kind = %kind_owned, status = %resp.status(), "gateway alert webhook returned non-2xx");
+            }
+            Err(err) => {
+                tracing::warn!(kind = %kind_owned, error = %err, "gateway alert webhook post failed");
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Send a synchronous test alert webhook so Hub admins can verify delivery immediately.
+pub async fn send_test_alert_webhook(
+    app: &GatewayState,
+    url_override: Option<&str>,
+) -> anyhow::Result<u16> {
+    let url = url_override
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| resolve_alert_webhook_url(app))
+        .ok_or_else(|| anyhow::anyhow!("未配置告警 Webhook URL"))?;
+    anyhow::ensure!(
+        url.starts_with("http://") || url.starts_with("https://"),
+        "Webhook URL 必须以 http:// 或 https:// 开头"
+    );
+    let payload = build_webhook_payload(
+        &url,
+        "alert_test",
+        "info",
+        "Astmora Hub 网关告警通道测试",
+        "这是一条测试告警通知，表示熔断/冷却/额度告警推送通道连通正常。",
+        serde_json::json!({ "test": true }),
+    );
+    let resp = app
+        .client
+        .post(&url)
+        .timeout(Duration::from_secs(8))
+        .json(&payload)
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("Webhook 返回 HTTP {status}: {}", body.chars().take(200).collect::<String>());
+    }
+    Ok(status)
 }
 
 /// Import a legacy standalone `astmora-router` `config.yaml` into Hub's SQLite gateway engine.
@@ -845,21 +978,24 @@ fn spawn_quota_patroller(state: GatewayState) -> tokio::task::JoinHandle<()> {
                     })),
                 );
             }
-            let webhook = state.cfg.read().unwrap().quota_alerts.webhook.clone();
             if !transitions.is_empty() {
-                if let Some(url) = webhook
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|url| !url.is_empty())
-                {
-                    let payload = serde_json::json!({
-                        "source": "astmora-hub-gateway",
-                        "kind": "quota_alerts",
-                        "alerts": alerts,
-                    });
+                if let Some(url) = resolve_alert_webhook_url(&state) {
+                    let summary = transitions
+                        .iter()
+                        .map(|t| format!("{}: {} -> {}", t.upstream, t.from.as_str(), t.to.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let payload = build_webhook_payload(
+                        &url,
+                        "quota_alerts",
+                        "warning",
+                        "上游额度预警状态变化",
+                        &summary,
+                        serde_json::json!({ "alerts": alerts }),
+                    );
                     let _ = state
                         .client
-                        .post(url)
+                        .post(&url)
                         .timeout(Duration::from_secs(5))
                         .json(&payload)
                         .send()

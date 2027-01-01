@@ -712,6 +712,10 @@ pub fn build_router(state: AppState) -> Router {
             get(gateway_http::admin_list_gateway_quotas),
         )
         .route(
+            "/api/v1/admin/gateway/alerts/test",
+            post(gateway_http::admin_test_gateway_alert_webhook),
+        )
+        .route(
             "/api/v1/admin/gateway/models/scan",
             post(gateway_http::admin_scan_embedded_models),
         )

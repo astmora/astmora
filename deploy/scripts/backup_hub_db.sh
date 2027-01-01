@@ -74,3 +74,23 @@ if [[ "$RETENTION" =~ ^[0-9]+$ ]] && (( RETENTION > 0 )); then
     echo "[backup] pruned old key backup: $old_dir"
   done
 fi
+
+# Optional off-site replication over SSH (e.g. ASTMORA_BACKUP_REMOTE="root@72.249.200.130:/var/backups/astmora-hub")
+if [[ -n "${ASTMORA_BACKUP_REMOTE:-}" ]]; then
+  REMOTE_HOST="${ASTMORA_BACKUP_REMOTE%%:*}"
+  REMOTE_DIR="${ASTMORA_BACKUP_REMOTE#*:}"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_HOST" "mkdir -p '${REMOTE_DIR}' && chmod 0700 '${REMOTE_DIR}'"
+  scp -q -o BatchMode=yes -o ConnectTimeout=15 "$FINAL_OUT" "${REMOTE_HOST}:${REMOTE_DIR}/$(basename "$FINAL_OUT").tmp"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_HOST" \
+    "chmod 0600 '${REMOTE_DIR}/$(basename "$FINAL_OUT").tmp' && mv -f '${REMOTE_DIR}/$(basename "$FINAL_OUT").tmp' '${REMOTE_DIR}/$(basename "$FINAL_OUT")'"
+  if (( KEY_COUNT > 0 )) && [[ -d "$KEY_DIR" ]]; then
+    scp -q -r -o BatchMode=yes -o ConnectTimeout=15 "$KEY_DIR" "${REMOTE_HOST}:${REMOTE_DIR}/"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_HOST" "chmod 0700 '${REMOTE_DIR}/$(basename "$KEY_DIR")' && chmod 0600 '${REMOTE_DIR}/$(basename "$KEY_DIR")'/*"
+  fi
+  if [[ "$RETENTION" =~ ^[0-9]+$ ]] && (( RETENTION > 0 )); then
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_HOST" \
+      "ls -1t '${REMOTE_DIR}/${BASE}-'*.db.gz 2>/dev/null | tail -n +$((RETENTION + 1)) | xargs -r rm -f; \
+       ls -1dt '${REMOTE_DIR}/keys-'* 2>/dev/null | tail -n +$((RETENTION + 1)) | xargs -r rm -rf"
+  fi
+  echo "[backup] OK: replicated snapshot + keys off-site to ${ASTMORA_BACKUP_REMOTE}"
+fi

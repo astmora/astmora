@@ -79,6 +79,13 @@ pub struct NodeIngressConfig {
     pub cert_path: PathBuf,
     /// Path to PEM private key (`privkey.pem`).
     pub key_path: PathBuf,
+    /// Optional static website dist directory served for apex (`<domain_base>`) and `www.<domain_base>`.
+    pub site_dir: Option<PathBuf>,
+    /// Optional local webroot directory for HTTP-01 `/.well-known/acme-challenge/*` on port 80.
+    pub acme_webroot: Option<PathBuf>,
+    /// Optional peer `host:port` (e.g. `144.225.124.184:80`) to proxy HTTP-01 ACME challenges to
+    /// when this edge node shares multi-A-record DNS with the primary cert-issuing node.
+    pub acme_proxy_upstream: Option<String>,
 }
 
 pub struct RunningNodeIngress {
@@ -217,6 +224,7 @@ struct IngressState {
     node: Arc<MeshNode>,
     route_cache: RwLock<RouteCache>,
     upstream_tls_connector: TlsConnector,
+    site_dir: Option<PathBuf>,
 }
 
 impl IngressState {
@@ -296,6 +304,244 @@ fn build_upstream_tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(cfg))
 }
 
+/// Returns the normalized host if `raw_host` is the bare apex (`<domain_base>`) or `www.<domain_base>`.
+pub fn match_site_host(raw_host: &str, domain_base: &str) -> Option<String> {
+    let clean_base = domain_base.trim().trim_matches('.').to_ascii_lowercase();
+    if clean_base.is_empty() {
+        return None;
+    }
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() || trimmed.starts_with('[') {
+        return None;
+    }
+    let host_only = trimmed
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_only == clean_base || host_only == format!("www.{clean_base}") {
+        Some(host_only)
+    } else {
+        None
+    }
+}
+
+fn extract_acme_challenge_token(path: &str) -> Option<&str> {
+    let token = path.strip_prefix("/.well-known/acme-challenge/")?;
+    if token.is_empty()
+        || token.len() > 128
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(token)
+}
+
+fn static_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("json" | "webmanifest") => "application/json; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn resolve_safe_static_file(site_root: &Path, req_path: &str) -> Option<(PathBuf, bool)> {
+    let canon_root = std::fs::canonicalize(site_root).ok()?;
+    let trimmed = req_path.trim_start_matches('/');
+    let mut rel = PathBuf::new();
+    let mut has_extension = false;
+    if !trimmed.is_empty() {
+        for seg in trimmed.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == "."
+                || seg == ".."
+                || seg.starts_with('.')
+                || seg.contains('\\')
+                || seg.contains('\0')
+            {
+                return None;
+            }
+            rel.push(seg);
+        }
+        has_extension = rel.extension().is_some();
+    }
+
+    let candidate = if rel.as_os_str().is_empty() {
+        canon_root.join("index.html")
+    } else {
+        canon_root.join(&rel)
+    };
+    if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
+        if canon_file.starts_with(&canon_root) && canon_file.is_file() {
+            let is_immutable_asset = rel
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "assets");
+            return Some((canon_file, is_immutable_asset));
+        }
+    }
+    if !has_extension {
+        let fallback = canon_root.join("index.html");
+        if let Ok(canon_index) = std::fs::canonicalize(&fallback) {
+            if canon_index.starts_with(&canon_root) && canon_index.is_file() {
+                return Some((canon_index, false));
+            }
+        }
+    }
+    None
+}
+
+async fn serve_static_site(
+    site_root: &Path,
+    req: &Request<Incoming>,
+) -> Response<BoxBody<Bytes, hyper::Error>> {
+    let method = req.method();
+    if method != hyper::Method::GET && method != hyper::Method::HEAD {
+        return html_error_response(StatusCode::METHOD_NOT_ALLOWED, "仅支持 GET/HEAD 请求。");
+    }
+    let Some((file_path, is_immutable_asset)) =
+        resolve_safe_static_file(site_root, req.uri().path())
+    else {
+        return html_error_response(StatusCode::NOT_FOUND, "未找到请求的静态资源。");
+    };
+    let bytes = match tokio::fs::read(&file_path).await {
+        Ok(b) => b,
+        Err(_) => return html_error_response(StatusCode::NOT_FOUND, "读取静态资源失败。"),
+    };
+    let content_type = static_content_type(&file_path);
+    let cache_control = if is_immutable_asset {
+        "public, max-age=31536000, immutable"
+    } else if content_type.starts_with("text/html") {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    };
+    let content_len = bytes.len();
+    let body = if method == hyper::Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(bytes)
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, content_len)
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        )
+        .body(body)
+        .unwrap()
+}
+
+async fn handle_acme_challenge(
+    token: &str,
+    host: &str,
+    webroot: Option<&Path>,
+    proxy_upstream: Option<&str>,
+) -> Response<BoxBody<Bytes, hyper::Error>> {
+    if let Some(root) = webroot {
+        let challenge_path = root
+            .join(".well-known")
+            .join("acme-challenge")
+            .join(token);
+        if let Ok(bytes) = tokio::fs::read(&challenge_path).await {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(bytes))
+                .unwrap();
+        }
+    }
+    if let Some(upstream) = proxy_upstream.map(str::trim).filter(|s| !s.is_empty()) {
+        let addr = upstream
+            .strip_prefix("http://")
+            .unwrap_or(upstream)
+            .trim_end_matches('/');
+        let addr_with_port = if addr.contains(':') {
+            addr.to_owned()
+        } else {
+            format!("{addr}:80")
+        };
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(&addr_with_port),
+        )
+        .await
+        {
+            let io = TokioIo::new(stream);
+            if let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(io).await {
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let path = format!("/.well-known/acme-challenge/{token}");
+                if let Ok(proxy_req) = Request::builder()
+                    .method(hyper::Method::GET)
+                    .uri(&path)
+                    .header(header::HOST, if host.is_empty() { addr } else { host })
+                    .body(full_body(Bytes::new()))
+                {
+                    if let Ok(Ok(resp)) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        sender.send_request(proxy_req),
+                    )
+                    .await
+                    {
+                        let status = resp.status();
+                        let body = resp
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        return Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(full_body(body))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(full_body("acme challenge not found"))
+        .unwrap()
+}
+
 /// Extracts a valid single-label `<slug>` from an HTTP `Host` header under `domain_base`.
 /// Rejects bare apex, multi-level nested subdomains, invalid characters, and empty labels.
 pub fn extract_ingress_slug(raw_host: &str, domain_base: &str) -> Option<String> {
@@ -363,11 +609,26 @@ pub async fn start_node_ingress(
     };
     let http_addr = http_listener.as_ref().map(|(_, a)| *a);
 
+    let site_dir = cfg
+        .site_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty());
+    let acme_webroot = cfg
+        .acme_webroot
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty());
+    let acme_proxy_upstream = cfg
+        .acme_proxy_upstream
+        .clone()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let state = Arc::new(IngressState {
         domain_base: domain_base.clone(),
         node,
         route_cache: RwLock::new(RouteCache::default()),
         upstream_tls_connector: build_upstream_tls_connector(),
+        site_dir: site_dir.clone(),
     });
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -475,9 +736,12 @@ pub async fn start_node_ingress(
         }));
     }
 
-    // Task 3: Optional HTTP (:80) -> HTTPS 301 redirect loop.
+    // Task 3: Optional HTTP (:80) ACME HTTP-01 + HTTPS 301 redirect loop.
     if let Some((listener, _)) = http_listener {
         let base_r = domain_base.clone();
+        let has_site = site_dir.is_some();
+        let acme_root_r = acme_webroot.clone();
+        let acme_proxy_r = acme_proxy_upstream.clone();
         let mut stop_r = stop_rx;
         tasks.push(tokio::spawn(async move {
             let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS_CLIENTS));
@@ -501,23 +765,51 @@ pub async fn start_node_ingress(
                     continue;
                 };
                 let base_c = base_r.clone();
+                let acme_root_c = acme_root_r.clone();
+                let acme_proxy_c = acme_proxy_r.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let io = TokioIo::new(tcp);
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let base = base_c.clone();
+                        let acme_root = acme_root_c.clone();
+                        let acme_proxy = acme_proxy_c.clone();
                         async move {
                             let host = req
                                 .headers()
                                 .get(header::HOST)
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("");
+                            if let Some(token) = extract_acme_challenge_token(req.uri().path()) {
+                                if acme_root.is_some() || acme_proxy.is_some() {
+                                    return Ok::<_, Infallible>(
+                                        handle_acme_challenge(
+                                            token,
+                                            host,
+                                            acme_root.as_deref(),
+                                            acme_proxy.as_deref(),
+                                        )
+                                        .await,
+                                    );
+                                }
+                            }
+                            let pq = req
+                                .uri()
+                                .path_and_query()
+                                .map(|p| p.as_str())
+                                .unwrap_or("/");
+                            if has_site {
+                                if let Some(site_host) = match_site_host(host, &base) {
+                                    let loc = format!("https://{site_host}{pq}");
+                                    let resp = Response::builder()
+                                        .status(StatusCode::MOVED_PERMANENTLY)
+                                        .header(header::LOCATION, loc)
+                                        .body(full_body(""))
+                                        .unwrap();
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                            }
                             if let Some(slug) = extract_ingress_slug(host, &base) {
-                                let pq = req
-                                    .uri()
-                                    .path_and_query()
-                                    .map(|p| p.as_str())
-                                    .unwrap_or("/");
                                 let loc = format!("https://{slug}.{base}{pq}");
                                 let resp = Response::builder()
                                     .status(StatusCode::MOVED_PERMANENTLY)
@@ -652,6 +944,13 @@ async fn handle_ingress_http(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| req.uri().authority().map(|a| a.as_str().to_owned()))
         .unwrap_or_default();
+
+    if let Some(ref site_root) = state.site_dir {
+        if match_site_host(&raw_host, &state.domain_base).is_some() {
+            return serve_static_site(site_root, &req).await;
+        }
+    }
+
     let Some(slug) = extract_ingress_slug(&raw_host, &state.domain_base) else {
         return html_error_response(
             StatusCode::NOT_FOUND,
@@ -984,5 +1283,42 @@ mod tests {
             select_safe_self_ingress_addr(&[safe_local]).unwrap(),
             safe_local
         );
+    }
+
+    #[test]
+    fn site_host_acme_token_and_static_path_traversal_guards() {
+        assert_eq!(match_site_host("astmora.ai", "astmora.ai").as_deref(), Some("astmora.ai"));
+        assert_eq!(
+            match_site_host("WWW.ASTMORA.AI:443", "astmora.ai").as_deref(),
+            Some("www.astmora.ai")
+        );
+        assert_eq!(match_site_host("hub.astmora.ai", "astmora.ai"), None);
+
+        assert_eq!(
+            extract_acme_challenge_token("/.well-known/acme-challenge/abc_123-XYZ"),
+            Some("abc_123-XYZ")
+        );
+        assert_eq!(extract_acme_challenge_token("/.well-known/acme-challenge/../secret"), None);
+        assert_eq!(extract_acme_challenge_token("/.well-known/acme-challenge/"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<h1>Astmora</h1>").unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/app.js"), "console.log(1)").unwrap();
+
+        let (idx, imm) = resolve_safe_static_file(dir.path(), "/").unwrap();
+        assert!(idx.ends_with("index.html"));
+        assert!(!imm);
+
+        let (asset, imm_a) = resolve_safe_static_file(dir.path(), "/assets/app.js").unwrap();
+        assert!(asset.ends_with("assets/app.js"));
+        assert!(imm_a);
+
+        // SPA fallback works for extensionless routes, 404 for missing assets, None for traversal.
+        let (spa, _) = resolve_safe_static_file(dir.path(), "/download").unwrap();
+        assert!(spa.ends_with("index.html"));
+        assert!(resolve_safe_static_file(dir.path(), "/assets/missing.js").is_none());
+        assert!(resolve_safe_static_file(dir.path(), "/../etc/passwd").is_none());
+        assert!(resolve_safe_static_file(dir.path(), "/.env").is_none());
     }
 }

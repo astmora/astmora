@@ -172,6 +172,18 @@ enum Commands {
         #[cfg(feature = "ingress")]
         #[arg(long, env = "ASTMORA_INGRESS_KEY", default_value = "/etc/astmora-ingress/privkey.pem")]
         ingress_key: PathBuf,
+        /// Optional static website directory served for apex (`<domain>`) and `www.<domain>`
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_SITE_DIR")]
+        ingress_site_dir: Option<PathBuf>,
+        /// Optional local webroot for HTTP-01 `/.well-known/acme-challenge/*` on port 80
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_ACME_WEBROOT")]
+        ingress_acme_webroot: Option<PathBuf>,
+        /// Optional primary edge node `host:port` to proxy HTTP-01 ACME challenges to
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_ACME_PROXY")]
+        ingress_acme_proxy: Option<String>,
         /// Disable the compiled-in Hands/ACP handler at runtime
         #[cfg(feature = "hands")]
         #[arg(long, default_value_t = false)]
@@ -423,6 +435,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             ingress_cert,
             #[cfg(feature = "ingress")]
             ingress_key,
+            #[cfg(feature = "ingress")]
+            ingress_site_dir,
+            #[cfg(feature = "ingress")]
+            ingress_acme_webroot,
+            #[cfg(feature = "ingress")]
+            ingress_acme_proxy,
             #[cfg(feature = "hands")]
             no_hands,
             #[cfg(feature = "hands")]
@@ -478,6 +496,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         http_bind: ingress_http_bind,
                         cert_path: ingress_cert,
                         key_path: ingress_key,
+                        site_dir: ingress_site_dir,
+                        acme_webroot: ingress_acme_webroot,
+                        acme_proxy_upstream: ingress_acme_proxy,
                     })
                 } else {
                     None

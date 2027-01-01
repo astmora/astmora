@@ -758,9 +758,13 @@ pub async fn admin_get_gateway(
     let embedded_upstreams = gateway::sanitized_upstreams_json(&state.gateway);
     let embedded_models = gateway::list_public_models(&state.gateway);
     let embedded_pricing = gateway::pricing_config(&state.gateway);
-    let (embedded_catalog, embedded_routes) = {
+    let (embedded_catalog, embedded_routes, alert_webhook) = {
         let g = state.gateway.cfg.read().unwrap();
-        (g.model_catalog.clone(), g.model_routes.clone())
+        (
+            g.model_catalog.clone(),
+            g.model_routes.clone(),
+            g.quota_alerts.webhook.clone(),
+        )
     };
     let embedded_events = state.gateway.events.recent(20);
     let last_scan_unix = state.gateway.model_refresh.last_scan_unix();
@@ -816,6 +820,7 @@ pub async fn admin_get_gateway(
             "model_catalog": embedded_catalog,
             "model_routes": embedded_routes,
             "pricing": embedded_pricing,
+            "alert_webhook": alert_webhook,
             "last_scan_unix": last_scan_unix,
             "events": embedded_events,
         }
@@ -934,10 +939,12 @@ pub struct AdminUpdateEmbeddedGatewayRequest {
     #[serde(default)]
     pub pricing: Option<CreditsPricing>,
     #[serde(default)]
+    pub alert_webhook: Option<String>,
+    #[serde(default)]
     pub scan_after_save: Option<bool>,
 }
 
-/// `PUT /api/v1/admin/gateway/upstreams` — updates native embedded upstreams & pricing in `astmora-hub.db`.
+/// `PUT /api/v1/admin/gateway/upstreams` — updates native embedded upstreams, pricing & alert webhook in `astmora-hub.db`.
 pub async fn admin_update_embedded_gateway(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,
@@ -945,8 +952,13 @@ pub async fn admin_update_embedded_gateway(
     Json(body): Json<AdminUpdateEmbeddedGatewayRequest>,
 ) -> Result<Json<Value>, ApiError> {
     verify_hub_admin_key(&state, &headers, &client_ip)?;
-    let mut result = gateway::update_gateway_config(&state.gateway, body.upstreams, body.pricing)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut result = gateway::update_gateway_config(
+        &state.gateway,
+        body.upstreams,
+        body.pricing,
+        body.alert_webhook,
+    )
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     if body.scan_after_save.unwrap_or(false) {
         if let Ok(scan_res) = gateway::scan_models(&state.gateway).await {
@@ -1357,4 +1369,25 @@ pub async fn admin_list_gateway_quotas(
     Ok(Json(
         gateway::upstream_quotas_json(&state.gateway, force).await,
     ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminTestAlertWebhookRequest {
+    #[serde(default)]
+    pub webhook: Option<String>,
+}
+
+/// `POST /api/v1/admin/gateway/alerts/test` — send a live test alert to the configured or draft webhook URL.
+pub async fn admin_test_gateway_alert_webhook(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    body: Option<Json<AdminTestAlertWebhookRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let override_url = body.and_then(|Json(b)| b.webhook);
+    let status = gateway::send_test_alert_webhook(&state.gateway, override_url.as_deref())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "status": status })))
 }
