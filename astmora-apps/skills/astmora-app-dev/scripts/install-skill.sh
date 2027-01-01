@@ -40,14 +40,30 @@ install_to() {
   echo "[ok]   installed ${SKILL_NAME} -> ${dst} (${label})"
 }
 
+install_astmora_plugin() {
+  local target_base="$1"
+  local label="$2"
+  local dst="${target_base}/${SKILL_NAME}"
+  mkdir -p "$target_base"
+  rm -rf "${dst}.tmp"
+  mkdir -p "${dst}.tmp"
+  cp "${SKILL_SRC}/PLUGIN.yaml" "${SKILL_SRC}/SKILL.md" "${dst}.tmp/"
+  cp -R "${SKILL_SRC}/references" "${SKILL_SRC}/templates" "${dst}.tmp/"
+  rm -rf "$dst"
+  mv "${dst}.tmp" "$dst"
+  echo "[ok]   installed ${SKILL_NAME} plugin -> ${dst} (${label})"
+}
+
 INSTALLED=0
 
-# 1. Astmora Workbench workspace skills (`_ai/skills/`)
+# 1. Astmora Workbench native plugin directory (`_ai/plugins/`, PLUGIN.yaml + SKILL.md)
 if [[ -n "$WORKSPACE_DIR" ]]; then
-  install_to "${WORKSPACE_DIR}/_ai/skills" "Astmora Workbench workspace"
+  install_astmora_plugin "${WORKSPACE_DIR}/_ai/plugins" "Astmora Workbench Plugin"
+  rm -rf "${WORKSPACE_DIR}/_ai/skills/${SKILL_NAME}" 2>/dev/null || true
   INSTALLED=$((INSTALLED + 1))
-elif [[ -d "${HOME}/ai-workbench/workspace/_ai/skills" ]]; then
-  install_to "${HOME}/ai-workbench/workspace/_ai/skills" "Astmora Workbench workspace"
+elif [[ -d "${HOME}/ai-workbench/workspace/_ai/plugins" ]]; then
+  install_astmora_plugin "${HOME}/ai-workbench/workspace/_ai/plugins" "Astmora Workbench Plugin"
+  rm -rf "${HOME}/ai-workbench/workspace/_ai/skills/${SKILL_NAME}" 2>/dev/null || true
   INSTALLED=$((INSTALLED + 1))
 fi
 
