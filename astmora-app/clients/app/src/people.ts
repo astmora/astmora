@@ -1,6 +1,12 @@
 import type { Agent } from './api'
 
 const HUB = 'intelligence-hub'
+export const BUILTIN_APP_BUILDER_ID = 'app-builder'
+
+export function isBuiltinSystemAgentId(id: string): boolean {
+  const clean = id.trim().toLowerCase()
+  return clean === HUB || clean === BUILTIN_APP_BUILDER_ID
+}
 
 export function baseDisplayName(agent: Agent) {
   const nick = agent.nickname?.trim()
@@ -71,6 +77,9 @@ export function sortAgents(agents: Agent[]) {
   return [...agents].sort((left, right) => {
     if (left.id === HUB) return -1
     if (right.id === HUB) return 1
+    const leftBuiltin = isBuiltinSystemAgentId(left.id)
+    const rightBuiltin = isBuiltinSystemAgentId(right.id)
+    if (leftBuiltin !== rightBuiltin) return leftBuiltin ? -1 : 1
     const delta = right.updatedAt.localeCompare(left.updatedAt)
     if (delta !== 0) return delta
     return displayName(left).localeCompare(displayName(right), 'zh')

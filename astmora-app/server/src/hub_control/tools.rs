@@ -931,12 +931,13 @@ impl HubControlToolProvider {
         let agents = inner.runtime.agents().list().unwrap_or_default();
         let specialists: Vec<Value> = agents
             .iter()
-            .filter(|a| !a.is_hub && !is_protected_system_agent_id(&a.id))
+            .filter(|a| !a.is_hub)
             .map(|a| {
                 json!({
                     "id": a.id,
                     "name": a.name,
                     "nickname": a.nickname,
+                    "is_protected": is_protected_system_agent_id(&a.id),
                     "category": a.effective_category(),
                     "model": a.model,
                     "plugins": a.plugins,

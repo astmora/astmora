@@ -163,14 +163,20 @@ async fn boot_runtime(enable_scheduler: bool) -> CoreBootstrap {
     let reaper = llm.acp().spawn_idle_reaper();
 
     let agents = AgentStore::new(paths.clone());
-    let hub = agents
-        .ensure_hub_bootstrapped()
-        .expect("bootstrap intelligence-hub");
+    let (hub, builtin_specialists) = agents
+        .ensure_builtin_agents_bootstrapped()
+        .expect("bootstrap built-in system agents");
     let sessions = SessionStore::new(paths.clone());
     sessions
         .load_or_create_main(&hub.id)
         .await
         .expect("bootstrap intelligence-hub main session");
+    for specialist in &builtin_specialists {
+        sessions
+            .load_or_create_main(&specialist.id)
+            .await
+            .expect("bootstrap builtin specialist main session");
+    }
 
     let archive = ArchiveStore::from_shared(shared_db.clone()).expect("init archive schema");
     let memory =
@@ -181,7 +187,8 @@ async fn boot_runtime(enable_scheduler: bool) -> CoreBootstrap {
     let collab = CollabStore::from_shared(shared_db.clone()).expect("init collab schema");
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db)
         .expect("init credentials vault schema");
-    let capabilities = CapabilityRegistry::discover(&workspace_root);
+    let capabilities =
+        CapabilityRegistry::discover_with_data_dir(&workspace_root, Some(paths.data_dir()));
     let compact_policy = CompactPolicy::from_env();
 
     let runtime = Runtime::from_llm_hub(

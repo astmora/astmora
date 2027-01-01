@@ -1,0 +1,32 @@
+schema_version: 2
+id: astmora-app-dev
+name: Astmora 应用与插件开发套件
+version: 1.0.0
+category: engineering
+tags:
+- astmora-app
+- astmora-plugin
+- app-dev
+- plugin-dev
+- workbench
+- native-esm
+- sdk
+- blueprint
+license: Apache-2.0
+authors:
+- astmora-official
+description: 官方 Astmora 应用与插件全栈开发套件（覆盖 APP.yaml v1 工作台应用、PLUGIN.yaml v2 能力插件/Hooks/通道与 Agent 蓝图）：内置完整 Schema、@astmora/app-sdk 速查、统一玉石绿 Design Tokens、零信任审核红线及脚手架严格校验流程。
+capabilities:
+- prompt
+- tools
+required_tools:
+- read
+- write
+- edit
+- bash
+permissions:
+  network_domains: []
+  filesystem_write: workspace_only
+  exec_scripts: false
+compatibility:
+  min_core_version: 0.1.0

@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { baseDisplayName, cleanAgentName, displayName, hubDisplayName, subtitle } from './src/people.ts'
+import {
+  baseDisplayName,
+  BUILTIN_APP_BUILDER_ID,
+  cleanAgentName,
+  displayName,
+  hubDisplayName,
+  isBuiltinSystemAgentId,
+  sortAgents,
+  subtitle,
+} from './src/people.ts'
 
 function makeAgent(overrides = {}) {
   return {
@@ -68,5 +77,21 @@ test('hubDisplayName resolves renamed hub agent and falls back to 智能中枢',
   assert.equal(
     hubDisplayName([makeAgent({ id: 'intelligence-hub', name: '智能中枢', nickname: '傻妞' })]),
     '傻妞',
+  )
+})
+
+test('sortAgents pins intelligence-hub first and builtin app-builder right behind it', () => {
+  assert.equal(isBuiltinSystemAgentId('intelligence-hub'), true)
+  assert.equal(isBuiltinSystemAgentId(BUILTIN_APP_BUILDER_ID), true)
+  assert.equal(isBuiltinSystemAgentId('coder-1'), false)
+
+  const ordered = sortAgents([
+    makeAgent({ id: 'coder-1', name: '研发专家', updatedAt: '2027-01-02T00:00:00Z' }),
+    makeAgent({ id: BUILTIN_APP_BUILDER_ID, name: '应用与插件开发专家', updatedAt: '2026-12-01T00:00:00Z' }),
+    makeAgent({ id: 'intelligence-hub', name: '智能中枢', updatedAt: '2026-11-01T00:00:00Z' }),
+  ])
+  assert.deepEqual(
+    ordered.map((a) => a.id),
+    ['intelligence-hub', BUILTIN_APP_BUILDER_ID, 'coder-1'],
   )
 })

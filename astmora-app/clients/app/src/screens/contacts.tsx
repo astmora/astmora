@@ -60,6 +60,7 @@ import {
   cleanAgentName,
   displayName,
   formatAgentDisplayName,
+  isBuiltinSystemAgentId,
   resolvedDeviceName,
   sortAgents,
   subtitle,
@@ -510,10 +511,9 @@ function ContactList() {
                     (item.status === 'running' ? '正在忙' : item.status === 'failed' ? '出错了' : '待命')
                   const statusLabelText =
                     item.status === 'running' ? '运行中' : item.status === 'failed' ? '异常' : '待命'
-                  const projectTeam =
-                    item.id === 'intelligence-hub'
-                      ? null
-                      : resolveAgentProjectTeam(item, projectLabelMap)
+                  const projectTeam = isBuiltinSystemAgentId(item.id)
+                    ? null
+                    : resolveAgentProjectTeam(item, projectLabelMap)
                   return (
                     <li
                       key={item.id}
@@ -538,6 +538,11 @@ function ContactList() {
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">
                               <span className="truncate text-sm font-medium text-foreground">{baseTitle}</span>
+                              {isBuiltinSystemAgentId(item.id) && (
+                                <span className="shrink-0 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                                  系统内置
+                                </span>
+                              )}
                               <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
                                 {categoryLabel(item.category)}
                               </span>

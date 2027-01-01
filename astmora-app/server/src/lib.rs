@@ -36,4 +36,6 @@ pub mod updater;
 pub mod web_access;
 pub mod wecom;
 
-pub use launcher::{discover_app_capabilities, run_server, ServerOptions};
+pub use launcher::{
+    discover_app_capabilities, discover_app_capabilities_with_data_dir, run_server, ServerOptions,
+};

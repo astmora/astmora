@@ -226,8 +226,10 @@ impl Runtime {
                 else {
                     return ToolExecutionOutput::err("missing required parameter: agent_id");
                 };
-                if agent_id == HUB_AGENT_ID {
-                    return ToolExecutionOutput::err("cannot recreate primordial intelligence-hub");
+                if is_protected_system_agent_id(agent_id) {
+                    return ToolExecutionOutput::err(format!(
+                        "cannot recreate protected system agent `{agent_id}`"
+                    ));
                 }
                 let trigger = match parse_trigger_arg(args.get("trigger")) {
                     Ok(t) => t.unwrap_or_default(),
@@ -297,8 +299,10 @@ impl Runtime {
                 let agent_id = str_arg(args, "agent_id")
                     .or_else(|| str_arg(args, "id"))
                     .unwrap_or(&bp.id);
-                if agent_id == HUB_AGENT_ID {
-                    return ToolExecutionOutput::err("cannot overwrite primordial intelligence-hub");
+                if is_protected_system_agent_id(agent_id) {
+                    return ToolExecutionOutput::err(format!(
+                        "cannot overwrite protected system agent `{agent_id}`"
+                    ));
                 }
                 let trigger = match parse_trigger_arg(args.get("trigger")) {
                     Ok(Some(t)) => t,
@@ -1012,7 +1016,7 @@ impl Runtime {
     ) -> Result<Value, String> {
         let mut target = self.agents.get(target_id).map_err(|e| e.to_string())?;
         if target.is_hub || is_protected_system_agent_id(&target.id) {
-            return Err(format!("cannot archive protected hub agent `{}`", target.id));
+            return Err(format!("cannot archive protected system agent `{}`", target.id));
         }
         let mut cancelled_schedules = 0usize;
         if archived {

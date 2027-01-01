@@ -183,9 +183,17 @@ fn load_daemon_file_config(home: &Path) -> DaemonFileConfig {
 /// 1. Primary workspace root (`<workspace>/_ai`, or `ASTMORA_CAPABILITIES_DIR`)
 /// 2. Optional explicit app fallback (`ASTMORA_APP_CAPABILITIES_DIR`)
 /// 3. Optional built-in server capabilities (`astmora-app/server/capabilities/`, when present)
-/// 4. Core built-in fallback roots (`ASTMORA_CORE_CAPABILITIES_DIR`, `astmora-core/capabilities/`)
+/// 4. Core built-in fallback roots (`ASTMORA_CORE_CAPABILITIES_DIR`, `astmora-core/capabilities/`,
+///    and materialized compiled-in core capabilities under `<data_dir>/builtin-capabilities/`)
 pub fn discover_app_capabilities(workspace_root: &Path) -> CapabilityRegistry {
-    let mut reg = CapabilityRegistry::discover(workspace_root);
+    discover_app_capabilities_with_data_dir(workspace_root, None)
+}
+
+pub fn discover_app_capabilities_with_data_dir(
+    workspace_root: &Path,
+    data_dir: Option<&Path>,
+) -> CapabilityRegistry {
+    let mut reg = CapabilityRegistry::discover_with_data_dir(workspace_root, data_dir);
     if let Ok(raw) = std::env::var("ASTMORA_APP_CAPABILITIES_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -400,9 +408,9 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let reaper = llm.acp().spawn_idle_reaper();
 
     let agents = AgentStore::new(paths.clone());
-    let hub = agents
-        .ensure_hub_bootstrapped()
-        .map_err(|e| format!("bootstrap intelligence-hub: {e}"))?;
+    let (hub, builtin_specialists) = agents
+        .ensure_builtin_agents_bootstrapped()
+        .map_err(|e| format!("bootstrap built-in system agents: {e}"))?;
     match agents.cleanup_legacy_governance_agents() {
         Ok(removed) if !removed.is_empty() => {
             tracing::info!(?removed, "cleaned up retired standalone governance officer agents");
@@ -419,6 +427,12 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         .load_or_create_main(&hub.id)
         .await
         .map_err(|e| format!("bootstrap intelligence-hub main session: {e}"))?;
+    for specialist in &builtin_specialists {
+        sessions
+            .load_or_create_main(&specialist.id)
+            .await
+            .map_err(|e| format!("bootstrap builtin specialist `{}` main session: {e}", specialist.id))?;
+    }
 
     let archive = ArchiveStore::from_shared(shared_db.clone())
         .map_err(|e| format!("init archive schema: {e}"))?;
@@ -436,7 +450,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         .map_err(|e| format!("init devices bridge hub: {e}"))?;
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone())
         .map_err(|e| format!("init credentials vault store: {e}"))?;
-    let capabilities = discover_app_capabilities(&workspace_root);
+    let capabilities = discover_app_capabilities_with_data_dir(&workspace_root, Some(paths.data_dir()));
     let compact_policy = CompactPolicy::from_env();
 
     let runtime = Runtime::from_llm_hub(
@@ -705,7 +719,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         config_env_overrides = config_boot.skipped_external_overrides.len(),
         web_access_running = web_view.running,
         web_access_bind = %web_view.bind_address,
-        "astmora daemon listening (primordial agent: intelligence-hub)"
+        "astmora daemon listening (primordial agent: intelligence-hub, builtin specialists: app-builder)"
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

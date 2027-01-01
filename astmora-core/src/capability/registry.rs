@@ -560,6 +560,10 @@ impl CapabilityRegistry {
     }
 
     pub fn discover(workspace_root: &Path) -> Self {
+        Self::discover_with_data_dir(workspace_root, None)
+    }
+
+    pub fn discover_with_data_dir(workspace_root: &Path, data_dir: Option<&Path>) -> Self {
         let primary = if let Ok(raw) = std::env::var("ASTMORA_CAPABILITIES_DIR") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -584,6 +588,17 @@ impl CapabilityRegistry {
         let core_builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("capabilities");
         if core_builtin.is_dir() {
             fallbacks.push(core_builtin);
+        }
+
+        let embedded_target = data_dir
+            .map(|d| d.join("builtin-capabilities"))
+            .unwrap_or_else(super::embedded::default_embedded_capabilities_dir);
+        match super::embedded::materialize_embedded_capabilities(&embedded_target) {
+            Ok(dir) if dir.is_dir() => fallbacks.push(dir),
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%err, path = %embedded_target.display(), "failed to materialize embedded core capabilities");
+            }
         }
 
         Self::with_roots(primary, fallbacks)

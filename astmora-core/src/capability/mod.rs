@@ -1,4 +1,5 @@
 pub mod blueprint;
+pub mod embedded;
 pub mod forge;
 pub mod model_target;
 pub mod registry;
@@ -9,6 +10,10 @@ pub mod trust;
 pub use blueprint::{
     blueprint_path, list_blueprints, load_blueprint, normalize_blueprint_permission_mode,
     save_blueprint, AgentBlueprint, BlueprintSummary,
+};
+pub use embedded::{
+    default_embedded_capabilities_dir, materialize_embedded_capabilities,
+    EMBEDDED_CORE_CAPABILITIES, EMBEDDED_CORE_CAPABILITIES_HASH,
 };
 pub use forge::{
     connect_mcp_server, list_mcp_servers, remove_mcp_server, write_plugin_ui, write_script,

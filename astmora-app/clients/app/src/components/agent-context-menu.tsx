@@ -29,9 +29,10 @@ const GHOST_BUTTON_CLASS =
 const PRIMARY_BUTTON_CLASS =
   'inline-flex h-8 items-center rounded-md bg-foreground px-3.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40'
 
-/** 前端 gate：中枢与治理官一律禁止退役（后端 409 仅作兜底）。 */
+/** 前端 gate：系统内置智能体与治理官一律禁止退役（后端 409 仅作兜底）。 */
 export function retireBlockedReason(agentId: string): string {
   if (agentId === 'intelligence-hub') return '智能中枢受系统保护，不能退役'
+  if (agentId === 'app-builder') return '内置应用与插件开发专家受系统保护，不能退役'
   if (isGovernanceAgentId(agentId)) return '治理官受系统保护，不能退役'
   return ''
 }

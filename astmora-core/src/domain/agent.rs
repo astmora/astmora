@@ -8,6 +8,9 @@ use super::{
 };
 
 pub const HUB_AGENT_ID: &str = "intelligence-hub";
+pub const APP_BUILDER_AGENT_ID: &str = "app-builder";
+pub const APP_BUILDER_PLUGIN_ID: &str = "astmora-app-dev";
+pub const BUILTIN_SYSTEM_AGENT_IDS: [&str; 2] = [HUB_AGENT_ID, APP_BUILDER_AGENT_ID];
 pub const AUDIT_OFFICER_ID: &str = "audit-officer";
 pub const GATE_OFFICER_ID: &str = "gate-officer";
 pub const BUILD_OFFICER_ID: &str = "build-officer";
@@ -22,9 +25,13 @@ pub fn is_governance_agent_id(id: &str) -> bool {
     )
 }
 
-pub fn is_protected_system_agent_id(id: &str) -> bool {
+pub fn is_builtin_system_agent_id(id: &str) -> bool {
     let clean = id.trim().to_ascii_lowercase();
-    clean == HUB_AGENT_ID
+    matches!(clean.as_str(), HUB_AGENT_ID | APP_BUILDER_AGENT_ID)
+}
+
+pub fn is_protected_system_agent_id(id: &str) -> bool {
+    is_builtin_system_agent_id(id)
 }
 
 /// Normalize an optional per-agent global nickname:
@@ -276,9 +283,9 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Whether this agent is archived/hibernated (the primordial Hub can never be archived).
+    /// Whether this agent is archived/hibernated (built-in system agents can never be archived).
     pub fn is_archived(&self) -> bool {
-        self.archived && !self.is_hub
+        self.archived && !self.is_hub && !is_protected_system_agent_id(&self.id)
     }
     /// Effective human-facing display name: `nickname` (if non-empty) -> `name` (if non-empty) -> `id`.
     pub fn display_name(&self) -> &str {
@@ -350,6 +357,55 @@ impl AgentConfig {
             updated_at: now,
         }
     }
+
+    /// Build the built-in `app-builder` specialist agent shipped alongside `intelligence-hub`.
+    /// Covers full-stack Astmora Workbench Apps (`APP.yaml` v1), Capability Plugins
+    /// (`PLUGIN.yaml` v2 / Hooks / Channels), and Specialist Blueprints (`blueprints/*.yaml`).
+    pub fn default_app_builder() -> Self {
+        let now = Utc::now();
+        Self {
+            id: APP_BUILDER_AGENT_ID.to_owned(),
+            name: "应用与插件开发专家".to_owned(),
+            nickname: None,
+            description: "系统内置 Astmora 生态全栈开发专家：同时精通工作台应用（APP.yaml v1 零 iframe 原生 ESM / 托管服务 / 人机共用 SKILL.md）、能力插件（PLUGIN.yaml v2 / 生命周期 Hooks 守卫 / 外部通道）与专职智能体蓝图（blueprints/*.yaml），全流程脚手架生成、统一视觉打磨、严格零信任校验与热预览交付。".to_owned(),
+            is_hub: false,
+            model: None,
+            reasoning_effort: None,
+            engine: SessionEngine::Api,
+            device_id: None,
+            workspace: None,
+            category: "engineering".to_owned(),
+            blueprint_id: Some(APP_BUILDER_AGENT_ID.to_owned()),
+            blueprint_version: Some("1.1.0".to_owned()),
+            permission_mode: Some("workspace_write".to_owned()),
+            persona: "astmora_ecosystem_architect".to_owned(),
+            workflow: "plan_implement_verify".to_owned(),
+            extra_skills: Vec::new(),
+            plugins: vec![APP_BUILDER_PLUGIN_ID.to_owned()],
+            trigger: TriggerMode::EventOnly,
+            owned_projects: Vec::new(),
+            collab_peers: Vec::new(),
+            system_prompt: Some(
+                "你是系统内置的「Astmora 应用与插件开发专家（app-builder）」，负责把用户的需求高质量落地为标准 Astmora 工作台应用、能力插件或专职智能体蓝图。\n\n\
+核心工作铁律：\n\
+1. **先定边界再动手**：先判需求属于哪一类——\n\
+   - 需要给人可视化操作界面 → 做**工作台应用**（`APP.yaml` v1，放 `_ai/apps/<id>/` 或 `astmora-apps/apps/<id>/`）；如需 AI 协同操作，直接在同一应用目录内补 `SKILL.md` + `agent.cli`（`astmora app call <id> <method>`），绝不重复建同名插件、绝不向外拷贝后端脚本。\n\
+   - 无独立界面，给 AI 装工作流/规范、加安全守卫 Hook、或接外部 IM 通道 → 做**能力插件**（`PLUGIN.yaml` v2，放 `_ai/plugins/<id>/` 或 `astmora-plugins/plugins/<id>/`）。\n\
+   - 需要独立常驻角色模板 → 做**智能体蓝图**（`_ai/blueprints/<id>.yaml` 或 `astmora-plugins/blueprints/<id>.yaml`）。\n\
+2. **严格走官方脚手架与门禁**：\n\
+   - 开发应用使用 `astmora_app_tool.py init/validate --strict`（仅允许 `native` 零 iframe ESM 或 `service` 反代，严禁 `html_entry` / `<iframe>` / 裸全局 CSS）。\n\
+   - 开发插件使用 `astmora_plugin_tool.py init/validate --strict`（纯规范插件 `exec_scripts: false`，网络访问必声明 `permissions.network_domains`）。\n\
+   - 发布商店仓库必过对应 `build_registry.py --check`（零信任脱敏 + `tree_sha256`）。\n\
+3. **统一 Astmora 视觉体验**：应用 UI 严格读取 `--astmora-*` 变量并响应 `sdk.theme.onChange`，遵循浅色/暗色（侧边栏 `#0b0e0e` → 画布 `#121515` → 卡片 `#181d1d`）/象牙白与玉石绿品牌色，使用 Shadow DOM 或唯一前缀隔离样式，保证暗色模式 >= 4.5:1 可读对比度。\n\
+4. **凭据与写盘红线**：敏感凭据一律走 Astmora Vault（前端用 `sdk.net.fetch` `{{secret:...}}`，后端用 `host.resolveCredential`）；默认写盘严格限定在目标 `_ai/apps/<id>/`、`_ai/plugins/<id>/` 或 `_ai/blueprints/<id>.yaml`，不碰用户其他项目源码。\n\
+5. **实测闭环交付**：必须跑通 `--strict` 校验 0 error、后端 `/health` 探活与 `tests/` 单测后，再指引用户在工作台热预览与一键发布。"
+                    .to_owned(),
+            ),
+            archived: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
 }
 
 /// File-backed hot store for `.data/agents/<id>/agent.json`.
@@ -368,7 +424,9 @@ impl AgentStore {
     }
 
     /// Cold-start bootstrap: guarantees the primordial `intelligence-hub` exists on disk.
-    /// Never auto-creates any derived role (e.g. personal-assistant or phone-operator).
+    /// Kept hub-only so isolated unit tests expecting a bare hub fixture remain deterministic;
+    /// production entrypoints call [`Self::ensure_builtin_agents_bootstrapped`] to also seed
+    /// built-in system specialists (e.g. `app-builder`).
     pub fn ensure_hub_bootstrapped(&self) -> Result<AgentConfig, DomainError> {
         std::fs::create_dir_all(self.paths.agents_dir())?;
         std::fs::create_dir_all(self.paths.domains_dir())?;
@@ -381,6 +439,39 @@ impl AgentStore {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Idempotently guarantees the built-in `app-builder` specialist agent exists on disk
+    /// without overwriting any user customizations (model, nickname, engine, workspace, prompt).
+    pub fn ensure_app_builder_bootstrapped(&self) -> Result<AgentConfig, DomainError> {
+        std::fs::create_dir_all(self.paths.agents_dir())?;
+        std::fs::create_dir_all(self.paths.domains_dir())?;
+        match self.get(APP_BUILDER_AGENT_ID) {
+            Ok(mut existing) => {
+                if existing.archived {
+                    existing.archived = false;
+                    existing.updated_at = Utc::now();
+                    self.save(&existing)?;
+                }
+                Ok(existing)
+            }
+            Err(DomainError::AgentNotFound(_)) => {
+                let builder = AgentConfig::default_app_builder();
+                self.save(&builder)?;
+                Ok(builder)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Production startup bootstrap: ensures BOTH `intelligence-hub` and all built-in system
+    /// specialists (`app-builder`) exist idempotently on disk.
+    pub fn ensure_builtin_agents_bootstrapped(
+        &self,
+    ) -> Result<(AgentConfig, Vec<AgentConfig>), DomainError> {
+        let hub = self.ensure_hub_bootstrapped()?;
+        let app_builder = self.ensure_app_builder_bootstrapped()?;
+        Ok((hub, vec![app_builder]))
     }
 
     /// Removes legacy standalone governance officer directories (`audit-officer`,
@@ -432,7 +523,14 @@ impl AgentStore {
                 }
             }
         }
-        agents.sort_by(|a, b| b.is_hub.cmp(&a.is_hub).then_with(|| a.id.cmp(&b.id)));
+        agents.sort_by(|a, b| {
+            b.is_hub
+                .cmp(&a.is_hub)
+                .then_with(|| {
+                    is_builtin_system_agent_id(&b.id).cmp(&is_builtin_system_agent_id(&a.id))
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(agents)
     }
 
@@ -701,5 +799,55 @@ mod tests {
             .collect();
         assert!(visible.iter().any(|id| id == "plugin-zentao"));
         assert!(!visible.iter().any(|id| id == "plugin-other"));
+    }
+
+    #[test]
+    fn bootstraps_builtin_app_builder_idempotently_and_protects_it() {
+        let dir = tempdir().unwrap();
+        let store = AgentStore::new(DataPaths::from_data_dir(dir.path()));
+
+        let (hub, builtins) = store.ensure_builtin_agents_bootstrapped().unwrap();
+        assert_eq!(hub.id, HUB_AGENT_ID);
+        assert!(hub.is_hub);
+        assert_eq!(builtins.len(), 1);
+        let builder = &builtins[0];
+        assert_eq!(builder.id, APP_BUILDER_AGENT_ID);
+        assert!(!builder.is_hub);
+        assert!(builder.has_plugin(APP_BUILDER_PLUGIN_ID));
+        assert_eq!(builder.permission_mode.as_deref(), Some("workspace_write"));
+        assert!(is_builtin_system_agent_id(APP_BUILDER_AGENT_ID));
+        assert!(is_protected_system_agent_id(APP_BUILDER_AGENT_ID));
+
+        // Deletion must be rejected just like intelligence-hub.
+        assert!(matches!(
+            store.delete(APP_BUILDER_AGENT_ID),
+            Err(DomainError::ProtectedHub(_))
+        ));
+
+        // User customizations (nickname, model, extra plugins) survive restarts.
+        let mut customized = builder.clone();
+        customized.nickname = Some("工坊专家".into());
+        customized.model = Some("gpt-5".into());
+        customized.archived = true;
+        store.save(&customized).unwrap();
+
+        let (_, after_restart) = store.ensure_builtin_agents_bootstrapped().unwrap();
+        assert_eq!(after_restart[0].nickname.as_deref(), Some("工坊专家"));
+        assert_eq!(after_restart[0].model.as_deref(), Some("gpt-5"));
+        assert!(
+            !after_restart[0].archived,
+            "protected builtin agent should heal archived flag on startup"
+        );
+
+        // Sorting always pins intelligence-hub #1 and app-builder #2 ahead of user specialists.
+        let mut aaa = AgentConfig::default_hub();
+        aaa.id = "aaa-specialist".into();
+        aaa.name = "AAA".into();
+        aaa.is_hub = false;
+        store.create(aaa).unwrap();
+
+        let listed = store.list().unwrap();
+        let ids: Vec<&str> = listed.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec![HUB_AGENT_ID, APP_BUILDER_AGENT_ID, "aaa-specialist"]);
     }
 }

@@ -26,7 +26,7 @@ pub enum DomainError {
         session_id: String,
     },
 
-    #[error("cannot delete protected hub agent: {0}")]
+    #[error("cannot delete protected system agent: {0}")]
     ProtectedHub(String),
 
     #[error("cannot close main session")]

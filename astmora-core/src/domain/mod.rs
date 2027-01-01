@@ -15,10 +15,11 @@ pub mod task;
 pub mod trace;
 
 pub use agent::{
-    infer_agent_category, is_governance_agent_id, is_protected_system_agent_id,
-    normalize_acp_device_field, normalize_agent_nickname, normalize_device_id,
-    normalize_workspace_dir, resolve_acp_host_device, resolve_hands_device, AgentConfig,
-    AgentStore, TriggerMode, AUDIT_OFFICER_ID, BUILD_OFFICER_ID, GATE_OFFICER_ID,
+    infer_agent_category, is_builtin_system_agent_id, is_governance_agent_id,
+    is_protected_system_agent_id, normalize_acp_device_field, normalize_agent_nickname,
+    normalize_device_id, normalize_workspace_dir, resolve_acp_host_device, resolve_hands_device,
+    AgentConfig, AgentStore, TriggerMode, APP_BUILDER_AGENT_ID, APP_BUILDER_PLUGIN_ID,
+    AUDIT_OFFICER_ID, BUILTIN_SYSTEM_AGENT_IDS, BUILD_OFFICER_ID, GATE_OFFICER_ID,
     GOVERNANCE_AGENT_IDS, HUB_AGENT_ID, LOCAL_ACP_DEVICE_SENTINEL,
 };
 pub use archive::{
