@@ -6,7 +6,7 @@ const cardSource = readFileSync(
   new URL('./src/components/compute-share-card.tsx', import.meta.url),
   'utf8',
 )
-const apiSource = readFileSync(new URL('./src/api.ts', import.meta.url), 'utf8')
+const apiSource = readFileSync(new URL('./src/api/llm.ts', import.meta.url), 'utf8')
 
 test('ComputeShareCard uses add-share drawer + per-record list with key and enable/disable controls', () => {
   assert.match(cardSource, /新增分享/)

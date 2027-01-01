@@ -22,7 +22,7 @@ const credentialsScreenSource = readFileSync(
   'utf8',
 )
 const serverHttpModSource = readFileSync(
-  new URL('../../server/src/http/mod.rs', import.meta.url),
+  new URL('../../server/src/http/routes.rs', import.meta.url),
   'utf8',
 )
 

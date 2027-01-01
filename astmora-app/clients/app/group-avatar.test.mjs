@@ -9,7 +9,10 @@ import {
 } from './src/lib/group-avatar-grid.ts'
 
 const faceSource = readFileSync(new URL('./src/face.tsx', import.meta.url), 'utf8')
-const messagesSource = readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8')
+const messagesSource =
+  readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8') +
+  '\n' +
+  readFileSync(new URL('./src/screens/messages/roster-sidebar.tsx', import.meta.url), 'utf8')
 const contactsSource = readFileSync(new URL('./src/screens/contacts.tsx', import.meta.url), 'utf8')
 const contextMenuSource = readFileSync(
   new URL('./src/components/agent-context-menu.tsx', import.meta.url),

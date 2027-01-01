@@ -330,10 +330,14 @@ test('chat inline process, changed files card, and standalone right status panel
   assert.match(boardPaneSource, /children\?: ReactNode/)
   assert.match(boardPaneSource, /hasTrajectoryPane/)
 
-  const start = messagesSource.indexOf('const TimelineThinkingBlock = memo(')
-  const end = messagesSource.indexOf('function executionStamp(', start)
-  assert.ok(start !== -1 && end > start)
-  const processSection = messagesSource.slice(start, end)
+  const processSection = readFileSync(
+    new URL('./src/screens/messages/process-timeline.tsx', import.meta.url),
+    'utf8',
+  )
+  const threadLineSource = readFileSync(
+    new URL('./src/screens/messages/thread-line.tsx', import.meta.url),
+    'utf8',
+  )
 
   assert.match(processSection, /ProcessTimelineTree/)
   assert.match(processSection, /InlineTurnProcess/)
@@ -349,19 +353,18 @@ test('chat inline process, changed files card, and standalone right status panel
   assert.doesNotMatch(processSection, /<Face\b/)
 
   // InlineLiveProcess must default to collapsed (single-line rolling ticker)
-  const liveStart = processSection.indexOf('const InlineLiveProcess = memo(')
+  const liveStart = processSection.indexOf('export const InlineLiveProcess = memo(')
   assert.ok(liveStart !== -1)
   const liveSlice = processSection.slice(liveStart)
   assert.match(liveSlice, /const \[open, setOpen\] = useState\(false\)/)
 
-  const replyingStart = messagesSource.indexOf('function ReplyingStatus(')
-  const replyingEnd = messagesSource.indexOf('const USER_PREVIEW_THRESHOLD =', replyingStart)
+  const replyingStart = threadLineSource.indexOf('export function ReplyingStatus(')
+  const replyingEnd = threadLineSource.indexOf('export const USER_PREVIEW_THRESHOLD =', replyingStart)
   assert.ok(replyingStart !== -1 && replyingEnd > replyingStart)
-  assert.doesNotMatch(messagesSource.slice(replyingStart, replyingEnd), /<Face\b/)
+  assert.doesNotMatch(threadLineSource.slice(replyingStart, replyingEnd), /<Face\b/)
 
-  const cmdStart = messagesSource.indexOf('function ActivityCommand(')
-  const cmdEnd = messagesSource.indexOf('const ROSTER_KEY =', cmdStart)
-  assert.ok(cmdStart !== -1 && cmdEnd > cmdStart)
-  const cmdSlice = messagesSource.slice(cmdStart, cmdEnd)
+  const cmdStart = processSection.indexOf('export function ActivityCommand(')
+  assert.ok(cmdStart !== -1)
+  const cmdSlice = processSection.slice(cmdStart)
   assert.doesNotMatch(cmdSlice, /run-live-shimmer-track/)
 })

@@ -12,7 +12,7 @@ import {
   searchGroupMessagesLocally,
 } from './src/lib/group-chat-search.ts'
 
-const apiSource = readFileSync(new URL('./src/api.ts', import.meta.url), 'utf8')
+const apiSource = readFileSync(new URL('./src/api/groups.ts', import.meta.url), 'utf8')
 const paneSource = readFileSync(
   new URL('./src/components/group-chat-pane.tsx', import.meta.url),
   'utf8',

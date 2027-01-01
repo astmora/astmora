@@ -197,7 +197,11 @@ test('virtual screen workbench tab, persistence, shell PiP, and Tauri overlay sa
   assert.match(rightWorkbenchSource, /label:\s*'(?:虚拟屏|隔离屏)'/)
   assert.match(rightWorkbenchSource, /<WorkbenchVirtualScreenPane/)
 
-  assert.match(messagesSource, /raw === 'screen'/)
+  const messagesStorageSource = readFileSync(
+    new URL('./src/screens/messages/storage.ts', import.meta.url),
+    'utf8',
+  )
+  assert.match(messagesStorageSource, /raw === 'screen'/)
   assert.match(messagesSource, /OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT/)
 
   assert.match(shellSource, /<GlobalVirtualScreenPip\s*\/>/)

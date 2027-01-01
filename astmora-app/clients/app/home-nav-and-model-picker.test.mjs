@@ -136,7 +136,8 @@ test('model-engine helpers summarize API, shared API, local ACP, and cross-devic
 
 test('HomeLauncher shares ModelEngineDialog with Messages without the old 14-model cap', () => {
   const home = read('./src/screens/home.tsx')
-  const messages = read('./src/screens/messages.tsx')
+  const messages =
+    read('./src/screens/messages.tsx') + '\n' + read('./src/screens/messages/composer.tsx')
   const dialog = read('./src/components/model-engine-dialog.tsx')
 
   assert.match(home, /<ModelEngineDialog/)
@@ -157,7 +158,10 @@ test('HomeLauncher shares ModelEngineDialog with Messages without the old 14-mod
 test('Command Center and Messages are unified onto / with a single conversation sidebar and /home redirect', () => {
   const sidebar = read('./src/components/layout/app-sidebar.tsx')
   const shell = read('./src/shell.tsx')
-  const messages = read('./src/screens/messages.tsx')
+  const messages =
+    read('./src/screens/messages.tsx') +
+    '\n' +
+    read('./src/screens/messages/roster-sidebar.tsx')
   const home = read('./src/screens/home.tsx')
   const main = read('./src/main.tsx')
 
@@ -178,7 +182,7 @@ test('Command Center and Messages are unified onto / with a single conversation 
   assert.match(messages, /服务通知/)
   assert.match(messages, /buildAgentDirectoryEntries/)
   assert.match(messages, /latestPreviewSessionOf/)
-  assert.match(messages, /previews\.data\?\.\[entry\.agentId\]/)
+  assert.match(messages, /previews(?:Map|\.data)\?\.\[entry\.agentId\]/)
   assert.match(messages, /latestMessageText/)
   assert.match(home, /export function HomeLauncher/)
   assert.match(home, /展开会话栏/)
@@ -229,7 +233,14 @@ test('P0/P1 cockpit craft: handover cards strip internal IDs, sidebar groups act
   assert.equal(failedHandover.actor, '后台执行')
   assert.equal(failedHandover.title, '系统异常自动自愈巡检')
 
-  const messages = read('./src/screens/messages.tsx')
+  const messages =
+    read('./src/screens/messages.tsx') +
+    '\n' +
+    read('./src/screens/messages/roster-sidebar.tsx') +
+    '\n' +
+    read('./src/screens/messages/composer.tsx') +
+    '\n' +
+    read('./src/screens/messages/thread-line.tsx')
   const workbench = read('./src/components/right-workbench.tsx')
   const statusbar = read('./src/components/layout/desktop-statusbar.tsx')
 
@@ -280,7 +291,12 @@ test('P2 executive cockpit: extractQuickDirectives, LiveSwarmPill, and HubMissio
     [],
   )
 
-  const messages = read('./src/screens/messages.tsx')
+  const messages =
+    read('./src/screens/messages.tsx') +
+    '\n' +
+    read('./src/screens/messages/thread-line.tsx') +
+    '\n' +
+    read('./src/screens/messages/workbench-panel.tsx')
   const swarmPill = read('./src/components/chat/live-swarm-pill.tsx')
   const missionControl = read('./src/components/chat/hub-mission-control.tsx')
 

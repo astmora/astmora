@@ -6,18 +6,36 @@ Checks:
 2. `scripts/sealed_graders.sha256` exists (when present in workspace) and is well-formed.
 3. All `deploy/scripts/*.sh` scripts pass `bash -n` syntax validation.
 4. No generated `dist/` bundles or local SQLite `.db` files tracked in git.
+5. File-size modularity ratchet: new handwritten source files must stay <= 1,200 lines,
+   and legacy oversized files recorded in `deploy/scripts/file_size_baseline.json`
+   may shrink but must not grow past their baseline.
 
 Zero third-party dependencies (Python 3 stdlib only). Exits non-zero on violation.
 """
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SIZE_BASELINE_PATH = REPO_ROOT / "deploy" / "scripts" / "file_size_baseline.json"
+NEW_FILE_MAX_LINES = 1200
+SOURCE_EXTS = {
+    ".rs",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".py",
+    ".kt",
+    ".java",
+}
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -69,7 +87,69 @@ def git_tracked_files() -> list[pathlib.Path]:
     return out
 
 
+def is_handwritten_source(rel: str) -> bool:
+    p = pathlib.PurePosixPath(rel)
+    if p.suffix.lower() not in SOURCE_EXTS:
+        return False
+    if rel.endswith((".min.js", ".min.css", ".d.ts")):
+        return False
+    # Exclude pre-bundled app release artifacts under astmora-apps/apps/
+    if rel.startswith("astmora-apps/apps/") and (
+        "/ui/assets/" in rel or rel.endswith(("/ui/entry.mjs", "/scripts/server.mjs"))
+    ):
+        return False
+    return True
+
+
+def check_file_size_ratchet(
+    tracked: list[pathlib.Path], *, update_baseline: bool = False
+) -> tuple[list[str], int]:
+    current_oversized: dict[str, int] = {}
+    scanned_sources = 0
+    for path in tracked:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if not is_handwritten_source(rel):
+            continue
+        scanned_sources += 1
+        try:
+            line_count = sum(1 for _ in path.open("r", encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+        if line_count > NEW_FILE_MAX_LINES:
+            current_oversized[rel] = line_count
+
+    if update_baseline:
+        ordered = dict(sorted(current_oversized.items()))
+        SIZE_BASELINE_PATH.write_text(
+            json.dumps(ordered, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(
+            f"Updated {SIZE_BASELINE_PATH.relative_to(REPO_ROOT)} with {len(ordered)} oversized source file(s)."
+        )
+        return [], scanned_sources
+
+    if not SIZE_BASELINE_PATH.is_file():
+        return [], scanned_sources
+
+    baseline: dict[str, int] = json.loads(SIZE_BASELINE_PATH.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    for rel, lines in sorted(current_oversized.items()):
+        if rel not in baseline:
+            errors.append(
+                f"New source file exceeds {NEW_FILE_MAX_LINES}-line modularity limit: {rel} ({lines} lines). Split into smaller focused modules."
+            )
+        elif lines > baseline[rel]:
+            errors.append(
+                f"Oversized source file grew beyond ratchet baseline: {rel} ({lines} > {baseline[rel]} lines). Extract new code into a focused module."
+            )
+    return errors, scanned_sources
+
+
 def main() -> int:
+    update_baseline = "--update-baseline" in sys.argv[1:]
     errors: list[str] = []
     tracked = git_tracked_files()
 
@@ -123,8 +203,13 @@ def main() -> int:
                         f"Shell syntax error in {sh.relative_to(REPO_ROOT)}: {proc.stderr.strip()}"
                     )
 
+    ratchet_errors, scanned_sources = check_file_size_ratchet(
+        tracked, update_baseline=update_baseline
+    )
+    errors.extend(ratchet_errors)
+
     print(
-        f"Repo Hygiene Check: scanned {len(tracked)} tracked files, validated {sh_count} deploy shell script(s)."
+        f"Repo Hygiene Check: scanned {len(tracked)} tracked files ({scanned_sources} source files), validated {sh_count} deploy shell script(s)."
     )
     if errors:
         print(f"\nFAILED ({len(errors)} issue(s)):", file=sys.stderr)
@@ -132,7 +217,9 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("OK: No leaked secrets, forbidden artifacts, or shell syntax errors found.")
+    print(
+        "OK: No leaked secrets, forbidden artifacts, shell syntax errors, or file-size ratchet regressions found."
+    )
     return 0
 
 

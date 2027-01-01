@@ -14,7 +14,10 @@ import {
   writeRosterWidth,
 } from './src/lib/roster-width.ts'
 
-const messagesSource = readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8')
+const messagesSource =
+  readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8') +
+  '\n' +
+  readFileSync(new URL('./src/screens/messages/roster-sidebar.tsx', import.meta.url), 'utf8')
 
 function createMemoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial))

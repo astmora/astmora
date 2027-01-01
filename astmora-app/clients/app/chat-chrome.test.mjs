@@ -12,6 +12,10 @@ import {
 } from './src/lib/chat-chrome.ts'
 
 const messagesSource = readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8')
+const desktopTabsMenuSource = readFileSync(
+  new URL('./src/screens/messages/desktop-tabs-menu.tsx', import.meta.url),
+  'utf8',
+)
 const gatekeeperDialogSource = readFileSync(
   new URL('./src/components/home/hub-gatekeeper-dialog.tsx', import.meta.url),
   'utf8',
@@ -180,7 +184,7 @@ test('messages screen tiles open top-level windows flat and folds children under
   const plusPos = barRegion.indexOf('aria-label="新建会话"')
   assert.ok(flatTabsPos !== -1 && archivedPos > flatTabsPos && plusPos > archivedPos)
   assert.doesNotMatch(barRegion, /aria-label="主会话与系统窗口"/)
-  assert.match(barRegion, /aria-label="子窗口列表"/)
+  assert.match(desktopTabsMenuSource, /aria-label="子窗口列表"/)
   assert.match(barRegion, /text: mainSessionLabel/)
   assert.match(barRegion, /\{parentCompact\.text\}/)
   assert.doesNotMatch(barRegion, />主会话</)
@@ -249,7 +253,7 @@ test('hub fixed back brain window stays pinned and hides close X button', () => 
   assert.equal(wakeMeta?.badge, '定时任务触发')
   assert.equal(wakeMeta?.preview, '兜底检查任务状态。')
 
-  assert.match(messagesSource, /!isHubMindWindow\(item\) && closing !== item\.id/)
+  assert.match(desktopTabsMenuSource, /!isHubMindWindow\(item\) && closing !== item\.id/)
 })
 
 test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and folds child windows under their parent tab', () => {
@@ -384,7 +388,7 @@ test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and fol
   assert.equal(inspectingBackChild.tabs[1].window.id, 'brain-ops')
   assert.equal(inspectingBackChild.tabs[1].activeChild?.item.id, 'fork-back')
 
-  assert.match(messagesSource, /清理空闲/)
+  assert.match(desktopTabsMenuSource, /清理空闲/)
 
   const groupTab = res.tabs.find((t) => t.window.id === 'group-1')
   assert.deepEqual(
@@ -404,7 +408,10 @@ test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and fol
 })
 
 test('mobile chat header exposes direct new-session button, displays active session title, and allows optional-title creation while busy', () => {
-  const apiSource = readFileSync(new URL('./src/api.ts', import.meta.url), 'utf8')
+  const apiSource =
+    readFileSync(new URL('./src/api/agents.ts', import.meta.url), 'utf8') +
+    '\n' +
+    readFileSync(new URL('./src/api/types.ts', import.meta.url), 'utf8')
 
   const phoneBarStart = messagesSource.indexOf('<PhoneBar')
   const phoneBarEnd = messagesSource.indexOf('<header className="hidden h-11', phoneBarStart)
@@ -422,8 +429,12 @@ test('mobile chat header exposes direct new-session button, displays active sess
   assert.match(createFnRegion, /if \(!selected \|\| creating\) return/)
   assert.doesNotMatch(createFnRegion, /if \(!agentId \|\| !trimmedTitle \|\| creating\) return/)
 
-  const switcherStart = messagesSource.indexOf('function SwitcherSheet(')
-  const switcherRegion = messagesSource.slice(switcherStart)
+  const switcherSource = readFileSync(
+    new URL('./src/screens/messages/switcher-sheet.tsx', import.meta.url),
+    'utf8',
+  )
+  const switcherStart = switcherSource.indexOf('export function SwitcherSheet(')
+  const switcherRegion = switcherSource.slice(switcherStart)
   assert.match(switcherRegion, /<SheetTitle className="text-base font-medium">会话列表<\/SheetTitle>/)
   assert.match(switcherRegion, /<span>新建<\/span>/)
   assert.match(switcherRegion, /line-clamp-2/)
