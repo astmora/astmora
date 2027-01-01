@@ -22,9 +22,9 @@ pub use temporal::{
     strip_injected_memory_blocks, TemporalFilter,
 };
 pub use vault::{
-    extract_hot_markdown, infer_scope_from_rel_path, memory_vault_dir, normalize_memory_tags,
-    render_scope_markdown, scope_vault_rel_path, MemoryVaultFile, MemoryVaultSyncReport,
-    ParsedVaultMemory,
+    ensure_git_info_exclude_astmora, extract_hot_markdown, infer_scope_from_rel_path,
+    memory_vault_dir, normalize_memory_tags, render_scope_markdown, scope_vault_rel_path,
+    scope_vault_rel_path_in, MemoryVaultFile, MemoryVaultSyncReport, ParsedVaultMemory,
 };
 pub use vec_index::{
     cosine_similarity_f32_le_bytes, dot_f32_unrolled, sqlite_data_version, VectorSlab,

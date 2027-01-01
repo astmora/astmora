@@ -1151,6 +1151,8 @@ export class DgmGoalManager {
       overridePath,
       process.env.ASTMORA_DB_PATH,
       process.env.ASTMORA_NEXT_DB_PATH,
+      process.env.ASTMORA_HOME ? path.join(process.env.ASTMORA_HOME, 'data', 'astmora.db') : '',
+      path.join(os.homedir(), 'ai-workbench', 'workspace', '.astmora', 'data', 'astmora.db'),
       path.join(os.homedir(), 'ai-workbench', '.astmora', 'data', 'astmora.db'),
       path.join(this.repoRoot, '.data', 'astmora.db'),
     ].filter(Boolean)

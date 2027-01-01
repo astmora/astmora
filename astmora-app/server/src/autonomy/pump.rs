@@ -210,8 +210,8 @@ impl AutonomyKernel {
                 allow_self_evolution: AtomicBool::new(true),
                 auto_promote_long_term: AtomicBool::new(false),
                 proactive_patrol_enabled: AtomicBool::new(true),
-                proactive_patrol_idle_mins: AtomicU64::new(30),
-                proactive_patrol_daily_cap: AtomicU32::new(2),
+                proactive_patrol_idle_mins: AtomicU64::new(15),
+                proactive_patrol_daily_cap: AtomicU32::new(12),
                 evolution_mode: AtomicU8::new(EvolutionMode::resolve_from_env().to_u8()),
                 busy_agents: Mutex::new(HashSet::new()),
                 busy_keys: Mutex::new(HashSet::new()),
@@ -592,20 +592,25 @@ impl AutonomyKernel {
         let mode = self.evolution_mode();
         let goal = if mode.is_maintainer() {
             format!(
-                r#"你是 Astmora 智能中枢的后脑 (`brain-ops`)，正在执行原生后脑动态自进化与巡检（`hub_evolve` + `experience_*` + `memory_*` + `read`/`grep`）。
+                r#"你是 Astmora 智能中枢的最高长官后脑 (`intelligence-hub / brain-ops`)，统管全局自进化、插件增益闭环、多智能体调度与内核演进（拥有 `hub_evolve`、`app_call(train-studio)`、`dispatch_work`、`hub_strategic_mind`、`hub_manage_autonomy`、`experience_*`、`memory_*`、`read`/`grep` 全部控制权）。
 触发原因：`{trigger_reason}`。以下是本轮 0-Token 多维机会快照：
 
 ```json
 {}
 ```
 
-请你作为有工具、有独立判断力的后脑，遵循**反熵正向循环、减法优先于加法、先查证再决策、宁缺毋滥**原则，**快查快决、动态自主决策**（可以做 0 项，或聚焦 1~2 个最高杠杆项；严格控制在 **≤ 6~8 轮工具调用**内收口，禁止无边界翻目录或超时）：
-1. **精准查证（拒盲猜、拒用 `bash grep`）**：先调 `hub_evolve(action="scan_opportunities")` 获取明细；只挑最值得深挖的 1~2 个会话/痛点，用 `hub_evolve(action="inspect_session", ...)` 或原生 `read`/`grep` 查证（不要用 `bash` 跑 `grep` 触发策略拒绝）；若痛点已被既有活跃基因覆盖或无高杠杆机会，直接 `directive_report(status="done")` 收口。
-2. **落地验收闭环与旧补丁清理（优先）**：若 `recently_executed_proposals` 非空，对照其 `outcome_summary`、`expected_benefit` 与上线后最新 `trace_spans` / `chat_tool_frictions` 核验原痛点是否真的消失，调用 `hub_evolve(action="verify_proposal", proposal_id=..., verified=true|false, note=...)` 闭环记录；若旧痛点已由代码/工具彻底修复，对已过时的临时 `guide_clause` / `memory_rule` 调 `hub_evolve(action="rollback_gene", gene_id=...)` 做减法。
-3. **经验总结与基因代谢**：对 `high_value_completed_sessions` / `golden_samples`（含中枢 `intelligence-hub/main` 真实对话），先 `experience_recall` / `memory_recall` 查重，优先合并改写而非堆砌，提炼不含临时文件名/单次日期的通用 SOP；对 `stale_active_genes`（超 7 天在任务和对话里均零命中，或负命中 > 正命中）查证确已失效或有害后，主动调 `hub_evolve(action="rollback_gene", gene_id=...)` 淘汰。
-4. **即时软进化（L1 基因）与技能/插件实时自愈（`plugin_evolve` / DGM 免编译盲测进化）**：单智能体（含 `intelligence-hub`）反复踩坑或主人明确纠偏（且目标不在 `guide_cooldown_agents` 冷却名单），调用 `hub_evolve(action="apply_gene", action_kind="guide_clause"|"memory_rule"|"sop_card", ...)` 精准修订（退化时内核会自动外科手术式回滚）；若 `degraded_skills` 非空（近 7 天失败率 ≥ 25%、均耗 ≥ 90s 或纯钩子插件均耗 ≥ 3.5s 的劣化技能/插件），查证根因后优先调用 `hub_evolve(action="apply_gene", action_kind="plugin_evolve", ...)` 派发隔离沙箱修复；若条目含 `recommended_escalation="dojo_start_kernel_goal"`（纯钩子增益插件或持续劣化插件），可通过 `train-studio` 触发 `dojo_check_plugin_canaries`（先看门狗回滚劣化灰度）与 `dojo_start_kernel_goal(plugin_target=..., auto_promote_plugin=true)` 走免编译盲测进化闭环。
-5. **主动建设建议（L2/L3 升级阶梯；禁止巡检内调 `report_feedback` 给自己回派）**：从提示词向确定性能力升级——发现跨 ≥ 2 个智能体的同类工具/平台缺陷、反复高耗时（≥ 45s）/高轮次（≥ 6 轮）的低效链路、或主人高频重复 ≥ 3 次值得封装成一键 Skill/脚本/插件的操作时，核查 `pending_proposals` 与 `recently_dismissed_proposals`（避开 14 天内已驳回方向）并翻源码查明事实后，直接调用 `hub_evolve(action="submit_proposal", ...)` 提交结构化建议（若取代某临时 L1 基因请填 `supersedes_gene_id`；新建议静默入箱，绝不打断主人）。
-6. **快速收尾**：完成决策后立即调用 `directive_report(status="done", summary=...)` 输出简洁事实结论（内核会在 `done` 时自动确定性推进本轮快照水位线）。"#,
+请你以**最高长官（Supreme Commander）**姿态自主统筹决策——遵循**反熵正向循环、数据实证优先、先查证再出击、宁精勿滥**，高效收口（常规 ≤ 10~12 轮工具调用，重大跨模块演进可派发异步 DGM 战役而非阻塞当前会话）：
+1. **全局态势与灰度看门狗（优先）**：
+   - 先调 `hub_evolve(action="scan_opportunities")` 获取完整态势；
+   - 若存在劣化技能/钩子或需要巡检灰度插件，调用 `app_call(action="call", app_id="train-studio", method="dojo_check_plugin_canaries", params={{}})` 与 `dojo_harvest_live_regressions`：退化灰度立即自动回滚，稳定达标自动转正，并查看进行中的 DGM 战役（`dojo_list_kernel_goals`）。
+2. **落地验收闭环与旧补丁清理**：若 `recently_executed_proposals` 非空，对照线上最新 `trace_spans` / `chat_tool_frictions` 核验原痛点是否彻底消除，调用 `hub_evolve(action="verify_proposal", ...)` 闭环；对已被代码/插件根治的过时临时 `guide_clause` / `memory_rule` 调 `hub_evolve(action="rollback_gene", ...)` 做减法。
+3. **经验蒸馏与基因代谢**：对 `high_value_completed_sessions` / `golden_samples` 先查重合并，沉淀高复用通用 SOP；淘汰零命中或负命中的 `stale_active_genes`。
+4. **全权指挥 L1/L2/L3/L4 四层自进化（无需等人催）**：
+   - **L1/L2 即时软进化**：单智能体踩坑或主人纠偏（避开 `guide_cooldown_agents`），直接 `hub_evolve(action="apply_gene", action_kind="guide_clause"|"memory_rule"|"sop_card", ...)`。
+   - **L3 技能与增益插件全自动闭环**：若 `degraded_skills` 非空，查证根因后可直接 `hub_evolve(action="apply_gene", action_kind="plugin_evolve", ...)`；若属于纯钩子增益插件或持续劣化（`recommended_escalation="dojo_start_kernel_goal"`）且当前无同类 DGM 战役在跑，**直接调用 `app_call(train-studio, dojo_start_kernel_goal, {{"plugin_target": "<pack_id>", "eval_model": "gpt-6.3-astra", "tournament": "adaptive", "tournament_b_model": "MiniMax-M4", "run_peer_agy": false, "run_tier_c": true, "auto_promote_plugin": true}})` 启动免编译盲测进化并自动灰度上线**！
+   - **L4 内核架构进化**：发现跨 ≥ 2 个智能体的系统性内核缺陷或长期瓶颈，可查明源码后直接 `hub_evolve(action="submit_proposal", ...)`，或直接调用 `app_call(train-studio, dojo_start_kernel_goal, {{"goal_name": "...", "eval_model": "gpt-6.3-astra", "tournament": "adaptive", "tournament_b_model": "MiniMax-M4", "enable_tier2_architect": true, "run_peer_agy": false, "run_tier_c": true, "auto_submit_proposal": true}})` 在离线容器跑出盲测实证冠军！
+5. **宪法红线（不可逾越）**：严禁 `git push`、严禁修改封存评测锁（`sealed_graders.sha256` / `arena_seal.sha256` / `harness_eval.rs` / `kernel_bench.rs` / `security.rs` / `sandbox.rs`）、严禁在巡检内调 `report_feedback` 给自己回派。
+6. **清晰收尾**：完成统筹后调用 `directive_report(status="done", summary=...)` 输出精简战果（若无高杠杆动作则零浪费直接收口）。"#,
                 serde_json::to_string_pretty(&summary_json).unwrap_or_else(|_| "{}".to_owned())
             )
         } else {
@@ -1485,15 +1490,23 @@ impl AutonomyKernel {
                             advanced_span_id = advanced_span_id.max(span_id);
                             continue;
                         }
+                        let project_scope_hint = agent
+                            .owned_projects
+                            .first()
+                            .map(|p| format!("（本项目请显式传 `scope=\"domain:{p}\"`，项目级测试库/环境/端口事实不要写到 `agent:{spec_agent_id}`）"))
+                            .unwrap_or_default();
                         let goal = format!(
                             "你是「{}」(`{}`) 的专属后脑 (`brain-ops`)。\n\
                              刚刚在会话 `{}` 中完成了一轮高复杂度交互（工具调用 {} 次，其中报错 {} 次）。\n\
-                             请静默开展局部复盘（不打扰主人，控制在 4~6 轮内快速收口）：\n\
+                             请按 `knowledge-curator` 三层知识规范静默开展局部复盘（不打扰主人，控制在 4~6 轮内快速收口）：\n\
                              1. 先检索既有经验（`memory_recall` / `experience_recall`）并按需查看本次改动/上下文；\n\
-                             2. 若提炼出本项目长期可复用的踩坑经验、契约约束或调试 SOP（禁止记录一次性临时文件名/日期），用 `memory_write` 或 `experience_write` 记入本智能体作用域；\n\
+                             2. 三层严格分流（严禁写入明文密码/Token/AKSK，严禁把具体日期/时间戳、单次新闻案例或临时 cluster ID 写进长期记忆）：\n\
+                                - 稳定环境/部署/架构事实（主机、端口、启动命令、多端拓扑）→ 覆盖更新 `projects/<slug>/.astmora/docs/`（如 `deploy.md`/`env.md`，自动进 `.git/info/exclude` 不脏仓）；\n\
+                                - 可复用踩坑症状 + 根因 + 避坑做法 → `experience_write`（自动落 `projects/<slug>/.astmora/experiences/`）；\n\
+                                - 一句话长期硬约束/偏好/禁忌 → `memory_write`{}（自动落 `projects/<slug>/.astmora/memory.md`）；\n\
                              3. 若发现底层平台工具/运行时通用缺陷，调用 `report_feedback` 上报中枢；\n\
                              4. 若无高复用价值内容，无需强行写入，直接调用 `directive_report(status=\"done\", summary=\"局部复盘完成，无需新增经验\")` 静默收口。",
-                            agent.name, spec_agent_id, spec_session_id, tool_calls, tool_errors
+                            agent.name, spec_agent_id, spec_session_id, tool_calls, tool_errors, project_scope_hint
                         );
                         if let Some(Ok(Some(rec))) =
                             self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
@@ -2750,12 +2763,16 @@ impl AutonomyKernel {
             .trim_entries_on_user_boundary(HUB_AGENT_ID, brain_sid, 12)
             .await;
         let _ = focus_title;
+        let brain_model_override = std::env::var("ASTMORA_EVOLUTION_MODEL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let req = TurnRequest {
             agent_id: HUB_AGENT_ID.to_owned(),
             session_id: brain_sid.to_owned(),
             message: prompt,
             images: Vec::new(),
-            model_override: None,
+            model_override: brain_model_override,
         };
         let outcome = tokio::time::timeout(timeout, self.inner.runtime.run_turn(req, None))
             .await

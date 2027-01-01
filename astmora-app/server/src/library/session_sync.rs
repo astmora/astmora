@@ -23,6 +23,7 @@ pub const AGENT_SESSIONS_COLLECTION_ID: &str = "agent-sessions";
 pub const AGENT_SESSIONS_COLLECTION_NAME: &str = "智能体会话";
 const MAX_ROWS_PER_SESSION: usize = 1200;
 const MAX_TURNS_RENDERED: usize = 80;
+const MAX_SYNCED_SESSION_DOCS: usize = 300;
 const MAX_SINGLE_MSG_CHARS: usize = 8000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,7 +109,7 @@ impl SessionSyncService {
             .ensure_collection(
                 AGENT_SESSIONS_COLLECTION_ID,
                 AGENT_SESSIONS_COLLECTION_NAME,
-                "自动沉淀的智能体运行会话、窗口对话与子任务 Markdown 文档，每轮对话后实时同步并建立语义向量索引。",
+                "自动沉淀的人机交互会话 Markdown 文档（轻量 FTS5 全文检索，不生成冗余稠密向量，自动滚动保留最近 300 篇）。",
                 "user",
                 &self.vault_dir.display().to_string(),
                 false,
@@ -294,10 +295,37 @@ impl SessionSyncService {
             message_count: rows.len(),
         };
 
-        // Best-effort refresh of INDEX.md.
+        // Best-effort refresh of INDEX.md and rolling retention cap.
+        let _ = self.prune_excess_sessions(MAX_SYNCED_SESSION_DOCS);
         let _ = self.materialize_index_file();
 
         Ok(Some(synced))
+    }
+
+    /// Enforce rolling retention cap on `agent-sessions` so `library.db` and `_ai/sessions/`
+    /// never grow unboundedly. Keeps the newest `max_keep` active session documents.
+    pub fn prune_excess_sessions(&self, max_keep: usize) -> usize {
+        let Ok(docs) = self.store.list_documents_filtered(
+            Some(AGENT_SESSIONS_COLLECTION_ID),
+            &[],
+            false,
+            5000,
+        ) else {
+            return 0;
+        };
+        if docs.len() <= max_keep {
+            return 0;
+        }
+        let mut pruned = 0usize;
+        for stale in docs.into_iter().skip(max_keep) {
+            if self.store.delete_document(&stale.id).is_ok() {
+                pruned += 1;
+                if let Some(rel) = stale.source_path.strip_prefix("sessions/") {
+                    let _ = std::fs::remove_file(self.vault_dir.join(rel));
+                }
+            }
+        }
+        pruned
     }
 
     /// Sync all eligible sessions from `ArchiveStore` into `.data/session-vault/` and the KB.
@@ -442,6 +470,12 @@ impl RuntimeHook for SessionKnowledgeSyncHook {
     }
 
     async fn on_turn_complete(&self, agent: &AgentConfig, outcome: &TurnOutcome) {
+        if !std::env::var("ASTMORA_AUTO_SESSION_SYNC")
+            .ok()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+        {
+            return;
+        }
         if should_skip_session(&outcome.session_id, "") {
             return;
         }
@@ -463,11 +497,26 @@ impl RuntimeHook for SessionKnowledgeSyncHook {
 
 fn should_skip_session(session_id: &str, session_kind: &str) -> bool {
     let sid = session_id.trim();
+    let sid_low = sid.to_ascii_lowercase();
     let kind = session_kind.trim().to_ascii_lowercase();
     sid.is_empty()
-        || sid.starts_with("compact-")
-        || sid.starts_with("surgery-")
-        || kind == "compact"
+        || sid_low == "brain-ops"
+        || sid_low.starts_with("brain-")
+        || sid_low.starts_with("compact-")
+        || sid_low.starts_with("surgery-")
+        || sid_low.starts_with("bg-")
+        || sid_low.starts_with("fork-")
+        || sid_low.starts_with("dir_")
+        || sid_low.starts_with("dir-")
+        || sid_low.starts_with("patrol-")
+        || sid_low.starts_with("heartbeat-")
+        || sid_low.starts_with("cron-")
+        || sid_low.starts_with("eval-")
+        || sid_low.starts_with("subtask-")
+        || matches!(
+            kind.as_str(),
+            "compact" | "fork" | "background" | "subtask" | "cron"
+        )
 }
 
 fn sanitize_filename_part(raw: &str) -> String {
@@ -872,5 +921,26 @@ fn format_bytes_compact(bytes: usize) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_session;
+
+    #[test]
+    fn should_skip_session_filters_background_noise_and_keeps_user_sessions() {
+        assert!(should_skip_session("brain-ops", "main"));
+        assert!(should_skip_session("bg-123456", "main"));
+        assert!(should_skip_session("fork-abcdef", "fork"));
+        assert!(should_skip_session("dir_5cb5b1f8df29", "main"));
+        assert!(should_skip_session("patrol-hourly", "main"));
+        assert!(should_skip_session("heartbeat-01", "main"));
+        assert!(should_skip_session("cron-daily", "cron"));
+        assert!(should_skip_session("compact-1", "compact"));
+
+        assert!(!should_skip_session("main", "main"));
+        assert!(!should_skip_session("group-lgrp_abc", "main"));
+        assert!(!should_skip_session("win-chat-1", "main"));
     }
 }

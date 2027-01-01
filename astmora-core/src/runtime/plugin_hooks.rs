@@ -2053,7 +2053,12 @@ hooks:
     #[test]
     fn bundled_harness_booster_plugins_pass_zero_trust_audit() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("capabilities/plugins");
-        for plugin_id in ["harness-coding-booster", "harness-diff-verifier"] {
+        for plugin_id in [
+            "harness-coding-booster",
+            "harness-diff-verifier",
+            "harness-terminal-ops-guard",
+            "harness-project-knowledge",
+        ] {
             let pdir = root.join(plugin_id);
             assert!(pdir.is_dir(), "missing bundled plugin dir {}", pdir.display());
             let report = static_scan_pack(&pdir).expect("static_scan_pack should succeed");

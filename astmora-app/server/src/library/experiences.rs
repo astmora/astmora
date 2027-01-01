@@ -16,8 +16,8 @@ use astmora_core::{
     domain::{atomic_write_bytes, build_fts_or_query, tokenize_for_fts, AgentConfig, SessionKind},
     llm::{LlmClient, ToolDefinition},
     memory::{
-        cosine_similarity_f32_le_bytes, encode_vec_f32_le, sqlite_data_version, MemoryRecord,
-        VectorSlab,
+        cosine_similarity_f32_le_bytes, encode_vec_f32_le, ensure_git_info_exclude_astmora,
+        sqlite_data_version, MemoryRecord, VectorSlab,
     },
     runtime::{RuntimeHook, ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
 };
@@ -377,20 +377,64 @@ impl ExperienceService {
             .filter(|s| !s.is_empty())
             .map(sanitize_id);
 
-        let req_projects = normalize_list(&req.projects);
+        let req_projects = normalize_project_list(&req.projects);
+        let body_trimmed = req.body_markdown.trim();
+        let (req_trigger_preview, _) = extract_trigger_and_solution(body_trimmed);
         let (existing, deduped) = if let Some(ref eid) = explicit_id {
             (self.get(eid).ok().flatten(), false)
         } else {
-            let matched = self.list_all_raw().ok().and_then(|cards| {
-                cards.into_iter().find(|c| {
+            let active_cards: Vec<ExperienceCard> = self
+                .list_all_raw()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| {
                     c.status != "deprecated"
                         && c.status != "archived"
-                        && c.title.trim().eq_ignore_ascii_case(title)
                         && projects_overlap(&c.projects, &req_projects)
                 })
-            });
-            let is_dedup = matched.is_some();
-            (matched, is_dedup)
+                .collect();
+            let exact = active_cards
+                .iter()
+                .find(|c| c.title.trim().eq_ignore_ascii_case(title))
+                .cloned();
+            if exact.is_some() {
+                (exact, true)
+            } else if !active_cards.is_empty() && !self.store.embedder().is_local_hash() {
+                // Semantic near-duplicate guard: avoid spawning near-identical cards under slightly
+                // reworded titles within the same project scope (cosine >= 0.92).
+                let probe_text = if req_trigger_preview.trim().is_empty() {
+                    title.to_owned()
+                } else {
+                    format!("{title}\n{req_trigger_preview}")
+                };
+                let qvec = self
+                    .store
+                    .embedder()
+                    .embed_query_with_timeout(&probe_text, Duration::from_millis(900))
+                    .await
+                    .unwrap_or_default();
+                let sem_match = if !qvec.is_empty() {
+                    let eligible_ids: HashSet<&str> =
+                        active_cards.iter().map(|c| c.id.as_str()).collect();
+                    let best_id = {
+                        let conn = self.store.conn().lock().expect("mind sqlite poisoned");
+                        self.search_exp_vec_slab_locked(&conn, &qvec, &eligible_ids, 0.92, 3)
+                            .ok()
+                            .and_then(|sims| {
+                                sims.into_iter()
+                                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                                    .map(|(id, _)| id)
+                            })
+                    };
+                    best_id.and_then(|bid| active_cards.into_iter().find(|c| c.id == bid))
+                } else {
+                    None
+                };
+                let is_dedup = sem_match.is_some();
+                (sem_match, is_dedup)
+            } else {
+                (None, false)
+            }
         };
 
         let id = explicit_id
@@ -422,8 +466,10 @@ impl ExperienceService {
         };
         let (projects, skills, agents, devices, tags) = if deduped {
             if let Some(prev) = existing.as_ref() {
+                let mut combined_projects = prev.projects.clone();
+                combined_projects.extend_from_slice(&req_projects);
                 (
-                    merge_lists(&prev.projects, &req.projects),
+                    normalize_project_list(&combined_projects),
                     merge_lists(&prev.skills, &req.skills),
                     merge_lists(&prev.agents, &req.agents),
                     merge_lists(&prev.devices, &req.devices),
@@ -476,7 +522,7 @@ impl ExperienceService {
         let body_markdown = req.body_markdown.trim().to_owned();
         let now = Utc::now().to_rfc3339();
 
-        let rel_path = compute_experience_rel_path(&id, &projects, &skills);
+        let rel_path = compute_experience_rel_path_in(&self.exp_dir, &id, &projects, &skills);
         let (trigger_text, solution_brief) = extract_trigger_and_solution(&body_markdown);
 
         let card = ExperienceCard {
@@ -507,7 +553,12 @@ impl ExperienceService {
             }
         }
 
-        // Write Markdown SSOT atomically.
+        // Write Markdown SSOT atomically (and auto-exclude `/.astmora/` in `.git/info/exclude`).
+        if let Some(rest) = card.rel_path.strip_prefix("projects/") {
+            if let Some((slug, _)) = rest.split_once('/') {
+                ensure_git_info_exclude_astmora(&self.exp_dir.join("projects").join(slug));
+            }
+        }
         let abs_path = self.exp_dir.join(&card.rel_path);
         if let Some(parent) = abs_path.parent() {
             std::fs::create_dir_all(parent)
@@ -1094,7 +1145,6 @@ impl ExperienceService {
         }
         self.vec_cache_invalidate();
 
-        let mut live_source_paths: HashSet<String> = HashSet::new();
         for path in files {
             report.scanned += 1;
             let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -1116,22 +1166,13 @@ impl ExperienceService {
                 report.errors.push(format!("parse skipped: {rel_path}"));
                 continue;
             };
-            live_source_paths.insert(format!("experiences/{}", card.rel_path));
             match self.index_card(&card).await {
                 Ok(()) => report.indexed += 1,
                 Err(e) => report.errors.push(format!("{rel_path}: {e}")),
             }
         }
-        if let Ok(docs) = self
-            .store
-            .list_documents(Some(EXPERIENCES_COLLECTION_ID), true)
-        {
-            for doc in docs {
-                if !live_source_paths.contains(&doc.source_path) {
-                    let _ = self.store.delete_document(&doc.id);
-                }
-            }
-        }
+        // Purge any legacy `experiences` mirror rows previously duplicated into `kb_documents`.
+        self.purge_legacy_experience_kb_mirrors();
         report
     }
 
@@ -1242,19 +1283,9 @@ impl ExperienceService {
             for (id, _) in &stale_entries {
                 self.vec_cache_remove(id);
             }
-            if let Ok(docs) = self
-                .store
-                .list_documents(Some(EXPERIENCES_COLLECTION_ID), true)
-            {
-                let stale_paths: HashSet<&str> =
-                    stale_entries.iter().map(|(_, p)| p.as_str()).collect();
-                for d in docs {
-                    if stale_paths.contains(d.source_path.as_str()) {
-                        let _ = self.store.delete_document(&d.id);
-                    }
-                }
-            }
         }
+        // Ensure legacy `experiences` mirror rows in `kb_documents` stay cleaned up.
+        self.purge_legacy_experience_kb_mirrors();
         report
     }
 
@@ -1668,40 +1699,22 @@ impl ExperienceService {
             self.vec_cache_upsert(&card.id, &vec);
         }
 
-        // Mirror into the built-in `experiences` KB collection so it is also browsable/editable in Docs & Graph.
-        let source_path = format!("experiences/{}", card.rel_path);
-        let kb_md = format!("# {}\n\n{}", card.title, card.body_markdown);
-        if let Ok(outcome) = self
-            .store
-            .ingest_document(
-                EXPERIENCES_COLLECTION_ID,
-                &card.title,
-                &kb_md,
-                &source_path,
-                "imported",
-                &[],
-            )
-            .await
-        {
-            let mut kb_tags = card.tags.clone();
-            kb_tags.push("实战经验".to_owned());
-            for p in &card.projects {
-                kb_tags.push(format!("project:{p}"));
-            }
-            for s in &card.skills {
-                kb_tags.push(format!("skill:{s}"));
-            }
-            let _ = self.store.update_document_meta(
-                &outcome.document.id,
-                None,
-                None,
-                Some(kb_tags),
-                None,
-                None,
-            );
-        }
-
         Ok(())
+    }
+
+    /// Remove legacy mirrored rows in `kb_documents(collection_id='experiences')`.
+    /// Experiences have their own canonical `experience_cards` + FTS5 + 2560d vector index
+    /// and are blended directly into `/api/library/kb/search` & pre-turn recall without
+    /// duplicating rows into `kb_documents`.
+    fn purge_legacy_experience_kb_mirrors(&self) {
+        if let Ok(docs) =
+            self.store
+                .list_documents_filtered(Some(EXPERIENCES_COLLECTION_ID), &[], true, 5000)
+        {
+            for doc in docs {
+                let _ = self.store.delete_document(&doc.id);
+            }
+        }
     }
 
     fn vec_cache_invalidate(&self) {
@@ -2390,16 +2403,79 @@ impl ToolProvider for ExperienceToolProvider {
     }
 }
 
+/// Canonicalize a project slug for experience bucketing (`_ai/experiences/projects/<slug>/`):
+/// - Extracts the final segment from full/relative paths (e.g. `projects/mini-shop`, `/.../projects/myo`)
+/// - Strips accidental `projects_`, `project:`, `domain:` prefixes
+/// - Normalizes known aliases (`astmora-app` -> `astmora`)
+/// - Filters non-project meta buckets (`workspace`, `ai-generated`, `global`, `tmp`, `_ai`)
+///   and ephemeral experiment workspaces (`_exp-*`, `exp-wave-demo`, `harness-pk`) so they
+///   never pollute `_ai/experiences/projects/`.
 pub fn normalize_project_slug(raw: &str) -> Option<String> {
-    let clean = raw.trim();
+    let mut clean = raw.trim().trim_start_matches('#').trim().replace('\\', "/");
     if clean.is_empty() {
         return None;
     }
-    if clean.eq_ignore_ascii_case("astmora-app") {
+    if clean.contains('/') {
+        clean = clean
+            .rsplit('/')
+            .find(|seg| !seg.is_empty() && *seg != "." && *seg != "..")?
+            .to_owned();
+    }
+    for prefix in ["projects_", "project_", "project:", "domain:"] {
+        if let Some(rest) = clean
+            .to_ascii_lowercase()
+            .strip_prefix(prefix)
+            .map(|_| clean[prefix.len()..].to_owned())
+        {
+            clean = rest;
+        }
+    }
+    let clean = clean.trim().trim_matches(['-', '_', '/']).to_owned();
+    if clean.is_empty() || clean.len() > 64 {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "workspace"
+            | "ai-generated"
+            | "global"
+            | "default"
+            | "general"
+            | "root"
+            | "tmp"
+            | "temp"
+            | "unknown"
+            | "none"
+            | "null"
+            | "ai"
+            | "sandbox"
+            | "harness-pk"
+            | "exp-wave-demo"
+    ) || lower.starts_with("exp-")
+        || raw.trim().to_ascii_lowercase().starts_with("_exp-")
+        || raw.trim().eq_ignore_ascii_case("_ai")
+    {
+        return None;
+    }
+    if lower == "astmora-app" || lower == "astmora-core" {
         Some("astmora".to_owned())
     } else {
-        Some(clean.to_owned())
+        Some(clean)
     }
+}
+
+pub fn normalize_project_list(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        if let Some(slug) = normalize_project_slug(item) {
+            if seen.insert(slug.to_ascii_lowercase()) {
+                out.push(slug);
+            }
+        }
+    }
+    out
 }
 
 pub fn resolve_project_from_scope(
@@ -2515,10 +2591,23 @@ fn sanitize_id(raw: &str) -> String {
     }
 }
 
-fn compute_experience_rel_path(id: &str, projects: &[String], skills: &[String]) -> String {
+fn compute_experience_rel_path_in(
+    vault_root: &Path,
+    id: &str,
+    projects: &[String],
+    skills: &[String],
+) -> String {
     let safe_id = sanitize_id(id);
     if let Some(p) = projects.first() {
-        format!("_ai/experiences/projects/{}/{safe_id}.md", sanitize_id(p))
+        let safe_p = sanitize_id(p);
+        if !safe_p.is_empty()
+            && !safe_p.starts_with('.')
+            && !safe_p.starts_with('_')
+            && vault_root.join("projects").join(&safe_p).is_dir()
+        {
+            return format!("projects/{safe_p}/.astmora/experiences/{safe_id}.md");
+        }
+        format!("_ai/experiences/projects/{safe_p}/{safe_id}.md")
     } else if let Some(s) = skills.first() {
         format!("_ai/experiences/skills/{}/{safe_id}.md", sanitize_id(s))
     } else {
@@ -2572,6 +2661,28 @@ fn format_yaml_list(items: &[String]) -> String {
         .join(", ")
 }
 
+fn infer_project_from_rel_path(rel_path: &str) -> Option<String> {
+    let norm = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_owned();
+    if let Some(rest) = norm.strip_prefix("projects/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 4 && parts[1] == ".astmora" && parts[2] == "experiences" {
+            return normalize_project_slug(parts[0]);
+        }
+        if parts.len() >= 2 && parts[1] != ".astmora" {
+            return normalize_project_slug(parts[0]);
+        }
+        return None;
+    }
+    let rest = norm.strip_prefix("_ai/experiences/projects/")?;
+    let (slug, _file) = rest.split_once('/')?;
+    normalize_project_slug(slug)
+}
+
 pub fn parse_experience_markdown(rel_path: &str, raw: &str) -> Option<ExperienceCard> {
     let fallback_id = Path::new(rel_path)
         .file_stem()
@@ -2620,7 +2731,7 @@ pub fn parse_experience_markdown(rel_path: &str, raw: &str) -> Option<Experience
                     "status" => status = normalize_status(&unquote(val)),
                     "load" | "load_policy" => load = normalize_load(&unquote(val)),
                     "projects" | "project" => {
-                        projects = normalize_list(&parse_yaml_inline_list(val))
+                        projects = normalize_project_list(&parse_yaml_inline_list(val))
                     }
                     "skills" | "skill" => skills = normalize_list(&parse_yaml_inline_list(val)),
                     "agents" | "agent" => agents = normalize_list(&parse_yaml_inline_list(val)),
@@ -2647,6 +2758,12 @@ pub fn parse_experience_markdown(rel_path: &str, raw: &str) -> Option<Experience
                 }
             }
             body = after_open[end_idx + 4..].trim().to_owned();
+        }
+    }
+
+    if projects.is_empty() {
+        if let Some(inferred) = infer_project_from_rel_path(rel_path) {
+            projects.push(inferred);
         }
     }
 
@@ -2807,9 +2924,29 @@ fn row_to_experience(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExperienceCard> 
     })
 }
 
-/// Collect experience Markdown cards from the canonical `_ai/experiences/` tree
-/// (`_ai/experiences/{projects,skills,global}/**/*.md`).
+/// Collect experience Markdown cards from BOTH:
+/// 1. Per-project `.astmora` vaults: `projects/<slug>/.astmora/experiences/**/*.md`
+/// 2. Global / Skill / non-repo domains: `_ai/experiences/{global,skills,projects}/**/*.md`
 fn collect_experience_md_files(vault_root: &Path, out: &mut Vec<PathBuf>) {
+    let projects_root = vault_root.join("projects");
+    if let Ok(entries) = std::fs::read_dir(&projects_root) {
+        let mut proj_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        proj_dirs.sort();
+        for p_dir in proj_dirs {
+            let name = p_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.is_empty() || name.starts_with('.') || name.starts_with('_') {
+                continue;
+            }
+            let exp_sub = p_dir.join(".astmora").join("experiences");
+            if exp_sub.is_dir() {
+                collect_md_files(&exp_sub, out);
+            }
+        }
+    }
     let ai_exp = vault_root.join("_ai").join("experiences");
     if ai_exp.is_dir() {
         collect_md_files(&ai_exp, out);
@@ -2840,5 +2977,107 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
         ) {
             out.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_project_slug_strips_prefixes_paths_and_rejects_junk_buckets() {
+        assert_eq!(
+            normalize_project_slug("projects/mini-shop").as_deref(),
+            Some("mini-shop")
+        );
+        assert_eq!(
+            normalize_project_slug("projects_mini-shop").as_deref(),
+            Some("mini-shop")
+        );
+        assert_eq!(
+            normalize_project_slug("/home/maxen/ai-workbench/workspace/projects/myo").as_deref(),
+            Some("myo")
+        );
+        assert_eq!(
+            normalize_project_slug("astmora-app").as_deref(),
+            Some("astmora")
+        );
+        assert_eq!(
+            normalize_project_slug("astmora-core").as_deref(),
+            Some("astmora")
+        );
+        assert_eq!(normalize_project_slug("workspace"), None);
+        assert_eq!(normalize_project_slug("ai-generated"), None);
+        assert_eq!(normalize_project_slug("_exp-kv-cli"), None);
+        assert_eq!(normalize_project_slug("exp-wave-demo"), None);
+        assert_eq!(normalize_project_slug("harness-pk"), None);
+        assert_eq!(normalize_project_slug("_ai"), None);
+
+        let cleaned = normalize_project_list(&[
+            "projects_mini-shop".into(),
+            "projects/mini-shop".into(),
+            "workspace".into(),
+            "astmora-app".into(),
+        ]);
+        assert_eq!(cleaned, vec!["mini-shop".to_owned(), "astmora".to_owned()]);
+    }
+
+    #[test]
+    fn parse_experience_markdown_infers_project_from_rel_path_when_frontmatter_empty() {
+        let raw_empty = "---\nid: exp_myo_empty\ntitle: \"MYO H5 401\"\nkind: pitfall\nstatus: verified\nload: auto\nprojects: []\nskills: []\n---\n\n## 触发场景 / 症状\nH5 401\n";
+        let card = parse_experience_markdown(
+            "_ai/experiences/projects/myo/exp-myo-empty.md",
+            raw_empty,
+        )
+        .expect("should parse myo card");
+        assert_eq!(card.projects, vec!["myo".to_owned()]);
+
+        let raw_dirty = "---\nid: exp_dirty\ntitle: \"Mini Shop\"\nprojects: [projects_mini-shop, workspace]\n---\n\n## 触发场景\nshop\n";
+        let dirty_card = parse_experience_markdown(
+            "_ai/experiences/projects/mini-shop/exp-dirty.md",
+            raw_dirty,
+        )
+        .expect("should parse normalized card");
+        assert_eq!(dirty_card.projects, vec!["mini-shop".to_owned()]);
+
+        let raw_global = "---\nid: exp_global\ntitle: \"Global Tip\"\nprojects: []\n---\n\n## 触发场景\nglobal\n";
+        let global_card = parse_experience_markdown(
+            "_ai/experiences/global/exp-global.md",
+            raw_global,
+        )
+        .expect("should parse global card");
+        assert!(global_card.projects.is_empty());
+
+        let dot_astmora_card = parse_experience_markdown(
+            "projects/myo/.astmora/experiences/exp-myo-dot.md",
+            raw_empty,
+        )
+        .expect("should parse per-project .astmora experience");
+        assert_eq!(dot_astmora_card.projects, vec!["myo".to_owned()]);
+    }
+
+    #[test]
+    fn compute_experience_rel_path_in_routes_real_projects_to_dot_astmora() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("projects").join("myo")).unwrap();
+
+        let real_path = compute_experience_rel_path_in(
+            tmp.path(),
+            "exp_test",
+            &["myo".to_owned()],
+            &[],
+        );
+        assert_eq!(real_path, "projects/myo/.astmora/experiences/exp_test.md");
+
+        let virtual_path = compute_experience_rel_path_in(
+            tmp.path(),
+            "exp_test",
+            &["news-studio".to_owned()],
+            &[],
+        );
+        assert_eq!(
+            virtual_path,
+            "_ai/experiences/projects/news-studio/exp_test.md"
+        );
     }
 }

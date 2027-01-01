@@ -145,10 +145,11 @@ export function LibrarySidebar({
       ),
     [documents],
   )
-  const sessionDocsCount = useMemo(
-    () => documents.filter((d) => d.collection_id === 'agent-sessions').length,
-    [documents],
-  )
+  const sessionDocsCount = useMemo(() => {
+    const col = collections.find((c) => c.id === 'agent-sessions')
+    if (col && typeof col.doc_count === 'number') return col.doc_count
+    return documents.filter((d) => d.collection_id === 'agent-sessions').length
+  }, [collections, documents])
   const visibleCollections = useMemo(() => {
     const rank = (id: string) => {
       if (id.startsWith('project:')) return 10
@@ -166,12 +167,16 @@ export function LibrarySidebar({
       .filter((col) => {
         if (col.id === 'experiences' || col.id === 'agent-sessions') return false
         if (col.id === 'distilled-kb') {
-          return documents.some((d) => d.collection_id === col.id)
+          return (col.doc_count ?? 0) > 0 || documents.some((d) => d.collection_id === col.id)
         }
         return true
       })
       .sort((a, b) => rank(a.id) - rank(b.id) || a.name.localeCompare(b.name, 'zh-CN'))
   }, [collections, documents])
+  const totalUserDocsCount = useMemo(() => {
+    const sum = visibleCollections.reduce((acc, col) => acc + (col.doc_count ?? 0), 0)
+    return sum > 0 ? sum : userDocs.length
+  }, [visibleCollections, userDocs.length])
   const visibleMediaLibraries = useMemo(() => {
     const rank = (id: string) => {
       if (id.startsWith('project-ui:')) return 10
@@ -485,11 +490,13 @@ export function LibrarySidebar({
                   <FileText className="size-3.5 shrink-0 opacity-75" />
                   <span>全部文档</span>
                 </span>
-                <span className="text-[11px] text-muted-foreground">{userDocs.length}</span>
+                <span className="text-[11px] text-muted-foreground">{totalUserDocsCount}</span>
               </button>
 
               {visibleCollections.map((col) => {
                 const colDocs = userDocs.filter((d) => d.collection_id === col.id)
+                const colTotalCount =
+                  typeof col.doc_count === 'number' ? col.doc_count : colDocs.length
                 const open = expandedCols[col.id] ?? false
                 const isColActive =
                   section.kind === 'docs' && section.collectionId === col.id
@@ -520,23 +527,38 @@ export function LibrarySidebar({
                       )}
                       <span className="flex-1 truncate">{col.name}</span>
                       <span className="pr-1 text-[10.5px] text-muted-foreground">
-                        {colDocs.length}
+                        {colTotalCount}
                       </span>
                     </div>
 
                     {open && (
                       <div className="ml-4 mt-0.5 space-y-0.5 border-l border-border/60 pl-2">
                         {colDocs.length === 0 ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onSelect({ kind: 'new-doc', collectionId: col.id, template: 'blank' })
-                            }
-                            className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-muted-foreground/75 hover:bg-muted/50 hover:text-foreground"
-                          >
-                            <Plus className="size-3" />
-                            <span>新建文档</span>
-                          </button>
+                          colTotalCount > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => onSelect({ kind: 'docs', collectionId: col.id })}
+                              className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                            >
+                              <FileText className="size-3" />
+                              <span>查看全部 {colTotalCount} 篇文档</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSelect({
+                                  kind: 'new-doc',
+                                  collectionId: col.id,
+                                  template: 'blank',
+                                })
+                              }
+                              className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-muted-foreground/75 hover:bg-muted/50 hover:text-foreground"
+                            >
+                              <Plus className="size-3" />
+                              <span>新建文档</span>
+                            </button>
+                          )
                         ) : (
                           colDocs.slice(0, 12).map((doc) => {
                             const active = section.kind === 'doc' && section.docId === doc.id

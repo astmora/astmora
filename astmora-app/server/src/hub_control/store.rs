@@ -171,11 +171,11 @@ impl HubGatekeeperPolicy {
 }
 
 fn default_proactive_patrol_idle_mins() -> u64 {
-    30
+    15
 }
 
 fn default_proactive_patrol_daily_cap() -> u32 {
-    2
+    12
 }
 
 fn default_feedback_group_poll_mins() -> u64 {
@@ -302,7 +302,7 @@ impl HubAutonomyPolicy {
         self.proactive_patrol_daily_cap = if self.proactive_patrol_daily_cap == 0 {
             default_proactive_patrol_daily_cap()
         } else {
-            self.proactive_patrol_daily_cap.clamp(1, 12)
+            self.proactive_patrol_daily_cap.clamp(1, 48)
         };
         self.feedback_group_id = self.feedback_group_id.trim().to_owned();
         self.feedback_group_poll_mins = if self.feedback_group_poll_mins == 0 {

@@ -1251,6 +1251,7 @@ impl MindStore {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn().lock().expect("mind sqlite poisoned");
         let mut count = 0usize;
+        let mut active_ids = HashSet::new();
         for slug in slugs {
             let ui_dir = projects_root.join(&slug).join("ui");
             if !ui_dir.is_dir() {
@@ -1271,7 +1272,31 @@ impl MindStore {
                 params![lib_id, lib_name, root_str, now],
             )
             .map_err(|e| format!("seed project media library {lib_id}: {e}"))?;
+            active_ids.insert(lib_id);
             count += 1;
+        }
+        // Prune stale auto-seeded `project-ui:*` system libraries whose backing `projects/<slug>/ui`
+        // directory no longer exists AND that contain zero media assets.
+        let existing_project_libs: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM media_libraries WHERE id LIKE 'project-ui:%' AND is_system = 1")
+                .map_err(|e| format!("list project media libraries for prune: {e}"))?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("query project media libraries for prune: {e}"))?
+                .flatten()
+                .collect();
+            rows
+        };
+        for stale_id in existing_project_libs {
+            if !active_ids.contains(&stale_id) {
+                let _ = conn.execute(
+                    "DELETE FROM media_libraries
+                     WHERE id = ?1 AND is_system = 1
+                       AND NOT EXISTS (SELECT 1 FROM media_assets WHERE library_id = ?1)",
+                    params![stale_id],
+                );
+            }
         }
         Ok(count)
     }

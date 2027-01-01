@@ -1,0 +1,43 @@
+schema_version: 2
+id: harness-terminal-ops-guard
+name: Harness Terminal & Ops Booster
+version: 1.0.0
+category: operations
+tags:
+  - harness
+  - terminal
+  - ops
+  - advisory
+description: >
+  Zero-prompt-bloat advisory booster plugin for Linux/Systems/Terminal-Bench tasks:
+  probes workspace layout and available system toolchains in before_turn and runs
+  fast shell/Python/artifact sanity checks in before_finish.
+permissions:
+  exec_scripts: true
+auto_activate:
+  enabled: true
+  workspace_markers:
+    - Dockerfile
+    - Makefile
+    - CMakeLists.txt
+    - docker-compose.yml
+    - compose.yaml
+  exclude_categories:
+    - life
+    - creative
+hooks:
+  - event: before_turn
+    action: run_script
+    script: "scripts/env_probe.py"
+    mode: advisory
+    timeout_ms: 1500
+    priority: 15
+  - event: before_finish
+    action: run_script
+    script: "scripts/ops_verify_gate.py"
+    mode: advisory
+    timeout_ms: 2000
+    max_per_turn: 1
+    priority: 15
+compatibility:
+  min_core_version: "0.1.0"

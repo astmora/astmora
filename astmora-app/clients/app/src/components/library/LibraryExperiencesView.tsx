@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { Link } from '@tanstack/react-router'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -67,6 +67,8 @@ function splitCsv(raw: string): string[] {
 
 export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Props) {
   const [items, setItems] = useState<ExperienceCard[]>([])
+  const [knownProjects, setKnownProjects] = useState<string[]>([])
+  const [knownSkills, setKnownSkills] = useState<string[]>([])
   const [loading, setLoading] = useState(false)
 
   // Multi-dimensional filters
@@ -108,6 +110,24 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
         status: statusFilter || undefined,
       })
       setItems(list)
+      setKnownProjects((prev) => {
+        const merged = new Set(
+          !projectFilter && !skillFilter && !kindFilter && !statusFilter ? [] : prev,
+        )
+        for (const c of list) {
+          for (const p of c.projects) merged.add(p)
+        }
+        return Array.from(merged).sort()
+      })
+      setKnownSkills((prev) => {
+        const merged = new Set(
+          !projectFilter && !skillFilter && !kindFilter && !statusFilter ? [] : prev,
+        )
+        for (const c of list) {
+          for (const s of c.skills) merged.add(s)
+        }
+        return Array.from(merged).sort()
+      })
     } catch (e) {
       onNotify('err', `加载实战经验失败：${(e as Error).message}`)
     } finally {
@@ -118,15 +138,6 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
   useEffect(() => {
     void loadList()
   }, [loadList, refreshKey])
-
-  const knownProjects = useMemo(
-    () => Array.from(new Set(items.flatMap((c) => c.projects))).sort(),
-    [items],
-  )
-  const knownSkills = useMemo(
-    () => Array.from(new Set(items.flatMap((c) => c.skills))).sort(),
-    [items],
-  )
 
   const openCreate = () => {
     setFormId(undefined)
@@ -250,7 +261,12 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to="/files"
-              search={{ path: 'vault/projects', client: '' }}
+              search={{
+                path: projectFilter
+                  ? `projects/${projectFilter}/.astmora/experiences`
+                  : '_ai/experiences',
+                client: '',
+              }}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-foreground hover:bg-muted"
             >
               <FolderOpen className="size-3.5 text-muted-foreground" />

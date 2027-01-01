@@ -775,6 +775,7 @@ export async function fetchUnifiedTags(): Promise<UnifiedTagStat[]> {
 
 export type DocListParams = {
   collection_id?: string
+  exclude_collections?: string[]
   status?: string
   authority?: string
   starred?: boolean
@@ -789,6 +790,9 @@ export type DocListParams = {
 export async function fetchDocuments(params: DocListParams = {}): Promise<KbDocument[]> {
   const qs = new URLSearchParams()
   if (params.collection_id) qs.set('collection_id', params.collection_id)
+  if (params.exclude_collections && params.exclude_collections.length > 0) {
+    qs.set('exclude_collections', params.exclude_collections.join(','))
+  }
   if (params.status && params.status !== 'all') qs.set('status', params.status)
   if (params.authority && params.authority !== 'all') qs.set('authority', params.authority)
   if (params.starred) qs.set('starred', 'true')

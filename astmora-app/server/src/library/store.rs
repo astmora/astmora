@@ -1920,6 +1920,32 @@ impl MindStore {
         authority: &str,
         derived_from: &[String],
     ) -> Result<IngestDocOutcome, String> {
+        let is_session = collection_id.eq_ignore_ascii_case("agent-sessions");
+        self.ingest_document_with_options(
+            collection_id,
+            title,
+            raw_content,
+            source_path,
+            authority,
+            derived_from,
+            !is_session,
+            !is_session,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_document_with_options(
+        &self,
+        collection_id: &str,
+        title: &str,
+        raw_content: &str,
+        source_path: &str,
+        authority: &str,
+        derived_from: &[String],
+        embed_vectors: bool,
+        calibrate_memories: bool,
+    ) -> Result<IngestDocOutcome, String> {
         let authority = match authority.trim().to_ascii_lowercase().as_str() {
             "distilled" => "distilled",
             "session" => "session",
@@ -2005,7 +2031,11 @@ impl MindStore {
                 parsed.title, s.heading_path, s.content
             ));
         }
-        let section_vecs: Vec<Vec<f32>> = self.embedder.embed_batch(&embed_inputs).await;
+        let section_vecs: Vec<Vec<f32>> = if embed_vectors {
+            self.embedder.embed_batch(&embed_inputs).await
+        } else {
+            vec![Vec::new(); parsed.sections.len()]
+        };
 
         let mut built_sections: Vec<KbSection> = Vec::with_capacity(parsed.sections.len());
         for (i, s) in parsed.sections.iter().enumerate() {
@@ -2188,12 +2218,13 @@ impl MindStore {
         let _ = self.sync_media_note_links(&doc_id, raw_content);
 
         // REVERSE LOOP: Authoritative `imported` KB document calibrates active memories!
-        let (conflicts_opened, auto_superseded_memories) = if authority == "imported" {
-            self.calibrate_memories_against_kb_doc(&doc_id, &parsed.title, raw_content)
-                .await?
-        } else {
-            (0, 0)
-        };
+        let (conflicts_opened, auto_superseded_memories) =
+            if calibrate_memories && authority == "imported" {
+                self.calibrate_memories_against_kb_doc(&doc_id, &parsed.title, raw_content)
+                    .await?
+            } else {
+                (0, 0)
+            };
 
         let doc = self
             .get_document(&doc_id)?
@@ -2348,6 +2379,16 @@ impl MindStore {
         collection_id: Option<&str>,
         include_superseded: bool,
     ) -> Result<Vec<KbDocument>, String> {
+        self.list_documents_filtered(collection_id, &[], include_superseded, 300)
+    }
+
+    pub fn list_documents_filtered(
+        &self,
+        collection_id: Option<&str>,
+        exclude_collections: &[String],
+        include_superseded: bool,
+        limit: usize,
+    ) -> Result<Vec<KbDocument>, String> {
         let conn = self.conn.lock().expect("mind sqlite poisoned");
         let mut sql = String::from(
             "SELECT id, collection_id, title, source_path, authority, version, content_hash, status, superseded_by, l0_abstract, l1_overview, toc_json, derived_from_json, created_at, updated_at, tags_json, starred, pinned
@@ -2358,10 +2399,31 @@ impl MindStore {
             bound.push(cid.to_owned().into());
             sql.push_str(&format!(" AND collection_id = ?{}", bound.len()));
         }
+        let cleaned_ex: Vec<String> = exclude_collections
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned_ex.is_empty() {
+            let mut placeholders = Vec::with_capacity(cleaned_ex.len());
+            for ex in cleaned_ex {
+                bound.push(ex.into());
+                placeholders.push(format!("?{}", bound.len()));
+            }
+            sql.push_str(&format!(
+                " AND LOWER(collection_id) NOT IN ({})",
+                placeholders.join(", ")
+            ));
+        }
         if !include_superseded {
             sql.push_str(" AND status != 'superseded'");
         }
-        sql.push_str(" ORDER BY pinned DESC, updated_at DESC LIMIT 300");
+        let cap = limit.clamp(1, 5000) as i64;
+        bound.push(cap.into());
+        sql.push_str(&format!(
+            " ORDER BY pinned DESC, updated_at DESC LIMIT ?{}",
+            bound.len()
+        ));
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(bound), row_to_kb_doc)
@@ -2546,7 +2608,11 @@ impl MindStore {
 
         {
             let mut stmt = conn
-                .prepare("SELECT tags_json FROM kb_documents WHERE status != 'superseded'")
+                .prepare(
+                    "SELECT tags_json FROM kb_documents
+                     WHERE status != 'superseded'
+                       AND LOWER(collection_id) NOT IN ('agent-sessions', 'experiences')",
+                )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
@@ -3380,12 +3446,16 @@ impl MindStore {
     }
 
     pub fn record_kb_gap(&self, scope: &str, query: &str) -> Result<(), String> {
+        let trimmed = query.trim();
+        if is_noise_kb_gap_query(trimmed) {
+            return Ok(());
+        }
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("mind sqlite poisoned");
         let existing: Option<String> = conn
             .query_row(
                 "SELECT id FROM kb_gaps WHERE scope = ?1 AND lower(query) = lower(?2) AND status = 'open' LIMIT 1",
-                params![scope, query],
+                params![scope, trimmed],
                 |r| r.get(0),
             )
             .optional()
@@ -3401,7 +3471,7 @@ impl MindStore {
             conn.execute(
                 "INSERT INTO kb_gaps (id, scope, query, miss_count, status, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 1, 'open', ?4, ?4)",
-                params![id, scope, query, now],
+                params![id, scope, trimmed, now],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -3707,13 +3777,13 @@ impl MindStore {
                 "SELECT s.id, s.doc_id, COALESCE(d.collection_id, ''), COALESCE(d.source_path, ''), COALESCE(d.title, ''), COALESCE(s.heading_path, ''), COALESCE(s.content, '')
                  FROM kb_sections s
                  JOIN kb_documents d ON d.id = s.doc_id
-                 WHERE d.status = 'active'"
+                 WHERE d.status = 'active' AND LOWER(d.collection_id) != 'agent-sessions'"
             } else {
                 "SELECT s.id, s.doc_id, COALESCE(d.collection_id, ''), COALESCE(d.source_path, ''), COALESCE(d.title, ''), COALESCE(s.heading_path, ''), COALESCE(s.content, '')
                  FROM kb_sections s
                  JOIN kb_documents d ON d.id = s.doc_id
                  LEFT JOIN kb_vectors v ON v.section_id = s.id
-                 WHERE d.status = 'active' AND (v.dim IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))"
+                 WHERE d.status = 'active' AND LOWER(d.collection_id) != 'agent-sessions' AND (v.dim IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
             let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String)> {
@@ -5145,4 +5215,56 @@ fn row_to_kb_doc(r: &rusqlite::Row<'_>) -> rusqlite::Result<KbDocument> {
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
     })
+}
+
+/// Filter out automated wakeup prompts, system directives, and long multi-line task prompts
+/// so `kb_gaps` only captures genuine, concise knowledge lookup misses.
+pub(crate) fn is_noise_kb_gap_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    let char_len = trimmed.chars().count();
+    if char_len < 2 || char_len > 160 || trimmed.contains('\n') || trimmed.contains('\r') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const NOISE_PREFIXES: &[&str] = &[
+        "[scheduled wake",
+        "[proactive pulse",
+        "[heartbeat",
+        "[cron",
+        "[autonomy",
+        "[system",
+        "[后脑行动指令",
+        "[中枢",
+        "[定时",
+        "【跨会话",
+        "【系统",
+        "【演练",
+        "这是一次自动化",
+        "这是一次周期性",
+    ];
+    NOISE_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+#[cfg(test)]
+mod kb_gap_filter_tests {
+    use super::is_noise_kb_gap_query;
+
+    #[test]
+    fn filters_system_wakeups_and_multiline_prompts_but_keeps_real_queries() {
+        assert!(is_noise_kb_gap_query(
+            "[Scheduled Wake · 周期定时唤醒 · 2027-01-01 22:00:01]"
+        ));
+        assert!(is_noise_kb_gap_query(
+            "[Proactive Pulse · 2027-01-01 22:22:26]"
+        ));
+        assert!(is_noise_kb_gap_query(
+            "[后脑行动指令 · dir_123] 局部复盘"
+        ));
+        assert!(is_noise_kb_gap_query("第一行\n第二行任务列表"));
+        assert!(is_noise_kb_gap_query(&"长".repeat(161)));
+        assert!(is_noise_kb_gap_query("a"));
+
+        assert!(!is_noise_kb_gap_query("Myo 生产部署 端口"));
+        assert!(!is_noise_kb_gap_query("Flyway migration rollback"));
+    }
 }

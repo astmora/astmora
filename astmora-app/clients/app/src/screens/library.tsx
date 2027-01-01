@@ -96,7 +96,10 @@ export function LibraryScreen() {
             core_memory_stats?: CoreMemoryStats
           }>('/api/library/health'),
           api<{ collections: KbCollection[] }>('/api/library/kb/collections'),
-          fetchDocuments({ limit: 300 }),
+          fetchDocuments({
+            exclude_collections: ['experiences', 'agent-sessions'],
+            limit: 500,
+          }),
           api<{ records?: CoreMemoryRecord[] }>(
             '/api/library/core-memory/items?include_historical=false&limit=60',
           ).catch(() => ({ records: [] as CoreMemoryRecord[] })),

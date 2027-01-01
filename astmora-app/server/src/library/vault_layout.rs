@@ -319,7 +319,6 @@ pub fn ensure_vault_scaffold(vault_root: &Path) -> Result<(), String> {
     write_if_missing(&vault_root.join("vault.yaml"), DEFAULT_VAULT_YAML)?;
     write_if_missing(&vault_root.join(".gitignore"), DEFAULT_VAULT_GITIGNORE)?;
     write_if_missing(&vault_root.join("README.md"), DEFAULT_VAULT_README)?;
-    write_if_missing(&vault_root.join("life/dates.md"), DEFAULT_LIFE_DATES_MD)?;
 
     for (name, content) in [
         ("project-readme.md", TEMPLATE_PROJECT_README),
@@ -466,6 +465,7 @@ const DEFAULT_VAULT_README: &str = r#"# Astmora Vault（个人与工作统一真
 - **`_templates/`** — 可自定义的 Markdown 文档/卡片模板
 "#;
 
+#[allow(dead_code)]
 const DEFAULT_LIFE_DATES_MD: &str = r#"---
 title: 生日与重要纪念日总表
 collection: life

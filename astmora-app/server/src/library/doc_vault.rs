@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use astmora_core::domain::atomic_write_bytes;
+use astmora_core::memory::ensure_git_info_exclude_astmora;
 
 use super::{
     experiences::EXPERIENCES_COLLECTION_ID,
@@ -80,7 +81,7 @@ pub fn doc_disk_rel_path(collection_id: &str, title: &str, source_path: &str) ->
     let col = collection_id.trim();
     if let Some(proj) = col.strip_prefix("project:") {
         let safe_proj = sanitize_slug(proj, "default");
-        return format!("projects/{safe_proj}/docs/{safe_name}.md");
+        return format!("projects/{safe_proj}/.astmora/docs/{safe_name}.md");
     }
     match col {
         "work" => format!("work/docs/{safe_name}.md"),
@@ -136,13 +137,40 @@ pub fn encode_doc_markdown(doc: &KbDocument, raw_body: &str) -> String {
     fm
 }
 
+/// Returns `Some(project_slug)` when `rel` points inside a writable per-project Astmora
+/// docs directory (`projects/<slug>/.astmora/docs/...`), skipping hidden/underscore slugs
+/// and path traversal.
+pub(crate) fn extract_project_astmora_docs_slug(rel: &str) -> Option<String> {
+    let norm = rel.trim().trim_start_matches('/').replace('\\', "/");
+    let norm = norm.strip_prefix("vault/").unwrap_or(&norm);
+    if norm.contains("..") {
+        return None;
+    }
+    let parts: Vec<&str> = norm.split('/').collect();
+    if parts.len() >= 5
+        && parts[0] == "projects"
+        && !parts[1].is_empty()
+        && !parts[1].starts_with('.')
+        && !parts[1].starts_with('_')
+        && parts[2] == ".astmora"
+        && parts[3] == "docs"
+        && !parts[4].is_empty()
+    {
+        Some(parts[1].to_owned())
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when a knowledge-base document belongs to a mounted or external
 /// project source tree and MUST stay strictly read-only on disk:
-/// 1. Any `project:*` collection (`collection_id` starts with `"project:"`).
-/// 2. Any path under `projects/...` (covers Git repos, Git worktrees, nested repos,
+/// 1. Exception: `projects/<slug>/.astmora/docs/...` is Astmora's writable per-project
+///    vault directory (automatically added to `.git/info/exclude` so the business repo stays clean).
+/// 2. Any other `project:*` collection (`collection_id` starts with `"project:"`).
+/// 3. Any other path under `projects/...` (covers Git repos, Git worktrees, nested repos,
 ///    and non-Git mounted business project directories alike).
-/// 3. Any absolute `source_path` pointing outside the Vault's private managed directories.
-/// 4. Any relative path inside a nested Git repository strictly below `vault_dir`
+/// 4. Any absolute `source_path` pointing outside the Vault's private managed directories.
+/// 5. Any relative path inside a nested Git repository strictly below `vault_dir`
 ///    (so running `git init` on `vault_dir` itself still allows editing Vault-owned
 ///    `work/`, `knowledge/`, and `life/` notes).
 ///
@@ -155,6 +183,16 @@ pub(crate) fn is_read_only_source_doc(
     source_path: &str,
     rel: &str,
 ) -> bool {
+    let trimmed_src = source_path.trim().replace('\\', "/");
+    // Only explicit per-project `.astmora/docs/...` documents (or brand-new UI docs with empty
+    // `source_path` whose computed `rel` targets `.astmora/docs/...`) are writable under `projects/`.
+    // External `sync_directory` docs (e.g. `source_path = "README.md"` or `"docs/guide.md"`) and
+    // business repo docs (`projects/<p>/docs/...`, `deploy/...`) stay strictly read-only.
+    if extract_project_astmora_docs_slug(&trimmed_src).is_some()
+        || (trimmed_src.is_empty() && extract_project_astmora_docs_slug(rel).is_some())
+    {
+        return false;
+    }
     let col = collection_id.trim();
     if col.starts_with("project:") {
         return true;
@@ -164,7 +202,6 @@ pub(crate) fn is_read_only_source_doc(
     if norm_rel == "projects" || norm_rel.starts_with("projects/") {
         return true;
     }
-    let trimmed_src = source_path.trim().replace('\\', "/");
     if Path::new(&trimmed_src).is_absolute() {
         return true;
     }
@@ -204,6 +241,9 @@ pub fn write_doc_to_disk(
         return Ok(None);
     }
     let abs = vault_dir.join(&rel);
+    if let Some(proj_slug) = extract_project_astmora_docs_slug(&rel) {
+        ensure_git_info_exclude_astmora(&vault_dir.join("projects").join(proj_slug));
+    }
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create docs dir '{}': {e}", parent.display()))?;
@@ -235,7 +275,11 @@ pub fn remove_doc_from_disk(data_dir: &Path, doc: &KbDocument) {
 /// Export active Vault-owned KB documents (excluding `agent-sessions`, `experiences`, and
 /// read-only project/external sources) into `vault/` if not yet materialized on disk.
 pub fn materialize_existing_docs_to_disk(store: &MindStore, data_dir: &Path) -> usize {
-    let Ok(docs) = store.list_documents(None, false) else {
+    let excluded = vec![
+        EXPERIENCES_COLLECTION_ID.to_owned(),
+        AGENT_SESSIONS_COLLECTION_ID.to_owned(),
+    ];
+    let Ok(docs) = store.list_documents_filtered(None, &excluded, false, 5000) else {
         return 0;
     };
     let vault_dir = docs_vault_dir(data_dir);
@@ -280,6 +324,10 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
     let mut md_files = Vec::new();
     collect_vault_doc_files(&root, &mut md_files);
     md_files.sort();
+    // Bulk cold rebuilds against a remote GPU embedder ingest metadata + TOC + FTS5 immediately
+    // (1-2s for 150+ docs) and let batched `reindex_vectors(false)` backfill 2560d vectors in
+    // chunks of 32 without blocking startup or starving `experiences` / `media`.
+    let inline_embed = md_files.len() <= 8 || store.embedder().is_local_hash();
     let mut live_rel_paths: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(md_files.len());
 
@@ -305,11 +353,19 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
             continue;
         };
         let folder_col = infer_collection_from_vault_rel(&rel);
-        let fallback_title = path
+        let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("未命名文档")
-            .to_owned();
+            .unwrap_or("未命名文档");
+        let fallback_title = if stem.eq_ignore_ascii_case("readme") {
+            if let Some(proj) = folder_col.strip_prefix("project:") {
+                format!("{proj} · README")
+            } else {
+                stem.to_owned()
+            }
+        } else {
+            stem.to_owned()
+        };
 
         let mut parsed = parse_doc_markdown(&raw, &folder_col, &fallback_title);
         // Folder ownership is authoritative for `projects/<p>/...`, `work/...`, and `life/...`
@@ -360,13 +416,15 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
 
         let source_path = rel.clone();
         match store
-            .ingest_document(
+            .ingest_document_with_options(
                 &parsed.collection_id,
                 &parsed.title,
                 &parsed.body,
                 &source_path,
                 &parsed.authority,
                 &[],
+                inline_embed,
+                false,
             )
             .await
         {
@@ -400,7 +458,11 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
 
     // Reconcile deletions & renames: remove ghost Vault-backed documents whose `.md` no longer
     // exists on disk (never touches `agent-sessions`, `experiences`, `distilled`, or external sync dirs).
-    if let Ok(existing_docs) = store.list_documents(None, false) {
+    let excluded = vec![
+        EXPERIENCES_COLLECTION_ID.to_owned(),
+        AGENT_SESSIONS_COLLECTION_ID.to_owned(),
+    ];
+    if let Ok(existing_docs) = store.list_documents_filtered(None, &excluded, false, 5000) {
         for doc in existing_docs {
             if !is_managed_doc_collection(&doc.collection_id) || doc.authority == "distilled" {
                 continue;
@@ -442,6 +504,7 @@ pub(crate) struct ParsedDocMd {
 
 pub(crate) fn parse_doc_markdown(raw: &str, default_col: &str, default_title: &str) -> ParsedDocMd {
     let mut title = default_title.to_owned();
+    let mut has_explicit_title = false;
     let mut collection_id = default_col.to_owned();
     let mut authority = "imported".to_owned();
     let mut tags = Vec::new();
@@ -467,6 +530,7 @@ pub(crate) fn parse_doc_markdown(raw: &str, default_col: &str, default_title: &s
                         let clean = unquote(val);
                         if !clean.is_empty() {
                             title = clean;
+                            has_explicit_title = true;
                         }
                     }
                     "collection" | "collection_id" => {
@@ -495,6 +559,12 @@ pub(crate) fn parse_doc_markdown(raw: &str, default_col: &str, default_title: &s
         }
     }
 
+    if !has_explicit_title {
+        if let Some(h1) = extract_first_h1(&body) {
+            title = h1;
+        }
+    }
+
     ParsedDocMd {
         title,
         collection_id,
@@ -504,6 +574,31 @@ pub(crate) fn parse_doc_markdown(raw: &str, default_col: &str, default_title: &s
         pinned,
         body,
     }
+}
+
+fn extract_first_h1(body: &str) -> Option<String> {
+    let mut in_fence = false;
+    for line in body.lines().take(24) {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# ") {
+            let heading = rest.trim().trim_end_matches('#').trim();
+            if !heading.is_empty() {
+                return Some(heading.chars().take(120).collect());
+            }
+        }
+        // Only inspect leading lines before normal prose begins.
+        if !t.starts_with("<!--") && !t.starts_with('>') {
+            break;
+        }
+    }
+    None
 }
 
 pub(crate) fn strip_frontmatter(raw: &str) -> &str {
@@ -572,7 +667,9 @@ fn infer_collection_from_vault_rel(rel: &str) -> String {
 }
 
 fn collect_vault_doc_files(vault_root: &Path, out: &mut Vec<PathBuf>) {
-    // 1. Project docs & README (`projects/<p>/docs/**/*.md`, `projects/<p>/README.md`)
+    // 1. Per-project Astmora docs ONLY (`projects/<p>/.astmora/docs/**/*.md`).
+    //    Business repo trees (`projects/<p>/{README.md,docs/**,deploy/**}`) are NOT auto-swept
+    //    into the Knowledge Base so repo drafts/reviews never clutter the Library.
     let projects_dir = vault_root.join("projects");
     if let Ok(rd) = std::fs::read_dir(&projects_dir) {
         for entry in rd.flatten() {
@@ -584,17 +681,9 @@ fn collect_vault_doc_files(vault_root: &Path, out: &mut Vec<PathBuf>) {
             if proj_name.is_empty() || proj_name.starts_with('.') || proj_name.starts_with('_') {
                 continue;
             }
-            let readme = p_dir.join("README.md");
-            if readme.is_file() {
-                out.push(readme);
-            }
-            let docs_dir = p_dir.join("docs");
-            if docs_dir.is_dir() {
-                collect_md_files(&docs_dir, out);
-            }
-            let ui_specs = p_dir.join("ui").join("specs");
-            if ui_specs.is_dir() {
-                collect_md_files(&ui_specs, out);
+            let astmora_docs = p_dir.join(".astmora").join("docs");
+            if astmora_docs.is_dir() {
+                collect_md_files(&astmora_docs, out);
             }
         }
     }
@@ -860,11 +949,11 @@ mod tests {
 
         let store = MindStore::open(&data_dir.join("library.db"), Embedder::local_only()).unwrap();
 
-        // 1. Disk rebuild across `vault/projects/*`
+        // 1. Disk rebuild must NOT auto-sweep business repo `README.md` / `docs/**`
         let rebuild = rebuild_docs_from_disk(&store, &data_dir).await;
         assert!(rebuild.errors.is_empty(), "rebuild errors: {:?}", rebuild.errors);
-        assert_eq!(rebuild.scanned, 3);
-        assert_eq!(rebuild.added_or_updated, 3);
+        assert_eq!(rebuild.scanned, 0);
+        assert_eq!(rebuild.added_or_updated, 0);
 
         // 2. Startup materialization must write ZERO files into project repos
         assert_eq!(materialize_existing_docs_to_disk(&store, &data_dir), 0);
@@ -888,69 +977,6 @@ mod tests {
         assert_eq!(materialize_existing_docs_to_disk(&store, &data_dir), 0);
 
         // 4. Metadata updates & remove_doc_from_disk must never touch project files on disk
-        let myo_docs = store.list_documents(Some("project:myo"), false).unwrap();
-        assert_eq!(myo_docs.len(), 2);
-        let myo_clean = myo_docs
-            .iter()
-            .find(|d| d.source_path == "projects/myo/README.md")
-            .expect("clean myo README must be indexed");
-        assert_eq!(myo_clean.collection_id, "project:myo");
-        assert_eq!(myo_clean.authority, "imported");
-        assert_eq!(myo_clean.title, "README");
-        assert!(
-            myo_clean
-                .toc
-                .iter()
-                .any(|s| s.heading_path.contains("Core Pipeline")),
-            "clean markdown sections must be parsed: {:?}",
-            myo_clean.toc
-        );
-
-        let myo_fm = myo_docs
-            .iter()
-            .find(|d| d.source_path == "projects/myo/docs/architecture.md")
-            .expect("frontmattered myo doc must be indexed");
-        assert_eq!(myo_fm.collection_id, "project:myo");
-        assert_eq!(myo_fm.authority, "imported");
-        assert_eq!(myo_fm.title, "Myo Architecture Spec");
-        assert_eq!(myo_fm.tags, vec!["arch".to_owned(), "rust".to_owned()]);
-        assert!(myo_fm.starred);
-        assert!(
-            myo_fm
-                .toc
-                .iter()
-                .any(|s| s.heading_path.contains("Storage Layer")),
-            "frontmattered markdown sections must be parsed: {:?}",
-            myo_fm.toc
-        );
-
-        let updated_meta = store
-            .update_document_meta(
-                &myo_clean.id,
-                None,
-                None,
-                Some(vec!["core".to_owned()]),
-                Some(true),
-                Some(true),
-            )
-            .unwrap();
-        let (_, raw_body) = store.get_document_raw(&updated_meta.id).unwrap().unwrap();
-        assert_eq!(
-            write_doc_to_disk(&data_dir, &updated_meta, &raw_body).unwrap(),
-            None
-        );
-        remove_doc_from_disk(&data_dir, &updated_meta);
-
-        // 5. Verify non-git `project:nabe` and external `project:astmora-router` metadata & sections
-        let nabe_docs = store.list_documents(Some("project:nabe"), false).unwrap();
-        assert_eq!(nabe_docs.len(), 1);
-        assert_eq!(nabe_docs[0].collection_id, "project:nabe");
-        assert_eq!(nabe_docs[0].authority, "imported");
-        assert!(nabe_docs[0]
-            .toc
-            .iter()
-            .any(|s| s.heading_path.contains("Overview")));
-
         let ext_docs = store
             .list_documents(Some("project:astmora-router"), false)
             .unwrap();
@@ -963,21 +989,27 @@ mod tests {
         assert_eq!(ext_guide.collection_id, "project:astmora-router");
         assert_eq!(ext_guide.authority, "imported");
         assert_eq!(ext_guide.tags, vec!["ops".to_owned(), "gateway".to_owned()]);
+        let (_, raw_body) = store.get_document_raw(&ext_guide.id).unwrap().unwrap();
+        assert_eq!(
+            write_doc_to_disk(&data_dir, ext_guide, &raw_body).unwrap(),
+            None
+        );
+        remove_doc_from_disk(&data_dir, ext_guide);
 
-        // 6. Verify hybrid search & section reading work on both clean and frontmattered docs
+        // 5. Verify hybrid search & section reading work on synced read-only project docs
         let hits = store
             .search_kb(&KnowledgeSearchRequest {
                 scope: MemoryScopeContext::default(),
-                query: "Zero frontmatter injection Core Pipeline".to_owned(),
-                collection_id: Some("project:myo".to_owned()),
+                query: "Verify /healthz before rollout".to_owned(),
+                collection_id: Some("project:astmora-router".to_owned()),
                 path_prefix: None,
                 limit: 5,
             })
             .await
             .unwrap();
         assert!(
-            hits.iter().any(|h| h.doc_id == myo_clean.id),
-            "clean project doc must be retrievable via search_kb: {hits:?}"
+            hits.iter().any(|h| h.doc_id == ext_guide.id),
+            "synced project doc must be retrievable via search_kb: {hits:?}"
         );
 
         let sec = store
@@ -998,12 +1030,12 @@ mod tests {
             sec.content
         );
 
-        // 7. Project media library discovery must not create stray `ui/` directories inside repos
+        // 6. Project media library discovery must not create stray `ui/` directories inside repos
         store.ensure_project_media_libraries(&vault_dir).unwrap();
         assert!(!myo_dir.join("ui").exists());
         assert!(!nabe_dir.join("ui").exists());
 
-        // 8. Strict zero-mutation invariant: EVERY source `.md` file has 100% identical bytes AND mtime
+        // 7. Strict zero-mutation invariant: EVERY source `.md` file has 100% identical bytes AND mtime
         for ((path, expected_raw), expected_mtime) in tracked_files.iter().zip(before_mtimes.iter())
         {
             let actual_bytes = std::fs::read(path).unwrap();
@@ -1025,5 +1057,88 @@ mod tests {
             !vault_dir.join("projects").join("astmora-router").exists(),
             "external sync_directory project must never materialize files into vault/projects/"
         );
+    }
+
+    #[tokio::test]
+    async fn project_dot_astmora_docs_only_are_scanned_and_writable_with_h1_title_and_worktrees_ignored() {
+        use crate::library::embedding::Embedder;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join(".data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let vault_dir = docs_vault_dir(&data_dir);
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let myo = vault_dir.join("projects").join("myo");
+        std::fs::create_dir_all(myo.join(".git").join("info")).unwrap();
+        std::fs::create_dir_all(myo.join("deploy")).unwrap();
+        std::fs::create_dir_all(myo.join(".astmora").join("docs")).unwrap();
+        std::fs::create_dir_all(myo.join(".astmora").join("worktrees").join("wt1")).unwrap();
+        std::fs::write(
+            myo.join("deploy").join("README.md"),
+            "# Repo Deploy\n\nIgnored by auto-scan.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            myo.join("PROJECT.md"),
+            "# Repo Overview\n\nIgnored by auto-scan.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            myo.join(".astmora").join("docs").join("deploy.md"),
+            "# Myo 部署说明\n\n测试机 10.10.10.3:18090\n",
+        )
+        .unwrap();
+        std::fs::write(
+            myo.join(".astmora").join("worktrees").join("wt1").join("ignored.md"),
+            "# Should Never Be Indexed\n",
+        )
+        .unwrap();
+
+        let store = MindStore::open(&data_dir.join("library.db"), Embedder::local_only()).unwrap();
+        let rep = rebuild_docs_from_disk(&store, &data_dir).await;
+        assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
+        assert_eq!(rep.scanned, 1, "must scan ONLY .astmora/docs/deploy.md");
+
+        let docs = store.list_documents(Some("project:myo"), false).unwrap();
+        let deploy = docs
+            .iter()
+            .find(|d| d.source_path == "projects/myo/.astmora/docs/deploy.md")
+            .expect(".astmora/docs/deploy.md must be indexed");
+        assert_eq!(deploy.title, "Myo 部署说明", "must extract H1 heading as title");
+        assert!(!is_read_only_source_doc(
+            &vault_dir,
+            "project:myo",
+            &deploy.source_path,
+            &deploy.source_path
+        ));
+        assert!(is_read_only_source_doc(
+            &vault_dir,
+            "project:myo",
+            "projects/myo/deploy/README.md",
+            "projects/myo/deploy/README.md"
+        ));
+
+        // Writing a new doc into `project:myo` lands inside `projects/myo/.astmora/docs/`
+        // and automatically adds `/.astmora/` to `.git/info/exclude`.
+        let new_rel = doc_disk_rel_path("project:myo", "本地联调速查", "");
+        assert!(new_rel.starts_with("projects/myo/.astmora/docs/"));
+        let created = store
+            .ingest_document(
+                "project:myo",
+                "本地联调速查",
+                "# 本地联调速查\n\n8088 启动说明。\n",
+                &new_rel,
+                "imported",
+                &[],
+            )
+            .await
+            .unwrap();
+        let written = write_doc_to_disk(&data_dir, &created.document, "# 本地联调速查\n\n8088 启动说明。\n")
+            .unwrap()
+            .expect("must write into projects/myo/.astmora/docs/");
+        assert!(written.is_file());
+        let exclude = std::fs::read_to_string(myo.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("/.astmora/"));
     }
 }

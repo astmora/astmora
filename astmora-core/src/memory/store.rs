@@ -21,10 +21,11 @@ use super::embed::{encode_vec_f32_le, normalize_embed_model_key};
 use super::relations::{extract_memory_triples, extract_query_anchors};
 use super::temporal::{parse_temporal_query, TemporalFilter};
 use super::vault::{
-    escape_md_inline, extract_hot_markdown, infer_scope_from_rel_path, list_existing_vault_files,
-    markdown_fingerprint, materialize_memory_vault_with_fingerprints, memory_vault_dir,
-    normalize_memory_tags, parse_scope_markdown, render_scope_markdown,
-    resolve_vault_markdown_path, scope_vault_rel_path, MemoryVaultFile, MemoryVaultSyncReport,
+    ensure_git_info_exclude_astmora, escape_md_inline, extract_hot_markdown,
+    infer_scope_from_rel_path, list_existing_vault_files, markdown_fingerprint,
+    materialize_memory_vault_with_fingerprints, memory_vault_dir, normalize_memory_tags,
+    parse_scope_markdown, render_scope_markdown, resolve_vault_markdown_path,
+    scope_vault_rel_path_in, MemoryVaultFile, MemoryVaultSyncReport,
 };
 use super::vec_index::{cosine_similarity_f32_le_bytes, sqlite_data_version, VectorSlab};
 
@@ -284,8 +285,14 @@ impl MemoryScope {
             .or_else(|| trimmed.strip_prefix("workspace:"))
             .or_else(|| trimmed.strip_prefix("project:"))
         {
-            normalize_domain_slug(rest)?;
-            Ok(Self::Domain(rest.trim().trim_matches('/').to_owned()))
+            let cleaned = rest.trim().trim_matches('/');
+            let cleaned = cleaned
+                .strip_prefix("projects/")
+                .or_else(|| cleaned.strip_prefix("projects_"))
+                .unwrap_or(cleaned)
+                .trim_matches('/');
+            normalize_domain_slug(cleaned)?;
+            Ok(Self::Domain(cleaned.to_owned()))
         } else if let Some(rest) = trimmed.strip_prefix("agent:") {
             validate_id(rest)?;
             Ok(Self::Agent(rest.to_owned()))
@@ -3739,9 +3746,14 @@ impl MemoryStore {
         let md = render_scope_markdown(&scope_key, &refs, &Utc::now().to_rfc3339());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            if parent.file_name().and_then(|s| s.to_str()) == Some(".astmora") {
+                if let Some(project_dir) = parent.parent() {
+                    let _ = ensure_git_info_exclude_astmora(project_dir);
+                }
+            }
         }
         atomic_write_bytes(&path, md.as_bytes())?;
-        let rel = scope_vault_rel_path(&scope_key);
+        let rel = scope_vault_rel_path_in(&self.paths.vault_dir(), &scope_key);
         self.record_self_write(&rel, markdown_fingerprint(&md));
         Ok(())
     }
@@ -4342,7 +4354,7 @@ mod tests {
 
         let hits = store.recall("54321 网关", None, 10).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].scope, "domain:projects/mijia-hub");
+        assert_eq!(hits[0].scope, "domain:mijia-hub");
 
         let archived_hits = store
             .recall(
@@ -5586,5 +5598,39 @@ mod tests {
         let neg_after = store.get_record(&stale_old.id).unwrap().unwrap();
         assert_eq!(neg_after.negative_count, 2);
         assert!(neg_after.confidence < stale_old.confidence);
+    }
+
+    #[test]
+    fn domain_memory_write_targets_only_project_dot_astmora_without_legacy_duplicate() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        let data_dir = ws.join(".astmora").join("data");
+        let proj = ws.join("projects").join("myo");
+        std::fs::create_dir_all(proj.join(".git").join("info")).unwrap();
+        let paths = DataPaths::with_workspace(&data_dir, data_dir.join("astmora.db"), &ws);
+        let store = MemoryStore::open(paths.clone()).unwrap();
+
+        let scope = MemoryScope::Domain("myo".into());
+        store
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "Myo 唯一对外入口是 nginx 80/443",
+                MemoryTier::Hot,
+            )
+            .unwrap();
+
+        let project_mem = proj.join(".astmora").join("memory.md");
+        let legacy_mem = ws.join("_ai").join("memory").join("projects").join("myo.md");
+        assert!(
+            project_mem.is_file(),
+            "expected project .astmora/memory.md to be created"
+        );
+        assert!(
+            !legacy_mem.exists(),
+            "must NOT double-write legacy _ai/memory/projects/myo.md for a real project"
+        );
+        let exclude = std::fs::read_to_string(proj.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("/.astmora/"));
     }
 }

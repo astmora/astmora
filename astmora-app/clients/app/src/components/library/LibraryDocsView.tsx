@@ -108,10 +108,41 @@ export function LibraryDocsView({
     [collections, collectionId],
   )
 
-  const docTagPool = useMemo(
-    () => unifiedTags.filter((t) => t.doc_count > 0 || selectedTags.includes(t.tag)),
-    [unifiedTags, selectedTags],
-  )
+  const docTagPool = useMemo(() => {
+    if (collectionId) {
+      // Inside a specific collection (e.g. `project:myo`), build tag chips exclusively from
+      // tags present on documents in THIS collection so global/unrelated tags never crowd it out.
+      const counts = new Map<string, { tag: string; count: number }>()
+      for (const d of docs) {
+        for (const raw of d.tags ?? []) {
+          const clean = raw.trim()
+          if (!clean) continue
+          const key = clean.toLowerCase()
+          const prev = counts.get(key)
+          if (prev) {
+            prev.count += 1
+          } else {
+            counts.set(key, { tag: clean, count: 1 })
+          }
+        }
+      }
+      for (const sel of selectedTags) {
+        const key = sel.toLowerCase()
+        if (!counts.has(key)) {
+          counts.set(key, { tag: sel, count: 0 })
+        }
+      }
+      return Array.from(counts.values())
+        .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, 'zh-CN'))
+        .map((x) => ({
+          tag: x.tag,
+          doc_count: x.count,
+          media_count: 0,
+          total: x.count,
+        }))
+    }
+    return unifiedTags.filter((t) => t.doc_count > 0 || selectedTags.includes(t.tag))
+  }, [collectionId, docs, unifiedTags, selectedTags])
 
   const loadDocs = useCallback(async () => {
     setLoading(true)
@@ -123,6 +154,7 @@ export function LibraryDocsView({
         setSemanticHits([])
         const list = await fetchDocuments({
           collection_id: collectionId,
+          exclude_collections: collectionId ? undefined : ['experiences', 'agent-sessions'],
           authority: authority === 'all' ? undefined : authority,
           status: statusFilter === 'all' ? undefined : statusFilter,
           starred: starredOnly ? true : undefined,
@@ -130,7 +162,7 @@ export function LibraryDocsView({
           tag_mode: tagMode,
           q: query.trim() || undefined,
           sort,
-          limit: 250,
+          limit: 500,
         })
         const visible = collectionId
           ? list

@@ -856,6 +856,7 @@ async fn kb_collections_summary(
 #[derive(Deserialize)]
 struct ListDocsQuery {
     collection_id: Option<String>,
+    exclude_collections: Option<String>,
     status: Option<String>,
     authority: Option<String>,
     starred: Option<bool>,
@@ -878,9 +879,43 @@ async fn list_documents(
         .status
         .as_deref()
         .is_some_and(|s| s == "superseded" || s == "all");
+    let excluded: Vec<String> = q
+        .exclude_collections
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_post_filters = q
+        .status
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && s != "all")
+        || q.authority
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "all")
+        || q.starred == Some(true)
+        || q.pinned == Some(true)
+        || q.tags.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || q.q.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || matches!(q.sort.as_deref(), Some("created" | "title"));
+    let sql_limit = if has_post_filters {
+        q.limit.max(2000).min(5000)
+    } else {
+        q.limit.clamp(1, 5000)
+    };
     let mut documents = state
         .store
-        .list_documents(q.collection_id.as_deref(), include_superseded)
+        .list_documents_filtered(
+            q.collection_id.as_deref(),
+            &excluded,
+            include_superseded,
+            sql_limit,
+        )
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if let Some(st) = q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         documents.retain(|d| d.status == st);
@@ -1196,11 +1231,57 @@ async fn kb_search(
     Json(req): Json<KnowledgeSearchRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let hits = state
+    let mut hits = state
         .store
         .search_kb(&req)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // Blend native `experience_cards` semantic/FTS hits when searching globally or `experiences`
+    // (experiences are no longer duplicated as mirror rows inside `kb_documents`).
+    let want_exp = req.collection_id.is_none()
+        || req
+            .collection_id
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(super::experiences::EXPERIENCES_COLLECTION_ID));
+    if want_exp && !req.query.trim().is_empty() {
+        let exp_limit = req.limit.clamp(1, 6);
+        let project_hint = req
+            .collection_id
+            .as_deref()
+            .and_then(|c| c.strip_prefix("project:"))
+            .map(ToOwned::to_owned);
+        if let Ok(exp_hits) = state
+            .experiences
+            .recall(&super::experiences::ExperienceRecallQuery {
+                query: req.query.clone(),
+                project: project_hint,
+                limit: exp_limit,
+                record_hits: false,
+                ..Default::default()
+            })
+            .await
+        {
+            for eh in exp_hits {
+                hits.push(astmora_core::runtime::KnowledgeHit {
+                    doc_id: eh.card.id.clone(),
+                    collection_id: super::experiences::EXPERIENCES_COLLECTION_ID.to_owned(),
+                    collection_name: format!("实战经验 · {}", eh.specificity_label),
+                    title: eh.card.title.clone(),
+                    authority: eh.card.status.clone(),
+                    section_id: eh.card.id.clone(),
+                    heading_path: eh.card.rel_path.clone(),
+                    line_start: 1,
+                    line_end: 1,
+                    l0_summary: eh.card.solution_brief.clone(),
+                    snippet: eh.card.trigger_text.clone(),
+                    score: eh.score,
+                    memory_caveats: Vec::new(),
+                });
+            }
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            hits.truncate(req.limit.clamp(1, 40));
+        }
+    }
     Ok(Json(json!({ "hits": hits })))
 }
 

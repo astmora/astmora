@@ -1,0 +1,50 @@
+schema_version: 2
+id: harness-project-knowledge
+name: Project Knowledge Vault Curator
+version: 1.0.0
+category: engineering
+tags:
+  - harness
+  - knowledge
+  - vault
+  - curator
+  - self-evolving
+description: >
+  Zero-prompt-bloat Hook v2 plugin + bundled knowledge-curator Skill for maintaining
+  per-project `.astmora/{docs,experiences,memory.md}` vaults: blocks accidental plaintext
+  secrets from entering vault Markdown, detects deployment/env changes to keep
+  `.astmora/docs/deploy.md` fresh, and emits 0-token curation signals on turn end.
+permissions:
+  exec_scripts: true
+auto_activate:
+  enabled: true
+  workspace_markers:
+    - .astmora
+    - .git
+    - PROJECT.md
+  exclude_categories:
+    - life
+    - creative
+hooks:
+  - event: before_tool
+    matcher: "write|edit|apply_patch"
+    action: run_script
+    script: "scripts/vault_secret_guard.py"
+    mode: guard
+    timeout_ms: 1200
+    priority: 10
+  - event: after_tool
+    matcher: "write|edit|apply_patch"
+    action: run_script
+    script: "scripts/deploy_doc_advisory.py"
+    mode: advisory
+    timeout_ms: 1200
+    priority: 25
+  - event: on_turn_end
+    action: run_script
+    script: "scripts/knowledge_signal_sink.py"
+    mode: advisory
+    timeout_ms: 1500
+    priority: 60
+compatibility:
+  min_core_version: "0.1.0"

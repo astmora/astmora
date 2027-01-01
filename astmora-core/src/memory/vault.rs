@@ -56,7 +56,77 @@ pub fn memory_vault_dir(paths: &DataPaths) -> PathBuf {
     paths.memory_dir()
 }
 
-/// Canonical relative path inside the unified Workspace / Vault root for a memory scope:
+/// Idempotently ensure `/.astmora/` is listed in `<project_dir>/.git/info/exclude`
+/// when `<project_dir>` is a Git repository (regular `.git/` dir or worktree `.git` file).
+/// Never modifies the tracked `.gitignore`, keeping business repositories 100% clean in `git status`.
+pub fn ensure_git_info_exclude_astmora(project_dir: &Path) {
+    let dot_git = project_dir.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let Ok(raw) = std::fs::read_to_string(&dot_git) else {
+            return;
+        };
+        let Some(gd) = raw
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let p = PathBuf::from(gd);
+        let resolved = if p.is_absolute() {
+            p
+        } else {
+            project_dir.join(p)
+        };
+        // For linked worktrees, prefer the shared `commondir` if present.
+        let commondir_file = resolved.join("commondir");
+        if let Ok(cd_raw) = std::fs::read_to_string(&commondir_file) {
+            let cd = cd_raw.trim();
+            if !cd.is_empty() {
+                let cd_path = PathBuf::from(cd);
+                if cd_path.is_absolute() {
+                    cd_path
+                } else {
+                    resolved.join(cd_path)
+                }
+            } else {
+                resolved
+            }
+        } else {
+            resolved
+        }
+    } else {
+        return;
+    };
+
+    let info_dir = git_dir.join("info");
+    if std::fs::create_dir_all(&info_dir).is_err() {
+        return;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    let already = existing.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "/.astmora/" | "/.astmora" | ".astmora/" | ".astmora"
+        )
+    });
+    if already {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("/.astmora/\n");
+    let _ = atomic_write_bytes(&exclude_path, updated.as_bytes());
+}
+
+/// Canonical relative path inside the unified Workspace / Vault root for a memory scope
+/// (legacy/pathless helper; prefer [`scope_vault_rel_path_in`] when `vault_root` is available):
 /// - `user` -> `_ai/memory/user.md`
 /// - `agent:<id>` -> `_ai/memory/agents/<id>.md`
 /// - `domain:<slug>` -> `_ai/memory/projects/<slug>.md`
@@ -77,10 +147,47 @@ pub fn scope_vault_rel_path(scope: &str) -> String {
     format!("_ai/memory/scopes/{}.md", safe_scope_filename(trimmed))
 }
 
-/// Infer the canonical memory scope key from a canonical `_ai/memory/...` relative path.
+/// Workspace-aware canonical relative path for a memory scope:
+/// - For `domain:<slug>`, when `<vault_root>/projects/<slug>` is an existing project directory
+///   (non-hidden, non-underscore), stores directly inside `projects/<slug>/.astmora/memory.md`.
+/// - Otherwise falls back to `_ai/memory/{user.md,agents/<id>.md,projects/<slug>.md,scopes/<safe>.md}`.
+pub fn scope_vault_rel_path_in(vault_root: &Path, scope: &str) -> String {
+    let trimmed = scope.trim();
+    if let Some(slug) = trimmed.strip_prefix("domain:") {
+        let safe = safe_scope_filename(slug);
+        if !safe.is_empty()
+            && !safe.starts_with('.')
+            && !safe.starts_with('_')
+            && vault_root.join("projects").join(&safe).is_dir()
+        {
+            return format!("projects/{safe}/.astmora/memory.md");
+        }
+    }
+    scope_vault_rel_path(trimmed)
+}
+
+/// Infer the canonical memory scope key from a canonical relative path:
+/// - `projects/<slug>/.astmora/memory.md` -> `domain:<slug>`
+/// - `_ai/memory/user.md` -> `user`
+/// - `_ai/memory/agents/<id>.md` -> `agent:<id>`
+/// - `_ai/memory/projects/<slug>.md` -> `domain:<slug>`
+/// - `_ai/memory/scopes/<safe>.md` -> `<scope>`
 /// Returns `None` for non-scope files such as `_ai/memory/INDEX.md` or legacy paths.
 pub fn infer_scope_from_rel_path(rel_path: &str) -> Option<String> {
-    let clean = rel_path.trim().trim_start_matches('/');
+    let clean = rel_path.trim().trim_start_matches('/').replace('\\', "/");
+    if let Some(rest) = clean.strip_prefix("projects/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 3
+            && !parts[0].is_empty()
+            && !parts[0].starts_with('.')
+            && !parts[0].starts_with('_')
+            && parts[1] == ".astmora"
+            && parts[2] == "memory.md"
+        {
+            return Some(format!("domain:{}", parts[0]));
+        }
+        return None;
+    }
     let mem_clean = clean.strip_prefix("_ai/")?;
     if mem_clean == "memory/user.md" {
         return Some("user".to_owned());
@@ -355,9 +462,14 @@ pub fn materialize_memory_vault_with_fingerprints(
         let hist_cnt = items.iter().filter(|r| r.status != "active").count();
         let active_count = pinned_cnt + hot_cnt + archive_cnt;
 
-        let rel_path = scope_vault_rel_path(&scope);
+        let rel_path = scope_vault_rel_path_in(&vault_root, &scope);
         let md = render_scope_markdown(&scope, &items, &now_iso);
         let abs = vault_root.join(&rel_path);
+        if let Some(rest) = rel_path.strip_prefix("projects/") {
+            if let Some((slug, _)) = rest.split_once('/') {
+                ensure_git_info_exclude_astmora(&vault_root.join("projects").join(slug));
+            }
+        }
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -380,7 +492,7 @@ pub fn materialize_memory_vault_with_fingerprints(
 
     // Render `_ai/memory/INDEX.md`.
     let mut index_md = format!(
-        "---\ntype: memory-index\nactive: {total_active}\nhot: {total_hot}\narchive: {total_archive}\npinned: {total_pinned}\nhistorical: {total_historical}\nupdated_at: {now_iso}\n---\n\n# 记忆库总览（Memory Vault）\n\n> 真源存储：`_ai/memory/{{user.md,agents/*.md,projects/*.md}}` · 检索索引：SQLite FTS5 + 2560 维语义向量（可随时从 `.md` 重建）。\n\n## 核心指标\n\n| 活跃记忆 | 置顶 Pinned | 热记忆 Hot | 归档 Archive | 历史演化 |\n| :---: | :---: | :---: | :---: | :---: |\n| **{total_active}** | {total_pinned} | {total_hot} | {total_archive} | {total_historical} |\n\n## 作用域视图\n\n"
+        "---\ntype: memory-index\nactive: {total_active}\nhot: {total_hot}\narchive: {total_archive}\npinned: {total_pinned}\nhistorical: {total_historical}\nupdated_at: {now_iso}\n---\n\n# 记忆库总览（Memory Vault）\n\n> 真源存储：`projects/<p>/.astmora/memory.md` + `_ai/memory/{{user.md,agents/*.md,projects/*.md}}` · 检索索引：SQLite FTS5 + 2560 维语义向量（可随时从 `.md` 重建）。\n\n## 核心指标\n\n| 活跃记忆 | 置顶 Pinned | 热记忆 Hot | 归档 Archive | 历史演化 |\n| :---: | :---: | :---: | :---: | :---: |\n| **{total_active}** | {total_pinned} | {total_hot} | {total_archive} | {total_historical} |\n\n## 作用域视图\n\n"
     );
     if scope_summary_rows.is_empty() {
         index_md.push_str("_暂无记忆记录。_\n");
@@ -755,6 +867,37 @@ pub fn list_existing_vault_files(paths: &DataPaths) -> Result<Vec<MemoryVaultFil
         }
     }
 
+    let mut seen_domain_scopes: HashSet<String> = HashSet::new();
+    let projects_root = paths.vault_dir().join("projects");
+    if projects_root.is_dir() {
+        let mut proj_dirs: Vec<PathBuf> = std::fs::read_dir(&projects_root)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        proj_dirs.sort();
+        for p_dir in proj_dirs {
+            let Some(slug) = p_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if slug.is_empty() || slug.starts_with('.') || slug.starts_with('_') {
+                continue;
+            }
+            let mem_file = p_dir.join(".astmora").join("memory.md");
+            if mem_file.is_file() {
+                let scope = format!("domain:{slug}");
+                seen_domain_scopes.insert(scope.to_ascii_lowercase());
+                out.push(file_meta_from_disk(
+                    &mem_file,
+                    &format!("projects/{slug}/.astmora/memory.md"),
+                    &format!("作用域 · {scope}"),
+                    "scope",
+                    Some(scope),
+                ));
+            }
+        }
+    }
+
     let projects_mem_dir = mem_dir.join("projects");
     if projects_mem_dir.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&projects_mem_dir)?
@@ -769,6 +912,9 @@ pub fn list_existing_vault_files(paths: &DataPaths) -> Result<Vec<MemoryVaultFil
             };
             let slug = name.trim_end_matches(".md");
             let scope = format!("domain:{slug}");
+            if seen_domain_scopes.contains(&scope.to_ascii_lowercase()) {
+                continue;
+            }
             out.push(file_meta_from_disk(
                 &p,
                 &format!("_ai/memory/projects/{name}"),
@@ -880,4 +1026,47 @@ fn format_record_md_line(r: &MemoryRecord) -> String {
 
 pub fn escape_md_inline(s: &str) -> String {
     s.replace(['\r', '\n'], " ").trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_git_info_exclude_astmora_is_idempotent_and_keeps_gitignore_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("myo");
+        std::fs::create_dir_all(proj.join(".git").join("info")).unwrap();
+        std::fs::write(proj.join(".git/info/exclude"), "/PROJECT.md\n").unwrap();
+
+        ensure_git_info_exclude_astmora(&proj);
+        let first = std::fs::read_to_string(proj.join(".git/info/exclude")).unwrap();
+        assert!(first.contains("/PROJECT.md"));
+        assert!(first.contains("/.astmora/"));
+        assert!(!proj.join(".gitignore").exists());
+
+        ensure_git_info_exclude_astmora(&proj);
+        let second = std::fs::read_to_string(proj.join(".git/info/exclude")).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn scope_vault_rel_path_in_routes_real_projects_to_dot_astmora_and_parses_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("projects").join("myo")).unwrap();
+
+        let p_real = scope_vault_rel_path_in(tmp.path(), "domain:myo");
+        assert_eq!(p_real, "projects/myo/.astmora/memory.md");
+        assert_eq!(
+            infer_scope_from_rel_path(&p_real).as_deref(),
+            Some("domain:myo")
+        );
+
+        let p_virtual = scope_vault_rel_path_in(tmp.path(), "domain:workstation");
+        assert_eq!(p_virtual, "_ai/memory/projects/workstation.md");
+        assert_eq!(
+            infer_scope_from_rel_path(&p_virtual).as_deref(),
+            Some("domain:workstation")
+        );
+    }
 }

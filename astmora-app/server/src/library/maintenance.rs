@@ -208,6 +208,24 @@ impl EnduranceService {
         let media =
             media_vault::reconcile_media_from_disk(&self.store, &self.data_dir, &vault_root).await;
 
+        // When bulk startup doc rebuild deferred remote 2560d embeddings for instant UI availability,
+        // kick off batched (32-chunk) background vector backfill without blocking startup completion.
+        if docs.added_or_updated > 0 && !self.store.embedder().is_local_hash() {
+            let bg_store = self.store.clone();
+            tokio::spawn(async move {
+                match bg_store.reindex_vectors(false).await {
+                    Ok(rep) => tracing::info!(
+                        report = %rep,
+                        "background batched KB vector backfill completed after startup rebuild"
+                    ),
+                    Err(err) => tracing::warn!(
+                        %err,
+                        "background batched KB vector backfill failed; periodic heal will retry"
+                    ),
+                }
+            });
+        }
+
         let (memory, memory_reembedded) = match self.core_memory.rebuild_index_from_vault() {
             Ok(rep) => {
                 let reembedded = self.embed_memory_ids(&rep.changed_ids).await;
@@ -308,13 +326,16 @@ impl EnduranceService {
                             || rel.starts_with("_ai/memory/agents/")
                             || rel.starts_with("_ai/memory/projects/")
                             || rel.starts_with("_ai/memory/scopes/")
+                            || is_project_astmora_memory_rel(&rel)
                         {
                             m_flag.store(true, Ordering::Release);
                             touched = true;
-                        } else if rel.starts_with("_ai/experiences/") {
+                        } else if rel.starts_with("_ai/experiences/")
+                            || is_project_astmora_experiences_rel(&rel)
+                        {
                             e_flag.store(true, Ordering::Release);
                             touched = true;
-                        } else if rel.starts_with("projects/")
+                        } else if is_project_astmora_docs_rel(&rel)
                             || rel.starts_with("work/")
                             || rel.starts_with("knowledge/")
                             || rel.starts_with("life/")
@@ -807,6 +828,7 @@ impl EnduranceService {
                             JOIN kb_documents d ON d.id = s.doc_id
                             LEFT JOIN kb_vectors v ON v.section_id = s.id
                             WHERE d.status = 'active'
+                              AND LOWER(d.collection_id) != 'agent-sessions'
                               AND (v.section_id IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))
                             LIMIT 1
                         )",
@@ -829,6 +851,51 @@ impl EnduranceService {
     }
 }
 
+fn is_project_astmora_docs_rel(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    parts.len() >= 5
+        && parts[0] == "projects"
+        && !parts[1].is_empty()
+        && !parts[1].starts_with('.')
+        && !parts[1].starts_with('_')
+        && parts[2] == ".astmora"
+        && parts[3] == "docs"
+}
+
+fn is_project_astmora_experiences_rel(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    parts.len() >= 5
+        && parts[0] == "projects"
+        && !parts[1].is_empty()
+        && !parts[1].starts_with('.')
+        && !parts[1].starts_with('_')
+        && parts[2] == ".astmora"
+        && parts[3] == "experiences"
+}
+
+fn is_project_astmora_memory_rel(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    parts.len() == 4
+        && parts[0] == "projects"
+        && !parts[1].is_empty()
+        && !parts[1].starts_with('.')
+        && !parts[1].starts_with('_')
+        && parts[2] == ".astmora"
+        && parts[3] == "memory.md"
+}
+
+/// Ignore runtime artifacts under `projects/<p>/.astmora/` (`worktrees/`, `rollback/`, logs, keys)
+/// that are NOT one of the three allowlisted knowledge subpaths (`docs/`, `experiences/`, `memory.md`).
+fn is_project_astmora_ignored_rel(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    parts.len() >= 3
+        && parts[0] == "projects"
+        && parts[2] == ".astmora"
+        && !is_project_astmora_docs_rel(rel)
+        && !is_project_astmora_experiences_rel(rel)
+        && !is_project_astmora_memory_rel(rel)
+}
+
 fn classify_vault_rel(
     rel: &str,
     run_docs: &mut bool,
@@ -836,6 +903,9 @@ fn classify_vault_rel(
     run_mem: &mut bool,
     run_media: &mut bool,
 ) {
+    if is_project_astmora_ignored_rel(rel) {
+        return;
+    }
     if rel.starts_with("media/")
         || rel.starts_with("inbox/")
         || rel.starts_with("work/contracts/")
@@ -846,11 +916,12 @@ fn classify_vault_rel(
         || rel.starts_with("_ai/memory/agents/")
         || rel.starts_with("_ai/memory/projects/")
         || rel.starts_with("_ai/memory/scopes/")
+        || is_project_astmora_memory_rel(rel)
     {
         *run_mem = true;
-    } else if rel.starts_with("_ai/experiences/") {
+    } else if rel.starts_with("_ai/experiences/") || is_project_astmora_experiences_rel(rel) {
         *run_exp = true;
-    } else if rel.starts_with("projects/")
+    } else if is_project_astmora_docs_rel(rel)
         || rel.starts_with("work/")
         || rel.starts_with("knowledge/")
         || rel.starts_with("life/")
@@ -889,6 +960,39 @@ fn walk_mtime(vault_root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<St
     };
     for entry in rd.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let Ok(rel_p) = path.strip_prefix(vault_root) else {
+            continue;
+        };
+        let rel = rel_p.to_string_lossy().replace('\\', "/");
+        if name == ".astmora" && rel.starts_with("projects/") && path.is_dir() {
+            // Explicitly poll allowlisted per-project `.astmora` knowledge paths while skipping
+            // `worktrees/`, logs, keys, and rollback artifacts.
+            for sub in ["docs", "experiences"] {
+                let sub_dir = path.join(sub);
+                if sub_dir.is_dir() {
+                    walk_mtime(vault_root, &sub_dir, depth + 2, out);
+                }
+            }
+            let mem_file = path.join("memory.md");
+            if let Ok(meta) = mem_file.metadata() {
+                if meta.is_file() {
+                    if let Ok(mem_rel) = mem_file.strip_prefix(vault_root) {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        out.insert(
+                            mem_rel.to_string_lossy().replace('\\', "/"),
+                            (meta.len(), mtime),
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         if name.starts_with('.')
             || name.eq_ignore_ascii_case("node_modules")
             || name.eq_ignore_ascii_case("target")
@@ -896,11 +1000,6 @@ fn walk_mtime(vault_root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<St
         {
             continue;
         }
-        let path = entry.path();
-        let Ok(rel_p) = path.strip_prefix(vault_root) else {
-            continue;
-        };
-        let rel = rel_p.to_string_lossy().replace('\\', "/");
         if is_archive_rel_path(&rel) || rel.starts_with("life/private/") || rel == "life/private" {
             continue;
         }
@@ -942,9 +1041,12 @@ fn collect_project_watch_targets(projects_dir: &Path) -> Vec<(PathBuf, Recursive
         {
             continue;
         }
-        // Watch project root non-recursively (catches README.md without touching target/ or node_modules/).
-        out.push((p_dir.clone(), RecursiveMode::NonRecursive));
-        for sub in ["docs", "ui/specs"] {
+        let dot_astmora = p_dir.join(".astmora");
+        if dot_astmora.is_dir() {
+            // Watch `.astmora` non-recursively (catches `memory.md` without watching `worktrees/`).
+            out.push((dot_astmora, RecursiveMode::NonRecursive));
+        }
+        for sub in [".astmora/docs", ".astmora/experiences"] {
             let sub_dir = p_dir.join(sub);
             if sub_dir.is_dir() {
                 out.push((sub_dir, RecursiveMode::Recursive));

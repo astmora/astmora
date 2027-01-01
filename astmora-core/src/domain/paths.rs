@@ -256,6 +256,14 @@ impl DataPaths {
 
     pub fn domain_memory_path(&self, domain_key: &str) -> Result<PathBuf, DomainError> {
         let slug = normalize_domain_slug(domain_key)?;
+        let project_dir = self.vault_dir().join("projects").join(&slug);
+        if !slug.is_empty()
+            && !slug.starts_with('.')
+            && !slug.starts_with('_')
+            && project_dir.is_dir()
+        {
+            return Ok(project_dir.join(".astmora").join("memory.md"));
+        }
         Ok(self
             .memory_dir()
             .join("projects")

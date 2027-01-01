@@ -427,18 +427,23 @@ fn build_router_with_evolution_mode(
     });
     endurance.spawn_markdown_watcher();
     endurance.spawn_periodic_daemon();
-    let boot_session_sync = session_sync.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let report = boot_session_sync.sync_all_sessions(false).await;
-        tracing::info!(
-            synced = report.synced,
-            unchanged = report.unchanged,
-            skipped = report.skipped,
-            errors = report.errors.len(),
-            "startup agent-session markdown sync to knowledge base completed"
-        );
-    });
+    if std::env::var("ASTMORA_AUTO_SESSION_SYNC")
+        .ok()
+        .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    {
+        let boot_session_sync = session_sync.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let report = boot_session_sync.sync_all_sessions(false).await;
+            tracing::info!(
+                synced = report.synced,
+                unchanged = report.unchanged,
+                skipped = report.skipped,
+                errors = report.errors.len(),
+                "startup agent-session markdown sync to knowledge base completed"
+            );
+        });
+    }
     let library_state = library_engine.state().clone();
     let autonomy_kernel = crate::autonomy::AutonomyKernel::open(
         state.shared_db.clone(),
