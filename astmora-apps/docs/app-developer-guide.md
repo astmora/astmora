@@ -11,16 +11,22 @@ Astmora 将产品扩展彻底划分为两套独立体系，**人用界面与 AI 
 
 ---
 
-## 0. 一套内核，双入口共创（推荐方式）
+## 0. 四条核心架构边界（不可违背铁律）
 
-无论你是普通 Astmora 用户还是专业开源开发者，都基于同一套单一事实来源（`@astmora/app-sdk` + 官方插件 `astmora-plugins/plugins/astmora-app-dev/`）：
+1. **应用自包含边界**：每个工作台应用是一个完整独立目录 `apps/<id>/`（本地运行态 `_ai/apps/<id>/`），`APP.yaml`、`ui/`、`scripts/`、`tests/` 与应用自带 `SKILL.md` 全部保存在应用自身目录下。
+2. **外部 AI 协同零拷贝边界**：应用的 `scripts/` 由 Astmora 宿主统一托管并受控访问 Vault 凭据与 `${DATA_DIR}`；应用自带的 `SKILL.md` 只声明 `astmora app call <id> <method>` 与 `astmora app methods <id>`。同步到外部工具（Claude Code / Codex / Antigravity）时**只暴露单个 `SKILL.md`**，绝不向外拷贝后端脚本或凭据。
+3. **插件与蓝图归属边界**：面向智能体的通用能力包（包括官方应用开发套件 `astmora-app-dev`）一律作为 **Astmora 插件**（`PLUGIN.yaml` + `SKILL.md`）维护在 `astmora-plugins/plugins/<id>/`、本地装在 `_ai/plugins/<id>/`；专职智能体维护在 `astmora-plugins/blueprints/<id>.yaml`（如「应用工坊」`app-builder.yaml`）。**严禁在 `astmora-apps/` 下新建 `skills/` 目录**。
+4. **二元 UI 与零信任边界**：仅允许 `native`（`ui.ui_module` 零 iframe ESM）与 `service`（`ui.url` 托管反代），永久禁止 `html_entry`、`<iframe>`、裸全局 CSS、软链接及任何硬编码密钥/私网主机 IP。
+
+### 双入口共创方式
+
+无论你是普通 Astmora 用户还是专业开源开发者，都复用同一套单一事实来源（`@astmora/app-sdk` + 官方插件 `astmora-plugins/plugins/astmora-app-dev/`）：
 
 1. **Astmora 内部（插件 + 蓝图原生体系）**：在插件市场安装 **`astmora-app-dev` 插件**（装入 `_ai/plugins/astmora-app-dev/`），或在蓝图市场一键拉起 **`应用工坊（app-builder）`** 专职智能体。描述需求即可自动建骨架、写深浅双色零 iframe UI 与后端、跑通 `--strict` 校验并写入 `_ai/apps/<id>/` 热预览。
 2. **外部 AI 编程工具（Claude Code / Codex / Antigravity / OpenCode）**：
    ```bash
    bash astmora-apps/tools/install-dev-plugin.sh
    ```
-   每个应用自身的外部 `SKILL.md` 直接保存在应用目录内（`astmora-apps/apps/<id>/SKILL.md`），不单独拆分仓库目录。
 
 ---
 
@@ -35,7 +41,7 @@ Astmora 将产品扩展彻底划分为两套独立体系，**人用界面与 AI 
 | **L2 · 原生 + 常驻托管服务** | `ui.ui_module: ui/entry.mjs` | `runtime.kind: http_service`（托管守护进程） | 前端经 `sdk.rpc` / `sdk.hostFetch` / WebSocket 直连 Host A 托管服务 | 运维终端、SQL/Redis、网络管理、IoT 中枢（`ops-studio`、`net-studio`、`mijia-home`） |
 | **Service · 完整 Web 服务** | `ui.url: ${runtime.proxy_url}/...` | `runtime.kind: http_service`（或外部 URL） | 宿主反代嵌入已有完整独立 Web 前后端（自动重写 Cookie / WS / SSE） | 已有成熟独立前后端的应用（`astmora-studio`、`astmora-pm`、ComfyUI、Grafana） |
 
-> **硬约束**：`ui.ui_module` 与 `ui.url` 必须**二选一**，不可同时声明，严禁出现 `html_entry`。完整 JSON Schema 见 [`app-yaml-schema.json`](../../astmora-apps/tools/app-yaml-schema.json)。
+> **硬约束**：`ui.ui_module` 与 `ui.url` 必须**二选一**，不可同时声明，严禁出现 `html_entry`。完整 JSON Schema 见 [`app-yaml-schema.json`](../tools/app-yaml-schema.json)。
 
 ---
 
@@ -118,7 +124,7 @@ permissions:
 
 ## 4. 官方零依赖 SDK（`@astmora/app-sdk`）
 
-详见 [`packages/astmora-app-sdk/`](../../packages/astmora-app-sdk/README.md) 与 [SDK 完整速查手册](./sdk-api-reference.md)：
+详见 [`tools/sdk/`](../tools/sdk/README.md) 与 [SDK 完整速查手册](./sdk-api-reference.md)：
 
 - **前端零构建注入**：宿主调用 `mount(container, sdk)` 直接注入运行时能力：
   - 数据与后端：`sdk.storage`（带 `expectedVersion` 乐观锁防跨端覆盖）、`sdk.rpc.call`、`sdk.hostFetch`
