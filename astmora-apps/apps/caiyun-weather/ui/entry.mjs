@@ -39,10 +39,6 @@ export function mount(container, sdk) {
   let disposed = false;
   let timer = 0;
   const root = el('div', 'p-caiyun-root theme-clear');
-  const style = document.createElement('link');
-  style.rel = 'stylesheet';
-  style.href = new URL('./entry.css', import.meta.url).href;
-  root.appendChild(style);
   const view = el('div', 'p-caiyun-view');
   root.appendChild(view);
   container.appendChild(root);

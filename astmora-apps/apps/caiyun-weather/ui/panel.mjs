@@ -13,10 +13,6 @@ function fmt(n) {
 export function mount(container, sdk) {
   let disposed = false;
   const root = el('div', 'p-caiyun-panel');
-  const link = document.createElement('link');
-  link.rel = 'stylesheet';
-  link.href = new URL('./panel.css', import.meta.url).href;
-  root.appendChild(link);
   const body = el('div', 'p-caiyun-panel-body');
   root.appendChild(body);
   container.appendChild(root);
