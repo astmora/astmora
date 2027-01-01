@@ -272,6 +272,14 @@ impl Runtime {
                 );
             }
         }
+        let tool_outputs_dir = self.memory.paths().data_dir().join("tool-outputs");
+        let pruned_tool_outputs = prune_stale_tool_outputs(&tool_outputs_dir, 14, 200);
+        if pruned_tool_outputs > 0 {
+            tracing::info!(
+                pruned_tool_outputs,
+                "endurance maintenance pruned aged tool-outputs entries (>14d)"
+            );
+        }
         let report = EnduranceMaintenanceReport {
             ran_at: Utc::now(),
             sweep,
@@ -892,9 +900,64 @@ fn main_already_has_tail_user(entries: &[SessionEntry], user_msg: &str) -> bool 
         .is_some_and(|e| e.content.trim() == needle)
 }
 
+/// Bounded best-effort GC for aged spilled tool-output directories (`data/tool-outputs/*`)
+/// so long-running daemons never accumulate unbounded temporary spill files.
+fn prune_stale_tool_outputs(dir: &std::path::Path, retention_days: u64, max_remove: usize) -> usize {
+    if retention_days == 0 || max_remove == 0 || !dir.is_dir() {
+        return 0;
+    }
+    let Ok(cutoff) =
+        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(retention_days * 86_400))
+        .ok_or(())
+    else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        if removed >= max_remove {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if mtime >= cutoff {
+            continue;
+        }
+        let ok = if meta.is_dir() {
+            std::fs::remove_dir_all(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn prune_stale_tool_outputs_keeps_fresh_entries_and_handles_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        assert_eq!(prune_stale_tool_outputs(&missing, 14, 10), 0);
+
+        let to_dir = dir.path().join("tool-outputs");
+        std::fs::create_dir_all(to_dir.join("fresh-session")).unwrap();
+        std::fs::write(to_dir.join("fresh-session/out.txt"), "ok").unwrap();
+        assert_eq!(prune_stale_tool_outputs(&to_dir, 14, 10), 0);
+        assert!(to_dir.join("fresh-session").is_dir());
+    }
 
     fn mk_entry(role: MessageRole, content: &str, with_tool_call: bool) -> SessionEntry {
         SessionEntry {

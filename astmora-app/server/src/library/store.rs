@@ -672,24 +672,6 @@ impl MindStore {
         .map_err(|e| e.to_string())
     }
 
-    pub fn set_memory_pinned(&self, id: &str, pinned: bool) -> Result<MemoryItem, String> {
-        let now = Utc::now().to_rfc3339();
-        let Some(before) = self.get_memory(id)? else {
-            return Err(format!("memory not found: {id}"));
-        };
-        {
-            let conn = self.conn.lock().expect("mind sqlite poisoned");
-            conn.execute(
-                "UPDATE mem_items SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
-                params![i64::from(pinned), now, id],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        let _ = self.recompile_core_block(&before.scope);
-        self.get_memory(id)?
-            .ok_or_else(|| format!("memory disappeared: {id}"))
-    }
-
     /// Forget / invalidate a memory (bi-temporal expire + Cascade Invalidation on derived KB docs).
     pub fn forget_memory(&self, id: &str, actor: &str) -> Result<usize, String> {
         let now = Utc::now().to_rfc3339();
@@ -724,46 +706,6 @@ impl MindStore {
         };
         let _ = self.recompile_core_block(&before.scope);
         Ok(invalidated_docs)
-    }
-
-    /// Promote a verified memory's scope (e.g. `agent:software-lead` -> `workspace:astmora` -> `user`).
-    pub fn promote_memory_scope(
-        &self,
-        id: &str,
-        target_scope: &str,
-        actor: &str,
-    ) -> Result<MemoryItem, String> {
-        let now = Utc::now().to_rfc3339();
-        let clean_scope = normalize_scope(Some(target_scope), "");
-        let Some(before) = self.get_memory(id)? else {
-            return Err(format!("memory not found: {id}"));
-        };
-        {
-            let conn = self.conn.lock().expect("mind sqlite poisoned");
-            conn.execute(
-                "UPDATE mem_items SET scope = ?1, updated_at = ?2 WHERE id = ?3",
-                params![clean_scope, now, id],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute(
-                "UPDATE mem_items_fts SET scope = ?1 WHERE id = ?2",
-                params![clean_scope, id],
-            )
-            .map_err(|e| e.to_string())?;
-            Self::record_snapshot_locked(
-                &conn,
-                actor,
-                &format!("PROMOTE_SCOPE {id} -> {clean_scope}"),
-                &json!({"id": id, "scope": before.scope}),
-                &json!({"id": id, "scope": clean_scope}),
-                &now,
-            )?;
-            self.vec_cache_update_mem_scope(id, &clean_scope);
-        }
-        let _ = self.recompile_core_block(&before.scope);
-        let _ = self.recompile_core_block(&clean_scope);
-        self.get_memory(id)?
-            .ok_or_else(|| format!("memory disappeared: {id}"))
     }
 
     pub fn list_snapshots(&self, limit: usize) -> Result<Vec<MemorySnapshot>, String> {
@@ -1512,33 +1454,6 @@ impl MindStore {
             "query_entities": query_entities,
             "results": rows_out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
         }))
-    }
-
-    /// List compiled Pinned Core Blocks across all active scopes with full transparency.
-    pub fn list_core_blocks(&self) -> Result<Vec<Value>, String> {
-        let active = self.list_memories(None, false, 300)?;
-        let mut scopes: Vec<String> = vec!["user".to_owned()];
-        for m in &active {
-            if !scopes.contains(&m.scope) {
-                scopes.push(m.scope.clone());
-            }
-        }
-        let mut out = Vec::new();
-        for sc in scopes {
-            let md = self.recompile_core_block(&sc)?;
-            let pinned_count = active
-                .iter()
-                .filter(|m| m.scope == sc && m.pinned && m.folded_into_doc.is_none())
-                .count();
-            let token_estimate = md.chars().count() / 3;
-            out.push(json!({
-                "scope": sc,
-                "markdown": md,
-                "token_estimate": token_estimate,
-                "pinned_count": pinned_count,
-            }));
-        }
-        Ok(out)
     }
 
     // ========================================================================
@@ -3667,94 +3582,6 @@ impl MindStore {
         }
         let all_nodes: Vec<EntityNode> = node_map.into_values().collect();
         Ok(json!({"entities": all_nodes, "edges": edges}))
-    }
-
-    /// Export the structured SQLite truth into a human-readable Karpathy-style LLM Wiki directory
-    /// (`README.md`, `memory/`, `kb/imported/`, `kb/distilled/`, `entities/` with `[[wikilinks]]`).
-    pub fn export_llm_wiki(&self, out_dir: &Path) -> Result<Value, String> {
-        std::fs::create_dir_all(out_dir.join("memory")).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(out_dir.join("kb/imported")).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(out_dir.join("kb/distilled")).map_err(|e| e.to_string())?;
-
-        let memories = self.list_memories(None, false, 500)?;
-        let mut by_scope: HashMap<String, Vec<&MemoryItem>> = HashMap::new();
-        for m in &memories {
-            by_scope.entry(m.scope.clone()).or_default().push(m);
-        }
-        let mut exported_files = 0usize;
-        for (scope, items) in &by_scope {
-            let safe = scope.replace([':', '/', '\\'], "_");
-            let mut md = format!("# Memory ({scope})\n\n");
-            for m in items {
-                let pin = if m.pinned { "★ " } else { "" };
-                md.push_str(&format!(
-                    "- {pin}**[{} · {}]** {} _(id: `{}`)_\n",
-                    m.kind, m.origin, m.content, m.id
-                ));
-            }
-            std::fs::write(out_dir.join("memory").join(format!("{safe}.md")), md)
-                .map_err(|e| e.to_string())?;
-            exported_files += 1;
-        }
-
-        let docs = self.list_documents(None, false)?;
-        let conn = self.conn.lock().expect("mind sqlite poisoned");
-        for doc in &docs {
-            let raw: String = conn
-                .query_row(
-                    "SELECT raw_content FROM kb_documents WHERE id = ?1",
-                    params![doc.id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_default();
-            let sub = if doc.authority == "distilled" {
-                "kb/distilled"
-            } else {
-                "kb/imported"
-            };
-            let safe_title: String = doc
-                .title
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .take(48)
-                .collect();
-            let header = format!(
-                "---\nid: {}\ncollection: {}\nauthority: {}\nversion: {}\nstatus: {}\n---\n\n",
-                doc.id, doc.collection_id, doc.authority, doc.version, doc.status
-            );
-            std::fs::write(
-                out_dir.join(sub).join(format!(
-                    "{safe_title}_{}.md",
-                    &doc.id[..8.min(doc.id.len())]
-                )),
-                format!("{header}{raw}"),
-            )
-            .map_err(|e| e.to_string())?;
-            exported_files += 1;
-        }
-        drop(conn);
-
-        let stats = self.stats()?;
-        let index = format!(
-            "# Astmora Mind Wiki Export\n\n- Active Memories: {}\n- Active KB Docs: {} (Distilled: {})\n- Open Conflicts: {}\n",
-            stats.active_memories, stats.kb_active_docs, stats.kb_distilled_docs, stats.open_conflicts
-        );
-        std::fs::write(out_dir.join("README.md"), index).map_err(|e| e.to_string())?;
-        if let Ok(report) = self.generate_mind_report() {
-            let _ = std::fs::write(out_dir.join("MIND_REPORT.md"), report.markdown);
-            exported_files += 1;
-        }
-        Ok(json!({
-            "ok": true,
-            "out_dir": out_dir.display().to_string(),
-            "exported_files": exported_files + 1,
-        }))
     }
 
     /// Re-embed stored KB sections, media assets, and legacy mind memories whose vector dimension

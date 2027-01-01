@@ -29,10 +29,6 @@ use astmora_core::{
 use super::{
     agents::{MindAgentTeam, MindChatRequest},
     doc_vault,
-    evals::run_eval_suite,
-    schema::{
-        EpisodeIngestPayload, MemoryCapabilities, MemoryRecallRequest, MemoryWriteRequest,
-    },
     experiences::{
         ExperienceFilter, ExperienceRecallQuery, ExperienceService, UpsertExperienceReq,
     },
@@ -43,6 +39,7 @@ use super::{
     },
     media_ai::{analyze_media_asset, analyze_pending_media},
     media_vault,
+    schema::MemoryCapabilities,
     session_sync::SessionSyncService,
     store::MindStore,
     vault_layout,
@@ -358,32 +355,8 @@ pub fn library_router(state: MemoryServerState) -> Router {
             "/core-memory/vault/{*path}",
             get(core_memory_vault_read).put(core_memory_vault_write),
         )
-        // Legacy internal Memory / Graph / Loop endpoints
-        .route("/memory/core-block", post(memory_core_block))
-        .route("/memory/pre-turn", post(memory_pre_turn))
-        .route("/memory/recall", post(memory_recall))
-        .route("/memory/deep-recall", post(memory_deep_recall))
-        .route("/memory/write", post(memory_write))
-        .route("/memory/ingest", post(memory_ingest))
-        .route("/memory/items", get(list_memories))
-        .route("/memory/items/{id}", get(get_memory))
-        .route("/memory/items/{id}", delete(delete_memory))
-        .route("/memory/items/{id}/pin", post(pin_memory))
-        .route(
-            "/memory/items/{id}/promote-scope",
-            post(promote_memory_scope),
-        )
-        .route("/memory/core-blocks", get(list_core_blocks))
-        .route("/memory/recall-debug", post(memory_recall_debug))
-        .route("/memory/snapshots", get(list_snapshots))
-        .route("/memory/snapshots/{id}/undo", post(undo_snapshot))
-        .route("/memory/episodes", get(list_episodes))
-        .route("/memory/graph", get(graph_neighbors))
-        // Interactive Knowledge Graph, Topology, Impact Ripple, Story & Backlinks
+        // Knowledge Graph Overview & Backlinks
         .route("/graph/overview", get(graph_overview))
-        .route("/graph/report", get(graph_report))
-        .route("/graph/impact", post(graph_impact))
-        .route("/graph/story", get(graph_story))
         .route("/graph/backlinks", get(graph_backlinks))
         // Interactive Multi-Turn AI Chat Panel (Grounded + Cited + Closed Loop)
         .route("/chat", post(mind_chat))
@@ -419,11 +392,8 @@ pub fn library_router(state: MemoryServerState) -> Router {
         .route("/loop/status", get(loop_status))
         .route("/loop/suggestions", get(loop_suggestions))
         .route("/loop/run", post(loop_run))
-        .route("/loop/promote", post(loop_promote))
         .route("/loop/conflicts", get(list_conflicts))
         .route("/loop/conflicts/{id}/resolve", post(resolve_conflict))
-        .route("/loop/export-wiki", post(export_wiki))
-        .route("/evals/run", post(run_evals_endpoint))
         // Media Vault, Unified Inbox, Albums, External Mounts & HTTP 206 MP4 Range Streaming
         .route("/media/vault", get(media_vault_summary))
         .route(
@@ -522,198 +492,12 @@ async fn capabilities(
     })))
 }
 
-async fn memory_core_block(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(ctx): Json<MemoryScopeContext>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let block = state
-        .store
-        .render_core_block_for_context(&ctx)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "core_block": block })))
-}
-
-async fn memory_pre_turn(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(req): Json<PreTurnRecallRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let items = state
-        .store
-        .pre_turn_recall(&req)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "items": items })))
-}
-
-async fn memory_recall(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(req): Json<MemoryRecallRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let items = state
-        .store
-        .recall_memories(&req)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "items": items })))
-}
-
-#[derive(Deserialize)]
-struct DeepRecallBody {
-    #[serde(flatten)]
-    req: MemoryRecallRequest,
-    #[serde(default = "default_true")]
-    use_llm: bool,
-}
-
 fn default_true() -> bool {
     true
 }
 
-async fn memory_deep_recall(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(body): Json<DeepRecallBody>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let synthesis = state
-        .team
-        .deep_recall(&body.req, body.use_llm)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "synthesis": synthesis })))
-}
-
-async fn memory_write(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(req): Json<MemoryWriteRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let actor = if req.scope.agent_id.trim().is_empty() {
-        "api"
-    } else {
-        req.scope.agent_id.as_str()
-    };
-    let result = state
-        .store
-        .write_memory_reconciled(&req, None, actor, None)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!(result)))
-}
-
-async fn memory_ingest(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(payload): Json<EpisodeIngestPayload>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let ep = state
-        .store
-        .ingest_episode(&payload)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "ok": true, "episode": ep })))
-}
-
-#[derive(Deserialize)]
-struct ListMemoriesQuery {
-    scope: Option<String>,
-    #[serde(default)]
-    include_historical: bool,
-    #[serde(default = "default_list_limit")]
-    limit: usize,
-}
-
 fn default_list_limit() -> usize {
     100
-}
-
-async fn list_memories(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Query(q): Query<ListMemoriesQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let items = state
-        .store
-        .list_memories(q.scope.as_deref(), q.include_historical, q.limit)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "items": items })))
-}
-
-async fn get_memory(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let item = state
-        .store
-        .get_memory(&id)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("memory `{id}` not found")))?;
-    Ok(Json(json!({ "item": item })))
-}
-
-async fn delete_memory(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let cascaded = state
-        .store
-        .forget_memory(&id, "user-ui")
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!({
-        "ok": true,
-        "memory_id": id,
-        "cascaded_kb_docs_marked_review": cascaded
-    })))
-}
-
-#[derive(Deserialize)]
-struct PinBody {
-    pinned: bool,
-}
-
-async fn pin_memory(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<PinBody>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let item = state
-        .store
-        .set_memory_pinned(&id, body.pinned)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-#[derive(Deserialize)]
-struct PromoteScopeBody {
-    target_scope: String,
-}
-
-async fn promote_memory_scope(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<PromoteScopeBody>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let item = state
-        .store
-        .promote_memory_scope(&id, &body.target_scope, "user-ui")
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!({ "ok": true, "item": item })))
 }
 
 #[derive(Deserialize)]
@@ -725,69 +509,6 @@ struct LimitQuery {
 
 fn default_snap_limit() -> usize {
     50
-}
-
-async fn list_snapshots(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Query(q): Query<LimitQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let snapshots = state
-        .store
-        .list_snapshots(q.limit)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "snapshots": snapshots })))
-}
-
-async fn undo_snapshot(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let out = state
-        .store
-        .undo_snapshot(&id)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(out))
-}
-
-async fn list_episodes(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Query(q): Query<LimitQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let episodes = state
-        .store
-        .list_episodes(q.status.as_deref(), q.limit)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "episodes": episodes })))
-}
-
-#[derive(Deserialize)]
-struct GraphQuery {
-    entity: String,
-    #[serde(default = "default_graph_limit")]
-    limit: usize,
-}
-
-fn default_graph_limit() -> usize {
-    20
-}
-
-async fn graph_neighbors(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Query(q): Query<GraphQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let out = state
-        .store
-        .graph_neighbors(&q.entity, q.limit)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(out))
 }
 
 async fn list_collections(
@@ -1399,35 +1120,6 @@ async fn loop_run(
     Ok(Json(json!({ "ok": true, "report": report })))
 }
 
-#[derive(Deserialize)]
-struct PromoteBody {
-    title: String,
-    markdown: String,
-    source_memory_ids: Vec<String>,
-    #[serde(default = "default_true")]
-    fold_source_memories: bool,
-}
-
-async fn loop_promote(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(body): Json<PromoteBody>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let outcome = state
-        .store
-        .promote_memories_to_kb(
-            &body.title,
-            &body.source_memory_ids,
-            &body.markdown,
-            body.fold_source_memories,
-            "user-ui",
-        )
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!({ "ok": true, "outcome": outcome })))
-}
-
 async fn list_conflicts(
     State(state): State<MemoryServerState>,
     headers: HeaderMap,
@@ -1457,64 +1149,6 @@ async fn resolve_conflict(
         .store
         .resolve_conflict(&id, &body.action, "user-ui")
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(out))
-}
-
-#[derive(Deserialize, Default)]
-struct ExportWikiBody {
-    out_dir: Option<String>,
-}
-
-async fn export_wiki(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    body: Option<Json<ExportWikiBody>>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let out_dir = body
-        .and_then(|b| b.out_dir.clone())
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.data_dir.join("wiki-export"));
-    let report = state
-        .store
-        .export_llm_wiki(&out_dir)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "ok": true, "report": report })))
-}
-
-async fn run_evals_endpoint(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let report = run_eval_suite().await;
-    Ok(Json(json!(report)))
-}
-
-async fn list_core_blocks(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let blocks = state
-        .store
-        .list_core_blocks()
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "blocks": blocks })))
-}
-
-async fn memory_recall_debug(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(req): Json<MemoryRecallRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let out = state
-        .store
-        .recall_memories_debug(&req)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(out))
 }
 
@@ -1557,55 +1191,6 @@ async fn graph_overview(
         )
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!(overview)))
-}
-
-async fn graph_report(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let report = state
-        .store
-        .generate_mind_report()
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!(report)))
-}
-
-#[derive(Deserialize)]
-struct GraphImpactBody {
-    target_type: String,
-    target_id: String,
-}
-
-async fn graph_impact(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Json(body): Json<GraphImpactBody>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let report = state
-        .store
-        .impact_ripple(&body.target_type, &body.target_id)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!(report)))
-}
-
-#[derive(Deserialize)]
-struct StoryQuery {
-    entity: String,
-}
-
-async fn graph_story(
-    State(state): State<MemoryServerState>,
-    headers: HeaderMap,
-    Query(q): Query<StoryQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
-    let story = state
-        .store
-        .topic_story(&q.entity)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!(story)))
 }
 
 fn default_backlink_depth() -> usize {
