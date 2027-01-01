@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-API_HOST = "https://api.caiyuntianqi.com"
+API_HOST = "https://api.caiyunapp.com"
 UA = "AstmoraCaiyunWeather/1.0"
 DEFAULT_CITY = "深圳"
 DEFAULT_TTL = 300
@@ -90,7 +90,7 @@ def redact(text: Any, token: str = "") -> str:
     if token:
         out = out.replace(token, "***")
     out = re.sub(r"(v2\.6/)[^/\s\"']+", r"\1***", out)
-    out = re.sub(r"https://api\.caiyuntianqi\.com/\S+", "https://api.caiyuntianqi.com/***", out)
+    out = re.sub(r"https://api\.caiyunapp\.com/\S+", "https://api.caiyunapp.com/***", out)
     return out
 
 def _num(value: Any) -> float | None:

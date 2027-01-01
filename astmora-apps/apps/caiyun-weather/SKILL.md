@@ -35,6 +35,6 @@ astmora app call caiyun-weather weather.cities
 
 ## 安全
 
-- Token 只出现在发往 api.caiyuntianqi.com 的 URL 路径中，禁止写入日志、聊天或界面。
+- Token 只出现在发往 api.caiyunapp.com 的 URL 路径中，禁止写入日志、聊天或界面。
 - 上游失败如实说明 error_code，不要用猜测补全温度或预警。
 - 回答末尾标注「数据来源：彩云天气」。

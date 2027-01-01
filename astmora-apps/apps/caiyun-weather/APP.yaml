@@ -104,7 +104,7 @@ permissions:
   network_domains:
   - 127.0.0.1
   - localhost
-  - api.caiyuntianqi.com
+  - api.caiyunapp.com
 config_schema:
 - key: token
   label: 彩云天气 Token
