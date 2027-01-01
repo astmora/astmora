@@ -1,0 +1,5 @@
+.p-qq-mail-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; color: var(--text, #1d2430); background: var(--surface, transparent); font: 13px/1.45 var(--font-sans, sans-serif); }
+.p-qq-mail-panel-bar { display: flex; gap: 8px; align-items: center; }
+.p-qq-mail-panel button { border: 1px solid var(--border, #d5dbe6); background: var(--panel, #fff); color: inherit; border-radius: 8px; padding: 4px 8px; cursor: pointer; }
+.p-qq-mail-panel-row { display: flex; flex-direction: column; padding: 6px 0; border-bottom: 1px solid var(--border, #e6ebf2); }
+.p-qq-mail-panel-row span { color: var(--muted, #667085); }

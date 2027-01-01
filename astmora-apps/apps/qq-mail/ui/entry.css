@@ -1,0 +1,18 @@
+.p-qq-mail-root { display: flex; flex-direction: column; gap: 12px; height: 100%; min-height: 420px; color: var(--text, #1d2430); background: var(--surface, #f6f8fb); font: 14px/1.5 var(--font-sans, sans-serif); }
+.p-qq-mail-bar, .p-qq-mail-actions, .p-qq-mail-compose { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.p-qq-mail-bar { padding: 10px 12px; }
+.p-qq-mail-search, .p-qq-mail-compose input, .p-qq-mail-compose textarea { flex: 1; min-width: 140px; border: 1px solid var(--border, #d5dbe6); border-radius: 8px; padding: 8px; background: var(--panel, #fff); color: inherit; }
+.p-qq-mail-compose textarea { min-height: 120px; width: 100%; }
+.p-qq-mail-body { display: grid; grid-template-columns: 160px minmax(180px, 280px) 1fr; gap: 8px; min-height: 0; flex: 1; padding: 0 12px 12px; }
+.p-qq-mail-folders, .p-qq-mail-list, .p-qq-mail-read, .p-qq-mail-guide, .p-qq-mail-compose { background: var(--panel, #fff); border-radius: 12px; padding: 10px; overflow: auto; }
+.p-qq-mail-folders button, .p-qq-mail-row { display: flex; flex-direction: column; width: 100%; text-align: left; border: 0; background: transparent; color: inherit; padding: 8px; border-radius: 8px; cursor: pointer; }
+.p-qq-mail-unread { font-weight: 700; }
+.p-qq-mail-on, .p-qq-mail-row:hover, .p-qq-mail-folders button:hover { background: var(--hover, #eef3ff); }
+.p-qq-mail-read pre { white-space: pre-wrap; font: inherit; }
+.p-qq-mail-error { color: var(--danger, #b42318); padding: 0 12px; }
+.p-qq-mail-muted, .p-qq-mail-guide { color: var(--muted, #667085); }
+.p-qq-mail-compose { position: absolute; inset: 12% 10% auto; box-shadow: 0 12px 40px rgba(0,0,0,.16); }
+.p-qq-mail-root button { border: 1px solid var(--border, #d5dbe6); background: var(--panel, #fff); border-radius: 8px; padding: 6px 10px; color: inherit; cursor: pointer; }
+@media (max-width: 800px) {
+  .p-qq-mail-body { grid-template-columns: 1fr; }
+}

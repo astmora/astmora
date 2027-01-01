@@ -1,0 +1,176 @@
+schema_version: 1
+id: qq-mail
+name: QQ 邮箱
+version: 1.0.0
+category: productivity
+tags:
+- qq
+- mail
+- imap
+- smtp
+- email
+- skill-cli
+license: Apache-2.0
+authors:
+- astmora-official
+icon: mail
+description: 零依赖 QQ 邮箱工作台：IMAP 收件/文件夹/搜索/已读，SMTP 纯文本发信。授权码只从 Secret 配置读取，不回显、不落盘、不写日志。发信前必须二次确认。
+ui:
+  url: ''
+  ui_module: ui/entry.mjs
+  title: QQ 邮箱
+  icon: mail
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: '#2b7fff'
+  bridge_scopes:
+  - rpc
+  - storage
+  - chat:compose
+  - ui:statusbar
+contributes:
+  commands:
+  - id: open-qq-mail
+    title: 打开 QQ 邮箱
+    category: QQ 邮箱
+    description: 进入全屏收件箱、阅读与写信面板
+    icon: mail
+    action:
+      type: open_ui
+  - id: open-qq-mail-panel
+    title: 在右侧工作台打开 QQ 邮箱快捷面板
+    category: QQ 邮箱
+    description: 边对话边查看未读与最近邮件
+    icon: mail
+    action:
+      type: open_panel
+      target: qq-mail-quick
+  slash_commands:
+  - name: mail
+    title: QQ 邮箱助手
+    description: 让智能体通过 `astmora app call qq-mail` 查未读、读信或起草邮件
+    arg_hint: <查未读、找邮件或写信指令>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 qq-mail 的 SKILL.md，然后通过 `astmora app call qq-mail <method>` 处理以下邮箱请求。发信前必须复述收件人、主题与正文并获得用户确认；不要索要 QQ 密码或授权码，也不要编造邮件内容：{{args}}
+  workbench_panels:
+  - id: qq-mail-quick
+    title: QQ 邮箱
+    icon: mail
+    ui_module: ui/panel.mjs
+    default_width: 420
+    bridge_scopes:
+    - rpc
+    - storage
+    - chat:compose
+    - ui:statusbar
+  status_bar:
+  - id: qq-mail-quick-pill
+    side: right
+    priority: 74
+    label: 邮箱
+    title: 在右侧工作台打开 QQ 邮箱快捷面板
+    tone: default
+    command: open-qq-mail-panel
+  composer_actions:
+  - id: qq-mail-panel-btn
+    label: 邮箱
+    title: 打开 QQ 邮箱快捷面板
+    icon: mail
+    command: open-qq-mail-panel
+runtime:
+  kind: http_service
+  command: python3
+  args:
+  - scripts/server.py
+  - --port
+  - ${PORT}
+  - --data-dir
+  - ${DATA_DIR}
+  health_path: /health
+  rpc_path: /rpc
+  auto_start: true
+  timeout_secs: 20
+agent:
+  guide: SKILL.md
+  cli:
+    name: qq-mail
+    summary: astmora app call qq-mail <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  exec_scripts: true
+  filesystem_write: plugin_data_only
+  network_domains:
+  - 127.0.0.1
+  - localhost
+  - imap.qq.com
+  - smtp.qq.com
+  - '*.qq.com'
+config_schema:
+- key: email
+  label: QQ 邮箱地址
+  field_type: text
+  required: true
+  secret: false
+  placeholder: example@qq.com
+  help: 完整邮箱地址，例如 name@qq.com
+- key: auth_code
+  label: IMAP/SMTP 授权码
+  field_type: password
+  required: true
+  secret: true
+  placeholder: 16 位授权码
+  help: QQ 邮箱设置里生成的 IMAP/SMTP 授权码，不是 QQ 登录密码。只保存在 Secret 配置，不会回显或写入日志。
+- key: display_name
+  label: 发信显示名
+  field_type: text
+  required: false
+  secret: false
+  default_value: ''
+  placeholder: 可选
+  help: 出现在发信人显示名中，留空则只用邮箱地址
+- key: imap_host
+  label: IMAP 主机
+  field_type: text
+  required: false
+  secret: false
+  default_value: imap.qq.com
+  placeholder: imap.qq.com
+  help: 默认 imap.qq.com
+- key: imap_port
+  label: IMAP 端口
+  field_type: text
+  required: false
+  secret: false
+  default_value: '993'
+  placeholder: '993'
+  help: IMAPS 端口，默认 993
+- key: smtp_host
+  label: SMTP 主机
+  field_type: text
+  required: false
+  secret: false
+  default_value: smtp.qq.com
+  placeholder: smtp.qq.com
+  help: 默认 smtp.qq.com
+- key: smtp_port
+  label: SMTP 端口
+  field_type: text
+  required: false
+  secret: false
+  default_value: '465'
+  placeholder: '465'
+  help: SMTPS 端口，默认 465
+- key: page_size
+  label: 列表默认条数
+  field_type: text
+  required: false
+  secret: false
+  default_value: '20'
+  placeholder: '20'
+  help: 邮件列表默认分页大小，范围 1-50
+compatibility:
+  min_core_version: 0.1.0

@@ -1,0 +1,152 @@
+schema_version: 1
+id: caiyun-weather
+name: 彩云天气
+version: 1.0.0
+category: life
+tags:
+- weather
+- caiyun
+- forecast
+- life
+license: Apache-2.0
+authors:
+- astmora-official
+icon: cloud-sun
+description: 彩云天气工作台应用：实时天气、分钟级降水、24 小时与 7 天预报、气象预警。Token 仅用于上游请求，不回显、不写日志。
+ui:
+  url: ''
+  ui_module: ui/entry.mjs
+  title: 彩云天气
+  icon: cloud-sun
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: '#1e90ff'
+  bridge_scopes:
+  - rpc
+  - storage
+  - chat:compose
+  - ui:statusbar
+contributes:
+  commands:
+  - id: open-caiyun-weather
+    title: 打开彩云天气
+    category: 彩云天气
+    description: 进入彩云天气全屏仪表盘
+    icon: cloud-sun
+    action:
+      type: open_ui
+  - id: open-caiyun-panel
+    title: 在右侧工作台打开彩云天气
+    category: 彩云天气
+    description: 边对话边查看当前天气与分钟级降水
+    icon: cloud-sun
+    action:
+      type: open_panel
+      target: caiyun-quick
+  slash_commands:
+  - name: weather
+    title: 彩云天气
+    description: 让智能体先读 SKILL.md，再用 astmora app call caiyun-weather 查询天气
+    arg_hint: <城市或天气问题>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 caiyun-weather 的 SKILL.md，然后通过 `astmora app call caiyun-weather <method>` 回答以下天气问题（不得编造，不得泄露 token，标注数据来源彩云天气）：{{args}}
+  workbench_panels:
+  - id: caiyun-quick
+    title: 彩云天气
+    icon: cloud-sun
+    ui_module: ui/panel.mjs
+    default_width: 380
+    bridge_scopes:
+    - rpc
+    - storage
+    - chat:compose
+    - ui:statusbar
+  status_bar:
+  - id: caiyun-quick-pill
+    side: right
+    priority: 74
+    label: 天气
+    title: 在右侧工作台打开彩云天气
+    tone: default
+    command: open-caiyun-panel
+  composer_actions:
+  - id: caiyun-panel-btn
+    label: 天气
+    title: 打开彩云天气快捷面板
+    icon: cloud-sun
+    command: open-caiyun-panel
+runtime:
+  kind: http_service
+  command: python3
+  args:
+  - scripts/server.py
+  - --port
+  - ${PORT}
+  - --data-dir
+  - ${DATA_DIR}
+  health_path: /health
+  rpc_path: /rpc
+  auto_start: true
+  timeout_secs: 20
+agent:
+  guide: SKILL.md
+  cli:
+    name: caiyun-weather
+    summary: astmora app call caiyun-weather <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  exec_scripts: true
+  filesystem_write: plugin_data_only
+  network_domains:
+  - 127.0.0.1
+  - localhost
+  - api.caiyuntianqi.com
+config_schema:
+- key: token
+  label: 彩云天气 Token
+  field_type: text
+  required: true
+  secret: true
+  help: 在 dashboard.caiyunapp.com 创建应用后获取 Token，填入本配置（仅用于请求，不回显）
+- key: city
+  label: 默认城市
+  field_type: text
+  required: false
+  secret: false
+  default_value: 深圳
+  placeholder: 深圳
+  help: 内置城市名；也可在调用参数里传 city 或 lat/lng
+- key: latitude
+  label: 纬度（可选，覆盖城市）
+  field_type: text
+  required: false
+  secret: false
+  default_value: ''
+  help: 与经度同时填写时覆盖城市坐标
+- key: longitude
+  label: 经度（可选，覆盖城市）
+  field_type: text
+  required: false
+  secret: false
+  default_value: ''
+  help: 彩云接口经度在前、纬度在后
+- key: refresh_ttl_secs
+  label: 缓存秒数
+  field_type: text
+  required: false
+  secret: false
+  default_value: '300'
+  help: 同一坐标 weather.json 缓存时长，默认 300 秒
+- key: alert_enabled
+  label: 拉取气象预警
+  field_type: boolean
+  required: false
+  secret: false
+  default_value: true
+  help: 关闭后 overview/alerts 返回空预警列表
+compatibility:
+  min_core_version: 0.1.0

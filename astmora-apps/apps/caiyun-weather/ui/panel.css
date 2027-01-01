@@ -1,0 +1,9 @@
+.p-caiyun-panel { box-sizing: border-box; padding: 12px; color: var(--astmora-fg, inherit); font: 13px/1.45 -apple-system, "PingFang SC", sans-serif; }
+.p-caiyun-panel * { box-sizing: border-box; }
+.p-caiyun-panel-body { display: flex; flex-direction: column; gap: 6px; }
+.p-caiyun-panel-city { font-weight: 650; }
+.p-caiyun-panel-temp { font-size: 36px; font-weight: 700; letter-spacing: -0.5px; }
+.p-caiyun-panel-sky { font-size: 15px; }
+.p-caiyun-panel-muted { margin: 0; opacity: .75; }
+.p-caiyun-panel-row { display: flex; gap: 8px; margin-top: 8px; }
+.p-caiyun-panel-btn { border: 1px solid var(--astmora-border, #d0d7e2); background: var(--astmora-card, transparent); color: inherit; border-radius: 999px; padding: 6px 10px; cursor: pointer; }
