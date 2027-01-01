@@ -727,7 +727,13 @@ impl WorktreeManager {
         // Fail-closed pre-merge baseline check (read-only). Runs BEFORE any dev-branch
         // worktree is created or touched, and never merges on mismatch.
         let rec_base_branch = rec.base_branch.trim();
-        if !rec_base_branch.is_empty() && rec_base_branch != dev_branch {
+        // Only probe when the target branch already exists: a missing dev branch is created
+        // from the current main in `ensure_dev_branch_worktree_locked` (zero divergence),
+        // so there is nothing that could have drifted out from under the worktree.
+        if !rec_base_branch.is_empty()
+            && rec_base_branch != dev_branch
+            && git_branch_exists(&rec.repo_root, dev_branch)
+        {
             let base_short = short_sha(&rec.base_commit);
             let (merge_base, base_dev_files) =
                 base_dev_divergence(&rec.repo_root, &rec.base_commit, dev_branch).map_err(|e| {
@@ -2177,6 +2183,7 @@ mod tests {
         let data = dir.path().join("data");
         fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
+        git_in(&repo, &["branch", "dev", "main"]);
 
         let mgr = WorktreeManager::new(&data);
         let wt = mgr
@@ -2184,12 +2191,28 @@ mod tests {
             .unwrap();
         fs::write(wt.path.join("probe.rs"), "pub fn probe() {}\n").unwrap();
 
-        // Target branch does not exist → read-only probe fails → must fail closed, not merge.
+        // Corrupt the recorded base_commit so the read-only probe fails → must fail closed.
+        let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+        let idx = data.join("worktrees.json");
+        let txt = fs::read_to_string(&idx).unwrap();
+        assert!(txt.contains(&head_sha), "index should carry base_commit");
+        fs::write(
+            &idx,
+            txt.replace(&head_sha, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        )
+        .unwrap();
+        let mgr = WorktreeManager::new(&data);
+
         let err = mgr
-            .merge_into_dev_branch("wt-probe", "no-such-dev", None)
+            .merge_into_dev_branch("wt-probe", "dev", None)
             .unwrap_err();
         assert!(err.contains("基线校验未能完成"), "err={err}");
         assert!(wt.path.is_dir());
+        // dev was not touched and no merge happened.
+        assert!(!repo
+            .join(WORKTREE_SUBDIR)
+            .join(EVOLVE_DEV_WORKTREE_DIR)
+            .exists());
     }
 
     #[test]
