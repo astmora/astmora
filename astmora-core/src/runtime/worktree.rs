@@ -2206,7 +2206,12 @@ mod tests {
         let err = mgr
             .merge_into_dev_branch("wt-probe", "dev", None)
             .unwrap_err();
-        assert!(err.contains("基线校验未能完成"), "err={err}");
+        // Fail-closed: an unresolvable base_commit must surface as Err (either from an earlier
+        // git probe or from the baseline pre-check) and must never reach the merge step.
+        assert!(
+            err.contains("基线校验未能完成") || err.contains("bad object"),
+            "err={err}"
+        );
         assert!(wt.path.is_dir());
         // dev was not touched and no merge happened.
         assert!(!repo
