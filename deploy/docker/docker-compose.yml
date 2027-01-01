@@ -6,25 +6,32 @@ services:
     image: astmora/hub:latest
     restart: unless-stopped
     stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
     logging:
       driver: json-file
       options:
         max-size: "20m"
         max-file: "5"
     ports:
-      - "${ASTMORA_HUB_HTTP_PORT:-16880}:16880/tcp"
+      - "${ASTMORA_BIND_HOST:-127.0.0.1}:${ASTMORA_HUB_HTTP_PORT:-16880}:16880/tcp"
       - "${ASTMORA_HUB_RELAY_PORT:-16881}:16881/tcp"
       - "${ASTMORA_HUB_QAD_PORT:-16882}:16882/udp"
     environment:
+      ASTMORA_LOG_FORMAT: ${ASTMORA_LOG_FORMAT:-json}
       ASTMORA_HUB_EDITION: ${ASTMORA_HUB_EDITION:-personal_saas}
       ASTMORA_HUB_BILLING_MODE: ${ASTMORA_HUB_BILLING_MODE:-free_all}
       ASTMORA_HUB_FREE_ALL_PLAN: ${ASTMORA_HUB_FREE_ALL_PLAN:-max}
       ASTMORA_HUB_SELF_SERVE_CHECKOUT: ${ASTMORA_HUB_SELF_SERVE_CHECKOUT:-0}
       ASTMORA_HUB_ADMIN_KEY: ${ASTMORA_HUB_ADMIN_KEY:?Set ASTMORA_HUB_ADMIN_KEY in .env}
-      ASTMORA_HUB_PUBLIC_URL: ${ASTMORA_HUB_PUBLIC_URL:-http://127.0.0.1:16880}
+      ASTMORA_HUB_ADMIN_USER: ${ASTMORA_HUB_ADMIN_USER:-admin}
+      ASTMORA_HUB_ADMIN_PASSWORD: ${ASTMORA_HUB_ADMIN_PASSWORD:?Set ASTMORA_HUB_ADMIN_PASSWORD in .env}
+      ASTMORA_HUB_PUBLIC_URL: ${ASTMORA_HUB_PUBLIC_URL:-https://hub.astmora.ai}
       ASTMORA_HUB_PUBLIC_RELAY_URL: ${ASTMORA_HUB_PUBLIC_RELAY_URL:-http://127.0.0.1:16881}
       ASTMORA_HUB_PUBLIC_DOMAIN: ${ASTMORA_HUB_PUBLIC_DOMAIN:-astmora.ai}
       ASTMORA_HUB_CORS_ORIGINS: ${ASTMORA_HUB_CORS_ORIGINS:-}
+      ASTMORA_HUB_TRUSTED_PROXIES: ${ASTMORA_HUB_TRUSTED_PROXIES:-}
+      ASTMORA_HUB_METRICS_TOKEN: ${ASTMORA_HUB_METRICS_TOKEN:-}
       ASTMORA_HUB_ALLOW_REGISTER: ${ASTMORA_HUB_ALLOW_REGISTER:-true}
       ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL: ${ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL:-false}
       # Embedded official AI gateway (astmora-router runs in-process inside astmora-hub by default;
@@ -48,6 +55,8 @@ services:
     image: astmora/server:latest
     restart: unless-stopped
     stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
     logging:
       driver: json-file
       options:
@@ -57,12 +66,15 @@ services:
       astmora-hub:
         condition: service_healthy
     ports:
-      - "${ASTMORA_API_PORT:-8000}:8000/tcp"
-      - "${ASTMORA_WEB_PORT:-3000}:3000/tcp"
+      - "${ASTMORA_BIND_HOST:-127.0.0.1}:${ASTMORA_API_PORT:-8000}:8000/tcp"
+      - "${ASTMORA_BIND_HOST:-127.0.0.1}:${ASTMORA_WEB_PORT:-3000}:3000/tcp"
     environment:
+      ASTMORA_LOG_FORMAT: ${ASTMORA_LOG_FORMAT:-json}
       ASTMORA_HUB_URL: ${ASTMORA_SERVER_HUB_URL:-http://astmora-hub:16880}
       ASTMORA_REQUIRE_AUTH: ${ASTMORA_REQUIRE_AUTH:-1}
       ASTMORA_CORS_ORIGINS: ${ASTMORA_CORS_ORIGINS:-}
+      ASTMORA_UPDATE_PUBKEY: ${ASTMORA_UPDATE_PUBKEY:-}
+      ASTMORA_STORE_PUBKEY: ${ASTMORA_STORE_PUBKEY:-}
       ASTMORA_LLM_PROTOCOL: ${ASTMORA_LLM_PROTOCOL:-openai_chat}
       ASTMORA_LLM_ENDPOINT: ${ASTMORA_LLM_ENDPOINT:-}
       ASTMORA_LLM_MODEL: ${ASTMORA_LLM_MODEL:-}

@@ -109,6 +109,7 @@ def collect_server_routes() -> list[CompiledRoute]:
     return collect_routes_from_sources(
         [
             (SERVER_SRC / "http" / "mod.rs", ""),
+            (SERVER_SRC / "tasks" / "http.rs", "/api/tasks"),
             (SERVER_SRC / "library" / "router.rs", "/api/library"),
             (SERVER_SRC / "apps" / "router.rs", "/api/apps"),
             (SERVER_SRC / "http" / "workbench_apps.rs", "/api/apps"),

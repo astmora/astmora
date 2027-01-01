@@ -28,7 +28,10 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     ("AWS Access Key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("GitHub Classic PAT", re.compile(r"\bghp_[A-Za-z0-9]{36}\b")),
+    ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
     ("Anthropic Live API Key", re.compile(r"\bsk-ant-api03-[A-Za-z0-9\-_]{20,}\b")),
+    ("OpenAI Project Key", re.compile(r"\bsk-proj-[A-Za-z0-9\-_]{20,}\b")),
+    ("Stripe Live Secret Key", re.compile(r"\bsk_live_[A-Za-z0-9]{20,}\b")),
 ]
 
 IGNORED_SECRET_PATH_PARTS = (
@@ -44,6 +47,7 @@ IGNORED_SECRET_PATH_PARTS = (
 
 FORBIDDEN_TRACKED_RE = [
     re.compile(r"(^|/)astmora-hub/web/dist/"),
+    re.compile(r"(^|/)astmora-app/clients/app/dist/"),
     re.compile(r"\.(?:db|db-wal|db-shm|sqlite|sqlite3|jks|keystore)$"),
     re.compile(r"(^|/)keystore\.properties$"),
 ]
@@ -97,16 +101,27 @@ def main() -> int:
                     continue
                 errors.append(f"Potential secret ({label}) in {rel}:{line_no}")
 
-    deploy_scripts_dir = REPO_ROOT / "deploy" / "scripts"
-    sh_count = 0
-    if deploy_scripts_dir.exists():
-        for sh in sorted(deploy_scripts_dir.glob("*.sh")):
-            sh_count += 1
-            proc = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
-            if proc.returncode != 0:
+    sealed_file = REPO_ROOT / "scripts" / "sealed_graders.sha256"
+    if sealed_file.is_file():
+        for idx, line in enumerate(sealed_file.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not re.match(r"^[0-9a-f]{64}  \S+", stripped):
                 errors.append(
-                    f"Shell syntax error in {sh.relative_to(REPO_ROOT)}: {proc.stderr.strip()}"
+                    f"Malformed entry in scripts/sealed_graders.sha256:{idx}: {stripped[:60]}"
                 )
+
+    sh_count = 0
+    for sh_dir in (REPO_ROOT / "deploy" / "scripts", REPO_ROOT / "scripts"):
+        if sh_dir.exists():
+            for sh in sorted(sh_dir.glob("*.sh")):
+                sh_count += 1
+                proc = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+                if proc.returncode != 0:
+                    errors.append(
+                        f"Shell syntax error in {sh.relative_to(REPO_ROOT)}: {proc.stderr.strip()}"
+                    )
 
     print(
         f"Repo Hygiene Check: scanned {len(tracked)} tracked files, validated {sh_count} deploy shell script(s)."

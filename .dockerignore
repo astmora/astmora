@@ -1,0 +1,47 @@
+# Keep Docker build contexts lean and prevent leaking host secrets or 600GB+ local build caches.
+.git
+.github
+.astmora
+.data
+.pi
+.serena
+.pytest_cache
+.env
+.env.*
+!.env.example
+
+# Rust / JS / Android local build artifacts
+target/
+**/target/
+**/node_modules/
+**/dist/
+**/build/
+dist-packages/
+**/*.tsbuildinfo
+
+# Personal vault / runtime / ad-hoc scratch directories in dev workspace
+_ai/
+_templates/
+archive/
+data/
+inbox/
+knowledge/
+life/
+media/
+projects/
+ui/
+work/
+vault.yaml
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.png
+*.jpg
+*.jpeg
+*.xlsx
+*.jks
+*.keystore
+keystore.properties

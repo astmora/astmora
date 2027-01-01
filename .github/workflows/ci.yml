@@ -56,19 +56,23 @@ jobs:
             astmora-hands -> target
             astmora-node -> target
             astmora-pm -> target
+            astmora-control -> target
+            astmora-android-mesh -> target
       - name: Check astmora-core minimal library
         run: cd astmora-core && cargo check --lib --no-default-features
       - name: Test astmora-core
         run: cd astmora-core && cargo test --lib
       - name: Test astmora-acp
         run: cd astmora-acp && cargo test
-      - name: Test spec, TUI, hands, node, and PM crates
+      - name: Test spec, TUI, hands, node, control, android-mesh, and PM crates
         run: |
           (cd astmora-app-spec && cargo test)
           (cd astmora-plugin-spec && cargo test)
           (cd astmora-tui-kit && cargo test)
           (cd astmora-hands && cargo test)
           (cd astmora-node && cargo test)
+          (cd astmora-control && cargo test --lib)
+          (cd astmora-android-mesh && cargo test --lib)
           (cd astmora-pm && cargo test)
 
   web-sdk-and-server:
@@ -89,6 +93,10 @@ jobs:
         run: python3 deploy/scripts/check_api_contracts.py
       - name: Verify Repository Security & Deploy Script Hygiene
         run: python3 deploy/scripts/check_repo_hygiene.py
+      - name: Verify Astmora App Store Registry & Sanitization
+        run: |
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 astmora-apps/tools/build_registry.py --check
       - name: Build & test Workbench Web UI
         run: |
           cd astmora-app/clients/app
@@ -109,7 +117,13 @@ jobs:
         run: |
           cd astmora-app/server
           cargo test --no-default-features --features embed-web --lib
-          cargo test --no-default-features --features embed-web --test daemon_pairing --test mesh_security_e2e
+          cargo test --no-default-features --features embed-web \
+            --test daemon_pairing \
+            --test mesh_security_e2e \
+            --test account_auth_gate_e2e \
+            --test security_approvals \
+            --test self_updater_e2e \
+            --test credentials
       - name: Test astmora-cli
         run: cd astmora-app/clients/cli && cargo test
 

@@ -1,0 +1,36 @@
+# Production Caddy reverse proxy template for Astmora Hub (`https://hub.astmora.ai`)
+# Automatically serves HTTP/2 + HTTP/3 (QUIC), zstd/gzip compression, WebSocket, and SSE.
+
+hub.astmora.ai {
+    encode zstd gzip
+
+    # Block public Prometheus scraping at the edge
+    @metrics path /metrics
+    @not_internal not remote_ip private_ranges
+    handle @metrics {
+        respond @not_internal "Forbidden" 403
+        reverse_proxy 127.0.0.1:16880 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+    # Zero-buffering streaming for embedded AI Gateway SSE
+    @gateway_sse path /v1/*
+    handle @gateway_sse {
+        reverse_proxy 127.0.0.1:16880 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+    # Default Portal (`/`), Admin (`/admin`), Web Remote (`/remote`), WebSockets, and APIs
+    handle {
+        reverse_proxy 127.0.0.1:16880 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+}
