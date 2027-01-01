@@ -47,6 +47,7 @@ import {
   type VoiceTranscriptEntry,
 } from '@/lib/voice-session'
 import { type DesktopImagePayload } from '@/screenshot'
+import { isPasteShortcutKeyDown, pastedFiles, readBrowserClipboardImages, shouldFallbackToAsyncClipboardImage } from '@/lib/clipboard-paste'
 import { apiUrl, websocketUrl } from '@/server-base'
 
 async function invokePetTauri<T = unknown>(
@@ -511,43 +512,31 @@ export function PetWindowScreen() {
     [],
   )
 
-  const handlePasteInInput = useCallback(
-    (e: React.ClipboardEvent<HTMLInputElement>) => {
-      const items = Array.from(e.clipboardData?.items ?? [])
-      const imgItem = items.find((it) => it.type.startsWith('image/'))
-      if (imgItem) {
-        const file = imgItem.getAsFile()
-        if (file) {
-          e.preventDefault()
-          const reader = new FileReader()
-          reader.onload = () => {
-            const raw = typeof reader.result === 'string' ? reader.result : ''
-            const comma = raw.indexOf(',')
-            const b64 = comma >= 0 ? raw.slice(comma + 1) : raw
-            if (b64) {
-              attachDesktopImagePayload({
-                mime_type: file.type || 'image/png',
-                file_name: file.name || '剪贴板图片.png',
-                data_base64: b64,
-              })
-            }
-          }
-          reader.readAsDataURL(file)
-          return
-        }
-      }
-      if (inTauri && !e.clipboardData?.getData('text/plain')) {
-        void invokePetTauri<DesktopImagePayload | null>('desktop_read_clipboard_image')
-          .then((payload) => {
-            if (payload?.data_base64) {
-              attachDesktopImagePayload(payload)
-            }
-          })
-          .catch(() => {})
-      }
-    },
-    [attachDesktopImagePayload, inTauri],
-  )
+  const lastPetPasteAtRef = useRef(0)
+  const attachPastedFile = useCallback((file: File) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const raw = typeof reader.result === 'string' ? reader.result : ''
+      const b64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw
+      if (b64) attachDesktopImagePayload({ mime_type: file.type || 'image/png', file_name: file.name || '剪贴板图片.png', data_base64: b64 })
+    }
+    reader.readAsDataURL(file)
+  }, [attachDesktopImagePayload])
+  const tryPetClipboardImage = useCallback(() => {
+    if (inTauri) {
+      void invokePetTauri<DesktopImagePayload | null>('desktop_read_clipboard_image')
+        .then((payload) => { if (payload?.data_base64) attachDesktopImagePayload(payload) })
+        .catch(() => {})
+    } else {
+      void readBrowserClipboardImages().then((imgs) => { if (imgs[0]) attachPastedFile(imgs[0]) })
+    }
+  }, [attachDesktopImagePayload, attachPastedFile, inTauri])
+  const handlePasteInInput = useCallback((e: React.ClipboardEvent<HTMLInputElement>) => {
+    lastPetPasteAtRef.current = Date.now()
+    const imgs = pastedFiles(e.clipboardData, { imagesOnly: true })
+    if (imgs[0]) { e.preventDefault(); attachPastedFile(imgs[0]); return }
+    if (shouldFallbackToAsyncClipboardImage(e.clipboardData).shouldTry) tryPetClipboardImage()
+  }, [attachPastedFile, tryPetClipboardImage])
 
   const handleScreenshot = useCallback(async () => {
     if (screenshotBusy) return
@@ -1968,6 +1957,10 @@ export function PetWindowScreen() {
                     onChange={(e) => setTextDraft(e.target.value)}
                     onPaste={handlePasteInInput}
                     onKeyDown={(e) => {
+                      if (inTauri && isPasteShortcutKeyDown(e)) {
+                        const pressedAt = Date.now()
+                        window.setTimeout(() => { if (lastPetPasteAtRef.current < pressedAt) tryPetClipboardImage() }, 70)
+                      }
                       if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                         e.preventDefault()
                         handleSubmitText()

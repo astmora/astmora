@@ -31,7 +31,7 @@ pub struct ClipboardImageBytes {
     pub file_name: String,
 }
 
-const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 fn app_data_dir() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("AWB_DESKTOP_DATA_DIR") {
@@ -479,7 +479,7 @@ pub fn write_clipboard_text(text: String) -> Result<(), String> {
     write_arboard_clipboard_text(text)
 }
 
-fn encode_rgba_png(width: usize, height: usize, bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_rgba_png(width: usize, height: usize, bytes: &[u8]) -> Result<Vec<u8>, String> {
     use std::io::Cursor;
 
     let width = u32::try_from(width).map_err(|_| "剪贴板图片宽度过大".to_string())?;
@@ -498,204 +498,8 @@ fn save_rgba_png(path: &Path, width: usize, height: usize, bytes: &[u8]) -> Resu
     std::fs::write(path, png).map_err(|error| format!("保存剪贴板图片失败：{error}"))
 }
 
-fn image_mime_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
-}
-
-fn percent_decode_file_uri(line: &str) -> Option<PathBuf> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let raw_path = trimmed
-        .strip_prefix("file://localhost")
-        .or_else(|| trimmed.strip_prefix("file://"))?;
-    let bytes = raw_path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            decoded.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let path_str = String::from_utf8(decoded).ok()?;
-    Some(PathBuf::from(path_str))
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn read_image_file_for_clipboard(path: &Path) -> Result<Option<ClipboardImageBytes>, String> {
-    let Some(mime_type) = image_mime_for_path(path) else {
-        return Ok(None);
-    };
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Ok(None);
-    };
-    if !meta.is_file() || meta.len() == 0 {
-        return Ok(None);
-    }
-    if meta.len() as usize > MAX_CLIPBOARD_IMAGE_BYTES {
-        return Err("剪贴板图片超过 16 MB 上限".into());
-    }
-    let bytes = std::fs::read(path).map_err(|error| format!("读取剪贴板图片文件失败：{error}"))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("pasted-image.png")
-        .to_string();
-    Ok(Some(ClipboardImageBytes {
-        bytes,
-        mime_type: mime_type.to_string(),
-        file_name,
-    }))
-}
-
-fn read_arboard_clipboard_image_bytes() -> Result<Option<ClipboardImageBytes>, String> {
-    let Ok(mut clipboard) = arboard::Clipboard::new() else {
-        return Ok(None);
-    };
-    let Ok(image) = clipboard.get_image() else {
-        return Ok(None);
-    };
-    let png = encode_rgba_png(image.width, image.height, image.bytes.as_ref())?;
-    if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-        return Err("剪贴板图片超过 16 MB 上限".into());
-    }
-    let file_name = format!("pasted-image-{}.png", Local::now().format("%Y%m%d-%H%M%S"));
-    Ok(Some(ClipboardImageBytes {
-        bytes: png,
-        mime_type: "image/png".to_string(),
-        file_name,
-    }))
-}
-
-#[cfg(target_os = "linux")]
-enum WaylandClipboardImageOutcome {
-    Image(ClipboardImageBytes),
-    HasTextOnly,
-    EmptyOrUnavailable,
-}
-
-#[cfg(target_os = "linux")]
-fn read_wayland_clipboard_image_bytes() -> Result<WaylandClipboardImageOutcome, String> {
-    use wl_clipboard_rs::paste::{
-        ClipboardType, Error as WaylandClipboardError, MimeType, Seat, get_contents, get_mime_types,
-    };
-
-    let mime_types = match get_mime_types(ClipboardType::Regular, Seat::Unspecified) {
-        Ok(types) => types,
-        Err(
-            WaylandClipboardError::ClipboardEmpty
-            | WaylandClipboardError::NoMimeType
-            | WaylandClipboardError::NoSeats,
-        ) => return Ok(WaylandClipboardImageOutcome::EmptyOrUnavailable),
-        Err(_) => return Ok(WaylandClipboardImageOutcome::EmptyOrUnavailable),
-    };
-
-    let image_mimes: &[(&str, &str)] = &[
-        ("image/png", "png"),
-        ("image/jpeg", "jpg"),
-        ("image/webp", "webp"),
-        ("image/gif", "gif"),
-    ];
-    for (mime, ext) in image_mimes {
-        if !mime_types.contains(*mime) {
-            continue;
-        }
-        let Ok((pipe, _)) =
-            get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Specific(mime))
-        else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        pipe.take((MAX_CLIPBOARD_IMAGE_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("读取 Wayland 剪贴板图片失败：{error}"))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-            return Err("剪贴板图片超过 16 MB 上限".into());
-        }
-        let file_name = format!(
-            "pasted-image-{}.{ext}",
-            Local::now().format("%Y%m%d-%H%M%S")
-        );
-        return Ok(WaylandClipboardImageOutcome::Image(ClipboardImageBytes {
-            bytes,
-            mime_type: (*mime).to_string(),
-            file_name,
-        }));
-    }
-
-    if mime_types.contains("text/uri-list")
-        && let Ok((pipe, _)) = get_contents(
-            ClipboardType::Regular,
-            Seat::Unspecified,
-            MimeType::Specific("text/uri-list"),
-        )
-    {
-        let mut raw = String::new();
-        if pipe.take(64 * 1024).read_to_string(&mut raw).is_ok() {
-            for line in raw.lines() {
-                if let Some(path) = percent_decode_file_uri(line)
-                    && let Some(img) = read_image_file_for_clipboard(&path)?
-                {
-                    return Ok(WaylandClipboardImageOutcome::Image(img));
-                }
-            }
-        }
-    }
-
-    let has_text = mime_types.iter().any(|m| {
-        m.starts_with("text/plain")
-            || m.eq_ignore_ascii_case("UTF8_STRING")
-            || m.eq_ignore_ascii_case("STRING")
-            || m.eq_ignore_ascii_case("TEXT")
-    });
-    if has_text {
-        return Ok(WaylandClipboardImageOutcome::HasTextOnly);
-    }
-    Ok(WaylandClipboardImageOutcome::EmptyOrUnavailable)
-}
-
 pub fn read_clipboard_image_bytes() -> Result<Option<ClipboardImageBytes>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            match read_wayland_clipboard_image_bytes()? {
-                WaylandClipboardImageOutcome::Image(img) => return Ok(Some(img)),
-                WaylandClipboardImageOutcome::HasTextOnly => return Ok(None),
-                WaylandClipboardImageOutcome::EmptyOrUnavailable => {}
-            }
-        }
-        return read_arboard_clipboard_image_bytes();
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    read_arboard_clipboard_image_bytes()
+    crate::clipboard_image::read_clipboard_image_bytes()
 }
 
 #[cfg(target_os = "windows")]
@@ -1064,14 +868,6 @@ mod tests {
             monitor.observe(Some("shared".into()), Some("shared".into())),
             Some("shared".into())
         );
-    }
-
-    #[test]
-    fn decodes_percent_encoded_file_uri() {
-        let decoded = percent_decode_file_uri("file:///tmp/%E6%88%AA%E5%9B%BE%201.png\r").unwrap();
-        assert_eq!(decoded, PathBuf::from("/tmp/截图 1.png"));
-        assert!(percent_decode_file_uri("# comment").is_none());
-        assert!(percent_decode_file_uri("https://example.com/a.png").is_none());
     }
 
     #[test]

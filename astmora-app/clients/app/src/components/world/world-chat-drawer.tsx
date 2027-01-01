@@ -31,10 +31,10 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type ClipboardEvent,
   type CSSProperties,
   type KeyboardEvent,
 } from 'react'
+import { insertTextIntoInput, useClipboardFilePaste } from '@/lib/use-clipboard-file-paste'
 
 import {
   attachmentLimitMessage,
@@ -774,21 +774,16 @@ export function WorldChatDrawer({
     e.target.value = ''
   }
 
-  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    if (mode !== 'live') return
-    const items = Array.from(e.clipboardData?.items ?? [])
-    const imageFiles: File[] = []
-    for (const item of items) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile()
-        if (f) imageFiles.push(f)
-      }
-    }
-    if (imageFiles.length > 0) {
-      e.preventDefault()
-      void handleFilesSelected(imageFiles)
-    }
-  }
+  const clipboardPaste = useClipboardFilePaste({
+    enabled: mode === 'live' && !uploading,
+    onFiles: (files) => void handleFilesSelected(files),
+    onError: (msg) => setUploadError(msg),
+    onRestoreText: (text) =>
+      insertTextIntoInput(textareaRef.current, text, (updater) =>
+        setDraft(updater(textareaRef.current?.value ?? draft)),
+      ),
+  })
+  const handlePaste = clipboardPaste.handlePaste
 
   const handleSubmit = async () => {
     const body =
@@ -833,6 +828,7 @@ export function WorldChatDrawer({
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    clipboardPaste.handleKeyDown(e)
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       void handleSubmit()

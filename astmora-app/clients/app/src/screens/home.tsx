@@ -25,7 +25,6 @@ import {
   Zap,
 } from 'lucide-react'
 import {
-  type ClipboardEvent,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
@@ -43,6 +42,7 @@ import {
   type ModelCatalog,
   type SecurityPermissionMode,
   type UploadedChatFile,
+  attachmentLimitMessage,
   composeAttachmentMessage,
   effectiveGroupKind,
   getAutonomyOverview,
@@ -78,6 +78,8 @@ import {
 } from '@/components/model-engine-dialog'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
+import { splitValidAttachments } from '@/lib/clipboard-paste'
+import { insertTextIntoInput, useClipboardFilePaste } from '@/lib/use-clipboard-file-paste'
 import { queueLauncherPrompt } from '@/lib/launcher-handoff'
 import { resolveLlmReadiness } from '@/lib/llm-readiness'
 import { isCleanHumanSessionWindow } from '@/lib/recent-sessions'
@@ -495,16 +497,14 @@ export function HomeLauncher({
   }, [effectiveAcpAgent, modelCatalogQuery.isSuccess, probeAcpModels])
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList)
-    if (files.length === 0 || uploadingFiles) return
+    if (uploadingFiles) return
+    const { valid, error: limitError } = splitValidAttachments(fileList, attachmentLimitMessage)
+    if (valid.length === 0) { if (limitError) setStatusError(limitError); return }
     setUploadingFiles(true)
-    setStatusError(null)
+    setStatusError(limitError || null)
     try {
       const uploaded: UploadedChatFile[] = []
-      for (const file of files) {
-        const res = await uploadChatFile(file)
-        uploaded.push(res)
-      }
+      for (const file of valid) uploaded.push(await uploadChatFile(file))
       setAttachments((prev) => [...prev, ...uploaded])
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : '附件上传失败')
@@ -512,22 +512,15 @@ export function HomeLauncher({
       setUploadingFiles(false)
     }
   }
-
-  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(e.clipboardData?.files ?? [])
-    if (files.length > 0) {
-      e.preventDefault()
-      void handleUploadFiles(files)
-    }
-  }
-
+  const clipboardPaste = useClipboardFilePaste({
+    enabled: !uploadingFiles,
+    onFiles: (files) => void handleUploadFiles(files),
+    onError: (msg) => setStatusError(msg || null),
+    onRestoreText: (text) => insertTextIntoInput(textareaRef.current, text, setPrompt),
+  })
   const handleDrop = (e: DragEvent<HTMLFormElement>) => {
-    e.preventDefault()
-    setDraggingFile(false)
-    const files = Array.from(e.dataTransfer?.files ?? [])
-    if (files.length > 0) {
-      void handleUploadFiles(files)
-    }
+    e.preventDefault(); setDraggingFile(false)
+    if (e.dataTransfer?.files?.length) void handleUploadFiles(e.dataTransfer.files)
   }
 
   const handleSelectEffort = async (effort: 'low' | 'high' | 'max') => {
@@ -738,6 +731,7 @@ export function HomeLauncher({
   }
 
   const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    clipboardPaste.handleKeyDown(e)
     const isIme =
       composingRef.current ||
       e.nativeEvent.isComposing ||
@@ -944,14 +938,16 @@ export function HomeLauncher({
                       key={`${file.path}-${idx}`}
                       className="inline-flex max-w-[220px] items-center gap-1.5 rounded-full border border-border bg-secondary/75 px-2.5 py-1 text-[11.5px] text-foreground"
                     >
-                      <Paperclip size={11.5} className="shrink-0 text-muted-foreground" />
+                      {file.mime.startsWith('image/') && file.url ? (
+                        <img src={file.url} alt={file.name} className="size-4 shrink-0 rounded object-cover" />
+                      ) : (
+                        <Paperclip size={11.5} className="shrink-0 text-muted-foreground" />
+                      )}
                       <span className="truncate">{file.name}</span>
                       <button
                         type="button"
                         aria-label={`移除 ${file.name}`}
-                        onClick={() =>
-                          setAttachments((prev) => prev.filter((_, i) => i !== idx))
-                        }
+                        onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
                         className="rounded-full p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
                       >
                         <X size={11} />
@@ -965,15 +961,13 @@ export function HomeLauncher({
                 ref={textareaRef}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                onCompositionStart={() => {
-                  composingRef.current = true
-                }}
+                onCompositionStart={() => { composingRef.current = true }}
                 onCompositionEnd={() => {
                   composingRef.current = false
                   lastCompositionEndAtRef.current = Date.now()
                 }}
                 onKeyDown={handleTextareaKeyDown}
-                onPaste={handlePaste}
+                onPaste={clipboardPaste.handlePaste}
                 rows={2}
                 placeholder="交代任务、粘贴日志或图片，/ 调用技能，@ 呼叫助理或设备…"
                 className="w-full resize-none bg-transparent text-[15px] leading-relaxed tracking-[-0.008em] text-foreground placeholder:text-muted-foreground/55 focus:outline-none"

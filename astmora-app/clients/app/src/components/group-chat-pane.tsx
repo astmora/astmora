@@ -51,11 +51,11 @@ import {
   useMemo,
   useRef,
   useState,
-  type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
+import { insertTextIntoInput, useClipboardFilePaste } from '@/lib/use-clipboard-file-paste'
 
 import {
   addGroupAgent,
@@ -3005,7 +3005,13 @@ export function GroupChatPane({
     )
   }
 
+  const clipboardPaste = useClipboardFilePaste({
+    onFiles: addLocalFilesToComposer,
+    onError: setSendErr,
+    onRestoreText: (text) => insertTextIntoInput(textareaRef.current, text, setDraft),
+  })
   const handleComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    clipboardPaste.handleKeyDown(e)
     const recentlyComposed = Date.now() - lastCompositionEndRef.current < 120
     if (
       mentionMenuOpen &&
@@ -3056,13 +3062,7 @@ export function GroupChatPane({
     }
   }
 
-  const handleComposerPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
-    const files = e.clipboardData?.files
-    if (files && files.length > 0) {
-      e.preventDefault()
-      addLocalFilesToComposer(files)
-    }
-  }
+  const handleComposerPaste = clipboardPaste.handlePaste
 
   const handlePaneDragEnter = (e: ReactDragEvent<HTMLDivElement>) => {
     if (Array.from(e.dataTransfer.types).includes('Files')) {

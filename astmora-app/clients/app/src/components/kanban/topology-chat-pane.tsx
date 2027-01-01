@@ -10,6 +10,7 @@ import {
   MapPin,
   Maximize2,
   Minimize2,
+  Paperclip,
   RefreshCw,
   SendHorizontal,
   Sparkles,
@@ -26,9 +27,21 @@ import {
   type ReactNode,
 } from 'react'
 
-import { loadJournal, sendChat, stopChat, type JournalEntry, type RunEvent } from '@/api'
+import {
+  attachmentLimitMessage,
+  composeAttachmentMessage,
+  loadJournal,
+  sendChat,
+  stopChat,
+  uploadChatFile,
+  type JournalEntry,
+  type RunEvent,
+  type UploadedChatFile,
+} from '@/api'
 import { ChatMarkdownBody } from '@/components/chat-markdown-body'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
+import { splitValidAttachments } from '@/lib/clipboard-paste'
+import { insertTextIntoInput, useClipboardFilePaste } from '@/lib/use-clipboard-file-paste'
 import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
 import { Face } from '@/face'
 import { classifySystemInjectedMessage } from '@/lib/chat-chrome'
@@ -110,6 +123,8 @@ export function TopologyChatPane({
   targetKeyRef.current = targetKey
 
   const [draft, setDraft] = useState('')
+  const [attachments, setAttachments] = useState<UploadedChatFile[]>([])
+  const [uploading, setUploading] = useState(false)
   const [streaming, setStreaming] = useState(false)
   const [pendingUserText, setPendingUserText] = useState('')
   const [streamAnswer, setStreamAnswer] = useState('')
@@ -132,6 +147,7 @@ export function TopologyChatPane({
     setStreamAnswer('')
     setLiveStatus('')
     setStreamError('')
+    setAttachments([])
   }, [agentId, sessionId])
 
   useEffect(() => {
@@ -193,14 +209,43 @@ export function TopologyChatPane({
     return list.slice(0, 4)
   }, [quickPromptsOverride, selectedIssueId, selectedProject])
 
+  const handleUploadFiles = async (fileList: FileList | File[]) => {
+    if (uploading || streaming) return
+    const { valid, error: limitErr } = splitValidAttachments(fileList, attachmentLimitMessage)
+    if (valid.length === 0) {
+      if (limitErr) setStreamError(limitErr)
+      return
+    }
+    setUploading(true)
+    setStreamError(limitErr)
+    try {
+      const uploaded: UploadedChatFile[] = []
+      for (const file of valid) uploaded.push(await uploadChatFile(file))
+      setAttachments((prev) => [...prev, ...uploaded])
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : '附件上传失败')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const clipboardPaste = useClipboardFilePaste({
+    enabled: !uploading && !streaming && Boolean(agentId),
+    onFiles: (files) => void handleUploadFiles(files),
+    onError: (msg) => setStreamError(msg),
+    onRestoreText: (text) => insertTextIntoInput(textareaRef.current, text, setDraft),
+  })
+
   const handleSend = async (textOverride?: string) => {
-    const content = (textOverride ?? draft).trim()
-    if (!content || streaming || !agentId) return
+    const rawText = (textOverride ?? draft).trim()
+    const content = textOverride !== undefined ? rawText : composeAttachmentMessage(rawText, attachments)
+    if (!content || streaming || uploading || !agentId) return
     const activeTargetKey = targetKey
     const controller = new AbortController()
     abortRef.current = controller
 
     setDraft('')
+    if (textOverride === undefined) setAttachments([])
     setPendingUserText(content)
     setStreamAnswer('')
     setLiveStatus(beforeSend ? '正在准备页面上下文…' : '连接中…')
@@ -288,7 +333,8 @@ export function TopologyChatPane({
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    clipboardPaste.handleKeyDown(e)
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       void handleSend()
     }
@@ -557,14 +603,42 @@ export function TopologyChatPane({
           ))}
         </div>
 
+        {attachments.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {attachments.map((file, idx) => (
+              <span
+                key={`${file.path}-${idx}`}
+                className="inline-flex max-w-[200px] items-center gap-1.5 rounded-lg border border-border bg-background/90 px-2 py-0.5 text-[11px] text-foreground"
+              >
+                {file.mime.startsWith('image/') && file.url ? (
+                  <img src={file.url} alt={file.name} className="size-4 shrink-0 rounded object-cover" />
+                ) : (
+                  <Paperclip size={11} className="shrink-0 text-muted-foreground" />
+                )}
+                <span className="truncate">{file.name}</span>
+                <button
+                  type="button"
+                  aria-label={`移除 ${file.name}`}
+                  onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                  className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <X size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
         <div className="flex items-end gap-2">
           <textarea
             ref={textareaRef}
             rows={1}
             value={draft}
+            disabled={uploading}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={composerPlaceholder || `给 ${agentLabel} 发指令…`}
+            onPaste={clipboardPaste.handlePaste}
+            placeholder={composerPlaceholder || `给 ${agentLabel} 发指令（支持粘贴图片）…`}
             className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border bg-background/90 px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground/75 outline-none focus:border-brand/60"
           />
           {voiceEnabled && (
@@ -592,11 +666,11 @@ export function TopologyChatPane({
             <button
               type="button"
               aria-label="发送指令"
-              disabled={!draft.trim()}
+              disabled={uploading || (!draft.trim() && attachments.length === 0)}
               onClick={() => void handleSend()}
               className="inline-flex h-[34px] shrink-0 items-center gap-1 rounded-xl bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-40"
             >
-              <SendHorizontal size={13} />
+              {uploading ? <Loader2 size={13} className="animate-spin" /> : <SendHorizontal size={13} />}
               <span>发送</span>
             </button>
           )}

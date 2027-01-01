@@ -6,6 +6,7 @@ import {
   Hand,
   Loader2,
   MessageSquare,
+  Paperclip,
   RotateCcw,
   SendHorizontal,
   ShieldAlert,
@@ -15,10 +16,22 @@ import {
 } from 'lucide-react'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 
-import { listAgents, sendChat, stopChat, type Agent, type RunEvent } from '@/api'
+import {
+  attachmentLimitMessage,
+  composeAttachmentMessage,
+  listAgents,
+  sendChat,
+  stopChat,
+  uploadChatFile,
+  type Agent,
+  type RunEvent,
+  type UploadedChatFile,
+} from '@/api'
 import { ChatMarkdownBody } from '@/components/chat-markdown-body'
 import { appendBrowserAgentQuery, APPS_BROWSER_AGENT_ID } from '@/lib/apps-cdp-browser'
 import type { OpenWebAppTab } from '@/lib/apps-tabs-store'
+import { splitValidAttachments } from '@/lib/clipboard-paste'
+import { insertTextIntoInput, useClipboardFilePaste } from '@/lib/use-clipboard-file-paste'
 import {
   formatBrowserContextPrompt,
   formatLeaseRemaining,
@@ -72,12 +85,16 @@ export function AppAgentDrawer({
   const [leaseBusy, setLeaseBusy] = useState(false)
   const [leaseError, setLeaseError] = useState('')
   const [draft, setDraft] = useState('')
+  const [attachments, setAttachments] = useState<UploadedChatFile[]>([])
+  const [uploading, setUploading] = useState(false)
+  const [uploadError, setUploadError] = useState('')
   const [turns, setTurns] = useState<DrawerTurn[]>([])
   const [streaming, setStreaming] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const abortRef = useRef<AbortController | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -183,10 +200,43 @@ export function AppAgentDrawer({
     }
   }
 
+  const handleUploadFiles = async (fileList: FileList | File[]) => {
+    if (uploading || streaming) return
+    const { valid, error: limitErr } = splitValidAttachments(fileList, attachmentLimitMessage)
+    if (valid.length === 0) {
+      if (limitErr) setUploadError(limitErr)
+      return
+    }
+    setUploading(true)
+    setUploadError(limitErr)
+    try {
+      const uploaded: UploadedChatFile[] = []
+      for (const file of valid) uploaded.push(await uploadChatFile(file))
+      setAttachments((prev) => [...prev, ...uploaded])
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : '附件上传失败')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const clipboardPaste = useClipboardFilePaste({
+    enabled: !uploading && !streaming && Boolean(selectedAgentId),
+    onFiles: (files) => void handleUploadFiles(files),
+    onError: (msg) => setUploadError(msg),
+    onRestoreText: (text) => insertTextIntoInput(textareaRef.current, text, setDraft),
+  })
+
   const handleSend = async (overrideText?: string) => {
-    const question = (overrideText ?? draft).trim()
-    if (!question || streaming || !selectedAgentId) return
-    if (!overrideText) setDraft('')
+    const rawQuestion = (overrideText ?? draft).trim()
+    const question =
+      overrideText !== undefined ? rawQuestion : composeAttachmentMessage(rawQuestion, attachments)
+    if (!question || streaming || uploading || !selectedAgentId) return
+    if (!overrideText) {
+      setDraft('')
+      setAttachments([])
+      setUploadError('')
+    }
 
     const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     const wantContext = inCdpMode && (includeContext || includeScreenshot)
@@ -332,7 +382,8 @@ export function AppAgentDrawer({
   }
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    clipboardPaste.handleKeyDown(e)
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       void handleSend()
     }
@@ -565,14 +616,43 @@ export function AppAgentDrawer({
       </div>
 
       {/* Composer */}
-      <div className="shrink-0 border-t border-border bg-background/85 p-2.5">
+      <div className="shrink-0 space-y-1.5 border-t border-border bg-background/85 p-2.5">
+        {uploadError && <p className="px-1 text-[11px] text-destructive">{uploadError}</p>}
+        {attachments.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {attachments.map((file, idx) => (
+              <span
+                key={`${file.path}-${idx}`}
+                className="inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border border-border bg-card px-2 py-0.5 text-[11px] text-foreground"
+              >
+                {file.mime.startsWith('image/') && file.url ? (
+                  <img src={file.url} alt={file.name} className="size-4 shrink-0 rounded object-cover" />
+                ) : (
+                  <Paperclip size={11} className="shrink-0 text-muted-foreground" />
+                )}
+                <span className="truncate">{file.name}</span>
+                <button
+                  type="button"
+                  aria-label={`移除 ${file.name}`}
+                  onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                  className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <X size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="flex items-end gap-2 rounded-xl border border-border bg-card px-2.5 py-1.5 focus-within:border-primary/60">
           <textarea
+            ref={textareaRef}
             value={draft}
+            disabled={uploading}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleComposerKeyDown}
+            onPaste={clipboardPaste.handlePaste}
             rows={2}
-            placeholder="就当前页面向 Agent 提问，或下达操作指令… (Enter 发送)"
+            placeholder="就当前页面向 Agent 提问，或粘贴图片/下达指令… (Enter 发送)"
             className="max-h-28 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[12.5px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
           />
           {streaming ? (
@@ -587,12 +667,12 @@ export function AppAgentDrawer({
           ) : (
             <button
               type="button"
-              disabled={!draft.trim() || !selectedAgentId}
+              disabled={uploading || (!draft.trim() && attachments.length === 0) || !selectedAgentId}
               onClick={() => void handleSend()}
               title="发送"
               className="mb-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-40"
             >
-              <SendHorizontal size={14} />
+              {uploading ? <Loader2 size={14} className="animate-spin" /> : <SendHorizontal size={14} />}
             </button>
           )}
         </div>

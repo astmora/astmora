@@ -1,12 +1,10 @@
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::{Path, PathBuf}, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
 mod app_launcher;
+mod clipboard_image;
 mod hotkey;
 mod hosts_store;
 mod live_overlay;
