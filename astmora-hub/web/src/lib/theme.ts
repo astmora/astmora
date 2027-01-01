@@ -16,7 +16,7 @@ export function applyThemeDom(dark: boolean): void {
   document.documentElement.classList.toggle('dark', dark)
   const meta = document.querySelector('meta[name="theme-color"]')
   if (meta) {
-    meta.setAttribute('content', dark ? '#131211' : '#F8F7F4')
+    meta.setAttribute('content', dark ? '#121515' : '#f6f8fa')
   }
 }
 

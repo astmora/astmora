@@ -1,58 +1,87 @@
 @import "tailwindcss";
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, .dark, .dark *));
 
+/* Astmora Studio tokens — synced 1:1 with Astmora Workbench light / ivory / dark themes */
 :root {
   color-scheme: light;
-  --sidebar-bg: #f6f7f9;
-  --canvas-bg: #fafbfc;
-  --surface-subtle: #f1f3f6;
+  --sidebar-bg: #eef1f5;
+  --canvas-bg: #f6f8fa;
+  --surface-subtle: #edf0f5;
   --panel: #ffffff;
   --card: #ffffff;
-  --line: #e6e8ee;
-  --border: #e6e8ee;
-  --line-strong: #d3d7e0;
-  --border-accent: #d3d7e0;
-  --text: #111827;
-  --foreground: #111827;
-  --muted: #647082;
-  --muted-foreground: #647082;
-  --subtle: #94a0b2;
-  --accent: #18794e;
-  --accent-hover: #146441;
-  --accent-soft: rgba(24, 121, 78, 0.10);
-  --brand: #18794e;
-  --brand-bright: #229a64;
-  --brand-soft: #e6f4ec;
-  --danger: #dc2626;
-  --warning: #b7791f;
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --line: #dfe4ec;
+  --border: #dfe4ec;
+  --line-strong: #cad2de;
+  --border-accent: #cad2de;
+  --text: #1c2127;
+  --foreground: #1c2127;
+  --muted: #525b66;
+  --muted-foreground: #525b66;
+  --subtle: #737d8c;
+  --accent: #16774e;
+  --accent-hover: #146c46;
+  --accent-soft: rgba(22, 119, 78, 0.10);
+  --brand: #16774e;
+  --brand-bright: #19935c;
+  --brand-soft: #e7f4ed;
+  --danger: #c0392b;
+  --warning: #b87003;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%23525b66' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="ivory"] {
+  color-scheme: light;
+  --sidebar-bg: #ece5d9;
+  --canvas-bg: #f5f0e7;
+  --surface-subtle: #ede6da;
+  --panel: #fffdf9;
+  --card: #fffdf9;
+  --line: #dfd7c8;
+  --border: #dfd7c8;
+  --line-strong: #cec4b2;
+  --border-accent: #cec4b2;
+  --text: #23201b;
+  --foreground: #23201b;
+  --muted: #5c5449;
+  --muted-foreground: #5c5449;
+  --subtle: #82796c;
+  --accent: #1f6f47;
+  --accent-hover: #1d6943;
+  --accent-soft: rgba(31, 111, 71, 0.10);
+  --brand: #1f6f47;
+  --brand-bright: #1e8853;
+  --brand-soft: #e7efe5;
+  --danger: #b44338;
+  --warning: #b87003;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%235c5449' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+:root[data-theme="dark"],
+.dark {
   color-scheme: dark;
-  --sidebar-bg: #101319;
-  --canvas-bg: #0b0d12;
-  --surface-subtle: #161a22;
-  --panel: #131720;
-  --card: #161b25;
-  --line: #222734;
-  --border: #222734;
-  --line-strong: #313849;
-  --border-accent: #313849;
-  --text: #f3f5f8;
-  --foreground: #f3f5f8;
-  --muted: #939eae;
-  --muted-foreground: #939eae;
-  --subtle: #667085;
-  --accent: #2db473;
-  --accent-hover: #259e63;
-  --accent-soft: rgba(45, 180, 115, 0.15);
-  --brand: #2db473;
-  --brand-bright: #34c77b;
-  --brand-soft: rgba(45, 180, 115, 0.15);
-  --danger: #ef4444;
-  --warning: #f59e0b;
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --sidebar-bg: #0b0e0e;
+  --canvas-bg: #121515;
+  --surface-subtle: #1b2121;
+  --panel: #181d1d;
+  --card: #181d1d;
+  --line: #212827;
+  --border: #212827;
+  --line-strong: #2e3837;
+  --border-accent: #2e3837;
+  --text: #f2f5f4;
+  --foreground: #f2f5f4;
+  --muted: #96a09e;
+  --muted-foreground: #96a09e;
+  --subtle: #687371;
+  --accent: #1e8755;
+  --accent-hover: #19935c;
+  --accent-soft: rgba(30, 135, 85, 0.16);
+  --brand: #1e8755;
+  --brand-bright: #5ad497;
+  --brand-soft: rgba(30, 135, 85, 0.18);
+  --danger: #d9534f;
+  --warning: #e5a93c;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%2396a09e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
 * {

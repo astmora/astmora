@@ -23,69 +23,97 @@
 }
 
 /* ==========================================================================
- * Astmora Editorial Obsidian v2 Design System
- * Warm obsidian (#131211) & architectural paper (#F8F7F4), razor hairlines,
- * high-contrast pill CTAs, and surgical Astmora jade accents.
+ * Astmora Unified Design System (synced 1:1 with Astmora Workbench tokens)
+ * Light: cool neutral slate (#f6f8fa / #eef1f5 / #ffffff)
+ * Dark:  deep jade-charcoal (#121515 / #0b0e0e / #181d1d)
+ * Brand: Astmora jade (#16774e light / #1e8755 dark / #5ad497 bright)
  * ========================================================================== */
 
 :root {
   color-scheme: light;
-  --bg: #F8F7F4;
-  --bg-elevated: #FFFFFF;
-  --bg-subtle: #F1EFEA;
-  --bg-canvas: #EFEDE7;
-  --bg-glass: rgba(248, 247, 244, 0.86);
+  --radius: 0.625rem;
+  --bg: #f6f8fa;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #eef1f5;
+  --bg-canvas: #fbfcfd;
+  --bg-glass: rgba(246, 248, 250, 0.86);
 
-  --fg: #131211;
-  --fg-secondary: #57554F;
-  --fg-muted: #7C7971;
+  --fg: #1c2127;
+  --fg-secondary: #525b66;
+  --fg-muted: #737d8c;
 
-  --border: rgba(19, 18, 17, 0.09);
-  --border-strong: rgba(19, 18, 17, 0.17);
-  --rule-tick: #131211;
+  --border: #dfe4ec;
+  --border-strong: #cad2de;
+  --rule-tick: #16774e;
 
-  --cta-bg: #131211;
-  --cta-fg: #FFFFFF;
-  --cta-hover: #2A2926;
+  --cta-bg: #16774e;
+  --cta-fg: #ffffff;
+  --cta-hover: #146c46;
 
-  --accent: #059669;
-  --accent-text: #047857;
-  --accent-soft: rgba(5, 150, 105, 0.10);
-  --accent-border: rgba(5, 150, 105, 0.26);
+  --accent: #16774e;
+  --accent-text: #146c46;
+  --accent-soft: rgba(22, 119, 78, 0.10);
+  --accent-border: rgba(22, 119, 78, 0.28);
 
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
 
-  --shadow-card: 0 1px 2px rgba(19, 18, 17, 0.04), 0 10px 28px -14px rgba(19, 18, 17, 0.09);
-  --shadow-modal: 0 24px 64px -16px rgba(19, 18, 17, 0.22), 0 0 0 1px rgba(19, 18, 17, 0.08);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 14px -6px rgba(15, 23, 42, 0.08);
+  --shadow-modal: 0 14px 38px -10px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.06);
+}
+
+:root[data-theme='ivory'] {
+  color-scheme: light;
+  --bg: #f5f0e7;
+  --bg-elevated: #fffdf9;
+  --bg-subtle: #ece5d9;
+  --bg-canvas: #fbf8f3;
+  --bg-glass: rgba(245, 240, 231, 0.86);
+
+  --fg: #23201b;
+  --fg-secondary: #5c5449;
+  --fg-muted: #82796c;
+
+  --border: #dfd7c8;
+  --border-strong: #cec4b2;
+  --rule-tick: #1f6f47;
+
+  --cta-bg: #1f6f47;
+  --cta-fg: #ffffff;
+  --cta-hover: #1d6943;
+
+  --accent: #1f6f47;
+  --accent-text: #1d6943;
+  --accent-soft: rgba(31, 111, 71, 0.10);
+  --accent-border: rgba(31, 111, 71, 0.28);
 }
 
 .dark {
   color-scheme: dark;
-  --bg: #131211;
-  --bg-elevated: #1A1918;
-  --bg-subtle: #21201E;
-  --bg-canvas: #0E0D0C;
-  --bg-glass: rgba(19, 18, 17, 0.82);
+  --bg: #121515;
+  --bg-elevated: #181d1d;
+  --bg-subtle: #1b2121;
+  --bg-canvas: #0b0e0e;
+  --bg-glass: rgba(18, 21, 21, 0.84);
 
-  --fg: #FAF9F6;
-  --fg-secondary: #A1A09A;
-  --fg-muted: #72706B;
+  --fg: #f2f5f4;
+  --fg-secondary: #96a09e;
+  --fg-muted: #687371;
 
-  --border: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --rule-tick: #FAF9F6;
+  --border: #212827;
+  --border-strong: #2e3837;
+  --rule-tick: #5ad497;
 
-  --cta-bg: #FAF9F6;
-  --cta-fg: #131211;
-  --cta-hover: #E6E5E0;
+  --cta-bg: #1e8755;
+  --cta-fg: #ffffff;
+  --cta-hover: #19935c;
 
-  --accent: #34D399;
-  --accent-text: #6EE7B7;
-  --accent-soft: rgba(52, 211, 153, 0.11);
-  --accent-border: rgba(52, 211, 153, 0.25);
+  --accent: #1e8755;
+  --accent-text: #5ad497;
+  --accent-soft: rgba(30, 135, 85, 0.16);
+  --accent-border: rgba(90, 212, 151, 0.28);
 
-  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.035) inset, 0 16px 40px -18px rgba(0, 0, 0, 0.58);
-  --shadow-modal: 0 28px 80px -16px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.10);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 6px 24px -10px rgba(0, 0, 0, 0.55);
+  --shadow-modal: 0 20px 56px -14px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 @layer base {
@@ -140,8 +168,8 @@
 .ambient-halo {
   background: radial-gradient(
     ellipse 64% 42% at 50% -4%,
-    rgba(52, 211, 153, 0.085) 0%,
-    rgba(255, 255, 255, 0.018) 44%,
+    rgba(30, 135, 85, 0.13) 0%,
+    rgba(90, 212, 151, 0.03) 44%,
     transparent 74%
   );
 }
@@ -149,23 +177,23 @@
 :root:not(.dark) .ambient-halo {
   background: radial-gradient(
     ellipse 64% 38% at 50% -4%,
-    rgba(5, 150, 105, 0.075) 0%,
+    rgba(22, 119, 78, 0.075) 0%,
     transparent 72%
   );
 }
 
 .ambient-grid {
   background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.024) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+    linear-gradient(to right, rgba(242, 245, 244, 0.028) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(242, 245, 244, 0.028) 1px, transparent 1px);
   background-size: 68px 68px;
   mask-image: radial-gradient(ellipse 82% 48% at 50% 0%, black 16%, transparent 78%);
 }
 
 :root:not(.dark) .ambient-grid {
   background-image:
-    linear-gradient(to right, rgba(19, 18, 17, 0.032) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(19, 18, 17, 0.032) 1px, transparent 1px);
+    linear-gradient(to right, rgba(28, 33, 39, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(28, 33, 39, 0.035) 1px, transparent 1px);
 }
 
 /* ==========================================================================
@@ -200,7 +228,7 @@
     align-items: center;
     justify-content: center;
     gap: 0.5rem;
-    border-radius: 9999px;
+    border-radius: 0.625rem;
     background: var(--cta-bg);
     color: var(--cta-fg);
     font-weight: 600;
@@ -227,9 +255,9 @@
     align-items: center;
     justify-content: center;
     gap: 0.5rem;
-    border-radius: 9999px;
+    border-radius: 0.625rem;
     border: 1px solid var(--border-strong);
-    background: transparent;
+    background: var(--bg-elevated);
     color: var(--fg);
     font-weight: 500;
     transition:
@@ -239,12 +267,12 @@
   }
   .pill-ghost:hover:not(:disabled) {
     background: var(--bg-subtle);
-    border-color: var(--fg-muted);
+    border-color: var(--accent-border);
     transform: translateY(-1px);
   }
 
   .surface-card {
-    border-radius: 1.25rem;
+    border-radius: 0.75rem;
     border: 1px solid var(--border);
     background: var(--bg-elevated);
     box-shadow: var(--shadow-card);

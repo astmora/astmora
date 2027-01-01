@@ -29,7 +29,7 @@ export function applyAstmoraThemeVars(msg: AstmoraThemeMessage) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   if (msg.mode === "dark" || msg.mode === "light") {
-    root.dataset.theme = msg.mode;
+    root.dataset.theme = msg.mode === "light" && msg.theme === "ivory" ? "ivory" : msg.mode;
     root.style.colorScheme = msg.mode;
     root.classList.toggle("dark", msg.mode === "dark");
   }

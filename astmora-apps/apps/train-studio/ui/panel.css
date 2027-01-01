@@ -1,15 +1,15 @@
 /* Astmora Train Studio — Right-Side Workbench Panel Styles (`ui/panel.css`) */
 .a-train-studio-panel {
-  --ts-bg: var(--astmora-bg, #ffffff);
-  --ts-fg: var(--astmora-fg, #1a1a1e);
-  --ts-panel: var(--astmora-panel, #f7f7f8);
-  --ts-card: var(--astmora-card, #fbfbfc);
-  --ts-muted-fg: var(--astmora-muted-fg, #6c6d76);
-  --ts-border: var(--astmora-border, #e5e7eb);
+  --ts-bg: var(--astmora-bg, #f6f8fa);
+  --ts-fg: var(--astmora-fg, #1c2127);
+  --ts-panel: var(--astmora-panel, #eef1f5);
+  --ts-card: var(--astmora-card, #ffffff);
+  --ts-muted-fg: var(--astmora-muted-fg, #525b66);
+  --ts-border: var(--astmora-border, #dfe4ec);
   --ts-brand: var(--astmora-brand, #16774e);
-  --ts-ok: var(--astmora-status-online, #16a34a);
-  --ts-info: var(--astmora-status-running, #0284c7);
-  --ts-warn: var(--astmora-status-warning, #d97706);
+  --ts-ok: var(--astmora-status-online, #1d9a50);
+  --ts-info: var(--astmora-status-running, #207de0);
+  --ts-warn: var(--astmora-status-warning, #b87003);
   --ts-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   display: flex;

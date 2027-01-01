@@ -3,8 +3,8 @@
   "store_name": "Astmora 官方应用商店",
   "repo_name": "astmora-apps",
   "repo_url": "https://github.com/astmora/astmora-apps",
-  "generated_at": "2027-01-01T09:12:56Z",
-  "git_commit": "0a3aa64b5b2b0f52e31916bac07fb6af6ac52d20",
+  "generated_at": "2027-01-01T09:31:53Z",
+  "git_commit": "e4a6ee3b34e7bded98e4a2f42d61007312922669",
   "apps": {
     "astmora-pm": {
       "name": "Astmora 项目管理",
@@ -119,7 +119,7 @@
         "5.0.1": {
           "git_tag": "apps/astmora-studio/v5.0.1",
           "path": "apps/astmora-studio",
-          "tree_sha256": "sha256:bf32a92ac8910cd33df8907d4bbc8734e52e0aca6c9821233ecd5bd3c988dea0",
+          "tree_sha256": "sha256:a93d9f3dadc9aabad566219dac2d0341ca3115f7ed41c879950ffddcf2197a83",
           "min_core_version": "0.1.0"
         }
       },
@@ -251,7 +251,7 @@
         "1.0.0": {
           "git_tag": "apps/net-studio/v1.0.0",
           "path": "apps/net-studio",
-          "tree_sha256": "sha256:81498f07c2091995399f08af7d92c16c2a5f4195e077be3317b05adf82dff262",
+          "tree_sha256": "sha256:d0d90332e758d620209ec7eea071de56594c379b9757307aec86a0b3c066452a",
           "min_core_version": "0.1.0"
         }
       },
@@ -468,7 +468,7 @@
         "1.3.0": {
           "git_tag": "apps/train-studio/v1.3.0",
           "path": "apps/train-studio",
-          "tree_sha256": "sha256:a3e4ffdec5da4046bc5d10a11eaba3102850301ab834e0c919549fc0fdeec419",
+          "tree_sha256": "sha256:3d240d2ddbcaad8e6621740becb56a038eaf5e59827cc8c682c32fe15a662280",
           "min_core_version": "0.1.0"
         }
       },

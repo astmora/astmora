@@ -8,23 +8,23 @@
  */
 
 .a-net-studio-root {
-  --ns-bg: var(--astmora-bg, #ffffff);
-  --ns-fg: var(--astmora-fg, #1a1a1e);
-  --ns-panel: var(--astmora-panel, #f7f7f8);
-  --ns-card: var(--astmora-card, #fbfbfc);
-  --ns-muted-bg: var(--astmora-muted, #f3f4f6);
-  --ns-muted-fg: var(--astmora-muted-fg, #6c6d76);
-  --ns-hover: var(--astmora-accent, #e8e9ed);
-  --ns-border: var(--astmora-border, #e5e7eb);
-  --ns-border-strong: var(--astmora-border-accent, #d1d5db);
-  --ns-code-bg: var(--astmora-code-bg, #f5f5f7);
-  --ns-primary: #0ea5e9;
-  --ns-brand: var(--astmora-brand, #20744a);
-  --ns-ok: var(--astmora-status-online, #16a34a);
-  --ns-info: var(--astmora-status-running, #0284c7);
-  --ns-warn: var(--astmora-status-warning, #d97706);
-  --ns-danger: var(--astmora-destructive, #dc2626);
-  --ns-violet: #7c3aed;
+  --ns-bg: var(--astmora-bg, #f6f8fa);
+  --ns-fg: var(--astmora-fg, #1c2127);
+  --ns-panel: var(--astmora-panel, #eef1f5);
+  --ns-card: var(--astmora-card, #ffffff);
+  --ns-muted-bg: var(--astmora-muted, #edf0f5);
+  --ns-muted-fg: var(--astmora-muted-fg, #525b66);
+  --ns-hover: var(--astmora-accent, #e5eaf1);
+  --ns-border: var(--astmora-border, #dfe4ec);
+  --ns-border-strong: var(--astmora-border-accent, #cad2de);
+  --ns-code-bg: var(--astmora-code-bg, #eef2f6);
+  --ns-primary: var(--astmora-brand, #16774e);
+  --ns-brand: var(--astmora-brand, #16774e);
+  --ns-ok: var(--astmora-status-online, #1d9a50);
+  --ns-info: var(--astmora-status-running, #207de0);
+  --ns-warn: var(--astmora-status-warning, #b87003);
+  --ns-danger: var(--astmora-destructive, #c0392b);
+  --ns-violet: var(--astmora-brand-bright, #19935c);
   --ns-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
 
   display: flex;
