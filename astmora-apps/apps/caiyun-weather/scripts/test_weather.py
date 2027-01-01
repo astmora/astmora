@@ -19,22 +19,35 @@ SAMPLE = {
     "result": {
         "realtime": {
             "temperature": 26.5, "apparent_temperature": 28, "humidity": 0.72,
-            "skycon": "LIGHT_RAIN", "visibility": 12.4, "pressure": 1008.2,
+            "skycon": "LIGHT_RAIN", "visibility": 12.4, "pressure": 100820,
             "wind": {"direction": 90, "speed": 12},
             "precipitation": {"local": {"status": "rain", "intensity": 0.2}},
-            "air_quality": {"aqi": {"chn": 42}, "description": "优"},
+            "air_quality": {"aqi": {"chn": 42, "usa": 28}, "description": "优",
+                            "pm25": 20, "pm10": 38, "o3": 90, "no2": 22, "so2": 6, "co": 0.6},
         },
         "minutely": {"precipitation_2h": [0.0] * 121, "probability": [0], "description": "不会下雨"},
         "hourly": {
-            "temperature": [{"datetime": "2026-01-01T00:00+08:00", "value": 25}],
-            "skycon": [{"datetime": "2026-01-01T00:00+08:00", "value": "CLOUDY"}],
-            "precipitation": [{"value": 0.1}],
+            "temperature": [{"datetime": "2026-01-01T00:00+08:00", "value": 25},
+                            {"datetime": "2026-01-01T01:00+08:00", "value": 24}],
+            "skycon": [{"datetime": "2026-01-01T00:00+08:00", "value": "CLOUDY"},
+                       {"datetime": "2026-01-01T01:00+08:00", "value": "LIGHT_RAIN"}],
+            "precipitation": [{"value": 0.1}, {"value": 0.4}],
+            "precipitation_probability": [{"value": 30}, {"value": 0.8}],
+            "humidity": [{"value": 0.7}, {"value": 0.8}],
         },
         "daily": {
             "temperature": [{"date": "2026-01-01", "min": 18, "max": 27}],
             "skycon_08h_20h": [{"date": "2026-01-01", "value": "CLEAR_DAY"}],
             "skycon_20h_08h": [{"date": "2026-01-01", "value": "CLEAR_NIGHT"}],
             "precipitation": [{"avg": 0.0}],
+            "precipitation_probability": [{"value": 20}],
+            "astro": [{"date": "2026-01-01", "sunrise": {"time": "06:12"}, "sunset": {"time": "17:50"}}],
+            "wind": [{"date": "2026-01-01", "avg": {"speed": 14.5, "direction": 180}}],
+        },
+        "life_index": {
+            "ultraviolet": [{"index": "2", "desc": "弱"}],
+            "dressing": [{"index": "5", "desc": "短袖"}],
+            "car_washing": [{"index": "1", "desc": "不宜"}],
         },
         "alert": {"content": [{"title": "暴雨黄色", "description": "注意防范"}]},
         "forecast_keypoint": "未来两小时不会下雨",
@@ -135,6 +148,82 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(res["daily"][0]["night_skycon"], "晴")
         self.assertEqual(calls["n"], 1)
 
+    def test_pressure_pa_to_hpa(self):
+        parsed = wc.parse_weather(SAMPLE)
+        self.assertEqual(parsed["realtime"]["pressure"], 1008.2)
+        self.assertEqual(parsed["realtime"]["pressure_unit"], "hPa")
+
+    def test_pressure_already_hpa(self):
+        payload = {"result": {"realtime": {"pressure": 1006.4}}}
+        self.assertEqual(wc.parse_weather(payload)["realtime"]["pressure"], 1006.4)
+        self.assertIsNone(wc.parse_weather({"result": {"realtime": {}}})["realtime"]["pressure"])
+
+    def test_wind_speed_unit(self):
+        rt = wc.parse_weather(SAMPLE)["realtime"]
+        self.assertEqual(rt["wind_speed"], 12.0)
+        self.assertEqual(rt["wind_speed_unit"], "km/h")
+
+    def test_air_quality_detail(self):
+        aq = wc.parse_weather(SAMPLE)["air_quality"]
+        self.assertEqual(aq["aqi"], 42)
+        self.assertEqual(aq["aqi_usa"], 28)
+        self.assertEqual(aq["level"], "优")
+        keys = [p["key"] for p in aq["pollutants"]]
+        self.assertEqual(keys, ["pm25", "pm10", "o3", "no2", "so2", "co"])
+        pm25 = aq["pollutants"][0]
+        self.assertEqual(pm25["unit"], "μg/m³")
+        self.assertEqual(pm25["level"], "优")
+        self.assertEqual(aq["pollutants"][5]["unit"], "mg/m³")
+
+    def test_air_quality_missing(self):
+        aq = wc.parse_weather({"result": {"realtime": {}}})["air_quality"]
+        self.assertIsNone(aq["aqi"])
+        self.assertEqual(aq["pollutants"], [])
+        self.assertEqual(aq["level"], "")
+
+    def test_life_indices(self):
+        li = wc.parse_weather(SAMPLE)["life_indices"]
+        self.assertEqual([x["key"] for x in li], ["ultraviolet", "dressing", "car_washing"])
+        self.assertEqual(li[0]["name"], "紫外线")
+        self.assertEqual(li[0]["desc"], "弱")
+        self.assertEqual(wc.parse_weather({"result": {}})["life_indices"], [])
+
+    def test_daily_astro_wind(self):
+        d = wc.parse_weather(SAMPLE)["daily"][0]
+        self.assertEqual(d["sunrise"], "06:12")
+        self.assertEqual(d["sunset"], "17:50")
+        self.assertEqual(d["wind_speed"], 14.5)
+        self.assertEqual(d["wind_direction"], "南")
+        self.assertEqual(d["precipitation_probability"], 20)
+        self.assertEqual(d["day_skycon_code"], "CLEAR_DAY")
+
+    def test_hourly_probability(self):
+        hours = wc.parse_weather(SAMPLE)["hourly"]
+        self.assertEqual(hours[0]["precipitation_probability"], 30)
+        self.assertEqual(hours[1]["precipitation_probability"], 80)
+        self.assertEqual(hours[1]["skycon_code"], "LIGHT_RAIN")
+
+    def test_server_overview_and_new_methods(self):
+        import server as srv
+        class _Fake:
+            def weather(self, _params):
+                return {"ok": True, "cached": False, "city": "深圳",
+                        "coords": {"lng": 114.0579, "lat": 22.5431}, "source": "彩云天气",
+                        **wc.parse_weather(SAMPLE)}
+        rpc, schemas = srv.build_handlers(lambda _ctx: _Fake())
+        ov = rpc["weather.overview"]({}, None)
+        for key in ("realtime", "minutely", "hourly_12h", "daily_3d", "alerts",
+                    "forecast_keypoint", "minutely_intensity", "hourly_24h", "daily_7d",
+                    "air_quality", "life_indices"):
+            self.assertIn(key, ov)
+        self.assertEqual(len(ov["hourly_24h"]), 2)
+        self.assertEqual(len(ov["daily_7d"]), 1)
+        self.assertEqual(len(ov["minutely_intensity"]), 121)
+        self.assertEqual(ov["daily_7d"][0]["sunrise"], "06:12")
+        self.assertEqual(rpc["weather.life_indices"]({}, None)["life_indices"][0]["key"], "ultraviolet")
+        self.assertEqual(rpc["weather.air_quality"]({}, None)["air_quality"]["aqi"], 42)
+        self.assertIn("weather.air_quality", schemas)
+
     def test_missing_fields(self):
         def _open(req, timeout=12):
             return _Resp({"status": "ok", "result": {"realtime": {}}})
@@ -177,7 +266,7 @@ class ClientTests(unittest.TestCase):
 
     def test_hourly_daily_counts(self):
         parsed = wc.parse_weather(SAMPLE)
-        self.assertEqual(len(parsed["hourly"]), 1)
+        self.assertEqual(len(parsed["hourly"]), 2)
         self.assertEqual(parsed["daily"][0]["max"], 27)
         self.assertEqual(parsed["forecast_keypoint"], "未来两小时不会下雨")
 

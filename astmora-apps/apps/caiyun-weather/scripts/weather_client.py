@@ -85,6 +85,89 @@ def rain_level(intensity: float) -> str:
     if intensity < 4.0: return "大雨"
     return "暴雨"
 
+GRADES = ("优", "良", "轻度污染", "中度污染", "重度污染", "严重污染")
+POLLUTANT_META: tuple[tuple[str, str, str, tuple[float, ...]], ...] = (
+    ("pm25", "PM2.5", "μg/m³", (35, 75, 115, 150, 250)),
+    ("pm10", "PM10", "μg/m³", (50, 150, 250, 350, 420)),
+    ("o3", "臭氧 O₃", "μg/m³", (100, 160, 215, 265, 800)),
+    ("no2", "二氧化氮 NO₂", "μg/m³", (40, 80, 180, 280, 565)),
+    ("so2", "二氧化硫 SO₂", "μg/m³", (50, 150, 475, 800, 1600)),
+    ("co", "一氧化碳 CO", "mg/m³", (2, 4, 14, 24, 36)),
+)
+LIFE_NAMES: tuple[tuple[str, str], ...] = (
+    ("ultraviolet", "紫外线"), ("dressing", "穿衣"), ("comfort", "舒适度"),
+    ("car_washing", "洗车"), ("sport", "运动"), ("flu", "感冒"),
+    ("umbrella", "雨伞"), ("air_traffic", "交通"), ("ac", "空调"),
+    ("air", "空气"), ("shopping", "购物"), ("beer", "啤酒"),
+    ("night_life", "夜生活"),
+)
+
+def grade_zh(value: Any, breaks: tuple[float, ...]) -> str:
+    n = _num(value)
+    if n is None:
+        return ""
+    for i, b in enumerate(breaks):
+        if n <= b:
+            return GRADES[i]
+    return GRADES[-1]
+
+def pressure_hpa(value: Any) -> float | None:
+    """彩云 realtime.pressure 原始单位是 Pa；>2000 视为 Pa 换算成 hPa。"""
+    n = _num(value)
+    if n is None:
+        return None
+    if n > 2000:
+        return round(n / 100.0, 1)
+    return round(n, 1)
+
+def _prob(value: Any) -> float | None:
+    """降水概率归一化为 0-100百分比；0..1 的小数视为比例。"""
+    n = _num(value)
+    if n is None:
+        return None
+    if isinstance(value, float) and 0.0 <= n <= 1.0:
+        return round(n * 100)
+    return round(n)
+
+def _air_quality(aq: Any) -> dict[str, Any]:
+    block = aq if isinstance(aq, dict) else {}
+    aqi = block.get("aqi") if isinstance(block.get("aqi"), dict) else {}
+    chn = _num(aqi.get("chn"))
+    pollutants = []
+    for key, label, unit, breaks in POLLUTANT_META:
+        val = _num(block.get(key))
+        if val is None:
+            continue
+        pollutants.append({"key": key, "label": label, "value": val, "unit": unit,
+                           "level": grade_zh(val, breaks)})
+    return {
+        "aqi": chn, "aqi_usa": _num(aqi.get("usa")), "level": aqi_zh(chn),
+        "description": str(block.get("description") or ""),
+        "pollutants": pollutants,
+    }
+
+def _life_indices(block: Any) -> list[dict[str, Any]]:
+    if not isinstance(block, dict):
+        return []
+    order = {key: i for i, (key, _name) in enumerate(LIFE_NAMES)}
+    names = dict(LIFE_NAMES)
+    out = []
+    for key, items in block.items():
+        if not isinstance(items, list):
+            continue
+        picked = None
+        for item in items:
+            if isinstance(item, dict) and (item.get("desc") or item.get("index") is not None):
+                picked = item
+                break
+        if picked is None:
+            continue
+        out.append({"key": key, "name": names.get(key, key),
+                    "index": str(picked.get("index") or ""),
+                    "desc": str(picked.get("desc") or "")})
+    out.sort(key=lambda x: order.get(x["key"], 99))
+    return out
+
 def redact(text: Any, token: str = "") -> str:
     out = "" if text is None else str(text)
     if token:
@@ -159,6 +242,7 @@ def _hourly(block: Any) -> list[dict[str, Any]]:
     skies = block.get("skycon") or []
     prec = block.get("precipitation") or []
     hums = block.get("humidity") or []
+    probs = block.get("precipitation_probability") or block.get("probability") or []
     out = []
     n = max(len(temps), len(skies), len(prec))
     for i in range(min(n, 24)):
@@ -166,11 +250,15 @@ def _hourly(block: Any) -> list[dict[str, Any]]:
         s = skies[i] if i < len(skies) and isinstance(skies[i], dict) else {}
         p = prec[i] if i < len(prec) and isinstance(prec[i], dict) else {}
         h = hums[i] if i < len(hums) and isinstance(hums[i], dict) else {}
+        pr = probs[i] if isinstance(probs, list) and i < len(probs) else None
+        raw_prob = pr.get("value") if isinstance(pr, dict) else pr
         out.append({
             "time": t.get("datetime") or s.get("datetime") or "",
             "temperature": _num(t.get("value")),
             "skycon": skycon_zh(s.get("value")),
+            "skycon_code": str(s.get("value") or ""),
             "precipitation": _num(p.get("value") if "value" in p else p.get("probability")),
+            "precipitation_probability": _prob(raw_prob),
             "humidity": _num(h.get("value")),
         })
     return out
@@ -182,18 +270,35 @@ def _daily(block: Any) -> list[dict[str, Any]]:
     day = block.get("skycon_08h_20h") or block.get("skycon") or []
     night = block.get("skycon_20h_08h") or []
     prec = block.get("precipitation") or []
+    probs = block.get("precipitation_probability") or []
+    astro = block.get("astro") or []
+    winds = block.get("wind") or []
     out = []
     for i in range(min(len(temps) if isinstance(temps, list) else 0, 7)):
         t = temps[i] if isinstance(temps[i], dict) else {}
         d = day[i] if isinstance(day, list) and i < len(day) and isinstance(day[i], dict) else {}
         n = night[i] if isinstance(night, list) and i < len(night) and isinstance(night[i], dict) else {}
         p = prec[i] if isinstance(prec, list) and i < len(prec) and isinstance(prec[i], dict) else {}
+        pr = probs[i] if isinstance(probs, list) and i < len(probs) else None
+        raw_prob = pr.get("value") if isinstance(pr, dict) else pr
+        a = astro[i] if isinstance(astro, list) and i < len(astro) and isinstance(astro[i], dict) else {}
+        w = winds[i] if isinstance(winds, list) and i < len(winds) and isinstance(winds[i], dict) else {}
+        wavg = w.get("avg") if isinstance(w.get("avg"), dict) else {}
+        sunrise = a.get("sunrise") if isinstance(a.get("sunrise"), dict) else {}
+        sunset = a.get("sunset") if isinstance(a.get("sunset"), dict) else {}
         out.append({
-            "date": t.get("date") or d.get("date") or "",
+            "date": str(t.get("date") or d.get("date") or "")[:10],
             "min": _num(t.get("min")), "max": _num(t.get("max")),
             "day_skycon": skycon_zh(d.get("value")),
-            "night_skycon": skycon_zh(n.get("value")) if n else "",
+            "day_skycon_code": str(d.get("value") or ""),
+            "night_skycon": skycon_zh(n.get("value")) if n else skycon_zh(d.get("value")),
+            "night_skycon_code": str(n.get("value") or d.get("value") or ""),
             "precipitation": _num(p.get("avg") if "avg" in p else p.get("probability")),
+            "precipitation_probability": _prob(raw_prob),
+            "wind_speed": _num(wavg.get("speed")),
+            "wind_direction": wind_dir_zh(wavg.get("direction")),
+            "sunrise": str(sunrise.get("time") or ""),
+            "sunset": str(sunset.get("time") or ""),
         })
     return out
 
@@ -242,8 +347,10 @@ def parse_weather(payload: Any) -> dict[str, Any]:
             "skycon_code": rt.get("skycon") or "",
             "wind_direction": wind_dir_zh(wind.get("direction")),
             "wind_speed": _num(wind.get("speed")),
+            "wind_speed_unit": "km/h",
             "visibility": _num(rt.get("visibility")),
-            "pressure": _num(rt.get("pressure")),
+            "pressure": pressure_hpa(rt.get("pressure")),
+            "pressure_unit": "hPa",
             "precipitation": _num(local.get("intensity")),
             "aqi": chn, "aqi_zh": aqi_zh(chn),
             "aqi_desc": str(aq.get("description") or ""),
@@ -257,6 +364,8 @@ def parse_weather(payload: Any) -> dict[str, Any]:
         "hourly": _hourly(result.get("hourly")),
         "daily": _daily(result.get("daily")),
         "alerts": _alerts(result.get("alert")),
+        "air_quality": _air_quality(aq),
+        "life_indices": _life_indices(result.get("life_index")),
         "forecast_keypoint": str(result.get("forecast_keypoint") or ""),
     }
 
@@ -344,7 +453,8 @@ class WeatherClient:
             if cached is not None:
                 return {"ok": True, "cached": True, "location": loc, "payload": cached}
         alert = "true" if self.alerts_enabled() else "false"
-        url = f"{API_HOST}/v2.6/{token}/{loc['lng']},{loc['lat']}/weather.json?alert={alert}"
+        url = (f"{API_HOST}/v2.6/{token}/{loc['lng']},{loc['lat']}/weather.json"
+               f"?alert={alert}&dailysteps=7&hourlysteps=24")
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"}, method="GET")
         try:
             with self._urlopen(req, timeout=12) as resp:
