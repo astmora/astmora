@@ -110,6 +110,9 @@ export function mount(container, sdk) {
 
   function actions() {
     const row = el('div', 'p-caiyun-panel-row');
+    const locate = el('button', 'p-caiyun-panel-btn', '📍 定位');
+    locate.type = 'button';
+    locate.addEventListener('click', () => { void autoLocate(); });
     const refresh = el('button', 'p-caiyun-panel-btn', '刷新');
     refresh.type = 'button';
     refresh.addEventListener('click', () => { void load(); });
@@ -130,11 +133,12 @@ export function mount(container, sdk) {
     const open = el('button', 'p-caiyun-panel-btn', '打开完整应用');
     open.type = 'button';
     open.addEventListener('click', () => { try { sdk.ui.openPage(); } catch (e) { /* 可选 */ } });
-    row.append(refresh, send, open);
+    row.append(locate, refresh, send, open);
     return row;
   }
 
   let last = null;
+  let place = null;
 
   function paint(data) {
     body.replaceChildren();
@@ -196,9 +200,29 @@ export function mount(container, sdk) {
     body.appendChild(actions());
   }
 
+  async function autoLocate() {
+    toast('正在定位…');
+    try {
+      const res = unwrap(await sdk.rpc.call('weather.locate', {}));
+      const lat = Number(res && res.lat);
+      const lng = Number(res && res.lng);
+      if (!res || res.ok === false || Number.isNaN(lat) || Number.isNaN(lng)) {
+        toast(`自动定位失败：${(res && res.message) || '定位服务不可用'}，请打开完整应用搜索城市`);
+        return;
+      }
+      const name = res.city || res.region || '当前位置';
+      place = { lat, lng, city: `当前位置 · ${name}` };
+      toast(`已按网络定位（${res.source || 'IP'}）定位到 ${name}`);
+      await load();
+    } catch (err) {
+      toast('自动定位失败，请稍后重试');
+    }
+  }
+
   async function load() {
     try {
-      const res = unwrap(await sdk.rpc.call('weather.overview', {}));
+      const params = place ? { lat: place.lat, lng: place.lng, city: place.city } : {};
+      const res = unwrap(await sdk.rpc.call('weather.overview', params));
       if (disposed) return;
       paint(res);
     } catch (err) {

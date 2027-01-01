@@ -610,12 +610,39 @@ function metric(label, value) {
     h('strong', { text: value }));
 }
 
+function browserGeo() {
+  return new Promise((resolve) => {
+    try {
+      const nav = typeof navigator !== 'undefined' ? navigator : null;
+      if (!nav || !nav.geolocation || typeof nav.geolocation.getCurrentPosition !== 'function') {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const finish = (val) => { if (!settled) { settled = true; resolve(val); } };
+      const timer = setTimeout(() => finish(null), 5000);
+      nav.geolocation.getCurrentPosition(
+        (pos) => {
+          clearTimeout(timer);
+          const c = (pos && pos.coords) || {};
+          const lat = num(c.latitude);
+          const lng = num(c.longitude);
+          finish(lat !== null && lng !== null ? { lat, lng } : null);
+        },
+        () => { clearTimeout(timer); finish(null); },
+        { timeout: 5000, maximumAge: 600000, enableHighAccuracy: false },
+      );
+    } catch (e) { resolve(null); }
+  });
+}
+
 export function mount(container, sdk) {
   const root = h('div', { class: 'p-caiyun-root theme-clear' });
   container.appendChild(root);
   const state = {
     city: '', favorites: [], cities: [], data: null, configured: true,
     loading: false, error: null, custom: null, seq: 0, showCoords: false, filter: '',
+    locating: false,
   };
 
   function skyCode() {
@@ -652,6 +679,38 @@ export function mount(container, sdk) {
     }
     writeStore(sdk, CITY_KEY, { city: state.city, custom: state.custom });
     await loadOverview();
+  }
+
+  async function autoLocate() {
+    if (state.locating) return;
+    state.locating = true;
+    toast('正在自动定位…');
+    render();
+    try {
+      let ip = null;
+      try { ip = await RPC(sdk, 'weather.locate', {}); } catch (e) { ip = null; }
+      const ipOk = !!(ip && ip.ok !== false && num(ip.lat) !== null && num(ip.lng) !== null);
+      const place = ipOk ? (ip.city || ip.region || '当前位置') : '';
+      const geo = await browserGeo();
+      if (geo) {
+        const label = place || '当前位置';
+        await selectCity(`当前位置 · ${label}`, geo);
+        toast(`已按精确定位更新到 ${label}`);
+        return;
+      }
+      if (ipOk) {
+        const label = place || '当前位置';
+        await selectCity(`当前位置 · ${label}`, { lat: num(ip.lat), lng: num(ip.lng) });
+        toast(`已按网络定位（${ip.source || 'IP'}）定位到 ${label}`);
+        return;
+      }
+      toast(`自动定位失败：${(ip && ip.message) || '定位服务暂时不可用'}，请手动搜索城市`);
+    } catch (e) {
+      toast('自动定位失败，请手动搜索城市');
+    } finally {
+      state.locating = false;
+      render();
+    }
   }
 
   function cityBar() {
@@ -693,6 +752,12 @@ export function mount(container, sdk) {
       }));
     });
     const tools = h('div', { class: 'p-caiyun-tools' },
+      h('button', {
+        class: `p-caiyun-btn${state.locating ? ' is-on' : ''}`, type: 'button',
+        title: '按当前网络位置自动定位并查询天气',
+        text: state.locating ? '定位中…' : '📍 自动定位',
+        onClick: () => autoLocate(),
+      }),
       h('button', {
         class: `p-caiyun-btn${favOn ? ' is-on' : ''}`, type: 'button',
         title: '收藏当前城市', text: favOn ? '★ 已收藏' : '☆ 收藏',
@@ -781,9 +846,13 @@ export function mount(container, sdk) {
   function alertCards() {
     const list = Array.isArray(state.data && state.data.alerts) ? state.data.alerts : [];
     if (!list.length) return [];
-    return [h('section', { class: 'p-caiyun-alerts' }, list.map((a) => h('div', { class: 'p-caiyun-alert' },
-      h('strong', { text: a.title || '气象预警' }),
-      a.description ? h('div', { class: 'p-caiyun-alert-desc', text: a.description }) : null)))];
+    return [h('section', { class: 'p-caiyun-alerts' }, list.map((a) => (
+      typeof a === 'string'
+        ? h('div', { class: 'p-caiyun-alert' }, h('strong', { text: a }))
+        : h('div', { class: 'p-caiyun-alert' },
+          h('strong', { text: a.title || '气象预警' }),
+          a.description ? h('div', { class: 'p-caiyun-alert-desc', text: a.description }) : null)
+    )))];
   }
 
   function guideCard() {
@@ -903,6 +972,7 @@ export function mount(container, sdk) {
     if (state.custom && num(state.custom.lat) !== null && num(state.custom.lng) !== null) {
       params.lat = num(state.custom.lat);
       params.lng = num(state.custom.lng);
+      if (state.city && state.city !== '自定义坐标') params.city = state.city;
     } else if (state.city) {
       params.city = state.city;
     }

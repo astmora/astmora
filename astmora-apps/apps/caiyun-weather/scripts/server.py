@@ -133,11 +133,15 @@ def build_handlers(factory):
         names = list_cities()
         return {"ok": True, "cities": names, "count": len(names)}
 
+    def locate(params, ctx):
+        return factory(ctx).locate(params if isinstance(params, dict) else {})
+
     rpc = {
         "weather.status": status, "weather.current": current, "weather.minutely": minutely,
         "weather.hourly": hourly, "weather.daily": daily, "weather.alerts": alerts,
         "weather.overview": overview, "weather.cities": cities,
         "weather.life_indices": life_indices, "weather.air_quality": air_quality,
+        "weather.locate": locate,
     }
     schemas = {name: {"description": name, "inputSchema": _LOC} for name in rpc}
     return rpc, schemas

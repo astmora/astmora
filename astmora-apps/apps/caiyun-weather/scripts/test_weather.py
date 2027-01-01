@@ -282,5 +282,112 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(loc["error_code"], "invalid_argument")
 
 
+IPINFO_BODY = {"ip": "203.0.113.9", "city": "Gushu", "region": "Guangdong",
+               "country": "CN", "loc": "22.5940,113.8391", "timezone": "Asia/Shanghai"}
+IPAPI_BODY = {"status": "success", "country": "中国", "regionName": "广东省",
+              "city": "深圳市", "lat": 22.594, "lon": 113.839, "query": "203.0.113.9"}
+
+
+def _router(routes):
+    """按 host 路由的假 urlopen；routes[host] 可为 body dict / 异常工厂 / callable(req, timeout)。"""
+    calls = {"urls": []}
+
+    def _open(req, timeout=5):
+        calls["urls"].append(req.full_url)
+        host = "ipinfo.io" if "ipinfo.io" in req.full_url else "ip-api.com"
+        handler = routes.get(host)
+        if handler is None:
+            raise OSError("no route")
+        if callable(handler):
+            return handler(req, timeout)
+        if isinstance(handler, Exception):
+            raise handler
+        return _Resp(handler, getattr(handler, "status", 200) if not isinstance(handler, dict) else 200)
+
+    return _open, calls
+
+
+class LocateTests(unittest.TestCase):
+    def test_ipinfo_success(self):
+        opener, calls = _router({"ipinfo.io": IPINFO_BODY})
+        res = wc.locate_by_ip(timeout=5, urlopen=opener)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["lat"], 22.594)
+        self.assertEqual(res["lng"], 113.8391)
+        self.assertEqual(res["region"], "Guangdong")
+        self.assertEqual(res["country"], "CN")
+        self.assertEqual(res["source"], "ipinfo.io")
+        self.assertEqual(len(calls["urls"]), 1)
+        self.assertNotIn("203.0.113.9", json.dumps(res, ensure_ascii=False))
+
+    def test_ipinfo_city_zh_mapping(self):
+        body = dict(IPINFO_BODY, city="Shenzhen")
+        opener, _ = _router({"ipinfo.io": body})
+        self.assertEqual(wc.locate_by_ip(urlopen=opener)["city"], "深圳")
+
+    def test_fallback_to_ipapi(self):
+        opener, calls = _router({"ipinfo.io": urllib.error.HTTPError(
+            "https://ipinfo.io/json", 503, "down", {}, io.BytesIO(b"{}")), "ip-api.com": IPAPI_BODY})
+        res = wc.locate_by_ip(timeout=5, urlopen=opener)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["source"], "ip-api.com")
+        self.assertEqual(res["city"], "深圳")
+        self.assertEqual(res["region"], "广东省")
+        self.assertEqual(res["lat"], 22.594)
+        self.assertEqual(res["lng"], 113.839)
+        self.assertEqual(len(calls["urls"]), 2)
+        self.assertIn("ip-api.com", calls["urls"][1])
+
+    def test_both_fail_structured(self):
+        opener, _ = _router({})
+        res = wc.locate_by_ip(timeout=5, urlopen=opener)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "upstream_unavailable")
+        self.assertIn("手动搜索", res["message"])
+
+    def test_bad_payload_location_failed(self):
+        opener, _ = _router({"ipinfo.io": {"city": "X"}, "ip-api.com": {"status": "fail", "message": "private range"}})
+        res = wc.locate_by_ip(timeout=5, urlopen=opener)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "location_failed")
+
+    def test_timeout_does_not_raise(self):
+        def _timeout(req, timeout=5):
+            self.assertLessEqual(timeout, 5)
+            raise socket.timeout("timed out")
+        opener, _ = _router({"ipinfo.io": _timeout, "ip-api.com": _timeout})
+        res = wc.locate_by_ip(timeout=5, urlopen=opener)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "upstream_unavailable")
+
+    def test_client_locate_cache(self):
+        opener, calls = _router({"ipinfo.io": IPINFO_BODY})
+        c = wc.WeatherClient(urlopen=opener)
+        first = c.locate({})
+        second = c.locate({})
+        self.assertTrue(first["ok"])
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertEqual(second["city"], "Gushu")
+        self.assertEqual(len(calls["urls"]), 1)
+        third = c.locate({"refresh": True})
+        self.assertFalse(third["cached"])
+        self.assertEqual(len(calls["urls"]), 2)
+
+    def test_server_rpc_locate(self):
+        import server as srv
+        class _Fake:
+            def locate(self, _params):
+                return {"ok": True, "cached": False, "lat": 22.594, "lng": 113.8391,
+                        "city": "固戍", "region": "广东", "country": "CN", "source": "ipinfo.io"}
+        rpc, schemas = srv.build_handlers(lambda _ctx: _Fake())
+        self.assertIn("weather.locate", rpc)
+        out = rpc["weather.locate"]({}, None)
+        self.assertEqual(out["city"], "固戍")
+        self.assertEqual(out["lat"], 22.594)
+        self.assertIn("weather.locate", schemas)
+        self.assertIn("weather.overview", rpc)
+
+
 if __name__ == "__main__":
     unittest.main()

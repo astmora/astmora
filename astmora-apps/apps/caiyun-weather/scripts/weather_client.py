@@ -14,6 +14,15 @@ API_HOST = "https://api.caiyunapp.com"
 UA = "AstmoraCaiyunWeather/1.0"
 DEFAULT_CITY = "深圳"
 DEFAULT_TTL = 300
+LOCATE_TTL = 600
+IPINFO_URL = "https://ipinfo.io/json"
+IPAPI_URL = "http://ip-api.com/json/?lang=zh-CN"
+EN_CITY_ZH = {
+    "shenzhen": "深圳", "guangzhou": "广州", "beijing": "北京", "shanghai": "上海",
+    "hangzhou": "杭州", "dongguan": "东莞", "foshan": "佛山", "chengdu": "成都",
+    "nanjing": "南京", "wuhan": "武汉", "xiamen": "厦门", "zhuhai": "珠海",
+    "hong kong": "香港", "macau": "澳门", "taipei": "台北",
+}
 RAIN_MM = 0.08
 
 SKYCON_ZH = {
@@ -192,6 +201,75 @@ def normalize_city(name: Any) -> str:
 
 def list_cities() -> list[str]:
     return list(CITIES.keys())
+
+def _fetch_json(url: str, timeout: float, opener: Callable[..., Any]) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"}, method="GET")
+    with opener(req, timeout=timeout) as resp:
+        status = int(getattr(resp, "status", 200) or 200)
+        body = resp.read()
+    if status != 200:
+        raise OSError(f"HTTP {status}")
+    raw = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else (body or "{}")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("upstream payload is not an object")
+    return data
+
+def _coords_ok(lat: float | None, lng: float | None) -> bool:
+    return lat is not None and lng is not None and -90 <= lat <= 90 and -180 <= lng <= 180
+
+def parse_ipinfo(data: Any) -> dict[str, Any] | None:
+    """ipinfo.io/json -> 统一定位结构（不保留 IP 明文）。"""
+    if not isinstance(data, dict):
+        return None
+    lat = lng = None
+    loc = str(data.get("loc") or "").strip()
+    if "," in loc:
+        head, tail = loc.split(",", 1)
+        lat, lng = _num(head), _num(tail)
+    if lat is None or lng is None:
+        lat, lng = _num(data.get("latitude")), _num(data.get("longitude"))
+    if not _coords_ok(lat, lng):
+        return None
+    raw_city = str(data.get("city") or "").strip()
+    city = normalize_city(EN_CITY_ZH.get(raw_city.lower(), raw_city))
+    return {"lat": round(lat, 4), "lng": round(lng, 4), "city": city,
+            "region": str(data.get("region") or "").strip(),
+            "country": str(data.get("country") or "").strip(), "source": "ipinfo.io"}
+
+def parse_ipapi(data: Any) -> dict[str, Any] | None:
+    """ip-api.com/json/?lang=zh-CN -> 统一定位结构（不保留 IP 明文）。"""
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("status") or "success").strip().lower() != "success":
+        return None
+    lat, lng = _num(data.get("lat")), _num(data.get("lon"))
+    if not _coords_ok(lat, lng):
+        return None
+    return {"lat": round(lat, 4), "lng": round(lng, 4),
+            "city": normalize_city(str(data.get("city") or "")),
+            "region": str(data.get("regionName") or "").strip(),
+            "country": str(data.get("country") or "").strip(), "source": "ip-api.com"}
+
+def locate_by_ip(timeout: float = 5, urlopen: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """基于出口 IP 粗定位：ipinfo.io 优先，降级 ip-api.com；永不抛异常。"""
+    opener = urlopen or urllib.request.urlopen
+    notes: list[str] = []
+    reached = False
+    for url, parser, label in ((IPINFO_URL, parse_ipinfo, "ipinfo.io"), (IPAPI_URL, parse_ipapi, "ip-api.com")):
+        try:
+            data = _fetch_json(url, timeout, opener)
+        except Exception as exc:  # 超时/HTTP/JSON 错误统一降级到下一家
+            notes.append(f"{label}:{type(exc).__name__}")
+            continue
+        reached = True
+        parsed = parser(data)
+        if parsed:
+            return {"ok": True, **parsed}
+        notes.append(f"{label}:bad_payload")
+    code = "location_failed" if reached else "upstream_unavailable"
+    hint = "IP 定位服务返回异常" if reached else "无法连接 IP 定位服务"
+    return fail(code, f"{hint}（{'; '.join(notes) or 'unknown'}），请手动搜索城市或输入经纬度")
 
 def resolve_location(city: Any = None, lat: Any = None, lng: Any = None,
                      default_city: str = DEFAULT_CITY) -> dict[str, Any]:
@@ -425,13 +503,13 @@ class WeatherClient:
             return {**base, **loc}
         return {"ok": True, **base}
 
-    def _cache_get(self, key: str) -> dict[str, Any] | None:
+    def _cache_get(self, key: str, ttl: int | None = None) -> dict[str, Any] | None:
         with self._lock:
             hit = self._cache.get(key)
             if not hit:
                 return None
             ts, payload = hit
-            if self._now() - ts > self.ttl():
+            if self._now() - ts > (self.ttl() if ttl is None else ttl):
                 self._cache.pop(key, None)
                 return None
             return payload
@@ -482,6 +560,20 @@ class WeatherClient:
             return fail("upstream_error", redact(msg, token))
         self._cache_put(key, payload)
         return {"ok": True, "cached": False, "location": loc, "payload": payload}
+
+    def locate(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """出口 IP 定位（结果短缓存 LOCATE_TTL 秒）。"""
+        use_cache = not bool((params or {}).get("refresh"))
+        if use_cache:
+            cached = self._cache_get("__locate__", ttl=LOCATE_TTL)
+            if cached is not None:
+                return {"ok": True, "cached": True, **cached}
+        res = locate_by_ip(timeout=5, urlopen=self._urlopen)
+        if not res.get("ok"):
+            return res
+        payload = {k: v for k, v in res.items() if k != "ok"}
+        self._cache_put("__locate__", payload)
+        return {"ok": True, "cached": False, **payload}
 
     def weather(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
         raw = self.fetch_raw(params)
