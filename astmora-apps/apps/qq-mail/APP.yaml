@@ -119,7 +119,7 @@ config_schema:
   help: 完整邮箱地址，例如 name@qq.com
 - key: auth_code
   label: IMAP/SMTP 授权码
-  field_type: password
+  field_type: secret
   required: true
   secret: true
   placeholder: 16 位授权码
