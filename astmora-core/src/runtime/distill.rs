@@ -303,6 +303,28 @@ struct DistillOp {
     confidence: Option<f32>,
 }
 
+/// Content markers emitted only by benchmark fixtures (`runtime::memory_bench`). They must
+/// never be distilled into real production scopes; hermetic `domain:bench-*` scopes still
+/// accept them so the benchmarks keep working.
+const BENCH_FIXTURE_CONTENT_MARKERS: &[&str] = &[
+    "distill_bench_",
+    "kv_prefix_fact_",
+    "hot_pinned_rule_",
+];
+
+/// Hermetic benchmark scopes are namespaced as `domain:bench-*`.
+fn is_bench_fixture_scope(scope: &MemoryScope) -> bool {
+    matches!(scope, MemoryScope::Domain(slug) if slug.starts_with("bench-"))
+}
+
+/// Returns true when benchmark fixture content tries to land in a production (non-bench) scope.
+fn is_bench_fixture_in_production_scope(scope: &MemoryScope, content: &str) -> bool {
+    !is_bench_fixture_scope(scope)
+        && BENCH_FIXTURE_CONTENT_MARKERS
+            .iter()
+            .any(|marker| content.contains(marker))
+}
+
 impl Runtime {
     pub fn memory_distill_config(&self) -> MemoryDistillConfig {
         self.memory_distill_config
@@ -632,6 +654,10 @@ impl Runtime {
                 continue;
             };
             if !is_scope_allowed_for_agent(&agent, &parsed_scope) {
+                rejected_noise += 1;
+                continue;
+            }
+            if is_bench_fixture_in_production_scope(&parsed_scope, content) {
                 rejected_noise += 1;
                 continue;
             }
@@ -1509,5 +1535,173 @@ mod tests {
         let ops2 = parse_distill_ops(raw2).unwrap();
         assert_eq!(ops2.len(), 1);
         assert_eq!(ops2[0].action, "forget");
+    }
+
+    /// Regression (fb_8e1d6f7fc07e / T-181): benchmark fixture content must be rejected when it
+    /// targets a production scope, while `domain:bench-*` scopes keep accepting it.
+    #[tokio::test]
+    async fn bench_fixture_content_rejected_in_production_scope_but_allowed_in_bench_scope() {
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use tempfile::tempdir;
+        use tokio::sync::watch;
+
+        use crate::capability::CapabilityRegistry;
+        use crate::domain::{
+            open_shared_sqlite, AgentConfig, AgentStore, ArchiveStore, DataPaths, HubTaskStore,
+            SessionEngine, SessionStore, TriggerMode, MAIN_SESSION_ID,
+        };
+        use crate::llm::{
+            AcpCatalog, AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient,
+            LlmError,
+        };
+        use crate::memory::MemoryStore;
+        use crate::runtime::compact::CompactPolicy;
+        use crate::runtime::engine::{Runtime, TurnRequest};
+
+        struct BenchFixtureGuardLlm;
+
+        #[async_trait]
+        impl LlmClient for BenchFixtureGuardLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                if req.window_id.as_deref() == Some("distill:main") {
+                    let payload = serde_json::json!({
+                        "operations": [
+                            {
+                                "action": "add",
+                                "scope": "user",
+                                "kind": "rule",
+                                "tier": "hot",
+                                "pinned": true,
+                                "confidence": 0.94,
+                                "content": "distill_bench_valid_0: always verify release build with cargo check"
+                            },
+                            {
+                                "action": "add",
+                                "scope": "domain:bench-distill",
+                                "kind": "rule",
+                                "tier": "hot",
+                                "confidence": 0.94,
+                                "content": "distill_bench_valid_0: always verify release build with cargo check"
+                            }
+                        ]
+                    });
+                    return Ok(CompletionResponse {
+                        id: "guard-distill".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: payload.to_string(),
+                        ..Default::default()
+                    });
+                }
+                Ok(CompletionResponse {
+                    id: "guard-chat".into(),
+                    model: "mock".into(),
+                    provider_id: "mock".into(),
+                    content: "ok".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let paths = DataPaths::with_pinned_vault(dir.path(), vault);
+        let shared = open_shared_sqlite(paths.db_path()).unwrap();
+        let agent_id = "bench-guard-hub";
+        {
+            let agents = AgentStore::new(paths.clone());
+            let mut cfg = AgentConfig::default_hub();
+            cfg.id = agent_id.into();
+            cfg.name = "Bench Guard Hub".into();
+            cfg.is_hub = true;
+            cfg.model = Some("mock".into());
+            cfg.engine = SessionEngine::Api;
+            cfg.workspace = Some(ws.display().to_string());
+            cfg.trigger = TriggerMode::EventOnly;
+            agents.create(cfg).unwrap();
+        }
+        let caps = CapabilityRegistry::new(dir.path().join("caps"));
+        let agents = AgentStore::new(paths.clone());
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::from_shared(shared.clone()).unwrap();
+        let memory = MemoryStore::from_shared(paths.clone(), shared.clone()).unwrap();
+        let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
+        let rt = Runtime::with_custom_client(
+            Arc::new(BenchFixtureGuardLlm),
+            AcpRuntime::new(AcpCatalog::default()),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory.clone(),
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            &ws,
+        );
+        let mut dcfg = MemoryDistillConfig::default();
+        dcfg.idle_after_secs = 0;
+        dcfg.cooldown_secs = 0;
+        dcfg.max_ops_per_run = 8;
+        rt.set_memory_distill_config(dcfg);
+
+        rt.sessions()
+            .load_or_create_main(agent_id)
+            .await
+            .unwrap();
+        for turn in 0..2 {
+            rt.run_turn(
+                TurnRequest {
+                    agent_id: agent_id.into(),
+                    session_id: MAIN_SESSION_ID.into(),
+                    message: format!("turn {turn}: 请记录发布前必须 cargo check 的长期规则"),
+                    images: vec![],
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let rep = rt
+            .distill_session_memory(agent_id, MAIN_SESSION_ID, true)
+            .await
+            .unwrap();
+        assert!(rep.executed, "distill should execute: {rep:?}");
+        assert_eq!(
+            rep.added, 1,
+            "only the bench-scope fixture op may be written: {rep:?}"
+        );
+        assert_eq!(
+            rep.rejected_noise, 1,
+            "production-scope bench fixture op must be rejected: {rep:?}"
+        );
+
+        let user_records = memory.list_records(Some("user"), true, 20).unwrap();
+        assert!(
+            user_records.is_empty(),
+            "bench fixture must never land in production user scope, got {} records",
+            user_records.len()
+        );
+        let bench_records = memory
+            .list_records(Some("domain:bench-distill"), true, 20)
+            .unwrap();
+        assert_eq!(bench_records.len(), 1);
+        assert_eq!(bench_records[0].scope, "domain:bench-distill");
+        assert!(
+            bench_records[0].content.contains("distill_bench_valid_0"),
+            "bench scope keeps the fixture content"
+        );
     }
 }

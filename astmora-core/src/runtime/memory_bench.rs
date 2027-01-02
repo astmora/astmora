@@ -189,6 +189,15 @@ fn make_agent(
     cfg
 }
 
+/// Hermetic benchmark `DataPaths`: SQLite lives in `dir`, while the Vault root is pinned to
+/// `<dir>/vault` so hot Markdown can never leak into the production Vault via env
+/// `ASTMORA_VAULT_DIR`, `vault-config.json` or a registered workspace root.
+fn pinned_bench_paths(dir: &std::path::Path) -> DataPaths {
+    let vault = dir.join("vault");
+    let _ = std::fs::create_dir_all(&vault);
+    DataPaths::with_pinned_vault(dir, vault)
+}
+
 struct NoopLlm;
 
 #[async_trait]
@@ -249,7 +258,7 @@ async fn bench_1_hot_demotion_and_retention() -> MemoryBenchScenarioOutcome {
     let res: Result<(bool, Value, String), String> = (|| {
         let dir = tempdir().map_err(|e| e.to_string())?;
         let store =
-            MemoryStore::open(DataPaths::from_data_dir(dir.path())).map_err(|e| e.to_string())?;
+            MemoryStore::open(pinned_bench_paths(dir.path())).map_err(|e| e.to_string())?;
         let scope = MemoryScope::parse("domain:bench-hot").map_err(|e| e.to_string())?;
 
         for i in 0..10 {
@@ -388,7 +397,7 @@ async fn bench_2_scale_recall_latency_and_semantic_lift(
     let res: Result<(bool, Value, String), String> = (|| {
         let dir = tempdir().map_err(|e| e.to_string())?;
         let store =
-            MemoryStore::open(DataPaths::from_data_dir(dir.path())).map_err(|e| e.to_string())?;
+            MemoryStore::open(pinned_bench_paths(dir.path())).map_err(|e| e.to_string())?;
         let scope = MemoryScope::parse("domain:scale-eval").map_err(|e| e.to_string())?;
         let scopes = vec![scope.as_key()];
         let model_key = "bench-embed::bge-m3";
@@ -547,7 +556,7 @@ async fn bench_3_fail_open_stalled_embedder() -> MemoryBenchScenarioOutcome {
         let dir = tempdir().map_err(|e| e.to_string())?;
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-        let paths = DataPaths::from_data_dir(dir.path());
+        let paths = pinned_bench_paths(dir.path());
         let agents = AgentStore::new(paths.clone());
         let hub_cfg = make_agent(HUB_AGENT_ID, &ws, vec![], true);
         agents.create(hub_cfg.clone()).map_err(|e| e.to_string())?;
@@ -684,7 +693,7 @@ async fn bench_4_kv_prefix_invariance_30_turns() -> MemoryBenchScenarioOutcome {
                             id: format!("tc-kv-{n}"),
                             name: "memory_write".into(),
                             arguments: json!({
-                                "scope": "user",
+                                "scope": "domain:bench-kv",
                                 "kind": "fact",
                                 "tier": "hot",
                                 "content": format!("kv_prefix_fact_{n}: deploy worker port {}", 7000 + n),
@@ -706,10 +715,15 @@ async fn bench_4_kv_prefix_invariance_30_turns() -> MemoryBenchScenarioOutcome {
         let dir = tempdir().map_err(|e| e.to_string())?;
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-        let paths = DataPaths::from_data_dir(dir.path());
+        let paths = pinned_bench_paths(dir.path());
         let agents = AgentStore::new(paths.clone());
         agents
-            .create(make_agent(HUB_AGENT_ID, &ws, vec![], true))
+            .create(make_agent(
+                HUB_AGENT_ID,
+                &ws,
+                vec!["bench-kv".to_owned()],
+                true,
+            ))
             .map_err(|e| e.to_string())?;
         let sessions = SessionStore::new(paths.clone());
         sessions
@@ -853,7 +867,7 @@ async fn bench_5_endurance_session_churn_and_telemetry(
         let dir = tempdir().map_err(|e| e.to_string())?;
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-        let paths = DataPaths::from_data_dir(dir.path());
+        let paths = pinned_bench_paths(dir.path());
         let shared = open_shared_sqlite(paths.db_path()).map_err(|e| e.to_string())?;
         let agents = AgentStore::new(paths.clone());
         agents
@@ -1087,7 +1101,7 @@ async fn bench_6_bitemporal_conflict_and_scope_isolation() -> MemoryBenchScenari
         let dir = tempdir().map_err(|e| e.to_string())?;
         let ws = dir.path().join("ws");
         let store =
-            MemoryStore::open(DataPaths::from_data_dir(dir.path())).map_err(|e| e.to_string())?;
+            MemoryStore::open(pinned_bench_paths(dir.path())).map_err(|e| e.to_string())?;
 
         // Part A: 20 sequential v1 -> v2 -> v3 chains with conflict detection before supersede.
         let mut conflict_hits = 0usize;
@@ -1297,16 +1311,15 @@ async fn bench_7_distiller_precision_and_restart_watermark() -> MemoryBenchScena
                         "operations": [
                             {
                                 "action": "add",
-                                "scope": "user",
+                                "scope": "domain:bench-distill",
                                 "kind": "rule",
                                 "tier": "hot",
-                                "pinned": true,
                                 "confidence": 0.94,
                                 "content": format!("distill_bench_valid_{n}: always verify release build with cargo check")
                             },
                             {
                                 "action": "add",
-                                "scope": "user",
+                                "scope": "domain:bench-distill",
                                 "kind": "fact",
                                 "tier": "hot",
                                 "confidence": 0.95,
@@ -1314,7 +1327,7 @@ async fn bench_7_distiller_precision_and_restart_watermark() -> MemoryBenchScena
                             },
                             {
                                 "action": "add",
-                                "scope": "user",
+                                "scope": "domain:bench-distill",
                                 "kind": "fact",
                                 "tier": "hot",
                                 "confidence": 0.95,
@@ -1322,7 +1335,7 @@ async fn bench_7_distiller_precision_and_restart_watermark() -> MemoryBenchScena
                             },
                             {
                                 "action": "add",
-                                "scope": "user",
+                                "scope": "domain:bench-distill",
                                 "kind": "fact",
                                 "tier": "hot",
                                 "confidence": 0.40,
@@ -1338,7 +1351,7 @@ async fn bench_7_distiller_precision_and_restart_watermark() -> MemoryBenchScena
                             },
                             {
                                 "action": "add",
-                                "scope": "user",
+                                "scope": "domain:bench-distill",
                                 "kind": "fact",
                                 "tier": "hot",
                                 "confidence": 0.95,
@@ -1367,13 +1380,18 @@ async fn bench_7_distiller_precision_and_restart_watermark() -> MemoryBenchScena
         let dir = tempdir().map_err(|e| e.to_string())?;
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-        let paths = DataPaths::from_data_dir(dir.path());
+        let paths = pinned_bench_paths(dir.path());
         let shared = open_shared_sqlite(paths.db_path()).map_err(|e| e.to_string())?;
         let agents = AgentStore::new(paths.clone());
 
         for i in 0..10 {
             agents
-                .create(make_agent(&format!("worker-{i}"), &ws, vec![], false))
+                .create(make_agent(
+                    &format!("worker-{i}"),
+                    &ws,
+                    vec!["bench-distill".to_owned()],
+                    false,
+                ))
                 .map_err(|e| e.to_string())?;
         }
 
@@ -1462,7 +1480,11 @@ async fn bench_7_distiller_precision_and_restart_watermark() -> MemoryBenchScena
 
         let all_distilled = rt2
             .memory()
-            .recall("distill_bench_valid_", Some(&["user".to_owned()]), 20)
+            .recall(
+                "distill_bench_valid_",
+                Some(&["domain:bench-distill".to_owned()]),
+                20,
+            )
             .map_err(|e| e.to_string())?;
         let all_origins_distiller =
             all_distilled.len() == 10 && all_distilled.iter().all(|r| r.origin == "distiller");
@@ -1529,7 +1551,7 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
     let dir = tempdir()?;
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(&ws)?;
-    let paths = DataPaths::from_data_dir(dir.path());
+    let paths = pinned_bench_paths(dir.path());
     let shared = open_shared_sqlite(paths.db_path())?;
     let store = MemoryStore::from_shared(paths.clone(), shared.clone())?;
     let user_scope = MemoryScope::User;
@@ -2009,5 +2031,105 @@ mod tests {
         );
         assert_eq!(report.passed_count, 7);
         assert_eq!(report.total_count, 7);
+    }
+
+    fn scan_dir_for_marker(dir: &std::path::Path, marker: &str, hits: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                scan_dir_for_marker(&path, marker, hits);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                if String::from_utf8_lossy(&bytes).contains(marker) {
+                    hits.push(path.display().to_string());
+                }
+            }
+        }
+    }
+
+    fn production_user_memory_path() -> Option<PathBuf> {
+        let raw = std::env::var("ASTMORA_VAULT_DIR").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = PathBuf::from(trimmed)
+            .join("_ai")
+            .join("memory")
+            .join("user.md");
+        candidate.is_file().then_some(candidate)
+    }
+
+    fn file_sha256(path: &std::path::Path) -> String {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Inert unless spawned by `bench_7_ignores_astmora_vault_dir_sentinel`.
+    #[test]
+    fn bench_7_vault_env_sentinel_child() {
+        if std::env::var("ASTMORA_BENCH_VAULT_CHILD").ok().as_deref() != Some("1") {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let outcome = rt.block_on(super::bench_7_distiller_precision_and_restart_watermark());
+        assert!(
+            outcome.passed,
+            "bench_7 must pass even when ASTMORA_VAULT_DIR points at a sentinel dir"
+        );
+    }
+
+    /// Regression (fb_8e1d6f7fc07e / T-181): benchmark fixtures must never reach the production
+    /// Vault even when the process env carries `ASTMORA_VAULT_DIR` (the ambient state that
+    /// previously polluted production `_ai/memory/user.md` with 10 `distill_bench_*` entries).
+    #[test]
+    fn bench_7_ignores_astmora_vault_dir_sentinel() {
+        let prod_user_md = production_user_memory_path();
+        let before_hash = prod_user_md.as_ref().map(|p| (p.clone(), file_sha256(p)));
+
+        let sentinel = tempdir().expect("sentinel tempdir");
+        let sentinel_vault = sentinel.path().join("vault");
+        std::fs::create_dir_all(&sentinel_vault).expect("sentinel vault dir");
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "runtime::memory_bench::tests::bench_7_vault_env_sentinel_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("ASTMORA_BENCH_VAULT_CHILD", "1")
+            .env("ASTMORA_VAULT_DIR", &sentinel_vault)
+            .status()
+            .expect("spawn sentinel child");
+        assert!(
+            status.success(),
+            "sentinel child process must exit 0, got {status:?}"
+        );
+
+        let mut hits = Vec::new();
+        scan_dir_for_marker(sentinel.path(), "distill_bench_", &mut hits);
+        assert!(
+            hits.is_empty(),
+            "bench fixtures leaked into the ASTMORA_VAULT_DIR sentinel: {hits:?}"
+        );
+
+        if let Some((path, expected)) = before_hash {
+            let after = file_sha256(&path);
+            assert_eq!(
+                after,
+                expected,
+                "production user.md must stay byte-identical: {}",
+                path.display()
+            );
+        }
     }
 }
