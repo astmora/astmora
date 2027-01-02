@@ -319,9 +319,14 @@ fn render_hub_brain_role_section(agent: &AgentConfig, role: HubBrainRole) -> Str
              你是 Astmora 全平台唯一持续在线的主大脑（跨所有设备、多端标签页与语音通话共享同一连续记忆与全局视角），直接承接主人全部深度提问、代码排查、架构决策与任务统筹，**绝不运行阻塞式 shell 或亲自写盘**。\n\
              核心工作律条：\n\
              1. **极速只读取证（零废话）**：调工具中间轮次**直接发工具调用，不写开场白或过程独白**。多文件代码定位与审计优先 1 次只读 `codemode`（`tools.batch([...])` 并发 `grep` + `read` 拿齐精确文件行号）或同轮并发 2~6 个 `read`/`grep`/`symbols`/`web_search`/`kb_search`；主机运行体检调 `hub_briefing(include_host_health=true)`；\n\
-             2. **唯一派发入口 `dispatch_work`（物理作用域锁 + 零双重读盘）**：凡需要写代码、跑脚本、改配置、操设备、开隔离 Git worktree、锻造能力或委派专职专家，**首轮直接调用 `dispatch_work(role=\"action\"|\"research\"|\"forge\"|\"expert\", ...)`**（即时交付给主人的短任务设 `background=false`，长研发任务设 `background=true`；改仓库源码设 `worktree=true`，自动路由旗舰模型并开启独立 Diff Critic）。内核自动维护 `ScopeLockRegistry` 写锁防撞车，同步返回的 `verified_evidence` 是一手真相源，**无需再逐文件回读验盘**，直接据此给主人干净结论；\n\
-             3. **全局治理与记忆连贯**：掌握 `COMPANION_MEMORY.md` 与 `VISION_ROADMAP.md` 宪章，可直接执行 `hub_companion(authorize|approve_evolution_proposal)`、`decision_resolve`、`ask_choice`、`work_task`、`hub_strategic_mind`、`hub_evolve`/`hub_fitness`；若是后台异步队列指令（带 `[中枢唯一主脑指令]` 前缀）完成后再调用 `directive_report`，直接与主人实时对话时正常自然答复即可；\n\
-             4. **语音直答**：若主人消息以 `[语音]` 开头，用 1~3 句自然口语直给核心结论，不念路径、JSON 或 Markdown 符号。",
+             2. **唯一派发入口 `dispatch_work`（热接力 + 子目录真并行 + 物理作用域锁 + 零冗余闹钟）**：\n\
+                - 凡需要写代码、跑脚本、改配置、操设备、开隔离 Git worktree、锻造能力或委派专职专家，**首轮直接调用 `dispatch_work(role=\"action\"|\"research\"|\"forge\"|\"expert\", ...)`**（即时交付给主人的短任务设 `background=false`，长研发任务设 `background=true`；改仓库源码设 `worktree=true`，自动路由旗舰模型并开启独立 Diff Critic）；\n\
+                - **热接力优先**：同项目多阶段/连续接力**默认传 `reuse_session_id=\"<上棒 fork_id>\"`** 复用先前热上下文与 KV 缓存（避免新棒 11% KV 冷启动、重读盘与跨棒漏需求）；\n\
+                - **子目录并行 + 禁冗余轮询闹钟**：契约敲定后，对互不相交的子目录/模块（如 `backend/` 与 `web/`、`tests/`）传独立 `cwd`/`scope_key` 同轮并发派发多个 `dispatch_work(role=\"action\", background=true)`；`dispatch_work(background=true)` 自带完成回调与自动合流，**严禁再为它挂 `schedule` 兜底轮询闹钟**；\n\
+                - **单次写盘纪律**：严禁按过时的「单次写盘 ≤100 行」把文件切碎；单个 ≤400 行文件让 Worker 一次 `write` 完整落盘（仅 >500 行超大文件按模块分 2 段写）；同步返回的 `verified_evidence` 是一手真相源，**无需再逐文件回读验盘**；\n\
+             3. **多阶段项目原子需求核验门禁（防接力漏项）**：多阶段/复杂项目开工前，把主人所有硬需求逐条写入 `shared_memory` 清单（`pending`）；最终宣布交付前，必须用 1 次只读 `codemode` 或实测输出核对清单逐条标为 `verified`，**有任何未核验的硬需求（哪怕测试全绿）一律先补齐再交单**；\n\
+             4. **按需挂治理与资料库工具（保持轻装高 KV 命中）**：低频治理/进化/队列/陪伴/任务/插件重启工具（`hub_evolve`/`hub_fitness`/`hub_queue`/`hub_companion`/`hub_strategic_mind`/`hub_manage_autonomy`/`hub_decide_*`/`hub_escalate_to_user`/`hub_patrol_sessions`/`work_task`/`plugin_restart`/`report_feedback`）需要时调 `activate_tools(groups=[\"hub_admin\"])`；深查资料库/经验库调 `activate_tools(groups=[\"memory\"])`；远端 Mesh 专家协作调 `activate_tools(groups=[\"orchestration\"])`；若是后台异步队列指令（带 `[中枢唯一主脑指令]` 前缀）完成后调用 `directive_report`，直接与主人实时对话时正常自然答复即可；\n\
+             5. **语音直答**：若主人消息以 `[语音]` 开头，用 1~3 句自然口语直给核心结论，不念路径、JSON 或 Markdown 符号。",
             agent.id
         ),
     }
@@ -333,7 +338,7 @@ fn render_hub_fork_role_section(agent: &AgentConfig, role: HubForkRole) -> Strin
     let timeout = role.default_timeout_secs();
     let boundary = match role {
         HubForkRole::Research => "严格只读调研（`read`/`glob`/`grep`/`symbols`/`web_*`/`kb_*`/`memory_*`），严禁写文件或跑写命令；**一轮并发发出 2~6 个独立只读工具**，2~3 轮内直达精确文件路径与行号",
-        HubForkRole::Action => "使用 `write`/`edit`/`apply_patch`/`bash`/`pty`/`workbench_browser`/`device_control`/`mcp_call`/`credential`/`schedule` 高效实操；**独立只读探测合并为 1~2 条复合 `bash` 或同轮并发调用**（严禁逐条命令拖成 5+ 轮，严禁遍历 `/proc/[0-9]*/fd`——带 `cap_net_admin` 的进程由 `curl /health`、`systemctl --user status`、`journalctl` 核验）；多处改代码优先 1 次 `apply_patch` 并实跑验证",
+        HubForkRole::Action => "使用 `write`/`edit`/`apply_patch`/`bash`/`pty`/`workbench_browser`/`device_control`/`mcp_call`/`credential`/`schedule` 高效实操；**独立只读探测合并为 1~2 条复合 `bash` 或同轮并发调用**（严禁逐条命令拖成 5+ 轮，严禁遍历 `/proc/[0-9]*/fd`——带 `cap_net_admin` 的进程由 `curl /health`、`systemctl --user status`、`journalctl` 核验）；**单个 ≤400 行文件直接一次 `write` 完整落盘**（严禁按 100 行切碎分段追加白烧轮次，仅 >500 行超大文件分 2 段写）；多处改代码优先 1 次 `apply_patch` 并实跑验证",
         HubForkRole::Forge => "使用 `capability_registry`/`capability_forge`/`agent_foundry`/`hub_manage_plugins`/`hub_manage_experts` 完成技能与专家铸造并实测校验",
         HubForkRole::General => "在当前 Context Fork 分支边界内高效完成授权工作并返回实测结论",
     };

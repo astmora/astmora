@@ -127,6 +127,22 @@ impl ToolProvider for HubControlToolProvider {
                 network_gated: false,
             });
         }
+        if agent.is_hub
+            && matches!(
+                name,
+                "hub_strategic_mind"
+                    | "hub_manage_autonomy"
+                    | "hub_decide_choice"
+                    | "hub_decide_approval"
+                    | "hub_escalate_to_user"
+                    | "report_feedback"
+            )
+        {
+            return Some(ToolActivationPolicy::DeferredGroup {
+                group: "hub_admin",
+                network_gated: false,
+            });
+        }
         None
     }
 
@@ -365,6 +381,7 @@ impl HubControlToolProvider {
                     "keep_open",
                     "inherit_context",
                     "merge_mode",
+                    "reuse_session_id",
                 ] {
                     if let Some(v) = args.get(key) {
                         fork_args[key] = v.clone();
@@ -2376,7 +2393,8 @@ fn def_dispatch_work() -> ToolDefinition {
         name: "dispatch_work".into(),
         description: "智能中枢唯一工作派发与管理入口：\
                       `action=\"run\"` 派生无状态执行 Worker（`role=\"action\"|\"research\"|\"forge\"|\"general\"`）或直派专职专家（`role=\"expert\"` + `target_agent_id`）；\
-                      同作用域非 worktree 写任务自动加物理 `ScopeLockRegistry` 互斥锁防撞车；设 `worktree: true` 自动隔离 Git worktree、路由旗舰模型并开启独立 Diff Critic，同步返回内核 `verified_evidence` 一手证据。\
+                      同项目连续接力优先传 `reuse_session_id=\"<上棒 fork_id>\"` 复用热上下文与 KV 缓存（避免冷启动重读盘与需求漂移）；\
+                      互不相交子目录可传独立 `cwd`/`scope_key` 同轮并发派发；同作用域非 worktree 写任务自动加物理 `ScopeLockRegistry` 互斥锁防撞车；设 `worktree: true` 自动隔离 Git worktree、路由旗舰模型并开启独立 Diff Critic，同步返回内核 `verified_evidence` 一手证据。\
                       `action=\"status\"` 查所有活跃 Worker/锁/指令；`action=\"stop\"` 按 `work_id` 叫停并释放锁；`action=\"direct_link\"` 管理专家直连。".into(),
         parameters: json!({
             "type": "object",
@@ -2385,9 +2403,10 @@ fn def_dispatch_work() -> ToolDefinition {
                 "role": { "type": "string", "enum": ["action", "research", "forge", "general", "expert"], "description": "action=动手写/跑命令, research=只读并发调研, forge=铸造技能/专家, expert=直派专职专家" },
                 "goal": { "type": "string", "description": "清晰可执行的任务目标与验收标准（run 必填）" },
                 "target_agent_id": { "type": "string", "description": "直派专职专家时的目标 agent_id（role=\"expert\"）" },
-                "background": { "type": "boolean", "description": "false=同步等待返回实测证据（即时回复主人的短任务默认 false）；true=后台异步跑完回调（专家研发默认 true）" },
+                "background": { "type": "boolean", "description": "false=同步等待返回实测证据（即时回复主人的短任务默认 false）；true=后台异步跑完自动回调（长研发任务默认 true，严禁再挂 schedule 轮询闹钟）" },
+                "reuse_session_id": { "type": "string", "description": "可选：复用已结束的同项目 Fork 会话 ID（fork-*）继续接力，保留先前热上下文与 KV 缓存，避免重读盘和跨棒漏项" },
                 "worktree": { "type": "boolean", "description": "改仓库源码设 true：自动隔离 Git worktree、独立作用域锁、默认升级旗舰模型并开启独立 Diff Critic" },
-                "scope_key": { "type": "string", "description": "可选写作用域锁标识（非 worktree 写任务默认按 cwd 自动加锁，冲突时报错）" },
+                "scope_key": { "type": "string", "description": "可选写作用域锁标识（非 worktree 写任务默认按 cwd 自动加锁；独立子目录/模块传不同 scope_key 可同轮真并行）" },
                 "force": { "type": "boolean", "description": "是否强制接管已有写锁或重复任务" },
                 "cwd": { "type": "string", "description": "Worker 起始工作目录" },
                 "model": { "type": "string", "description": "可选指定模型（worktree=true 缺省自动升旗舰模型）" },
@@ -3167,6 +3186,15 @@ mod reflection_log_rotation_tests {
             hub_control_tool_scope("brain_dispatch"),
             None,
             "legacy brain_dispatch must be completely removed"
+        );
+        let dispatch_def = def_dispatch_work();
+        assert!(
+            dispatch_def
+                .parameters
+                .get("properties")
+                .and_then(|p| p.get("reuse_session_id"))
+                .is_some(),
+            "dispatch_work schema must expose `reuse_session_id` for warm baton continuation"
         );
     }
 }

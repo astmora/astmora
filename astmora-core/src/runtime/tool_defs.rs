@@ -18,6 +18,7 @@ pub const OPTIONAL_TOOL_GROUPS: &[&str] = &[
     "project",
     "parallel",
     "group",
+    "hub_admin",
 ];
 
 /// Controls default tool schema exposure in `ContextManager::assemble`:
@@ -210,10 +211,15 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
         }
         SessionKind::Background => match (p.is_hub, p.hub_brain) {
             (true, Some(HubBrainRole::Ops)) => {
-                // Single-Brain v5: Hub `brain-ops` is the Single True Brain — strictly non-blocking
-                // read-only inspection (`read`/`glob`/`grep`/`symbols`/read-only `codemode`); NO
+                // Single-Brain v5: Hub `brain-ops` (and `bg-live-*`) is the Single True Brain —
+                // strictly non-blocking read-only inspection (`read`/`glob`/`grep`/`symbols`/
+                // read-only `codemode`) plus lean resident coordination/memory primitives; NO
                 // shell (`bash`) so it never blocks itself. Shell/write work dispatches to workers.
                 defs.push(def_codemode_readonly());
+                defs.push(def_shared_memory());
+                defs.push(def_schedule());
+                defs.push(def_memory_recall());
+                defs.push(def_memory_write());
             }
             (true, None) => {
                 // Ephemeral Hub background workers (`bg-worker-*`, `bg-gatekeeper-*`) retain
@@ -252,7 +258,7 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
         && matches!(p.kind, SessionKind::Main | SessionKind::Background)
         && p.include_orchestration_tools
     {
-        defs.push(def_shared_memory());
+        push_if_missing_name(&mut defs, def_shared_memory());
         defs.push(def_capability_registry_for_policy(p.policy));
         defs.push(def_capability_forge_for_policy(p.policy));
         defs.push(def_agent_foundry());
@@ -284,7 +290,7 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
     //    gated by `"orchestration"` when `include_orchestration_tools` is enabled).
     let activated_groups = normalize_activated_groups(&p.activated_groups_order);
     for &canonical in OPTIONAL_TOOL_GROUPS {
-        if matches!(canonical, "project" | "parallel") {
+        if matches!(canonical, "project" | "parallel" | "hub_admin") {
             continue;
         }
         if !activated_groups.iter().any(|g| g == canonical) {
@@ -406,6 +412,11 @@ pub fn append_optional_tool_group(
                 SessionKind::Fork | SessionKind::Compact | SessionKind::Review => {}
             }
         }
+        "hub_admin"
+            if p.is_hub && matches!(p.kind, SessionKind::Main | SessionKind::Background) =>
+        {
+            push_if_missing_name(defs, def_hub_patrol_sessions());
+        }
         _ => {}
     }
 }
@@ -413,7 +424,7 @@ pub fn append_optional_tool_group(
 fn def_activate_tools() -> ToolDefinition {
     ToolDefinition {
         name: "activate_tools".into(),
-        description: "On-demand mount deferred tool groups at tail for next round: group (group chat history/search/members/post/tasks), project (overview/board/workspace/equip SOP), parallel (session_open/status/close), memory (recall/write/kb), web, browser, device (native desktop & Android phone control), credential, pty, orchestration.".into(),
+        description: "On-demand mount deferred tool groups at tail for next round: group (group chat history/search/members/post/tasks), project (overview/board/workspace/equip SOP), parallel (session_open/status/close), memory (recall/write/kb/experience), web, browser, device (native desktop & Android phone control), credential, pty, orchestration (mesh/schedule), hub_admin (hub governance/autonomy/evolution/queue/companion/patrol/work_task/plugin_restart).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -421,7 +432,7 @@ fn def_activate_tools() -> ToolDefinition {
                     "type": "array",
                     "items": {
                         "type": "string",
-                        "enum": ["group", "project", "parallel", "memory", "web", "browser", "device", "credential", "pty", "orchestration"]
+                        "enum": ["group", "project", "parallel", "memory", "web", "browser", "device", "credential", "pty", "orchestration", "hub_admin"]
                     }
                 }
             },

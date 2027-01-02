@@ -1432,7 +1432,12 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
         match name {
             "app_call" => Some(ToolActivationPolicy::Resident),
             "plugin_restart" => {
-                if agent.is_hub || agent.id == "app-builder" {
+                if agent.is_hub {
+                    Some(ToolActivationPolicy::DeferredGroup {
+                        group: "hub_admin",
+                        network_gated: false,
+                    })
+                } else if agent.id == "app-builder" {
                     Some(ToolActivationPolicy::Resident)
                 } else {
                     Some(ToolActivationPolicy::DeferredGroup {

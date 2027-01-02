@@ -44,6 +44,7 @@ fn hub_brain_tool_allowed(role: crate::domain::HubBrainRole, name: &str) -> bool
                 | "kb_deep_research"
                 | "mcp_call"
                 | "hub_patrol_sessions"
+                | "activate_tools"
         ),
     }
 }
@@ -377,6 +378,16 @@ impl ContextManager {
         // mid-session activation). The baseline drives the fixed prefix; activations are
         // appended strictly at the tail so the tool array stays KV-cache prefix invariant.
         let is_project_owner = agent.persona.eq_ignore_ascii_case("project_owner");
+        // Hub Single True Brain (`brain-ops` & concurrent `bg-live-*`) under Lean surface keeps
+        // only core read-only inspection, `dispatch_work`, `hub_briefing`, `memory_recall/write`,
+        // `shared_memory`, `schedule`, `web_*`, `app_call`, and `activate_tools` resident at
+        // Round 0 (~3.6K schema tok vs ~8.8K eager), deferring heavy governance/autonomy tools
+        // (`hub_admin`), KB/experience tools (`memory`), and `mesh_agent` (`orchestration`) at
+        // the tail for strict KV prefix invariance. Stateless `bg-worker-*` / `bg-gatekeeper-*`,
+        // Front Desk (`main`/`chat-*`), and Full/ACP surfaces keep their baseline eager groups.
+        let is_hub_ops_lean =
+            matches!(hub_brain, Some(crate::domain::HubBrainRole::Ops)) && !is_full_surface;
+        let base_hub_admin = !is_hub_ops_lean;
         let (
             base_orchestration,
             base_memory,
@@ -391,8 +402,8 @@ impl ContextManager {
             use crate::domain::HubBrainRole;
             match role {
                 HubBrainRole::Ops => (
-                    true,
-                    true,
+                    !is_hub_ops_lean,
+                    !is_hub_ops_lean,
                     !network_disabled,
                     false,
                     false,
@@ -450,7 +461,7 @@ impl ContextManager {
         };
 
         let is_fixed_hub_surface = is_hub_decision_main
-            || hub_brain.is_some()
+            || (hub_brain.is_some() && !is_hub_ops_lean)
             || is_hub_confined_bg
             || matches!(
                 hub_fork_role,
@@ -495,6 +506,7 @@ impl ContextManager {
                 "web" => base_web,
                 "credential" => base_credential,
                 "pty" => base_pty,
+                "hub_admin" => base_hub_admin,
                 _ => false,
             }
         };
@@ -519,6 +531,7 @@ impl ContextManager {
         let include_activate_tools = !is_fixed_hub_surface
             && !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
             && (is_project_owner
+                || is_hub_ops_lean
                 || has_deferred_ext_tools
                 || (!network_disabled && (!include_web_tools || !include_browser_tools))
                 || !include_credential_tool
@@ -1284,6 +1297,7 @@ mod decision_main_tool_tests {
             "kb_search",
             "mcp_call",
             "hub_patrol_sessions",
+            "activate_tools",
         ] {
             assert!(
                 hub_brain_tool_allowed(HubBrainRole::Ops, allowed),

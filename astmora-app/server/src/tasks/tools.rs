@@ -145,7 +145,10 @@ impl ToolProvider for TaskToolProvider {
             return None;
         }
         if agent.is_hub {
-            Some(ToolActivationPolicy::Resident)
+            Some(ToolActivationPolicy::DeferredGroup {
+                group: "hub_admin",
+                network_gated: false,
+            })
         } else {
             Some(ToolActivationPolicy::DeferredGroup {
                 group: "orchestration",

@@ -2170,6 +2170,18 @@ mod kv_prefix_invariance_tests {
                         network_gated: false,
                     })
                 }
+                "hub_companion"
+                | "hub_queue"
+                | "hub_evolve"
+                | "hub_fitness"
+                | "hub_strategic_mind"
+                | "hub_manage_autonomy"
+                | "hub_decide_choice"
+                | "hub_decide_approval"
+                | "hub_escalate_to_user" => Some(ToolActivationPolicy::DeferredGroup {
+                    group: "hub_admin",
+                    network_gated: false,
+                }),
                 "ask_choice" | "notify_user" => {
                     if agent.is_hub {
                         Some(ToolActivationPolicy::Resident)
@@ -2387,55 +2399,168 @@ mod kv_prefix_invariance_tests {
             }
         };
 
-        assert_sess_surface(
-            HotSession::new_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID),
-            &[
-                "read",
-                "glob",
-                "grep",
-                "symbols",
-                "codemode",
-                "web_search",
-                "web_fetch",
-                "shared_memory",
-                "memory_recall",
-                "memory_write",
-                "schedule",
-                "experience_recall",
-                "experience_write",
-                "mcp_call",
-                "dispatch_work",
-                "hub_briefing",
-                "hub_companion",
-                "decision_resolve",
-                "ask_choice",
-                "hub_decide_choice",
-                "hub_decide_approval",
-                "hub_escalate_to_user",
-                "hub_evolve",
-                "hub_fitness",
-                "hub_strategic_mind",
-                "hub_manage_autonomy",
-                "hub_patrol_sessions",
-                "hub_queue",
-                "directive_report",
-            ],
-            &[
-                "bash",
-                "write",
-                "edit",
-                "apply_patch",
-                "pty",
-                "session_open",
-                "session_status",
-                "session_close",
-                "hub_orchestrate",
-                "agent_foundry",
-                "capability_forge",
-                "workbench_browser",
-                "activate_tools",
-            ],
+        // Single True Brain (`brain-ops`) & concurrent `bg-live-*` under Lean default surface:
+        // keep only lean high-frequency core tools + `activate_tools` at Round 0, deferring
+        // low-frequency governance/autonomy tools (`hub_admin`) and KB/experience tools (`memory`)
+        // strictly at the tail with byte-identical KV prefix invariance; ACP bridge (Full surface)
+        // still exposes the complete authorized OPS_BRAIN universe without `activate_tools`.
+        let mut ops_sess = HotSession::new_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID);
+        ops_sess.entries.push(entry(1, MessageRole::User, "go"));
+        let ops_r0 = mgr.session_tool_definitions(&hub, &ops_sess, true);
+        let ops_r0_names = names(&ops_r0);
+        for exp in [
+            "read",
+            "glob",
+            "grep",
+            "symbols",
+            "codemode",
+            "web_search",
+            "web_fetch",
+            "shared_memory",
+            "memory_recall",
+            "memory_write",
+            "schedule",
+            "activate_tools",
+            "mcp_call",
+            "dispatch_work",
+            "hub_briefing",
+            "decision_resolve",
+            "ask_choice",
+            "directive_report",
+        ] {
+            assert!(
+                ops_r0_names.contains(&exp.to_owned()),
+                "brain-ops Round-0 Lean missing `{exp}` in {ops_r0_names:?}"
+            );
+        }
+        for deferred_or_forbidden in [
+            "bash",
+            "write",
+            "edit",
+            "apply_patch",
+            "pty",
+            "session_open",
+            "session_status",
+            "session_close",
+            "hub_orchestrate",
+            "agent_foundry",
+            "capability_forge",
+            "workbench_browser",
+            "hub_companion",
+            "hub_queue",
+            "hub_evolve",
+            "hub_fitness",
+            "hub_strategic_mind",
+            "hub_manage_autonomy",
+            "hub_decide_choice",
+            "hub_decide_approval",
+            "hub_escalate_to_user",
+            "hub_patrol_sessions",
+            "experience_recall",
+            "experience_write",
+        ] {
+            assert!(
+                !ops_r0_names.contains(&deferred_or_forbidden.to_owned()),
+                "brain-ops Round-0 Lean must not eagerly expose `{deferred_or_forbidden}` in {ops_r0_names:?}"
+            );
+        }
+
+        // Activating `hub_admin` and `memory` strictly appends at the tail (byte-identical KV prefix).
+        let mut ops_activated = ops_sess.clone();
+        ops_activated.activated_tool_groups = vec!["hub_admin".into(), "memory".into()];
+        let ops_after = mgr.session_tool_definitions(&hub, &ops_activated, true);
+        assert_eq!(
+            &ops_after[..ops_r0.len()],
+            &ops_r0[..],
+            "activating `hub_admin`/`memory` on Hub brain-ops must preserve Round-0 tool prefix byte-for-byte"
         );
+        let ops_after_names = names(&ops_after);
+        for activated_exp in [
+            "hub_companion",
+            "hub_queue",
+            "hub_evolve",
+            "hub_fitness",
+            "hub_strategic_mind",
+            "hub_manage_autonomy",
+            "hub_decide_choice",
+            "hub_decide_approval",
+            "hub_escalate_to_user",
+            "hub_patrol_sessions",
+            "experience_recall",
+            "experience_write",
+        ] {
+            assert!(
+                ops_after_names.contains(&activated_exp.to_owned()),
+                "brain-ops after activate_tools missing `{activated_exp}` in {ops_after_names:?}"
+            );
+        }
+        // Concurrent `bg-live-*` must match `brain-ops` tool definitions byte-for-byte.
+        let mut live_branch = ops_activated.clone();
+        live_branch.id = "bg-live-deadbeef".into();
+        let live_tools = mgr.session_tool_definitions(&hub, &live_branch, true);
+        assert_eq!(
+            live_tools, ops_after,
+            "Hub bg-live-* must share byte-identical tool prefix with brain-ops for KV cache hits"
+        );
+
+        // ACP bridge catalog (Full surface) still advertises all authorized OPS_BRAIN tools.
+        let ops_bridge_names = names(&mgr.acp_bridge_tool_definitions(&hub, &ops_sess, true));
+        for exp in [
+            "read",
+            "glob",
+            "grep",
+            "symbols",
+            "codemode",
+            "web_search",
+            "web_fetch",
+            "shared_memory",
+            "memory_recall",
+            "memory_write",
+            "schedule",
+            "experience_recall",
+            "experience_write",
+            "mcp_call",
+            "dispatch_work",
+            "hub_briefing",
+            "hub_companion",
+            "decision_resolve",
+            "ask_choice",
+            "hub_decide_choice",
+            "hub_decide_approval",
+            "hub_escalate_to_user",
+            "hub_evolve",
+            "hub_fitness",
+            "hub_strategic_mind",
+            "hub_manage_autonomy",
+            "hub_patrol_sessions",
+            "hub_queue",
+            "directive_report",
+        ] {
+            assert!(
+                ops_bridge_names.contains(&exp.to_owned()),
+                "brain-ops ACP bridge missing `{exp}` in {ops_bridge_names:?}"
+            );
+        }
+        for forb in [
+            "bash",
+            "write",
+            "edit",
+            "apply_patch",
+            "pty",
+            "session_open",
+            "session_status",
+            "session_close",
+            "hub_orchestrate",
+            "agent_foundry",
+            "capability_forge",
+            "workbench_browser",
+            "activate_tools",
+        ] {
+            assert!(
+                !ops_bridge_names.contains(&forb.to_owned()),
+                "brain-ops ACP bridge must not expose `{forb}`"
+            );
+        }
 
         let make_hub_fork = |role: HubForkRole| {
             let mut fork = HotSession::new_main(HUB_AGENT_ID);

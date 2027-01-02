@@ -117,7 +117,10 @@ impl ToolProvider for AutonomyToolProvider {
                 })
             }
             "hub_companion" | "hub_queue" | "hub_evolve" | "hub_fitness" => {
-                Some(ToolActivationPolicy::Resident)
+                Some(ToolActivationPolicy::DeferredGroup {
+                    group: "hub_admin",
+                    network_gated: false,
+                })
             }
             _ => None,
         }
