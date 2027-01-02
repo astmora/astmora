@@ -137,6 +137,10 @@ pub struct DataPaths {
     data_dir: PathBuf,
     db_path: PathBuf,
     workspace_root: Option<PathBuf>,
+    /// Explicit Vault root pin (used by hermetic benchmarks/tests). When set, `vault_dir()`
+    /// returns it verbatim and completely bypasses env `ASTMORA_VAULT_DIR`, the per-data-dir
+    /// `vault-config.json` override and the workspace registry lookup.
+    vault_dir_pin: Option<PathBuf>,
 }
 
 impl DataPaths {
@@ -145,6 +149,7 @@ impl DataPaths {
             data_dir: data_dir.into(),
             db_path: db_path.into(),
             workspace_root: None,
+            vault_dir_pin: None,
         }
     }
 
@@ -160,6 +165,7 @@ impl DataPaths {
             data_dir,
             db_path: db_path.into(),
             workspace_root: Some(workspace_root),
+            vault_dir_pin: None,
         }
     }
 
@@ -170,7 +176,21 @@ impl DataPaths {
             data_dir: dir,
             db_path,
             workspace_root: None,
+            vault_dir_pin: None,
         }
+    }
+
+    /// Like [`Self::from_data_dir`] but pins the Vault root to `vault_dir` so every Vault/Markdown
+    /// resolution stays inside the caller-provided directory regardless of process env
+    /// (`ASTMORA_VAULT_DIR`), `<data_dir>/vault-config.json` or any registered global workspace.
+    /// Does NOT register any global mapping.
+    pub fn with_pinned_vault(
+        data_dir: impl AsRef<Path>,
+        vault_dir: impl AsRef<Path>,
+    ) -> Self {
+        let mut paths = Self::from_data_dir(data_dir.as_ref().to_path_buf());
+        paths.vault_dir_pin = Some(vault_dir.as_ref().to_path_buf());
+        paths
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -191,6 +211,9 @@ impl DataPaths {
     /// 3. Unified `workspace_root` (when attached or registered for `data_dir`)
     /// 4. `<workspace>/vault` or `<data_dir>/vault` fallback for isolated tests.
     pub fn vault_dir(&self) -> PathBuf {
+        if let Some(pinned) = self.vault_dir_pin.as_ref() {
+            return pinned.clone();
+        }
         resolve_vault_dir_with_workspace(&self.data_dir, self.workspace_root.as_deref())
     }
 

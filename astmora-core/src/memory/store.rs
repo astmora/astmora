@@ -3820,6 +3820,11 @@ impl MemoryStore {
                     }
                     let sim = super::vec_index::dot_f32_unrolled(&items[i].1, &items[j].1);
                     if sim >= min_similarity {
+                        // Differing numbered identifiers (e.g. `..._0` vs `..._1`) mean distinct
+                        // facts, not conflicting/near-duplicate versions of one fact.
+                        if differing_identifier_tokens(&items[i].0.content, &items[j].0.content) {
+                            continue;
+                        }
                         // Prefer keeping pinned > higher useful_count > newer > longer content.
                         let rank_a = (
                             items[i].0.pinned,
@@ -4309,6 +4314,24 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         evidence_quote,
         negative_count: negative_count_raw.max(0) as u64,
     })
+}
+
+/// Extract the numbered identifier tokens of a memory content (split on non-alphanumerics, keep
+/// tokens containing an ASCII digit, lowercased). Used to keep near-duplicate consolidation from
+/// treating `bench_item_0` / `bench_item_1` (same stem, different numbering) as conflicting
+/// versions of one fact.
+fn identifier_tokens(content: &str) -> std::collections::BTreeSet<String> {
+    content
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit()))
+        .map(|tok| tok.to_lowercase())
+        .collect()
+}
+
+/// True when two contents carry different numbered identifier tokens and therefore must not be
+/// merged as near-duplicate versions of the same fact.
+fn differing_identifier_tokens(a: &str, b: &str) -> bool {
+    identifier_tokens(a) != identifier_tokens(b)
 }
 
 #[cfg(test)]
@@ -5632,5 +5655,109 @@ mod tests {
         );
         let exclude = std::fs::read_to_string(proj.join(".git/info/exclude")).unwrap();
         assert!(exclude.contains("/.astmora/"));
+    }
+
+    #[test]
+    fn bench_fixture_identifiers_block_near_duplicate_consolidation_but_port_paraphrase_still_merges()
+    {
+        let dir = tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let store = MemoryStore::open_in_memory(DataPaths::with_pinned_vault(dir.path(), vault)).unwrap();
+        let mk = "embed::ident-guard";
+
+        // Negative control: benchmark fixtures differing only by their numbering must stay
+        // separate active records (distinct facts), never a consolidation pair.
+        let bench_scope = MemoryScope::Domain("distill-ident-guard".into());
+        let (b0, _, _) = store
+            .write_memory_with_options(
+                &bench_scope,
+                MemoryKind::Fact,
+                "distill_bench_valid_0: always verify release build with cargo check",
+                MemoryTier::Hot,
+                MemoryWriteOptions::default(),
+            )
+            .unwrap();
+        let (b1, _, _) = store
+            .write_memory_with_options(
+                &bench_scope,
+                MemoryKind::Fact,
+                "distill_bench_valid_1: always verify release build with cargo check",
+                MemoryTier::Hot,
+                MemoryWriteOptions::default(),
+            )
+            .unwrap();
+        store.upsert_vector(&b0.id, mk, &[1.0, 0.0, 0.0]).unwrap();
+        store.upsert_vector(&b1.id, mk, &[0.995, 0.099, 0.0]).unwrap();
+
+        let pairs = store
+            .find_semantic_consolidation_pairs(mk, 0.96, 10)
+            .unwrap();
+        assert!(
+            pairs.is_empty(),
+            "numbered bench fixtures must not be paired for consolidation, got {}",
+            pairs.len()
+        );
+        assert_eq!(
+            store.consolidate_near_duplicates_zero_token(mk, 10).unwrap(),
+            0
+        );
+        let bench_active = store
+            .list_records(Some(&bench_scope.as_key()), false, 10)
+            .unwrap();
+        assert_eq!(
+            bench_active.len(),
+            2,
+            "both numbered fixtures must remain active"
+        );
+
+        // Positive control: paraphrases sharing the same identifier token still pair and merge.
+        let port_scope = MemoryScope::Domain("ident-port-control".into());
+        let (p0, _, _) = store
+            .write_memory_with_options(
+                &port_scope,
+                MemoryKind::Fact,
+                "Astmora server listens on port 8000",
+                MemoryTier::Hot,
+                MemoryWriteOptions::default(),
+            )
+            .unwrap();
+        let (p1, _, _) = store
+            .write_memory_with_options(
+                &port_scope,
+                MemoryKind::Fact,
+                "The Astmora backend HTTP listener runs on port 8000",
+                MemoryTier::Hot,
+                MemoryWriteOptions::default(),
+            )
+            .unwrap();
+        store.upsert_vector(&p0.id, mk, &[1.0, 0.0, 0.0]).unwrap();
+        store.upsert_vector(&p1.id, mk, &[0.995, 0.099, 0.0]).unwrap();
+
+        let port_pairs = store
+            .find_semantic_consolidation_pairs(mk, 0.96, 10)
+            .unwrap();
+        assert_eq!(
+            port_pairs.len(),
+            1,
+            "port-8000 paraphrase pair must still be returned"
+        );
+        assert!(port_pairs[0].keep.content.contains("port 8000"));
+        assert_eq!(
+            store.consolidate_near_duplicates_zero_token(mk, 10).unwrap(),
+            1
+        );
+        let port_active = store
+            .list_records(Some(&port_scope.as_key()), false, 10)
+            .unwrap();
+        assert_eq!(port_active.len(), 1);
+        assert_eq!(
+            store
+                .list_records(Some(&bench_scope.as_key()), false, 10)
+                .unwrap()
+                .len(),
+            2,
+            "bench fixtures stay untouched after the positive-control merge"
+        );
     }
 }
