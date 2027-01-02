@@ -413,7 +413,7 @@ fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str
     }
 }
 
-fn is_benign_bash_nomatch_span(
+pub(crate) fn is_benign_bash_nomatch_span(
     tool_name: &str,
     err_code: &str,
     input_summary: &str,

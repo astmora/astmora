@@ -820,6 +820,7 @@ struct SystemicToolRow {
     agent_id: String,
     tool_name: String,
     err_code: String,
+    input_summary_json: String,
     output_summary_json: String,
 }
 
@@ -980,6 +981,16 @@ fn group_systemic_tool_rows(
     let mut groups: std::collections::BTreeMap<(String, String, String), SystemicToolGroup> =
         std::collections::BTreeMap::new();
     for row in rows {
+        // Benign `grep`/`pgrep`/`rg` exit-1 no-match probes are not faults and must never be
+        // aggregated into a cross-agent systemic tool defect ticket (fb_2f3f7fe33b3e / T-54).
+        if crate::autonomy::evolution::is_benign_bash_nomatch_span(
+            &row.tool_name,
+            &row.err_code,
+            &row.input_summary_json,
+            &row.output_summary_json,
+        ) {
+            continue;
+        }
         let (digest, sample_body) = upstream_body_digest(&row.output_summary_json);
         let key = (row.tool_name, row.err_code, digest);
         let entry = groups.entry(key).or_insert_with(|| SystemicToolGroup {
@@ -1005,7 +1016,7 @@ fn fetch_systemic_tool_error_rows(
 ) -> Vec<SystemicToolRow> {
     let mut sql = String::from(
         "SELECT agent_id, name, COALESCE(NULLIF(TRIM(error_code), ''), 'tool_error') AS err_code,
-                COALESCE(output_summary_json, '')
+                COALESCE(output_summary_json, ''), COALESCE(input_summary_json, '')
          FROM trace_spans
          WHERE kind = 'tool_exec'
            AND status != 'ok'
@@ -1021,7 +1032,8 @@ fn fetch_systemic_tool_error_rows(
            AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%read_only%'
            AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%cancelled%'
            AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%canceled%'
-           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'",
+           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%already terminal%'
+           AND LOWER(COALESCE(output_summary_json, '')) NOT LIKE '%exit 1 = no match%'",
     );
     if after_ts.is_some() {
         sql.push_str(" AND julianday(created_at) > julianday(?1)");
@@ -1036,6 +1048,7 @@ fn fetch_systemic_tool_error_rows(
             tool_name: r.get::<_, String>(1)?,
             err_code: r.get::<_, String>(2)?,
             output_summary_json: r.get::<_, String>(3).unwrap_or_default(),
+            input_summary_json: r.get::<_, String>(4).unwrap_or_default(),
         })
     };
     match after_ts {
@@ -1389,6 +1402,7 @@ mod tests {
                     status TEXT NOT NULL,
                     error_code TEXT,
                     output_summary_json TEXT NOT NULL DEFAULT '{}',
+                    input_summary_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE session_friction_events (
@@ -1557,6 +1571,7 @@ mod tests {
                     status TEXT NOT NULL,
                     error_code TEXT,
                     output_summary_json TEXT NOT NULL DEFAULT '{}',
+                    input_summary_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );",
             )
@@ -1663,5 +1678,102 @@ mod tests {
         let (d3, _) = upstream_body_digest(&json!({"excerpt": "Duplicate entry 'board-42' for key 'PRIMARY' (HTTP 409)"}).to_string());
         assert_eq!(d1, d2, "same upstream error class must share digest");
         assert_ne!(d1, d3, "different upstream error classes must differ");
+    }
+
+    /// T-54 / fb_2f3f7fe33b3e: benign `grep`/`pgrep` exit-1 no-match probes must never be
+    /// aggregated into a cross-agent systemic tool defect ticket, while genuine `grep` exit-2
+    /// failures on the very same `(bash, exec_nonzero)` pair must still be detected.
+    #[test]
+    fn benign_grep_pgrep_exit_one_excluded_from_systemic_tool_errors_but_exit_two_still_counted() {
+        let db = open_shared_in_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trace_spans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error_code TEXT,
+                    input_summary_json TEXT NOT NULL DEFAULT '{}',
+                    output_summary_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE session_friction_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 1,
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let insert = |aid: &str, input: &str, output: &str| {
+                conn.execute(
+                    "INSERT INTO trace_spans (agent_id, session_id, kind, name, status, error_code, input_summary_json, output_summary_json, created_at)
+                     VALUES (?1, 'brain-ops', 'tool_exec', 'bash', 'error', 'exec_nonzero', ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    params![aid, input, output],
+                )
+                .unwrap();
+            };
+            // Benign batch 1: `pgrep` exit 1 with empty stderr (no "exit 1 = no match" marker in the
+            // stored output yet — only the input command + exit_code identify it as a benign probe).
+            for aid in ["proj-a", "proj-a", "proj-b"] {
+                insert(
+                    aid,
+                    r#"{"command":"pgrep -f astmora"}"#,
+                    r#"{"ok":false,"exit_code":1,"stderr":""}"#,
+                );
+            }
+            // Benign batch 2: probe already labeled with the "exit 1 = no match" marker.
+            for aid in ["proj-a", "proj-b", "proj-b"] {
+                insert(
+                    aid,
+                    r#"{"command":"grep -rn foo src"}"#,
+                    r#"{"ok":false,"excerpt":"Benign probe (grep -rn foo src; exit_code=1): exit 1 = no match (not a fault; do not retry blindly)."}"#,
+                );
+            }
+        }
+
+        let benign_only = detect_systemic_feedback_candidates(&db);
+        assert!(
+            !benign_only.iter().any(|c| c
+                .fingerprint
+                .as_deref()
+                .is_some_and(|f| f.starts_with("systemic:tool:bash:exec_nonzero:"))),
+            "benign grep/pgrep exit-1 probes must not raise a systemic tool defect: {:?}",
+            benign_only.iter().map(|c| c.fingerprint.clone()).collect::<Vec<_>>()
+        );
+
+        {
+            let conn = db.lock().unwrap();
+            // Genuine failure: `grep` exit 2 (bad regex / missing file) across 2 agents.
+            for aid in ["proj-a", "proj-a", "proj-b"] {
+                conn.execute(
+                    "INSERT INTO trace_spans (agent_id, session_id, kind, name, status, error_code, input_summary_json, output_summary_json, created_at)
+                     VALUES (?1, 'brain-ops', 'tool_exec', 'bash', 'error', 'exec_nonzero', ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    params![
+                        aid,
+                        r#"{"command":"grep -E 'x' file"}"#,
+                        r#"{"ok":false,"exit_code":2,"stderr":"grep: bad regex"}"#
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let after_real_error = detect_systemic_feedback_candidates(&db);
+        assert!(
+            after_real_error.iter().any(|c| c
+                .fingerprint
+                .as_deref()
+                .is_some_and(|f| f.starts_with("systemic:tool:bash:exec_nonzero:"))),
+            "grep exit-2 failures must still raise a systemic tool defect: {:?}",
+            after_real_error.iter().map(|c| c.fingerprint.clone()).collect::<Vec<_>>()
+        );
     }
 }
