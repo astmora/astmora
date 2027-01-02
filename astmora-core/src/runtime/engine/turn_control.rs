@@ -68,6 +68,46 @@ impl Runtime {
         }
     }
 
+    /// Lightweight teardown for `keep_open = true` forks that are closed-but-reusable:
+    /// clears transient turn/approval/steering state while preserving frozen KV prefix snapshots
+    /// (`prefix_anchor`, `capability_snapshot`, `session_board_digests`,
+    /// `session_hot_memory_snapshots`) so `reuse_session_id` resumes with warm Round-1 KV hits.
+    pub(in crate::runtime) fn cleanup_warm_keep_open_session_state(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) {
+        let key = (agent_id.to_owned(), session_id.to_owned());
+        {
+            let mut guard = self
+                .steering_queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&key);
+        }
+        {
+            let mut guard = self
+                .session_origin_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&key);
+        }
+        self.approvals.clear_session(agent_id, session_id);
+        self.distill_state.clear_session(agent_id, session_id);
+        if session_id != MAIN_SESSION_ID {
+            let _ = self.board.clear_attention(agent_id, session_id);
+            let mut map = self
+                .session_turn_locks
+                .lock()
+                .expect("session_turn_locks poisoned");
+            if let Some(lock) = map.get(&key) {
+                if Arc::strong_count(lock) == 1 {
+                    map.remove(&key);
+                }
+            }
+        }
+    }
+
     pub(in crate::runtime) fn cleanup_closed_session_state(
         &self,
         agent_id: &str,

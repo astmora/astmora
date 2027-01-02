@@ -378,7 +378,7 @@ async fn session_open_reuse_enforces_guardrails_and_falls_back_cleanly() {
         created_at: now,
     };
 
-    // 1. Oversized closed fork (>40 entries)
+    // 1. Oversized closed fork (>240 entries)
     sessions
         .create(&HotSession {
             id: "fork-oversized".into(),
@@ -405,7 +405,7 @@ async fn session_open_reuse_enforces_guardrails_and_falls_back_cleanly() {
             summary: None,
             watermark_seq: 0,
             activated_tool_groups: Vec::new(),
-            entries: (1..=45)
+            entries: (1..=250)
                 .map(|i| base_entry(i, &format!("msg {i}")))
                 .collect(),
             created_at: now,

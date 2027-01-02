@@ -57,7 +57,7 @@ struct AcpTurnStats {
 const MAX_PERSISTED_ACP_TOOL_OUTPUT_CHARS: usize = 16_000;
 
 const MAX_RETAINED_FINISHED_FORKS: usize = 128;
-const DEFAULT_FORK_REUSE_MAX_ENTRIES: usize = 40;
+const DEFAULT_FORK_REUSE_MAX_ENTRIES: usize = 240;
 const DEFAULT_FORK_REUSE_TTL_HOURS: i64 = 24;
 const COLD_ARCHIVE_HYDRATE_TAIL_ROWS: usize = 8;
 const COLD_ARCHIVE_SUMMARY_MAX_CHARS: usize = 2400;
@@ -68,7 +68,7 @@ fn fork_reuse_max_entries() -> usize {
     std::env::var("ASTMORA_FORK_REUSE_MAX_ENTRIES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(6, 200))
+        .map(|n| n.clamp(6, 500))
         .unwrap_or(DEFAULT_FORK_REUSE_MAX_ENTRIES)
 }
 
@@ -919,7 +919,13 @@ impl Runtime {
         let keep_open = args
             .get("keep_open")
             .and_then(Value::as_bool)
-            .unwrap_or(agent.is_hub && background && resolved_role.is_some());
+            .unwrap_or(
+                agent.is_hub
+                    && resolved_role.is_some()
+                    && (background
+                        || (!matches!(engine, SessionEngine::Acp { .. })
+                            && matches!(resolved_role, Some(HubForkRole::Action)))),
+            );
         let inherit_context = args
             .get("inherit_context")
             .and_then(Value::as_bool)
@@ -1267,16 +1273,21 @@ impl Runtime {
                 // Residual ACP child process guard: even keep-open sessions are torn down on timeout.
                 self.acp.close_window(&agent.id, &sid).await;
                 let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
+                self.cleanup_closed_session_state(&agent.id, &sid);
             } else {
                 let _ = self.sessions.mark_closed(&agent.id, &sid).await;
+                // Keep frozen KV prefix snapshots (`hot_memory_snapshot`, `board_digest`,
+                // `capability_snapshot`, `prefix_anchor`) intact so `reuse_session_id` resumes
+                // with a byte-identical Round-1 KV prefix instead of cold-starting!
+                self.cleanup_warm_keep_open_session_state(&agent.id, &sid);
             }
         } else {
             if is_acp {
                 self.acp.close_window(&agent.id, &sid).await;
             }
             let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
+            self.cleanup_closed_session_state(&agent.id, &sid);
         }
-        self.cleanup_closed_session_state(&agent.id, &sid);
 
         if let Some(wt_root) = self.worktrees.worktree_root_for_session(&sid) {
             self.lsp.shutdown_workspace(&wt_root).await;
@@ -1872,16 +1883,21 @@ impl Runtime {
                 // Residual ACP child process guard: even keep-open sessions are torn down on timeout.
                 self.acp.close_window(&agent.id, &sid).await;
                 let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
+                self.cleanup_closed_session_state(&agent.id, &sid);
             } else {
                 let _ = self.sessions.mark_closed(&agent.id, &sid).await;
+                // Keep frozen KV prefix snapshots (`hot_memory_snapshot`, `board_digest`,
+                // `capability_snapshot`, `prefix_anchor`) intact so `reuse_session_id` resumes
+                // with a byte-identical Round-1 KV prefix instead of cold-starting!
+                self.cleanup_warm_keep_open_session_state(&agent.id, &sid);
             }
         } else {
             if is_acp {
                 self.acp.close_window(&agent.id, &sid).await;
             }
             let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
+            self.cleanup_closed_session_state(&agent.id, &sid);
         }
-        self.cleanup_closed_session_state(&agent.id, &sid);
 
         let mut gate_note: Option<String> = None;
         let outcome = if outcome.is_ok() && !was_cancelled {

@@ -2405,6 +2405,7 @@ fn def_dispatch_work() -> ToolDefinition {
                 "target_agent_id": { "type": "string", "description": "直派专职专家时的目标 agent_id（role=\"expert\"）" },
                 "background": { "type": "boolean", "description": "false=同步等待返回实测证据（即时回复主人的短任务默认 false）；true=后台异步跑完自动回调（长研发任务默认 true，严禁再挂 schedule 轮询闹钟）" },
                 "reuse_session_id": { "type": "string", "description": "可选：复用已结束的同项目 Fork 会话 ID（fork-*）继续接力，保留先前热上下文与 KV 缓存，避免重读盘和跨棒漏项" },
+                "keep_open": { "type": "boolean", "description": "可选：结束后是否保留热会话供后续 reuse_session_id 热接力（中枢 API action 分支默认 true）" },
                 "worktree": { "type": "boolean", "description": "改仓库源码设 true：自动隔离 Git worktree、独立作用域锁、默认升级旗舰模型并开启独立 Diff Critic" },
                 "scope_key": { "type": "string", "description": "可选写作用域锁标识（非 worktree 写任务默认按 cwd 自动加锁；独立子目录/模块传不同 scope_key 可同轮真并行）" },
                 "force": { "type": "boolean", "description": "是否强制接管已有写锁或重复任务" },
