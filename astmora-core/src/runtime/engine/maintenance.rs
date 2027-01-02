@@ -1,6 +1,50 @@
 use super::*;
 
 impl Runtime {
+    /// Clone parent's frozen KV-prefix snapshots (`session_board_digests`, `session_hot_memory_snapshots`,
+    /// `session_capability_snapshots`) into a concurrent `bg-live-*` multi-window branch so every
+    /// inherited message (`seq <= max_inherited_seq`) and static prefix renders byte-for-byte identical
+    /// to `brain-ops`, achieving near-100% Round-1 KV-cache reuse on concurrent windows.
+    pub(crate) fn clone_kv_prefix_state_for_live_branch(
+        &self,
+        agent_id: &str,
+        parent_session_id: &str,
+        branch_session_id: &str,
+        max_inherited_seq: i64,
+    ) {
+        let parent_key = (agent_id.to_owned(), parent_session_id.to_owned());
+        let branch_key = (agent_id.to_owned(), branch_session_id.to_owned());
+        {
+            let mut guard = self
+                .session_board_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(parent_state) = guard.get(&parent_key).cloned() {
+                let mut cloned = parent_state;
+                cloned.notes.retain(|&seq, _| seq <= max_inherited_seq);
+                guard.insert(branch_key.clone(), cloned);
+            }
+        }
+        {
+            let mut guard = self
+                .session_hot_memory_snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(snap) = guard.get(&parent_key).cloned() {
+                guard.insert(branch_key.clone(), snap);
+            }
+        }
+        {
+            let mut guard = self
+                .session_capability_snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(snap) = guard.get(&parent_key).cloned() {
+                guard.insert(branch_key, snap);
+            }
+        }
+    }
+
     pub(super) fn snapshot_session_board_notes(
         &self,
         agent_id: &str,

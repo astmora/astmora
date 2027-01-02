@@ -666,7 +666,10 @@ impl Runtime {
             }
             clean.pop();
         }
-        const MAX_INHERITED_LIVE_BRANCH_ENTRIES: usize = 40;
+        // Preserve the full completed prefix up to 160 entries (normal `brain-ops` sessions now
+        // auto-compact at 48K tokens) so concurrent `bg-live-*` branches stay byte-for-byte prefix
+        // aligned with `brain-ops` for immediate Round-1 KV-cache hits.
+        const MAX_INHERITED_LIVE_BRANCH_ENTRIES: usize = 160;
         if clean.len() > MAX_INHERITED_LIVE_BRANCH_ENTRIES {
             let start = clean.len() - MAX_INHERITED_LIVE_BRANCH_ENTRIES;
             let user_start = clean[start..]
@@ -694,6 +697,7 @@ impl Runtime {
             .await?;
         let inherited_entries = Self::sanitize_entries_for_live_branch(&parent.entries);
         let now = Utc::now();
+        let max_inherited_seq = inherited_entries.last().map(|e| e.seq).unwrap_or(0);
         let branch = HotSession {
             id: branch_session_id.trim().to_owned(),
             agent_id: aid.to_owned(),
@@ -717,13 +721,19 @@ impl Runtime {
             keep_open: false,
             status: SessionStatus::Active,
             summary: parent.summary,
-            watermark_seq: 0,
-            activated_tool_groups: Vec::new(),
+            watermark_seq: parent.watermark_seq,
+            activated_tool_groups: parent.activated_tool_groups,
             entries: inherited_entries,
             created_at: now,
             updated_at: now,
         };
         self.sessions.create(&branch).await?;
+        self.clone_kv_prefix_state_for_live_branch(
+            aid,
+            crate::domain::BRAIN_OPS_SESSION_ID,
+            &branch.id,
+            max_inherited_seq,
+        );
         Ok(branch)
     }
 
@@ -2685,10 +2695,6 @@ impl Runtime {
                 .and_then(|e| e.merge_mode)
                 .unwrap_or(default_merge_mode)
         };
-
-        if !agent.is_hub {
-            return effective_merge_mode;
-        }
 
         let (consolidation_triggered, consolidation_reason) = self
             .evaluate_and_run_memory_consolidation(

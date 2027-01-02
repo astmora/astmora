@@ -192,7 +192,15 @@ fn serialize_chat_message(msg: &LlmMessage) -> Value {
 }
 
 fn format_prompt_cache_key(agent_id: Option<&str>, window_id: Option<&str>) -> Option<String> {
-    let win = window_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let raw_win = window_id.map(str::trim).filter(|s| !s.is_empty())?;
+    // Concurrent multi-window live branches (`bg-live-*`) clone `brain-ops`'s exact prefix;
+    // route them to the same KV-cache shard so Round 1 hits `brain-ops`'s warm cache instead
+    // of cold-starting. Normal task forks (`fork-*`) retain dedicated per-fork shards.
+    let win = if crate::domain::is_live_branch_session_id(raw_win) {
+        crate::domain::BRAIN_OPS_SESSION_ID
+    } else {
+        raw_win
+    };
     let agent = agent_id.map(str::trim).filter(|s| !s.is_empty());
     let raw = match agent {
         Some(a) => format!("astmora:{a}:{win}"),
@@ -1350,6 +1358,25 @@ mod tests {
             json!("astmora:coder:fork-2222bbbb")
         );
         assert_ne!(payload_a["prompt_cache_key"], payload_b["prompt_cache_key"]);
+
+        // Concurrent multi-window live branches (`bg-live-*`) share `brain-ops`'s KV shard.
+        let brain_req = CompletionRequest {
+            window_id: Some(crate::domain::BRAIN_OPS_SESSION_ID.into()),
+            ..fork_a.clone()
+        };
+        let live_req = CompletionRequest {
+            window_id: Some("bg-live-deadbeef".into()),
+            ..fork_a
+        };
+        let r_openai = route(Vendor::OpenAi, Protocol::OpenAiChat, "gpt-6.3-astra");
+        assert_eq!(
+            build_chat_payload(&r_openai, &live_req, None)["prompt_cache_key"],
+            build_chat_payload(&r_openai, &brain_req, None)["prompt_cache_key"]
+        );
+        assert_eq!(
+            build_chat_payload(&r_openai, &live_req, None)["prompt_cache_key"],
+            json!("astmora:coder:brain-ops")
+        );
     }
 
     #[test]

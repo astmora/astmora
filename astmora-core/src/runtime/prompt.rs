@@ -612,12 +612,23 @@ pub fn compile_system_prompt_with_constitution(
         }
         lines
     };
+    let is_live_branch = crate::domain::is_live_branch_session_id(&session.id);
+    let prompt_session_id = if is_live_branch {
+        crate::domain::BRAIN_OPS_SESSION_ID
+    } else {
+        session.id.as_str()
+    };
     env_lines.push(format!(
         "- session_id: `{}` ({:?})",
-        session.id, session.kind
+        prompt_session_id, session.kind
     ));
     if let Some(cap) = session.capability.as_deref() {
-        env_lines.push(format!("- mounted_capability: `{cap}`"));
+        let prompt_cap = if is_live_branch && cap == "live_branch" {
+            "hub_mind"
+        } else {
+            cap
+        };
+        env_lines.push(format!("- mounted_capability: `{prompt_cap}`"));
     }
     if let Some(ws) = agent
         .workspace
@@ -761,7 +772,9 @@ pub fn compile_system_prompt_with_constitution(
             }
         }
         SessionKind::Background => {
-            if agent.is_hub && HubBrainRole::from_session_id(&session.id).is_some() {
+            let is_single_brain_surface = HubBrainRole::from_session_id(&session.id).is_some()
+                || crate::domain::is_live_branch_session_id(&session.id);
+            if agent.is_hub && is_single_brain_surface {
                 static_parts.push(
                     "## Execution Brain Discipline\n\
                      - 你当前运行在智能中枢固定执行脑独立窗口：严守当前执行脑单一职责边界，仅使用当前上下文实际挂载的授权工具。\n\
@@ -769,7 +782,7 @@ pub fn compile_system_prompt_with_constitution(
                      - 严禁越权代行其他执行脑职责，严禁虚构命令输出或未读取到的文件内容。"
                         .to_owned(),
                 );
-            } else if !agent.is_hub && HubBrainRole::from_session_id(&session.id).is_some() {
+            } else if !agent.is_hub && is_single_brain_surface {
                 let orient_tools = if is_remote {
                     "同轮并发发出 2~5 个独立 `read`/`grep`/`glob`"
                 } else {

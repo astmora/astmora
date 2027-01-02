@@ -42,10 +42,16 @@ use super::*;
 /// from a session window ID so xAI/Grok routes pin multi-round turns onto the same
 /// KV prefix cache shard.
 pub(super) fn format_grok_conv_id(window_id: &str) -> Option<String> {
-    let trimmed = window_id.trim();
-    if trimmed.is_empty() {
+    let raw = window_id.trim();
+    if raw.is_empty() {
         return None;
     }
+    // Map concurrent `bg-live-*` multi-window clones onto `brain-ops`'s sticky KV shard.
+    let trimmed = if crate::domain::is_live_branch_session_id(raw) {
+        crate::domain::BRAIN_OPS_SESSION_ID
+    } else {
+        raw
+    };
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x84222325cbf29ce4;
     for (i, b) in trimmed.as_bytes().iter().enumerate() {

@@ -3054,4 +3054,59 @@ capabilities:
         let r1_names: Vec<&str> = ctx_r1.tools.iter().map(|t| t.name.as_str()).collect();
         assert!(r1_names.contains(&"memory_recall") && r1_names.contains(&"memory_write"));
     }
+
+    #[test]
+    fn live_branch_matches_brain_ops_system_tools_and_prefix_byte_for_byte() {
+        let outer = tempdir().unwrap();
+        let data_dir = outer.path().join(".data");
+        let paths = DataPaths::from_data_dir(&data_dir);
+        let memory = MemoryStore::open(paths).unwrap();
+        let caps = CapabilityRegistry::new(outer.path().join("_ai"));
+        let mgr = ContextManager::new(memory, caps, CompactPolicy::default(), outer.path());
+
+        let mut specialist = AgentConfig::default_hub();
+        specialist.id = "dev-lead".into();
+        specialist.name = "Dev Lead".into();
+        specialist.is_hub = false;
+        specialist.category = "engineering".into();
+
+        let mut brain = HotSession::new_hub_mind("dev-lead", crate::domain::BRAIN_OPS_SESSION_ID);
+        brain.summary = Some("Prior summary anchor".into());
+        brain.watermark_seq = 10;
+        brain.activated_tool_groups = vec!["memory".into()];
+        brain.entries.push(entry(11, MessageRole::User, "Inspect module A"));
+        brain.entries.push(entry(12, MessageRole::Assistant, "Module A uses token bucket."));
+
+        let mut live = brain.clone();
+        live.id = "bg-live-deadbeef".into();
+        live.parent_session_id = Some(crate::domain::BRAIN_OPS_SESSION_ID.into());
+        live.capability = Some("live_branch".into());
+        live.goal = Some("并发多窗口自动分支（完结自动合并回主会话）".into());
+        live.entries.push(entry(13, MessageRole::User, "Concurrent window B question"));
+
+        let ctx_brain = mgr
+            .assemble(&specialist, &brain, AssembleOptions::default())
+            .unwrap();
+        let ctx_live = mgr
+            .assemble(&specialist, &live, AssembleOptions::default())
+            .unwrap();
+
+        assert_eq!(
+            ctx_live.messages[0].content, ctx_brain.messages[0].content,
+            "bg-live-* System Prompt must match brain-ops byte-for-byte for Round-1 KV-cache reuse"
+        );
+        assert_eq!(
+            ctx_live.tools, ctx_brain.tools,
+            "bg-live-* tool schemas must match brain-ops byte-for-byte (including activated_tool_groups)"
+        );
+        assert_eq!(
+            ctx_live.messages[..ctx_brain.messages.len()],
+            ctx_brain.messages[..],
+            "bg-live-* inherited conversation prefix must match brain-ops byte-for-byte"
+        );
+        assert!(
+            ctx_live.messages[0].content.contains("Specialist Single True Brain"),
+            "bg-live-* must retain Specialist Single True Brain discipline (not Background Session)"
+        );
+    }
 }
