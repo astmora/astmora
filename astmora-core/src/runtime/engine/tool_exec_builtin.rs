@@ -123,12 +123,26 @@ impl Runtime {
         };
 
         let (qvec, kb_hits) = tokio::join!(embed_fut, kb_fut);
-        let qvec_ref = qvec.as_deref().map(|v| (model_key.as_str(), v));
         let fetch_cap = if reranker.is_enabled() { 10 } else { 3 };
-        let mut mem_hits = self
-            .memory
-            .recall_archived_hints_hybrid(&recall_query, qvec_ref, allowed.as_deref(), fetch_cap)
-            .unwrap_or_default();
+        let memory_store = self.memory.clone();
+        let rq_owned = recall_query.clone();
+        let qvec_owned = qvec.map(|v| (model_key.clone(), v));
+        let allowed_owned = allowed.clone();
+        let mut mem_hits = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::task::spawn_blocking(move || {
+                let qref = qvec_owned
+                    .as_ref()
+                    .map(|(mk, v)| (mk.as_str(), v.as_slice()));
+                memory_store
+                    .recall_archived_hints_hybrid(&rq_owned, qref, allowed_owned.as_deref(), fetch_cap)
+                    .unwrap_or_default()
+            }),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
 
         if reranker.is_enabled() && mem_hits.len() > 1 {
             let docs: Vec<String> = mem_hits.iter().map(|m| m.content.clone()).collect();

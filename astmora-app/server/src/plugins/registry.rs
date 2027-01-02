@@ -1425,13 +1425,23 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
     fn tool_activation_policy(
         &self,
         name: &str,
-        _agent: &astmora_core::domain::AgentConfig,
+        agent: &astmora_core::domain::AgentConfig,
         _session: &astmora_core::domain::HotSession,
     ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
-        if name == "app_call" || name == "plugin_restart" {
-            Some(astmora_core::runtime::ToolActivationPolicy::Resident)
-        } else {
-            None
+        use astmora_core::runtime::ToolActivationPolicy;
+        match name {
+            "app_call" => Some(ToolActivationPolicy::Resident),
+            "plugin_restart" => {
+                if agent.is_hub || agent.id == "app-builder" {
+                    Some(ToolActivationPolicy::Resident)
+                } else {
+                    Some(ToolActivationPolicy::DeferredGroup {
+                        group: "orchestration",
+                        network_gated: false,
+                    })
+                }
+            }
+            _ => None,
         }
     }
 

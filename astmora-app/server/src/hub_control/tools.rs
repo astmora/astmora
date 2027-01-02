@@ -17,8 +17,8 @@ use astmora_core::{
     },
     llm::ToolDefinition,
     runtime::{
-        ApprovalDecision, HubToolScope, ToolContext, ToolExecutionOutput, ToolProvider,
-        ToolSafetyClass,
+        ApprovalDecision, HubToolScope, ToolActivationPolicy, ToolContext, ToolExecutionOutput,
+        ToolProvider, ToolSafetyClass,
     },
 };
 
@@ -113,6 +113,21 @@ impl ToolProvider for HubControlToolProvider {
 
     fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
         hub_control_tool_scope(name)
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        agent: &AgentConfig,
+        _session: &HotSession,
+    ) -> Option<ToolActivationPolicy> {
+        if !agent.is_hub && matches!(name, "report_feedback" | "directive_report") {
+            return Some(ToolActivationPolicy::DeferredGroup {
+                group: "orchestration",
+                network_gated: false,
+            });
+        }
+        None
     }
 
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {

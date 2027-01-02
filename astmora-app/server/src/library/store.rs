@@ -2662,11 +2662,22 @@ impl MindStore {
         };
         let core_mem_opt = self.core_memory();
 
-        let hits = {
-            let conn = self.conn.lock().expect("mind sqlite poisoned");
+        let store_for_scan = self.clone();
+        let strict_fts_owned = strict_fts;
+        let or_fts_owned = or_fts;
+        let query_terms_owned = query_terms;
+        let query_vec_owned = query_vec;
+        let eff_col_owned = effective_collection_id;
+        let eff_pfx_owned = effective_path_prefix;
+        let allowed_scopes_owned = allowed_col_scopes;
+        let exclude_cols_owned: Vec<String> =
+            exclude_collections.iter().map(|s| (*s).to_owned()).collect();
+        let own_sess_owned = own_session_prefix;
+        let scan_task = tokio::task::spawn_blocking(move || -> Result<Vec<KnowledgeHit>, String> {
+            let conn = store_for_scan.conn.lock().expect("mind sqlite poisoned");
             // Signal 1: Separate strict AND FTS5 ranks vs partial OR FTS5 ranks!
             let mut strict_fts_rank: HashMap<String, usize> = HashMap::new();
-            if let Some(ref fq) = strict_fts {
+            if let Some(ref fq) = strict_fts_owned {
                 let mut stmt = conn
                     .prepare(
                         "SELECT section_id FROM kb_sections_fts WHERE kb_sections_fts MATCH ?1 ORDER BY bm25(kb_sections_fts) LIMIT 60",
@@ -2680,8 +2691,8 @@ impl MindStore {
             }
             let mut or_fts_rank: HashMap<String, usize> = HashMap::new();
             if strict_fts_rank.len() < limit * 2 {
-                if let Some(ref fq_or) = or_fts {
-                    if strict_fts.as_deref() != Some(fq_or.as_str()) {
+                if let Some(ref fq_or) = or_fts_owned {
+                    if strict_fts_owned.as_deref() != Some(fq_or.as_str()) {
                         let mut stmt = conn
                             .prepare(
                                 "SELECT section_id FROM kb_sections_fts WHERE kb_sections_fts MATCH ?1 ORDER BY bm25(kb_sections_fts) LIMIT 60",
@@ -2699,16 +2710,17 @@ impl MindStore {
             }
 
             // Signal 2: Full-corpus directory- and scope-filtered in-memory vector slab search.
+            let exclude_refs: Vec<&str> = exclude_cols_owned.iter().map(String::as_str).collect();
             let slab_min = (vec_min_cos - 0.10).max(0.14);
             let vec_hits: Vec<(String, f32)> = if has_vec {
-                self.search_kb_vec_slab_locked(
+                store_for_scan.search_kb_vec_slab_locked(
                     &conn,
-                    &query_vec,
-                    effective_collection_id.as_deref(),
-                    effective_path_prefix.as_deref(),
-                    allowed_col_scopes.as_deref(),
-                    exclude_collections,
-                    own_session_prefix.as_deref(),
+                    &query_vec_owned,
+                    eff_col_owned.as_deref(),
+                    eff_pfx_owned.as_deref(),
+                    allowed_scopes_owned.as_deref(),
+                    &exclude_refs,
+                    own_sess_owned.as_deref(),
                     slab_min,
                     (limit * 8).clamp(48, 120),
                 )?
@@ -2762,21 +2774,21 @@ impl MindStore {
                 );
                 let mut bound: Vec<rusqlite::types::Value> =
                     Vec::with_capacity(candidate_sids.len() + 16);
-                if let Some(ref cid) = effective_collection_id {
+                if let Some(ref cid) = eff_col_owned {
                     bound.push(cid.clone().into());
                     base_sql.push_str(&format!(" AND d.collection_id = ?{}", bound.len()));
                 }
-                if !exclude_collections.is_empty() {
-                    let ph: Vec<String> = exclude_collections
+                if !exclude_cols_owned.is_empty() {
+                    let ph: Vec<String> = exclude_cols_owned
                         .iter()
                         .map(|ex| {
-                            bound.push((*ex).to_owned().into());
+                            bound.push(ex.clone().into());
                             format!("?{}", bound.len())
                         })
                         .collect();
                     base_sql.push_str(&format!(" AND d.collection_id NOT IN ({})", ph.join(", ")));
                 }
-                if let Some(ref scopes) = allowed_col_scopes {
+                if let Some(ref scopes) = allowed_scopes_owned {
                     if !scopes.is_empty() {
                         let ph: Vec<String> = scopes
                             .iter()
@@ -2788,7 +2800,7 @@ impl MindStore {
                         base_sql.push_str(&format!(" AND c.scope IN ({})", ph.join(", ")));
                     }
                 }
-                if let Some(ref sess_pfx) = own_session_prefix {
+                if let Some(ref sess_pfx) = own_sess_owned {
                     let like_pat = format!("{sess_pfx}%");
                     bound.push(like_pat.into());
                     base_sql.push_str(&format!(
@@ -2796,7 +2808,7 @@ impl MindStore {
                         bound.len()
                     ));
                 }
-                if let Some(ref pfx) = effective_path_prefix {
+                if let Some(ref pfx) = eff_pfx_owned {
                     let like_pat = format!("{}%", pfx.replace('%', "\\%").replace('_', "\\_"));
                     bound.push(like_pat.into());
                     base_sql.push_str(&format!(
@@ -2862,8 +2874,8 @@ impl MindStore {
                 let path_ctx = format_kb_path_context(&col_id, &source_path);
                 let heading_hay = format!("{path_ctx} {title} {heading_path}");
                 let full_hay = format!("{heading_hay} {content}");
-                let lex_cov = compute_term_coverage(&query_terms, &full_hay);
-                let heading_cov = compute_term_coverage(&query_terms, &heading_hay);
+                let lex_cov = compute_term_coverage(&query_terms_owned, &full_hay);
+                let heading_cov = compute_term_coverage(&query_terms_owned, &heading_hay);
 
                 // Evidence-calibrated Abstention Guard (eliminates false positives on out-of-domain & near-miss queries)
                 let strong_vec = raw_sim >= vec_min_cos;
@@ -2936,7 +2948,18 @@ impl MindStore {
                 hit.memory_caveats =
                     Self::memory_caveats_for_doc_locked(&conn, &hit.doc_id, core_mem_opt.as_ref());
             }
-            selected
+            Ok(selected)
+        });
+        let hits = if embed_timeout.is_some() {
+            // Pre-turn auto-recall must stay hard-bounded and fail-open so heavy SQLite/WAL work
+            // never stalls live conversation TTFT.
+            match tokio::time::timeout(Duration::from_millis(250), scan_task).await {
+                Ok(Ok(res)) => res?,
+                Ok(Err(join_err)) => return Err(join_err.to_string()),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            scan_task.await.map_err(|e| e.to_string())??
         };
 
         // Optional Stage-2 Cross-Encoder Reranking (fail-open, strict latency budget),
@@ -2970,13 +2993,17 @@ impl MindStore {
             apply_kb_doc_diversity_cap(hits, limit, limit)
         };
 
-        // Track repeated Knowledge Gaps when query finds zero KB hits.
+        // Track repeated Knowledge Gaps when query finds zero KB hits (offloaded off Tokio worker).
         if hits.is_empty() && req.query.trim().chars().count() >= 4 {
             let scope = readable_scopes_for_context(&req.scope)
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "user".to_owned());
-            let _ = self.record_kb_gap(&scope, req.query.trim());
+            let store_for_gap = self.clone();
+            let gap_query = req.query.trim().to_owned();
+            tokio::task::spawn_blocking(move || {
+                let _ = store_for_gap.record_kb_gap(&scope, &gap_query);
+            });
         }
         Ok(hits)
     }

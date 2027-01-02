@@ -158,7 +158,7 @@ impl ContextPolicy {
     }
 
     pub fn soft_threshold_for(&self, context_tokens: usize) -> usize {
-        ((context_tokens as f32) * self.compact.soft_watermark_ratio).max(1.0) as usize
+        self.compact.soft_threshold_for(context_tokens)
     }
 
     pub fn hot_memory_budget_tokens(&self) -> usize {
@@ -635,10 +635,16 @@ impl ContextManager {
             mcp_section.hash(&mut h);
             has_extra = true;
         }
-        if is_lean_task || (!agent.is_hub && self.tool_surface() == ToolSurfaceMode::Lean) {
+        if is_lean_task || !agent.is_hub {
+            let local_cwd = self.resolve_local_cwd_for_context(agent, session);
+            let map_ws = if local_cwd.is_dir() {
+                local_cwd
+            } else {
+                effective_prompt_workspace
+            };
             is_lean_task.hash(&mut h);
             self.tool_surface().as_str().hash(&mut h);
-            effective_prompt_workspace.hash(&mut h);
+            map_ws.hash(&mut h);
             has_extra = true;
         }
         // NOTE: Intentionally do NOT hash `session.activated_tool_groups` here!

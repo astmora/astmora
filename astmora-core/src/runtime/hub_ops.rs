@@ -193,7 +193,7 @@ impl Runtime {
                         .into_iter()
                         .filter(|s| {
                             s.status == SessionStatus::Active
-                                && s.kind == SessionKind::Main
+                                && crate::runtime::compact::is_auto_compactable_session(s.kind, &s.id)
                                 && s.entry_count >= min_entries
                         })
                         .collect();
@@ -325,9 +325,9 @@ impl Runtime {
         }
     }
 
-    /// Host check invoked automatically after every Main session turn:
-    /// if the session exceeded the soft watermark threshold, enqueue and asynchronously dispatch
-    /// a `SessionCompact` task without blocking the foreground session.
+    /// Host check invoked automatically after every Main or Single True Brain (`brain-ops`) turn:
+    /// if the session exceeded the soft watermark threshold (or hit emergency trimming), enqueue
+    /// and asynchronously dispatch a `SessionCompact` task without blocking the foreground session.
     pub async fn maybe_trigger_host_compact(
         &self,
         agent_id: &str,
@@ -336,7 +336,7 @@ impl Runtime {
     ) -> Option<HubTask> {
         let agent = self.agents.get(agent_id).ok()?;
         let session = self.sessions.get(agent_id, session_id).await.ok()?;
-        if session.kind != SessionKind::Main {
+        if !crate::runtime::compact::is_auto_compactable_session(session.kind, &session.id) {
             return None;
         }
         let eff_engine = session.effective_engine(&agent.engine);

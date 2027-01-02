@@ -439,7 +439,7 @@ impl ContextManager {
         } else {
             (
                 agent.is_hub || (is_full_surface && !is_lean_task),
-                agent.is_hub || is_specialist_single_brain || (is_full_surface && !is_lean_task),
+                agent.is_hub || (is_full_surface && !is_lean_task),
                 !network_disabled
                     && (agent.is_hub || (is_full_surface && !is_lean_task) || cap_wants_web),
                 !network_disabled && cap_wants_browser,
@@ -551,6 +551,15 @@ impl ContextManager {
         let mut tools = tool_definitions_for_profile(&baseline_profile);
         if is_project_owner && matches!(session.kind, SessionKind::Main | SessionKind::Fork) {
             let def = crate::runtime::tool_defs::def_context_trim();
+            if !tools.iter().any(|t| t.name == def.name) {
+                tools.push(def);
+            }
+        }
+        if is_specialist_single_brain && !base_memory {
+            // Keep lightweight `memory_recall` resident at Round 0 on specialist Single True Brain
+            // for zero-round-trip cross-session recall while deferring heavier write/KB/experience
+            // tools (`memory_write`, `kb_*`, `experience_*`) behind `activate_tools(["memory"])`.
+            let def = crate::runtime::tool_defs::def_memory_recall();
             if !tools.iter().any(|t| t.name == def.name) {
                 tools.push(def);
             }
@@ -867,15 +876,14 @@ impl ContextManager {
                                 | crate::domain::HubForkRole::Action
                                 | crate::domain::HubForkRole::General
                         );
-                    if (is_lean_task
-                        || hub_fork_wants_repo_map
-                        || (effective_surface == ToolSurfaceMode::Lean && allow_direct_exec))
+                    if (is_lean_task || hub_fork_wants_repo_map || allow_direct_exec)
                         && include_host_paths
                     {
-                        let map_ws = if effective_prompt_workspace.is_dir() {
-                            effective_prompt_workspace.clone()
+                        let local_cwd = self.resolve_local_cwd_for_context(agent, session);
+                        let map_ws = if local_cwd.is_dir() {
+                            local_cwd
                         } else {
-                            self.resolve_local_cwd_for_context(agent, session)
+                            effective_prompt_workspace.clone()
                         };
                         let repo_map = render_compact_repo_map(&map_ws, 24);
                         if !repo_map.is_empty() {
@@ -1183,7 +1191,7 @@ impl ContextManager {
         } else {
             (effective as f32) / (context_tokens as f32)
         };
-        budget.soft_exceeded = effective >= soft_threshold;
+        budget.soft_exceeded = effective >= soft_threshold || budget.emergency_trimmed;
         budget.hard_exceeded = effective >= hard_threshold;
 
         Ok(AssembledContext {

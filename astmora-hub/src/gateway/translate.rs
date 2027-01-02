@@ -1454,7 +1454,21 @@ fn usage_to_openai(usage: Option<&Value>) -> Value {
         .and_then(|item| item.get("output_tokens"))
         .and_then(as_u64_num)
         .unwrap_or(0);
-    usage_to_openai_values(input, output)
+    let cached = usage
+        .and_then(|item| {
+            item.get("cache_read_input_tokens")
+                .or_else(|| item.pointer("/input_tokens_details/cached_tokens"))
+                .or_else(|| item.pointer("/prompt_tokens_details/cached_tokens"))
+        })
+        .and_then(as_u64_num);
+    let mut val = usage_to_openai_values(input, output);
+    if let (Some(cached), Some(obj)) = (cached, val.as_object_mut()) {
+        obj.insert(
+            "prompt_tokens_details".to_string(),
+            json!({ "cached_tokens": cached }),
+        );
+    }
+    val
 }
 
 fn usage_to_openai_values(input: u64, output: u64) -> Value {
@@ -1476,7 +1490,20 @@ fn usage_to_anthropic(usage: Option<&Value>) -> Value {
         })
         .and_then(as_u64_num)
         .unwrap_or(0);
-    json!({ "input_tokens": input, "output_tokens": output })
+    let cached = usage
+        .and_then(|item| {
+            item.pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| item.pointer("/input_tokens_details/cached_tokens"))
+                .or_else(|| item.get("cache_read_input_tokens"))
+        })
+        .and_then(as_u64_num);
+    let mut obj = serde_json::Map::new();
+    obj.insert("input_tokens".to_string(), json!(input));
+    obj.insert("output_tokens".to_string(), json!(output));
+    if let Some(cached) = cached {
+        obj.insert("cache_read_input_tokens".to_string(), json!(cached));
+    }
+    Value::Object(obj)
 }
 
 fn stop_to_openai(reason: &str) -> &'static str {

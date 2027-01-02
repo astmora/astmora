@@ -8,9 +8,12 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use astmora_core::{
-    domain::{AgentConfig, SessionKind, HUB_AGENT_ID},
+    domain::{AgentConfig, HotSession, SessionKind, HUB_AGENT_ID},
     llm::ToolDefinition,
-    runtime::{HubToolScope, ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
+    runtime::{
+        HubToolScope, ToolActivationPolicy, ToolContext, ToolExecutionOutput, ToolProvider,
+        ToolSafetyClass,
+    },
 };
 
 use super::{
@@ -96,6 +99,26 @@ impl ToolProvider for AutonomyToolProvider {
             "hub_queue" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
             "hub_evolve" | "hub_fitness" => Some(HubToolScope::OPS_BRAIN),
             "queue_suggest_long_term" | "sandbox_verify" => Some(HubToolScope::NONE),
+            _ => None,
+        }
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        agent: &AgentConfig,
+        _session: &HotSession,
+    ) -> Option<ToolActivationPolicy> {
+        match name {
+            "queue_suggest_long_term" | "sandbox_verify" if !agent.is_hub => {
+                Some(ToolActivationPolicy::DeferredGroup {
+                    group: "orchestration",
+                    network_gated: false,
+                })
+            }
+            "hub_companion" | "hub_queue" | "hub_evolve" | "hub_fitness" => {
+                Some(ToolActivationPolicy::Resident)
+            }
             _ => None,
         }
     }

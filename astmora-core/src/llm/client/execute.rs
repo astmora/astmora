@@ -76,7 +76,7 @@ impl ApiLlmClient {
             .map(|cap| llm_max_retries().min(cap))
             .unwrap_or_else(llm_max_retries);
         let max_body_retries = llm_max_retries().min(MAX_TRANSIENT_HTTP_BODY_RETRIES);
-        let grok_conv_id = if effective_route.vendor == Vendor::Grok {
+        let grok_conv_id = if is_grok_model_route(&effective_route) {
             window_id.and_then(format_grok_conv_id)
         } else {
             None

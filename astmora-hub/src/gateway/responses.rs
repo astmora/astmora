@@ -1562,24 +1562,65 @@ fn copy_number(source: &Value, target: &mut Map<String, Value>, key: &str) {
     }
 }
 
+fn usage_cached_tokens(usage: Option<&Value>) -> Option<u64> {
+    let u = usage?;
+    u.pointer("/input_tokens_details/cached_tokens")
+        .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens"))
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .or_else(|| u.get("cached_tokens"))
+        .and_then(as_u64)
+}
+
+fn usage_reasoning_tokens(usage: Option<&Value>) -> Option<u64> {
+    let u = usage?;
+    u.pointer("/output_tokens_details/reasoning_tokens")
+        .or_else(|| u.pointer("/completion_tokens_details/reasoning_tokens"))
+        .or_else(|| u.get("reasoning_tokens"))
+        .and_then(as_u64)
+}
+
 fn usage_to_chat(usage: Option<&Value>) -> Value {
     let input = number(usage, &["input_tokens", "prompt_tokens"]);
     let output = number(usage, &["output_tokens", "completion_tokens"]);
-    json!({
-        "prompt_tokens": input,
-        "completion_tokens": output,
-        "total_tokens": input + output,
-    })
+    let mut obj = Map::new();
+    obj.insert("prompt_tokens".to_string(), json!(input));
+    obj.insert("completion_tokens".to_string(), json!(output));
+    obj.insert("total_tokens".to_string(), json!(input + output));
+    if let Some(cached) = usage_cached_tokens(usage) {
+        obj.insert(
+            "prompt_tokens_details".to_string(),
+            json!({ "cached_tokens": cached }),
+        );
+    }
+    if let Some(reasoning) = usage_reasoning_tokens(usage) {
+        obj.insert(
+            "completion_tokens_details".to_string(),
+            json!({ "reasoning_tokens": reasoning }),
+        );
+    }
+    Value::Object(obj)
 }
 
 fn usage_to_responses(usage: Option<&Value>) -> Value {
     let input = number(usage, &["input_tokens", "prompt_tokens"]);
     let output = number(usage, &["output_tokens", "completion_tokens"]);
-    json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "total_tokens": input + output,
-    })
+    let mut obj = Map::new();
+    obj.insert("input_tokens".to_string(), json!(input));
+    obj.insert("output_tokens".to_string(), json!(output));
+    obj.insert("total_tokens".to_string(), json!(input + output));
+    if let Some(cached) = usage_cached_tokens(usage) {
+        obj.insert(
+            "input_tokens_details".to_string(),
+            json!({ "cached_tokens": cached }),
+        );
+    }
+    if let Some(reasoning) = usage_reasoning_tokens(usage) {
+        obj.insert(
+            "output_tokens_details".to_string(),
+            json!({ "reasoning_tokens": reasoning }),
+        );
+    }
+    Value::Object(obj)
 }
 
 fn number(usage: Option<&Value>, keys: &[&str]) -> u64 {
@@ -1800,5 +1841,27 @@ data: {"type":"response.output_item.done","output_index":2,"item":{"type":"funct
         assert!(all.contains("\"name\":\"lookup\""));
         assert_eq!(all.matches("\"arguments\":\"{\\\"q\\\":1}\"").count(), 1);
         assert!(all.contains("\"finish_reason\":\"tool_calls\""));
+    }
+
+    #[test]
+    fn usage_translation_preserves_cached_and_reasoning_tokens() {
+        let resp_usage = json!({
+            "input_tokens": 2069,
+            "input_tokens_details": { "cached_tokens": 2048 },
+            "output_tokens": 95,
+            "output_tokens_details": { "reasoning_tokens": 92 },
+            "total_tokens": 2164
+        });
+        let chat_u = super::usage_to_chat(Some(&resp_usage));
+        assert_eq!(chat_u["prompt_tokens"], 2069);
+        assert_eq!(chat_u["completion_tokens"], 95);
+        assert_eq!(chat_u["prompt_tokens_details"]["cached_tokens"], 2048);
+        assert_eq!(chat_u["completion_tokens_details"]["reasoning_tokens"], 92);
+
+        let back = super::usage_to_responses(Some(&chat_u));
+        assert_eq!(back["input_tokens"], 2069);
+        assert_eq!(back["output_tokens"], 95);
+        assert_eq!(back["input_tokens_details"]["cached_tokens"], 2048);
+        assert_eq!(back["output_tokens_details"]["reasoning_tokens"], 92);
     }
 }

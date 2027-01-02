@@ -1069,7 +1069,7 @@ fn def_credential() -> ToolDefinition {
     }
 }
 
-fn def_memory_recall() -> ToolDefinition {
+pub(crate) fn def_memory_recall() -> ToolDefinition {
     ToolDefinition {
         name: "memory_recall".into(),
         description: "Search native Core durable memories (hybrid dense semantic + CJK FTS5 + pinned/usage RRF ranking) and optionally `chat_history`. Set include_historical=true to inspect superseded/obsolete memory history.".into(),

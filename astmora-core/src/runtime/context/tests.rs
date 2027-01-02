@@ -2987,4 +2987,71 @@ capabilities:
             "specialist brain-ops should have Round-0 memory_recall without extra activate_tools round"
         );
     }
+
+    #[test]
+    fn specialist_brain_ops_maps_agent_workspace_repo_not_outer_workspace_root() {
+        let outer = tempdir().unwrap();
+        let repo_dir = outer.path().join("projects/my-demo-repo");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(repo_dir.join("src/widget.py"), "def compute_widget():\n    return 42\n")
+            .unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["-C", &repo_dir.display().to_string(), "init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["-C", &repo_dir.display().to_string(), "add", "src/widget.py"])
+            .status()
+            .unwrap()
+            .success());
+
+        let data_dir = outer.path().join(".data");
+        let paths = DataPaths::from_data_dir(&data_dir);
+        let memory = MemoryStore::open(paths).unwrap();
+        let caps = CapabilityRegistry::new(outer.path().join("_ai"));
+        let mgr = ContextManager::new(memory, caps, CompactPolicy::default(), outer.path());
+
+        let mut specialist = AgentConfig::default_hub();
+        specialist.id = "demo-lead".into();
+        specialist.name = "Demo Lead".into();
+        specialist.is_hub = false;
+        specialist.category = "engineering".into();
+        specialist.workspace = Some(repo_dir.display().to_string());
+
+        let mut sess = HotSession::new_hub_mind("demo-lead", crate::domain::BRAIN_OPS_SESSION_ID);
+        sess.entries.push(entry(1, MessageRole::User, "Fix compute_widget"));
+
+        let ctx = mgr
+            .assemble(&specialist, &sess, AssembleOptions::default())
+            .unwrap();
+        let sys = &ctx.messages[0].content;
+        assert!(
+            sys.contains("## Workspace Files") && sys.contains("src/widget.py"),
+            "specialist brain-ops must receive repo map of its own agent.workspace, got:\n{sys}"
+        );
+        assert!(
+            sys.contains("Bounded Contract Verification"),
+            "specialist brain-ops must receive upgraded Bounded Contract Verification discipline"
+        );
+        let r0_names: Vec<&str> = ctx.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            r0_names.contains(&"memory_recall") && !r0_names.contains(&"memory_write"),
+            "specialist brain-ops should keep memory_recall resident while deferring memory_write at Round 0, got: {r0_names:?}"
+        );
+        assert!(r0_names.contains(&"activate_tools"));
+
+        // Activating `memory` appends memory_write strictly at the tail without shifting Round-0 prefix.
+        sess.activated_tool_groups.push("memory".into());
+        let ctx_r1 = mgr
+            .assemble(&specialist, &sess, AssembleOptions::default())
+            .unwrap();
+        assert_eq!(
+            ctx_r1.tools[..ctx.tools.len()],
+            ctx.tools[..],
+            "activating `memory` on specialist brain-ops must preserve Round-0 tool prefix byte-for-byte"
+        );
+        let r1_names: Vec<&str> = ctx_r1.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(r1_names.contains(&"memory_recall") && r1_names.contains(&"memory_write"));
+    }
 }

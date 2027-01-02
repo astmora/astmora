@@ -90,8 +90,27 @@ const EMBEDDED_SESSION_COMPACT_PROMPT: &str = "## Mounted Capability: 会话压�
 - 工具返回 `ok: true` 后，简短回复整理完成摘要并结束本压缩会话。";
 pub const DEFAULT_CONTEXT_TOKENS: usize = 128_000;
 const DEFAULT_SOFT_WATERMARK_RATIO: f32 = 0.65;
+/// Hard ceiling for automatic background compaction on large-window models (128K / 256K / 1M)
+/// so interactive `main` and Single True Brain (`brain-ops`) sessions never bloat to 80K–680K
+/// tokens before compacting. Override via `ASTMORA_MAX_SOFT_THRESHOLD_TOKENS`.
+pub const DEFAULT_MAX_AUTO_SOFT_THRESHOLD_TOKENS: usize = 48_000;
 const DEFAULT_KEEP_RECENT_ENTRIES: usize = 4;
 const DEFAULT_MIN_COMPACTABLE_ENTRIES: usize = 4;
+
+/// Whether a session is a long-lived interactive/Single-True-Brain plane eligible for automatic
+/// non-blocking host compaction (`SessionKind::Main` tabs AND every agent's `brain-ops`).
+pub fn is_auto_compactable_session(kind: SessionKind, session_id: &str) -> bool {
+    kind == SessionKind::Main || session_id == crate::domain::BRAIN_OPS_SESSION_ID
+}
+
+/// Optional absolute cap on automatic soft-watermark tokens for large model windows (>= 64K).
+pub fn max_auto_soft_threshold_tokens() -> usize {
+    std::env::var("ASTMORA_MAX_SOFT_THRESHOLD_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 4_000)
+        .unwrap_or(DEFAULT_MAX_AUTO_SOFT_THRESHOLD_TOKENS)
+}
 const INSPECT_MAX_TOOL_CHARS: usize = 1600;
 const INSPECT_MAX_TEXT_CHARS: usize = 2400;
 const INSPECT_MAX_ENTRIES: usize = 80;
@@ -145,7 +164,16 @@ impl CompactPolicy {
     }
 
     pub fn soft_threshold_tokens(&self) -> usize {
-        ((self.context_tokens as f32) * self.soft_watermark_ratio).max(1.0) as usize
+        self.soft_threshold_for(self.context_tokens)
+    }
+
+    pub fn soft_threshold_for(&self, context_tokens: usize) -> usize {
+        let ratio_threshold = ((context_tokens as f32) * self.soft_watermark_ratio).max(1.0) as usize;
+        if self.uses_default_context_tokens() && context_tokens >= 64_000 {
+            ratio_threshold.min(max_auto_soft_threshold_tokens())
+        } else {
+            ratio_threshold
+        }
     }
 
     /// True when `context_tokens` is still the stock default (not explicitly overridden via
@@ -247,7 +275,7 @@ pub fn build_session_health_for_engine(
     } else {
         session.estimated_tokens()
     };
-    let soft_threshold = ((context_tokens as f32) * policy.soft_watermark_ratio).max(1.0) as usize;
+    let soft_threshold = policy.soft_threshold_for(context_tokens);
     let usage_ratio = if context_tokens == 0 {
         0.0
     } else {
@@ -258,7 +286,7 @@ pub fn build_session_health_for_engine(
     // ACP sessions rely on their external engine's native auto-compaction during normal turns;
     // host patrol never double-compacts them automatically (explicit rollover compaction stays available).
     let needs_compact = !is_acp
-        && session.kind == SessionKind::Main
+        && is_auto_compactable_session(session.kind, &session.id)
         && !has_inflight_compact
         && estimated_tokens >= soft_threshold
         && candidate_watermark_seq.is_some();
@@ -323,7 +351,7 @@ pub fn build_session_health_with_budget_for_engine(
         budget.context_tokens
     };
     let soft_threshold = if is_acp {
-        ((context_tokens as f32) * policy.soft_watermark_ratio).max(1.0) as usize
+        policy.soft_threshold_for(context_tokens)
     } else {
         budget.soft_threshold_tokens
     };
@@ -335,9 +363,9 @@ pub fn build_session_health_with_budget_for_engine(
     let candidate_watermark_seq = session
         .compute_compact_watermark(policy.keep_recent_entries, policy.min_compactable_entries);
     let needs_compact = !is_acp
-        && session.kind == SessionKind::Main
+        && is_auto_compactable_session(session.kind, &session.id)
         && !has_inflight_compact
-        && budget.soft_exceeded
+        && (budget.soft_exceeded || budget.emergency_trimmed)
         && candidate_watermark_seq.is_some();
 
     SessionHealthReport {
@@ -1114,5 +1142,65 @@ mod tests {
         assert!(ensured.contains("/ws/src/parser.rs"));
         assert!(ensured.contains("## Failed Attempts (Do Not Repeat)"));
         assert!(ensured.contains("edit_not_found"));
+    }
+
+    #[test]
+    fn large_model_soft_threshold_caps_at_interactive_ceiling_and_brain_ops_auto_compacts() {
+        let policy = CompactPolicy::default();
+        // Large windows (128K / 256K / 1M) cap default soft watermark at 48K instead of 83K–681K.
+        assert_eq!(
+            policy.soft_threshold_for(1_048_576),
+            DEFAULT_MAX_AUTO_SOFT_THRESHOLD_TOKENS
+        );
+        assert_eq!(
+            policy.soft_threshold_for(256_000),
+            DEFAULT_MAX_AUTO_SOFT_THRESHOLD_TOKENS
+        );
+        // Synthetic small windows stay strictly ratio-scaled.
+        assert_eq!(policy.soft_threshold_for(4_000), 2_600);
+
+        // Specialist Single True Brain (`brain-ops`, SessionKind::Background) MUST be eligible
+        // for automatic compaction whenever above soft watermark or after emergency trimming.
+        let mut brain = HotSession::new_hub_mind("proj-demo", crate::domain::BRAIN_OPS_SESSION_ID);
+        for seq in 1..=10 {
+            brain.entries.push(SessionEntry {
+                seq,
+                role: if seq % 2 == 1 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                content: "x".repeat(400),
+                thinking: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: Utc::now(),
+            });
+        }
+        let budget = ContextBudget {
+            context_tokens: 128_000,
+            soft_threshold_tokens: DEFAULT_MAX_AUTO_SOFT_THRESHOLD_TOKENS,
+            total_tokens: 40_000,
+            soft_exceeded: false,
+            emergency_trimmed: true,
+            ..Default::default()
+        };
+        let health = build_session_health_with_budget_for_engine(
+            &brain,
+            &SessionEngine::Api,
+            policy,
+            false,
+            budget,
+        );
+        assert!(
+            health.needs_compact,
+            "brain-ops with emergency_trimmed=true must trigger auto-compaction"
+        );
+        assert!(health.candidate_watermark_seq.is_some());
     }
 }

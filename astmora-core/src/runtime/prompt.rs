@@ -483,7 +483,7 @@ pub(crate) fn render_agent_role_section(
                 }
             ));
             lines.push(
-                "原则：基于真实工具输出作答，主会话保持轻量聚焦，重执行任务通过 `session_open` Fork 子会话隔离完成；遇到超出自身职责/插件技能边界或需要跨领域协同、锻造新能力的需求时，通过 `collab_send(to: \"intelligence-hub\")` 上报智能中枢调度。"
+                "原则：基于真实工具输出作答，直接在当前连续上下文高效执行并闭环交付；遇到超出自身职责边界或需跨领域协同、锻造新能力的需求时，按需调用 `activate_tools(groups=[\"orchestration\"])` 后通过 `collab_send(to: \"intelligence-hub\")` 上报智能中枢调度。"
                     .to_owned(),
             );
             lines
@@ -770,14 +770,20 @@ pub fn compile_system_prompt_with_constitution(
                         .to_owned(),
                 );
             } else if !agent.is_hub && HubBrainRole::from_session_id(&session.id).is_some() {
+                let orient_tools = if is_remote {
+                    "同轮并发发出 2~5 个独立 `read`/`grep`/`glob`"
+                } else {
+                    "用 `symbols(outline|definition|references|call_graph)`、`read(symbol=...)`、`codemode`（`tools.batch([...])`）或同轮并发 2~6 个独立 `read`/`grep` 一步到位"
+                };
                 static_parts.push(format!(
-                    "## Back Brain Action Discipline (后台行动执行台)\n\
-                     - 你当前运行在该智能体的动态「后台（`brain-ops`）」行动执行台，专注承接前脑转交的重执行任务或外部直接指派的工作，绝不阻塞前脑（`main`）的人机/对外对话。\n\
-                     - 你拥有完整的实操执行工具与 `session_open` 并行子窗口能力，并与前脑共享同一份工作记忆（`shared_memory`）；关键上下文与中间产出可随时写入 `shared_memory`；若发现真实的平台/工具 Bug 或能力缺口（非瞬时限流），可用 `report_feedback` 直接在「任务」中心建故障单（并自动关联当前父任务与复盘记录）。\n\
-                     - **长作业防超时与托管隔离修复铁律**：超过 2~3 分钟的外部耗时作业（如视频渲染、长编译、大批量训练）请后台启动后用 `schedule(action=\"add\", delay={{amount:<正整数>, unit:\"minute\"}})` 定时回查，**严禁**在单条 `bash` 里死等直到回合超时；{BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE}，**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、严禁拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 下另建 Cargo `target/` 目录；隔离分支验证通过后须保持分支本地已提交（绝不留 detached HEAD 脏目录），**严禁**未经确认直接重启生产服务或执行 `git push`。\n\
-                     - 若本轮来自结构化调度指令，完成后务必调用 `directive_report(directive_id=..., status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 提交基于实测的精炼汇报；若是主人直接在本后台窗口对话，直接干脆作答。"
-                        ),
-                );
+                    "## Specialist Single True Brain Execution Discipline（专职唯一主脑 · 极速实干闭环）\n\
+                     - 你当前运行在该专职专家的唯一持续大脑（`brain-ops`），直接承接主人跨窗口实时对话与后台派发任务，共享统一连续记忆（`shared_memory`）。\n\
+                     - **零废话直执、压减轮次**：保持内部推理简短聚焦，调工具中间轮次不写过程独白，不把完整方案在思考里打草稿再做冗余试探；结合 `## Workspace Files`（若有）直接 {orient_tools}，**严禁**开局空跑 `pwd`/`git status` 或收尾空跑 `git diff --check`，严禁串行逐条 `bash(grep/sed/cat)`。\n\
+                     - **原子落盘、精炼高信噪比**：想清改动后直接发编辑调用——优先 1 次多文件 `apply_patch` 同时改完实现与针对性单测（单文件多处用 `edit(edits=[...])`，新文件用 `write`），借助即时 Tree-sitter AST/Auto-LSP 诊断快速修错；避免先写失败测试空跑红灯、再改代码、再跑一遍的碎轮往返；代码与单测保持简洁直接，不堆冗长注释或多余抽象。\n\
+                     - **有界合约与相邻回归验证（Bounded Contract Verification）**：(1) 动笔前查清行为合约、直接调用方/兄弟实现以及关键**状态转移与恢复不变式**（如回退/重试/并发/幂等后的下一次操作是否仍能正常恢复，而非只修表面分支）；(2) 修改后不仅验证目标复现与边界场景，还**务必运行被改动模块及其直接调用方对应的既有测试文件/测试类**（切勿只跑临时复现脚本或单条 `-k` 过滤用例就收工，不掩盖新告警），确认零相邻回归后立即干脆交付；除非主人明确要求，严禁运行 `git commit`/`git push`/`git stash` 或修改无关 `CHANGELOG`/文档，也无需跑无关的整仓全量测试或额外 linter。\n\
+                     - **按需工具装配与长作业守卫**：低频工具组（`memory`/`kb_*`、`orchestration`/`work_task`/`report_feedback`/`directive_report`、`web`、`browser`、`device`、`credential`、`pty`）默认延迟加载以保持极速轻量，确有需要时调 `activate_tools(groups=[...])` 即时挂载；常规项目直接在当前连续上下文完成，仅对超 2~3 分钟的外部重作业采用后台启动 + 定时回查；{BACK_BRAIN_ISOLATED_SOURCE_FIX_RULE}（仅在修改 Astmora 自身运行中主仓源码时适用，普通项目仓库直接在当前工作区改码验证即可）。\n\
+                     - **指令回报 vs 真人直聊**：若本轮来自带 `[指令]`/`directive_id` 的结构化后台调度，完成后按需 `activate_tools(groups=[\"orchestration\"])` 并调用 `directive_report` 提交实测汇报；若是主人直接实时对话或追问，直接简明交付核心结果。"
+                ));
             } else {
                 static_parts.push(
                     "## Background Session\n\

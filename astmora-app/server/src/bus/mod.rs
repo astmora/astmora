@@ -1132,7 +1132,7 @@ impl ToolProvider for WorkbenchToolProvider {
     ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
         use astmora_core::runtime::ToolActivationPolicy;
         match name {
-            "ask_choice" | "notify_user" => {
+            "ask_choice" | "notify_user" | "call_user" => {
                 if agent.is_hub {
                     Some(ToolActivationPolicy::Resident)
                 } else {
@@ -1142,7 +1142,6 @@ impl ToolProvider for WorkbenchToolProvider {
                     })
                 }
             }
-            "call_user" => Some(ToolActivationPolicy::Resident),
             _ => None,
         }
     }

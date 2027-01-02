@@ -5,9 +5,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use astmora_core::{
-    domain::{AgentConfig, SessionKind},
+    domain::{AgentConfig, HotSession, SessionKind},
     llm::ToolDefinition,
-    runtime::{HubToolScope, ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
+    runtime::{
+        HubToolScope, ToolActivationPolicy, ToolContext, ToolExecutionOutput, ToolProvider,
+        ToolSafetyClass,
+    },
 };
 
 use super::{
@@ -129,6 +132,25 @@ impl ToolProvider for TaskToolProvider {
             )
         } else {
             None
+        }
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        agent: &AgentConfig,
+        _session: &HotSession,
+    ) -> Option<ToolActivationPolicy> {
+        if name != "work_task" {
+            return None;
+        }
+        if agent.is_hub {
+            Some(ToolActivationPolicy::Resident)
+        } else {
+            Some(ToolActivationPolicy::DeferredGroup {
+                group: "orchestration",
+                network_gated: false,
+            })
         }
     }
 

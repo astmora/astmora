@@ -83,6 +83,30 @@ pub(super) fn format_grok_conv_id(window_id: &str) -> Option<String> {
     ))
 }
 
+/// Returns `true` when `route` targets an xAI/Grok model — either directly (`Vendor::Grok`)
+/// or proxied through a custom/router gateway (e.g. `hub.astmora.ai`) where `upstream_model`
+/// or `model_id` carries a `grok` model leaf.
+pub(super) fn is_grok_model_route(route: &ModelRoute) -> bool {
+    if route.vendor == Vendor::Grok {
+        return true;
+    }
+    let upstream_leaf = route
+        .upstream_model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&route.upstream_model)
+        .trim()
+        .to_ascii_lowercase();
+    let model_leaf = route
+        .model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(&route.model_id)
+        .trim()
+        .to_ascii_lowercase();
+    upstream_leaf.starts_with("grok") || model_leaf.starts_with("grok")
+}
+
 pub(super) fn apply_route_auth_and_headers(
     mut req: reqwest::RequestBuilder,
     route: &ModelRoute,
@@ -115,7 +139,7 @@ pub(super) fn apply_route_auth_and_headers(
     if protocol == Protocol::AnthropicMessages && !has_anthropic_version {
         req = req.header("anthropic-version", "2023-06-01");
     }
-    if route.vendor == Vendor::Grok && !has_grok_conv_id {
+    if is_grok_model_route(route) && !has_grok_conv_id {
         if let Some(conv_id) = grok_conv_id {
             req = req.header("x-grok-conv-id", conv_id);
         }
